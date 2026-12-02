@@ -93,9 +93,12 @@ fn main() {
             }
             "--timeout" => {
                 i += 1;
-                timeout = args.get(i).and_then(|s| s.trim_end_matches('s').parse().ok());
+                timeout = args
+                    .get(i)
+                    .and_then(|s| s.trim_end_matches('s').parse::<f64>().ok())
+                    .filter(|&v| v.is_finite() && v >= 0.0);
                 if timeout.is_none() {
-                    eprintln!("flash-sh: --timeout needs a number of seconds");
+                    eprintln!("flash-sh: --timeout needs a non-negative finite number of seconds");
                     std::process::exit(2);
                 }
             }
@@ -244,9 +247,26 @@ fn run_standby() -> ! {
 
     let mut stdin = std::io::stdin().lock();
     let mut magic = [0u8; 4];
-    if stdin.read_exact(&mut magic).is_err() || &magic != b"FSH1" {
+    let mut got = 0usize;
+    while got < 4 {
+        match stdin.read(&mut magic[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => std::process::exit(2),
+        }
+    }
+    if got == 0 {
         std::process::exit(0);
     }
+    if got < 4 || &magic != b"FSH1" {
+        std::process::exit(2);
+    }
+
+    const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_ENV_BYTES: usize = 4 * 1024 * 1024;
+    let mut frame_rem: usize = MAX_FRAME_BYTES;
+    let mut env_rem: usize = MAX_ENV_BYTES;
 
     let read_u32 = |r: &mut std::io::StdinLock| -> Option<u32> {
         let mut b = [0u8; 4];
@@ -258,28 +278,47 @@ fn run_standby() -> ! {
         r.read_exact(&mut b).ok()?;
         Some(u64::from_le_bytes(b))
     };
-    let read_str = |r: &mut std::io::StdinLock, max_len: usize| -> Option<String> {
+    let read_str = |r: &mut std::io::StdinLock, max_len: usize, budget: &mut usize, extra_budget: Option<&mut usize>| -> Option<String> {
         let n = read_u32(r)? as usize;
-        if n > max_len {
+        if n > max_len || n > *budget {
             return None;
         }
-        let mut buf = vec![0u8; n];
-        r.read_exact(&mut buf).ok()?;
+        if let Some(eb) = extra_budget {
+            if n > *eb {
+                return None;
+            }
+            *eb -= n;
+        }
+        *budget -= n;
+        // Read incrementally so a lying length prefix cannot force an upfront OOM allocation.
+        let mut buf = Vec::with_capacity(n.min(64 * 1024));
+        let mut taken = r.take(n as u64);
+        taken.read_to_end(&mut buf).ok()?;
+        if buf.len() != n {
+            return None;
+        }
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
 
     let Some(timeout_ms) = read_u64(&mut stdin) else { std::process::exit(2); };
-    let Some(cwd) = read_str(&mut stdin, 64 * 1024) else { std::process::exit(2); };
-    let Some(cmd) = read_str(&mut stdin, 64 * 1024 * 1024) else { std::process::exit(2); };
+    let Some(cwd) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, None) else { std::process::exit(2); };
+    let Some(cmd) = read_str(&mut stdin, 64 * 1024 * 1024, &mut frame_rem, None) else { std::process::exit(2); };
     let Some(env_count) = read_u32(&mut stdin) else { std::process::exit(2); };
     if env_count > 65536 {
         std::process::exit(2);
     }
-    let mut env_pairs: Vec<(String, String)> = Vec::with_capacity(env_count as usize);
+    let mut env_pairs: Vec<(String, String)> = Vec::with_capacity((env_count as usize).min(256));
     for _ in 0..env_count {
-        let Some(k) = read_str(&mut stdin, 64 * 1024) else { std::process::exit(2); };
-        let Some(v) = read_str(&mut stdin, 1024 * 1024) else { std::process::exit(2); };
-        env_pairs.push((k, v));
+        let Some(k) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
+        let Some(v) = read_str(&mut stdin, 1024 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
+        let is_applet_var = if path::IS_WIN {
+            k.eq_ignore_ascii_case("FLASH_SH_APPLET")
+        } else {
+            k == "FLASH_SH_APPLET"
+        };
+        if !is_applet_var {
+            env_pairs.push((k, v));
+        }
     }
     drop(stdin);
 
@@ -307,9 +346,11 @@ fn run_standby() -> ! {
             std::env::set_var(nk, nv);
         }
     }
+    std::env::remove_var("FLASH_SH_APPLET");
 
     if !cwd.is_empty() {
-        if let Err(e) = std::env::set_current_dir(&cwd) {
+        let native_cwd = path::to_native(&cwd);
+        if let Err(e) = std::env::set_current_dir(&native_cwd) {
             eprintln!("flash-sh: {}: {}", cwd, shell::io_err_text(&e));
             std::process::exit(1);
         }

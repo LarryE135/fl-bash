@@ -38,5 +38,6 @@ REMAP="--remap-path-prefix=$CARGO_HOME_P=/cargo --remap-path-prefix=$SRC_DIR=/sr
 [ "$CARGO_HOME_P" = "${CARGO_HOME:-$HOME/.cargo}" ] || REMAP="$REMAP --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 TARGET_ENV=$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')
 export "CARGO_TARGET_${TARGET_ENV}_RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }$REMAP${EXTRA_FLAGS:+ $EXTRA_FLAGS}"
-cargo $TOOLCHAIN_ARG build --release --target "$TARGET" $BUILD_STD_ARGS $CARGO_ARGS > /tmp/dist.log 2>&1
-echo "DONE $?" >> /tmp/dist.log
+LOG_FILE=${LOG_FILE:-/tmp/dist.log}
+cargo $TOOLCHAIN_ARG build --release --locked --target "$TARGET" $BUILD_STD_ARGS $CARGO_ARGS > "$LOG_FILE" 2>&1
+echo "DONE $?" >> "$LOG_FILE"

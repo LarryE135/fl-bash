@@ -60,9 +60,11 @@ pub fn resolve(cwd: &Path, s: &str) -> PathBuf {
     if p.is_absolute() || n == "NUL" {
         p.to_path_buf()
     } else if IS_WIN && (n.starts_with('/') || n.starts_with('\\')) {
-        // rooted but no drive: use the cwd's drive
-        let mut comps = cwd.components();
-        let prefix = comps.next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+        // rooted but no drive: use the cwd's drive prefix if present
+        let prefix = match cwd.components().next() {
+            Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().to_string(),
+            _ => String::new(),
+        };
         PathBuf::from(format!("{}{}", prefix, n))
     } else {
         cwd.join(p)
@@ -111,17 +113,26 @@ pub fn convert_arg(a: &str) -> String {
 /// Logical path normalisation: removes `.` and resolves `..` textually (like `cd` without -P).
 pub fn normalize(p: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
+    let mut parts: Vec<Component> = Vec::new();
     for c in p.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(_)) | Some(Component::ParentDir) | None => {
+                    parts.push(Component::ParentDir);
+                }
+                Some(Component::CurDir) => unreachable!(),
+            },
+            other => parts.push(other),
         }
+    }
+    let mut out = PathBuf::new();
+    for c in parts {
+        out.push(c.as_os_str());
     }
     if out.as_os_str().is_empty() {
         out.push(".");
@@ -154,6 +165,11 @@ mod tests {
     #[test]
     fn norm() {
         assert_eq!(normalize(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(normalize(Path::new("../../a")), PathBuf::from("../../a"));
+        assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(normalize(Path::new(".")), PathBuf::from("."));
     }
 }
 
@@ -164,7 +180,16 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
     let mut mode = 'u';
     let mut abs = false;
     let mut paths = vec![];
+    let mut done = false;
     for a in args {
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if done {
+            paths.push(a.clone());
+            continue;
+        }
         match a.as_str() {
             "-u" | "--unix" => mode = 'u',
             "-w" | "--windows" => mode = 'w',

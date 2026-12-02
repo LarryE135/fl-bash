@@ -573,3 +573,91 @@ fn audit_019_regressions() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn audit7_regressions() {
+    // F-P0-1: signal_pid / signal_pgid bounds checks (never kill(-1) or kill(0) or overflow i32::MAX)
+    assert!(!crate::jobs::signal_pid(0, 15));
+    assert!(!crate::jobs::signal_pid(u32::MAX, 15));
+    assert!(!crate::jobs::signal_pid((i32::MAX as u32) + 1, 15));
+    assert!(!crate::jobs::signal_pid(12345, -1));
+    assert!(!crate::jobs::signal_pid(12345, 99));
+    assert!(!crate::jobs::signal_pgid(0, 15));
+    assert!(!crate::jobs::signal_pgid(1, 15));
+    assert!(!crate::jobs::signal_pgid(u32::MAX, 15));
+
+    // F-P1-4: safe_duration rejects NaN/inf/negative and clamps huge values without panicking
+    assert!(crate::proc::safe_duration(f64::NAN).is_none());
+    assert!(crate::proc::safe_duration(f64::INFINITY).is_none());
+    assert!(crate::proc::safe_duration(-0.1).is_none());
+    assert!(crate::proc::safe_duration(1e300).is_some());
+    assert!(crate::proc::safe_duration(0.0).is_some());
+
+    // F-P1-4: printf inf/nan must not panic in c_exp / c_general
+    assert_eq!(out("printf '%e %g %E %G %f' inf inf nan nan inf"), "inf inf NAN NAN inf");
+    assert_eq!(out("printf '%05f' inf"), "  inf");
+    // F-P1-4: printf width capped safely (no OOM/hang)
+    assert_eq!(out("printf '%999999999999s' a | wc -c").trim(), "1048576");
+    // F-P1-4: read -t huge finite duration must not panic
+    assert_eq!(out("printf 'hi\\n' | { read -t 1e300 x; echo \"$x\"; }"), "hi\n");
+
+    // F-P1-4: awk NF / field / recursion caps
+    let (_, _, rc) = run_with_err("awk 'BEGIN{NF=1e20}'", &std::env::temp_dir());
+    assert_ne!(rc, 0, "awk NF=1e20 must error cleanly");
+    let (_, _, rc) = run_with_err("awk 'BEGIN{$1000000000=1}'", &std::env::temp_dir());
+    assert_ne!(rc, 0, "awk $1000000000 must error cleanly");
+    let (_, _, rc) = run_with_err("awk 'function f(){return f()} BEGIN{f()}'", &std::env::temp_dir());
+    assert_ne!(rc, 0, "awk infinite recursion must error cleanly");
+
+    // F-P1-4: jq string mul & huge array setpath limits
+    let (_, _, rc) = run_with_err(r#"jq -n '"a" * 1e20'"#, &std::env::temp_dir());
+    assert_ne!(rc, 0, "jq huge string repeat must error cleanly");
+    let (_, _, rc) = run_with_err(r#"jq -n '.[1000000000] = 1'"#, &std::env::temp_dir());
+    assert_ne!(rc, 0, "jq huge array index must error cleanly");
+
+    // F-P2-1: jq $ENV and awk ENVIRON see shell-exported vars both standalone and in pipelines
+    assert_eq!(out(r#"export AUDIT7_ENV=hello_jq; jq -n -r '$ENV.AUDIT7_ENV'"#), "hello_jq\n");
+    assert_eq!(out(r#"export AUDIT7_ENV=pipe_jq; echo '{}' | jq -r '$ENV.AUDIT7_ENV'"#), "pipe_jq\n");
+    assert_eq!(out(r#"export AUDIT7_ENV=hello_awk; awk 'BEGIN{print ENVIRON["AUDIT7_ENV"]}'"#), "hello_awk\n");
+    assert_eq!(out(r#"export AUDIT7_ENV=pipe_awk; echo x | awk '{print ENVIRON["AUDIT7_ENV"]}'"#), "pipe_awk\n");
+
+    // F-P1-4: deep shell parser nesting returns clean parse error instead of stack overflow
+    let deep_parens = format!("{}echo ok{}", "( ".repeat(300), " )".repeat(300));
+    assert!(crate::parser::parse_script(&deep_parens).is_err(), "deep subshell nesting must fail cleanly");
+    let deep_cmdsub = format!("echo {}ok{}", "$(".repeat(300), ")".repeat(300));
+    assert!(crate::parser::parse_script(&deep_cmdsub).is_err(), "deep cmdsub nesting must fail cleanly");
+    let deep_brace = format!("{}echo ok;{}", "{ ".repeat(300), " }".repeat(300));
+    assert!(crate::parser::parse_script(&deep_brace).is_err(), "deep brace nesting must fail cleanly");
+
+    // F-P2-2: cygpath honors --
+    assert_eq!(out("cygpath -u -- -weird"), "-weird\n");
+
+    // F-P2-3: sed -i atomic write & overflow/depth guards
+    let td = std::env::temp_dir().join(format!("flash-sh-audit7-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    std::fs::write(td.join("f.txt"), "hello world\n").unwrap();
+    let (_, e, rc) = run_with_err("sed -i 's/world/rust/' f.txt", &td);
+    assert_eq!(rc, 0, "sed -i failed: {}", e);
+    assert_eq!(std::fs::read_to_string(td.join("f.txt")).unwrap(), "hello rust\n");
+    let leftovers: Vec<_> = std::fs::read_dir(&td)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".sed-"))
+        .collect();
+    assert!(leftovers.is_empty(), "sed -i left temp files behind");
+    let (o, _, rc) = run_with_err("printf 'aaa\\n' | sed 's/a/b/999999999999999999999'", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "aaa\n");
+    let deep_sed = format!("{}p{}", "{".repeat(200), "}".repeat(200));
+    let (_, _, rc) = run_with_err(&format!("printf 'x\\n' | sed '{}'", deep_sed), &td);
+    assert_ne!(rc, 0, "deep sed block nesting must error cleanly");
+
+    // F-P0-3: process substitution & mktemp work with private CSPRNG temp paths
+    assert_eq!(out("cat <(echo procsub_ok)"), "procsub_ok\n");
+    let (o, _, rc) = run_with_err("f=$(mktemp -p . tmp.XXXXXX); test -f \"$f\" && echo ok && rm -f \"$f\"", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "ok\n");
+
+    let _ = std::fs::remove_dir_all(&td);
+}

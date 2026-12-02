@@ -15,10 +15,11 @@ fn parse_duration(s: &str) -> Option<f64> {
         _ => (s, 1.0),
     };
     let v: f64 = num.parse().ok()?;
-    if v < 0.0 || !v.is_finite() {
+    let total = v * mul;
+    if v < 0.0 || !v.is_finite() || !total.is_finite() {
         return None;
     }
-    Some(v * mul)
+    Some(total)
 }
 
 fn parse_signal(s: &str) -> Option<i32> {
@@ -31,7 +32,10 @@ fn parse_signal(s: &str) -> Option<i32> {
         "USR1" => 10,
         "USR2" => 12,
         "TERM" => 15,
-        _ => u.parse().ok()?,
+        _ => {
+            let n: i32 = u.parse().ok()?;
+            if (0..=64).contains(&n) { n } else { return None }
+        }
     })
 }
 
@@ -148,7 +152,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
     drop(cmd);
     let tree = Tree::attach(&child);
     let start = Instant::now();
-    let deadline = start + Duration::from_secs_f64(dur);
+    let deadline = crate::proc::safe_duration(dur).and_then(|d| start.checked_add(d));
     let mut timed_out = false;
     let mut kill_deadline: Option<Instant> = None;
     let mut nap = Duration::from_millis(1);
@@ -159,10 +163,10 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             Err(_) => break 1,
         }
         let now = Instant::now();
-        if dur > 0.0 && !timed_out && now >= deadline {
+        if dur > 0.0 && !timed_out && deadline.map_or(false, |dl| now >= dl) {
             timed_out = true;
             tree.signal(sig, child.id());
-            kill_deadline = kill_after.map(|k| now + Duration::from_secs_f64(k));
+            kill_deadline = kill_after.and_then(|k| crate::proc::safe_duration(k).and_then(|d| now.checked_add(d)));
         }
         if let Some(kd) = kill_deadline {
             if now >= kd {
@@ -191,13 +195,17 @@ impl Tree {
     #[cfg(windows)]
     fn attach(child: &std::process::Child) -> Tree {
         use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if !job.is_null() {
-                AssignProcessToJobObject(job, child.as_raw_handle() as _);
+                if AssignProcessToJobObject(job, child.as_raw_handle() as _) != 0 {
+                    return Tree { job: job as isize };
+                }
+                CloseHandle(job);
             }
-            Tree { job: job as isize }
+            Tree { job: 0 }
         }
     }
     #[cfg(not(windows))]
@@ -206,18 +214,32 @@ impl Tree {
     }
 
     fn signal(&self, sig: i32, pid: u32) {
+        if sig == 0 || !(1..=64).contains(&sig) {
+            return;
+        }
         #[cfg(windows)]
         unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-            let _ = pid;
+            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
             if self.job != 0 {
                 TerminateJobObject(self.job as _, 128 + sig as u32);
+            } else if pid != 0 {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 128 + sig as u32);
+                    CloseHandle(h);
+                }
             }
         }
         #[cfg(unix)]
         unsafe {
-            libc::kill(-(pid as i32), sig);
-            libc::kill(pid as i32, sig);
+            if pid > 1 && pid <= i32::MAX as u32 {
+                libc::kill(-(pid as i32), sig);
+            }
+            if pid > 0 && pid <= i32::MAX as u32 {
+                libc::kill(pid as i32, sig);
+            }
         }
     }
 }

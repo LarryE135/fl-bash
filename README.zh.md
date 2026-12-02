@@ -14,13 +14,13 @@
 
 ## 核心特性
 
-- **单文件静态产物（约 1.65 MB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **18 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
+- **单文件静态产物（约 1.66 MB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **18 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
   - 标准 stable 构建（`cargo build --release`）：约 2.3 MB
-  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**1.65 MB**（`v1.0.0` 实测 `1,725,952 B`）
+  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**1.66 MB**（`v1.0.1` 实测 `1,739,776 B`）
 - **高兼容 Bash 语法子集**：管道、重定向、Heredoc 与 Here-string、进程替换 `<(cmd)`、命令替换 `$(...)`、参数展开（`${var:-x}` / `${#v}` / `${v%x}` / `${v//a/b}` / `${v:1:2}`）、算术展开 `$((...))`、索引与关联数组、函数与 `local`、`[[ ]]` 与 `=~` 正则、`trap`、`set -euo pipefail`、`shopt`、`read`（无过读管道/文件）、`mapfile` / `readarray`、`eval`、`source`、`getopts`、`time`。
 - **全内置就地执行 Applet**（常用文本/文件管道不再反复创建子进程）：
-  - 文本与流处理：`sed`（`regex::bytes` + 迭代堆栈回溯 VM，原生 GBK/原始字节安全）、`awk`（POSIX + 常用 gawk 扩展，原始字节/GBK 安全）、`grep`、`jq`（1.7 子集，181/181 用例通过）、`diff`（Myers）、`sort`（Schwartzian 键排序）、`uniq`、`cut`、`tr`、`wc`、`head`、`tail`、`tac`、`paste`、`comm`、`nl`、`fold`、`join`、`split`、`od`、`shuf`、`cat`、`tee`、`seq`、`expr`、`yes`。
-  - 文件系统与系统工具：`ls`、`find`、`xargs`、`cp`、`mv`、`rm`、`mkdir`、`rmdir`、`touch`、`ln`、`realpath`、`basename`、`dirname`、`mktemp`、`du`、`cmp`、`base64`、`md5sum`、`sha256sum`、`date`（支持 GNU `-d` 与 IANA `TZ`）、`sleep`、`env`、`printenv`、`uname`、`whoami`、`nproc`、`timeout`。
+  - 文本与流处理：`sed`（`regex::bytes` + 迭代堆栈回溯 VM，原生 GBK/原始字节安全）、`awk` / `gawk`（POSIX + 常用 gawk 扩展，原始字节/GBK 安全）、`grep` / `egrep` / `fgrep`、`jq`（1.7 子集，181/181 用例通过）、`diff`（Myers）、`sort`（Schwartzian 键排序）、`uniq`、`cut`、`tr`、`wc`、`head`、`tail`、`tac`、`paste`、`comm`、`nl`、`fold`、`join`、`split`、`od`、`shuf`、`cat`、`tee`、`seq`、`expr`、`yes`。
+  - 文件系统与系统工具：`ls`、`find`、`xargs`、`cp`、`mv`、`rm`、`mkdir`、`rmdir`、`touch`、`ln`、`realpath`、`basename`、`dirname`、`cygpath`、`mktemp`、`du`、`cmp`、`base64`、`md5sum`、`sha256sum`、`date`（支持 GNU `-d` 与 IANA `TZ`）、`sleep`、`env`、`printenv`、`uname`、`whoami`、`nproc`、`timeout`。
 - **Windows 优先体验与进程隔离**：
   - 自动双向路径转换（`/c/x` ↔ `C:\x`、`~`、`/tmp`、`/dev/null`、`/dev/zero`、`/dev/urandom`）。
   - Windows Job Object 整树回收：`--timeout` 超时、Ctrl+C 或父进程退出时自动清理全部子孙进程，零孤儿残留。
@@ -74,7 +74,7 @@
 
 ### 下载预编译二进制（Windows x64）
 
-前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.0-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
+前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.1-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
 
 ```powershell
 .\flash-sh.exe --version
@@ -137,7 +137,7 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 
 ## 目录结构
 
-- `src/` — Rust Shell 引擎（`shell.rs`、`parser.rs`、`expand.rs`、`builtins.rs`、`arith.rs`、`path.rs`、`proc.rs`、`fast.rs`、`jobs.rs`、`timeout.rs`、`main.rs`、`tests.rs`）与内置 Applet（`src/applets/`）
+- `src/` — Rust Shell 引擎（`shell.rs`、`parser.rs`、`ast.rs`、`expand.rs`、`pattern.rs`、`builtins.rs`、`arith.rs`、`path.rs`、`proc.rs`、`fast.rs`、`jobs.rs`、`timeout.rs`、`main.rs`、`tests.rs`）与内置 Applet（`src/applets/`）
 - `tests/` — 一致性、`jq`、Windows、`awk`、算术报错、进程树与 `read` 模糊测试集
 - `winsuite/` 与 `winsuite-src/` — Windows 差分用例库与基准脚本
 - `bench/` — 启动耗时、吞吐与二进制体积分析脚本

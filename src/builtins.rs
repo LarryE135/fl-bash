@@ -567,18 +567,33 @@ fn parse_float_arg(a: &str, errs: &mut Vec<String>) -> (f64, bool) {
 }
 
 pub fn c_exp(v: f64, prec: usize, upper: bool) -> String {
+    if v.is_nan() {
+        return if upper { "NAN" } else { "nan" }.into();
+    }
+    if v.is_infinite() {
+        return if upper { "INF" } else { "inf" }.into();
+    }
+    let prec = prec.min(1024);
     if v == 0.0 {
         let m = format!("{:.*}", prec, 0.0);
         return format!("{}{}+00", m, if upper { 'E' } else { 'e' });
     }
     let s = format!("{:.*e}", prec, v);
-    let (m, e) = s.split_once('e').unwrap();
-    let ev: i32 = e.parse().unwrap();
-    format!("{}{}{}{:02}", m, if upper { 'E' } else { 'e' }, if ev < 0 { '-' } else { '+' }, ev.abs())
+    let Some((m, e)) = s.split_once('e') else {
+        return s;
+    };
+    let ev: i32 = e.parse().unwrap_or(0);
+    format!("{}{}{}{:02}", m, if upper { 'E' } else { 'e' }, if ev < 0 { '-' } else { '+' }, ev.unsigned_abs())
 }
 
 pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
-    let p = if prec == 0 { 1 } else { prec };
+    if v.is_nan() {
+        return if upper { "NAN" } else { "nan" }.into();
+    }
+    if v.is_infinite() {
+        return if upper { "INF" } else { "inf" }.into();
+    }
+    let p = if prec == 0 { 1 } else { prec.min(1024) };
     if v == 0.0 {
         return "0".into();
     }
@@ -787,6 +802,7 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                 flags.push(f[j]);
                 j += 1;
             }
+            const MAX_PRINTF_PAD: usize = 1024 * 1024;
             let mut width: Option<usize> = None;
             if j < f.len() && f[j] == '*' {
                 let (w, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
@@ -795,7 +811,7 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                 if w < 0 {
                     flags.push('-');
                 }
-                width = Some(w.unsigned_abs() as usize);
+                width = Some((w.unsigned_abs() as usize).min(MAX_PRINTF_PAD));
                 j += 1;
             } else {
                 let ws = j;
@@ -803,7 +819,14 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                     j += 1;
                 }
                 if j > ws {
-                    width = f[ws..j].iter().collect::<String>().parse().ok();
+                    width = Some(
+                        f[ws..j]
+                            .iter()
+                            .collect::<String>()
+                            .parse::<usize>()
+                            .unwrap_or(MAX_PRINTF_PAD)
+                            .min(MAX_PRINTF_PAD),
+                    );
                 }
             }
             let mut prec: Option<usize> = None;
@@ -813,14 +836,23 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                     let (p, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
                     ai += 1;
                     used_arg = true;
-                    prec = Some(p.max(0) as usize);
+                    prec = Some((p.max(0) as usize).min(MAX_PRINTF_PAD));
                     j += 1;
                 } else {
                     let ps = j;
                     while j < f.len() && f[j].is_ascii_digit() {
                         j += 1;
                     }
-                    prec = Some(f[ps..j].iter().collect::<String>().parse().unwrap_or(0));
+                    prec = Some(if j == ps {
+                        0
+                    } else {
+                        f[ps..j]
+                            .iter()
+                            .collect::<String>()
+                            .parse::<usize>()
+                            .unwrap_or(MAX_PRINTF_PAD)
+                            .min(MAX_PRINTF_PAD)
+                    });
                 }
             }
             if j < f.len() && f[j] == '(' {
@@ -901,8 +933,10 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                         _ => v.unsigned_abs().to_string(),
                     };
                     if let Some(p) = prec {
-                        while digits.len() < p {
-                            digits.insert(0, '0');
+                        if digits.len() < p {
+                            let mut z = "0".repeat(p - digits.len());
+                            z.push_str(&digits);
+                            digits = z;
                         }
                     }
                     if flags.contains('#') && v != 0 {
@@ -928,8 +962,10 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                     };
                     if zero && prec.is_none() {
                         let w = width.unwrap_or(0);
-                        while digits.len() + sign.len() < w {
-                            digits.insert(0, '0');
+                        if digits.len() + sign.len() < w {
+                            let mut z = "0".repeat(w - digits.len() - sign.len());
+                            z.push_str(&digits);
+                            digits = z;
                         }
                     }
                     format!("{}{}", sign, digits)
@@ -939,17 +975,21 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                     if !ok {
                         st = 1;
                     }
-                    let p = prec.unwrap_or(6);
-                    let mut s = match conv {
-                        'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
-                        'f' | 'F' => format!("{:.*}", p, v.abs()),
-                        'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
-                        _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
+                    let p = prec.unwrap_or(6).min(1024);
+                    let upper = matches!(conv, 'F' | 'E' | 'G');
+                    let mut s = if v.is_nan() {
+                        if upper { "NAN" } else { "nan" }.into()
+                    } else if v.is_infinite() {
+                        if upper { "INF" } else { "inf" }.into()
+                    } else {
+                        match conv {
+                            'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
+                            'f' | 'F' => format!("{:.*}", p, v.abs()),
+                            'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
+                            _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
+                        }
                     };
-                    if v.is_infinite() {
-                        s = "inf".into();
-                    }
-                    let sign = if v.is_sign_negative() && v != 0.0 {
+                    let sign = if v.is_sign_negative() && (v != 0.0 || v.is_infinite()) && !v.is_nan() {
                         "-"
                     } else if flags.contains('+') {
                         "+"
@@ -958,10 +998,12 @@ pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
                     } else {
                         ""
                     };
-                    if zero {
+                    if zero && v.is_finite() {
                         let w = width.unwrap_or(0);
-                        while s.len() + sign.len() < w {
-                            s.insert(0, '0');
+                        if s.len() + sign.len() < w {
+                            let mut z = "0".repeat(w - s.len() - sign.len());
+                            z.push_str(&s);
+                            s = z;
                         }
                     }
                     format!("{}{}", sign, s)
@@ -1504,6 +1546,10 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             return Ok(1);
         }
     };
+    if sh.source_depth >= 128 {
+        sh.errmsg(io, &format!("{}: maximum source nesting level exceeded", file));
+        return Ok(1);
+    }
     let saved = if args.len() > 1 { Some(std::mem::replace(&mut sh.pos, args[1..].to_vec())) } else { None };
     sh.source_depth += 1;
     sh.source_stack.push(file.clone());
@@ -2754,9 +2800,9 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     }
                     b't' => {
                         let v = take(&mut i, k).unwrap_or_default();
-                        match v.parse::<f64>() {
-                            Ok(x) if x >= 0.0 && x.is_finite() => timeout = Some(std::time::Duration::from_secs_f64(x)),
-                            _ => {
+                        match v.parse::<f64>().ok().and_then(crate::proc::safe_duration) {
+                            Some(d) => timeout = Some(d),
+                            None => {
                                 sh.errmsg(io, &format!("read: {}: invalid timeout specification", v));
                                 return 1;
                             }
@@ -3769,8 +3815,10 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             crate::shell::flush_out();
             #[cfg(unix)]
             {
-                unsafe {
-                    libc::kill(pid as i32, sig);
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(pid as i32, sig);
+                    }
                 }
                 continue;
             }
