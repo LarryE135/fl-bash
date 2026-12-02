@@ -1173,13 +1173,15 @@ fn sprintf(fmt: &str, args: &[Val]) -> String {
             flags.push(f[j]);
             j += 1;
         }
+        const MAX_PRINTF_PAD: usize = 1024 * 1024;
         let mut width: Option<usize> = None;
         if j < f.len() && f[j] == '*' {
-            let w = num_of(&next_arg(&mut ai)) as i64;
+            let w = num_of(&next_arg(&mut ai));
+            let w = if w.is_finite() { w as i64 } else { 0 };
             if w < 0 {
                 flags.push('-');
             }
-            width = Some(w.unsigned_abs() as usize);
+            width = Some((w.unsigned_abs() as usize).min(MAX_PRINTF_PAD));
             j += 1;
         } else {
             let s = j;
@@ -1187,21 +1189,39 @@ fn sprintf(fmt: &str, args: &[Val]) -> String {
                 j += 1;
             }
             if j > s {
-                width = f[s..j].iter().collect::<String>().parse().ok();
+                width = Some(
+                    f[s..j]
+                        .iter()
+                        .collect::<String>()
+                        .parse::<usize>()
+                        .unwrap_or(MAX_PRINTF_PAD)
+                        .min(MAX_PRINTF_PAD),
+                );
             }
         }
         let mut prec: Option<usize> = None;
         if j < f.len() && f[j] == '.' {
             j += 1;
             if j < f.len() && f[j] == '*' {
-                prec = Some(num_of(&next_arg(&mut ai)).max(0.0) as usize);
+                let p = num_of(&next_arg(&mut ai));
+                let p = if p.is_finite() && p > 0.0 { p.min(MAX_PRINTF_PAD as f64) as usize } else { 0 };
+                prec = Some(p);
                 j += 1;
             } else {
                 let s = j;
                 while j < f.len() && f[j].is_ascii_digit() {
                     j += 1;
                 }
-                prec = Some(f[s..j].iter().collect::<String>().parse().unwrap_or(0));
+                prec = Some(if j == s {
+                    0
+                } else {
+                    f[s..j]
+                        .iter()
+                        .collect::<String>()
+                        .parse::<usize>()
+                        .unwrap_or(MAX_PRINTF_PAD)
+                        .min(MAX_PRINTF_PAD)
+                });
             }
         }
         while j < f.len() && "hlLqjzt".contains(f[j]) {
@@ -1234,11 +1254,12 @@ fn sprintf(fmt: &str, args: &[Val]) -> String {
                     }
                 };
                 if let Some(p) = prec {
-                    while digits.len() < p {
-                        digits.insert(0, '0');
-                    }
                     if p == 0 && a == 0.0 {
                         digits.clear();
+                    } else if digits.len() < p {
+                        let mut z = "0".repeat(p - digits.len());
+                        z.push_str(&digits);
+                        digits = z;
                     }
                 }
                 if flags.contains('#') && a != 0.0 {
@@ -1260,15 +1281,17 @@ fn sprintf(fmt: &str, args: &[Val]) -> String {
                 };
                 if zero && prec.is_none() {
                     let w = width.unwrap_or(0);
-                    while digits.len() + sign.len() < w {
-                        digits.insert(0, '0');
+                    if digits.len() + sign.len() < w {
+                        let mut z = "0".repeat(w - digits.len() - sign.len());
+                        z.push_str(&digits);
+                        digits = z;
                     }
                 }
                 format!("{}{}", sign, digits)
             }
             'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
                 let v = num_of(&next_arg(&mut ai));
-                let p = prec.unwrap_or(6);
+                let p = prec.unwrap_or(6).min(1024);
                 let mut s = if v.is_infinite() {
                     "inf".to_string()
                 } else if v.is_nan() {
@@ -1294,8 +1317,10 @@ fn sprintf(fmt: &str, args: &[Val]) -> String {
                 };
                 if zero && v.is_finite() {
                     let w = width.unwrap_or(0);
-                    while s.len() + sign.len() < w {
-                        s.insert(0, '0');
+                    if s.len() + sign.len() < w {
+                        let mut z = "0".repeat(w - s.len() - sign.len());
+                        z.push_str(&s);
+                        s = z;
                     }
                 }
                 format!("{}{}", sign, s)
@@ -1519,6 +1544,7 @@ struct Interp<'a> {
     ins: HashMap<String, InStream>,
     io: &'a Io,
     cwd: std::path::PathBuf,
+    env_override: Option<Vec<(String, String)>>,
     // main input
     files: Vec<String>,
     file_idx: usize,
@@ -1647,7 +1673,12 @@ impl<'a> Interp<'a> {
     fn set_var(&mut self, name: &str, v: Val) {
         if name == "NF" {
             self.split_fields();
-            let n = num_of(&v).max(0.0) as usize;
+            let raw = num_of(&v);
+            let n = if raw.is_finite() && raw > 0.0 {
+                (raw as usize).min(1_000_000)
+            } else {
+                0
+            };
             self.fields.resize(n + 1, String::new());
             self.nf = n;
             self.rebuild_record();
@@ -1827,6 +1858,7 @@ impl<'a> Interp<'a> {
             self.set_record(s);
             return;
         }
+        let i = i.min(1_000_000);
         self.split_fields();
         if i > self.nf {
             self.fields.resize(i + 1, String::new());
@@ -1840,10 +1872,18 @@ impl<'a> Interp<'a> {
 
     fn assign(&mut self, lv: &Expr, v: Val) -> EResult<Val> {
         match lv {
-            Expr::Var(n, slot) => self.set_var_at(n, slot, v.clone()),
+            Expr::Var(n, slot) => {
+                if n == "NF" {
+                    let raw = num_of(&v);
+                    if !raw.is_finite() || raw < 0.0 || raw > 1_000_000.0 {
+                        return Err(Ctl::Err(format!("NF set to invalid value {}", raw)));
+                    }
+                }
+                self.set_var_at(n, slot, v.clone());
+            }
             Expr::Field(e) => {
                 let i = num_of(&self.eval(e)?);
-                if i < 0.0 {
+                if !i.is_finite() || i < 0.0 || i > 1_000_000.0 {
                     return Err(Ctl::Err(format!("attempt to access field {}", i)));
                 }
                 let cf = self.convfmt();
@@ -2098,7 +2138,7 @@ impl<'a> Interp<'a> {
             Some(f) => f.clone(),
             None => return Err(Ctl::Err(format!("function `{}' not defined", name))),
         };
-        if self.frames.len() > 10000 {
+        if self.frames.len() > 256 {
             return Err(Ctl::Err("function call nesting too deep".into()));
         }
         let mut frame: HashMap<String, Cell> = HashMap::default();
@@ -2357,7 +2397,12 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let st = match self.shell_cmd(&cmd, true) {
-                    Ok(mut c) => c.wait().map(crate::proc::status_code).unwrap_or(127),
+                    Ok(mut c) => {
+                        let pid = c.id();
+                        let code = c.wait().map(crate::proc::status_code).unwrap_or(127);
+                        crate::proc::unregister(pid);
+                        code
+                    }
                     Err(_) => 127,
                 };
                 Val::Num(st as f64)
@@ -2373,7 +2418,10 @@ impl<'a> Interp<'a> {
                         }
                         OutStream::Cmd(mut c) => {
                             drop(c.stdin.take());
-                            c.wait().map(crate::proc::status_code).unwrap_or(1) as f64
+                            let pid = c.id();
+                            let code = c.wait().map(crate::proc::status_code).unwrap_or(1) as f64;
+                            crate::proc::unregister(pid);
+                            code
                         }
                     };
                 }
@@ -2382,7 +2430,10 @@ impl<'a> Interp<'a> {
                         InStream::File(_) => 0.0,
                         InStream::Cmd(mut c, rd) => {
                             drop(rd);
-                            c.wait().map(crate::proc::status_code).unwrap_or(1) as f64
+                            let pid = c.id();
+                            let code = c.wait().map(crate::proc::status_code).unwrap_or(1) as f64;
+                            crate::proc::unregister(pid);
+                            code
                         }
                     };
                 }
@@ -2405,6 +2456,12 @@ impl<'a> Interp<'a> {
         let exe = std::env::current_exe()?;
         let mut c = std::process::Command::new(exe);
         c.arg("-c").arg(cmd).current_dir(&self.cwd);
+        if let Some(ref ev) = self.env_override {
+            c.env_clear();
+            for (k, v) in ev {
+                c.env(k, v);
+            }
+        }
         c.env_remove("FLASH_SH_APPLET");
         let mut io2 = self.io.clone();
         if !inherit {
@@ -2424,8 +2481,11 @@ impl<'a> Interp<'a> {
                 Some(f) => Stdio::from(f.try_clone()?),
                 None => Stdio::null(),
             });
-            crate::proc::ensure_job();
-            c.spawn()?
+            crate::proc::configure(&mut c);
+            let ch = c.spawn()?;
+            crate::proc::register(&ch);
+            crate::jobs::note_child(ch.id());
+            ch
         };
         let _ = &mut ch;
         Ok(ch)
@@ -2693,7 +2753,14 @@ impl<'a> Interp<'a> {
                         let _ = self.out.flush();
                         let exe = std::env::current_exe().map_err(|e| Ctl::Err(e.to_string()))?;
                         let mut c = std::process::Command::new(exe);
-                        c.arg("-c").arg(&key).current_dir(&self.cwd).env_remove("FLASH_SH_APPLET");
+                        c.arg("-c").arg(&key).current_dir(&self.cwd);
+                        if let Some(ref ev) = self.env_override {
+                            c.env_clear();
+                            for (k, v) in ev {
+                                c.env(k, v);
+                            }
+                        }
+                        c.env_remove("FLASH_SH_APPLET");
                         c.stdin(std::process::Stdio::piped());
                         let mut io2 = self.io.clone();
                         io2.fds[0] = None;
@@ -2707,8 +2774,11 @@ impl<'a> Interp<'a> {
                                 Some(f) => Stdio::from(f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?),
                                 None => Stdio::null(),
                             });
-                            crate::proc::ensure_job();
-                            c.spawn().map_err(|e| Ctl::Err(e.to_string()))?
+                            crate::proc::configure(&mut c);
+                            let ch = c.spawn().map_err(|e| Ctl::Err(e.to_string()))?;
+                            crate::proc::register(&ch);
+                            crate::jobs::note_child(ch.id());
+                            ch
                         };
                         OutStream::Cmd(ch)
                     } else if key == "/dev/stdout" || key == "-" {
@@ -2940,14 +3010,18 @@ impl<'a> Interp<'a> {
                 }
                 OutStream::Cmd(mut c) => {
                     drop(c.stdin.take());
+                    let pid = c.id();
                     let _ = c.wait();
+                    crate::proc::unregister(pid);
                 }
             }
         }
         for (_, i) in self.ins.drain() {
             if let InStream::Cmd(mut c, rd) = i {
                 drop(rd);
+                let pid = c.id();
                 let _ = c.wait();
+                crate::proc::unregister(pid);
             }
         }
         if code == 0 {
@@ -3263,6 +3337,10 @@ pub fn main(args: Vec<String>) -> i32 {
 
 /// `awk [-F fs] [-v var=val]... [-f progfile | 'prog'] [file|var=val]...`
 pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf) -> i32 {
+    run_with_env(args, io, cwd, None)
+}
+
+pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>) -> i32 {
     let mut fs: Option<String> = None;
     let mut assigns: Vec<(String, String)> = vec![];
     let mut progfiles: Vec<String> = vec![];
@@ -3397,6 +3475,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf) -> i32 {
         ins: HashMap::default(),
         io,
         cwd,
+        env_override,
         files: files.clone(),
         file_idx: 0,
         cur: None,
@@ -3415,8 +3494,14 @@ pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf) -> i32 {
     }
     g.insert("RLENGTH".into(), Cell::Scalar(Val::Num(-1.0)));
     let env: Arr = Rc::new(RefCell::new(OrdMap::default()));
-    for (k, v) in std::env::vars_os() {
-        env.borrow_mut().set(k.to_string_lossy().into_owned(), strnum(&v.to_string_lossy()));
+    if let Some(ref ev) = it.env_override {
+        for (k, v) in ev {
+            env.borrow_mut().set(k.clone(), strnum(v));
+        }
+    } else {
+        for (k, v) in std::env::vars_os() {
+            env.borrow_mut().set(k.to_string_lossy().into_owned(), strnum(&v.to_string_lossy()));
+        }
     }
     g.insert("ENVIRON".into(), Cell::Array(env));
     let argv: Arr = Rc::new(RefCell::new(OrdMap::default()));

@@ -2112,7 +2112,7 @@ pub fn nl(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if let Some(v) = a.strip_prefix("--body-numbering=") { style = v.to_string(); }
             else if a == "--body-numbering" { i += 1; if let Some(v) = args.get(i) { style = v.clone(); } }
             else if let Some(v) = a.strip_prefix("--number-format=") { num_fmt = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--number-width=") { width = v.parse().unwrap_or(6); }
+            else if let Some(v) = a.strip_prefix("--number-width=") { width = v.parse::<usize>().unwrap_or(6).min(65536); }
             else if let Some(v) = a.strip_prefix("--number-separator=") { sep_s = v.to_string(); }
             else if let Some(v) = a.strip_prefix("--starting-line-number=") { start = v.parse().unwrap_or(1); }
             else if let Some(v) = a.strip_prefix("--line-increment=") { incr = v.parse().unwrap_or(1); }
@@ -2126,7 +2126,7 @@ pub fn nl(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     match bs[k] {
                         b'b' => { style = take(k, &mut i); break; }
                         b'n' => { num_fmt = take(k, &mut i); break; }
-                        b'w' => { width = take(k, &mut i).parse().unwrap_or(6); break; }
+                        b'w' => { width = take(k, &mut i).parse::<usize>().unwrap_or(6).min(65536); break; }
                         b's' => { sep_s = take(k, &mut i); break; }
                         b'v' => { start = take(k, &mut i).parse().unwrap_or(1); break; }
                         b'i' => { incr = take(k, &mut i).parse().unwrap_or(1); break; }

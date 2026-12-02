@@ -14,13 +14,13 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Highlights
 
-- **Single static binary (~1.65 MB)**: Only **18** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
+- **Single static binary (~1.66 MB)**: Only **18** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
   - Standard stable release build (`cargo build --release`): ~2.3 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **1.65 MB** (`1,725,952 B` in `v1.0.0`)
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **1.66 MB** (`1,739,776 B` in `v1.0.1`)
 - **Bash-compatible subset**: pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines):
-  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GBK/raw-byte safe), `awk` (POSIX + common gawk extensions, raw-byte / GBK safe), `grep`, `jq` (1.7 subset, 181/181 tests), `diff` (Myers), `sort` (Schwartzian key sort), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
-  - Filesystem & system: `ls`, `find`, `xargs`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `ln`, `realpath`, `basename`, `dirname`, `mktemp`, `du`, `cmp`, `base64`, `md5sum`, `sha256sum`, `date` (GNU `-d` & IANA `TZ`), `sleep`, `env`, `printenv`, `uname`, `whoami`, `nproc`, `timeout`.
+  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions, raw-byte / GBK safe), `grep` / `egrep` / `fgrep`, `jq` (1.7 subset, 181/181 tests), `diff` (Myers), `sort` (Schwartzian key sort), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
+  - Filesystem & system: `ls`, `find`, `xargs`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `ln`, `realpath`, `basename`, `dirname`, `cygpath`, `mktemp`, `du`, `cmp`, `base64`, `md5sum`, `sha256sum`, `date` (GNU `-d` & IANA `TZ`), `sleep`, `env`, `printenv`, `uname`, `whoami`, `nproc`, `timeout`.
 - **Windows-first ergonomics & process isolation**:
   - Automatic POSIX/Windows path bridging (`/c/x` ↔ `C:\x`, `~`, `/tmp`, `/dev/null`, `/dev/zero`, `/dev/urandom`).
   - Windows Job Object process-tree cleanup on `--timeout`, Ctrl+C, or parent death (zero orphan grandchildren).
@@ -74,7 +74,7 @@ Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` e
 
 ### Download Prebuilt Binary (Windows x64)
 
-Download `flash-sh.exe` or `flash-sh-1.0.0-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.0.1-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -137,7 +137,7 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 
 ## Directory Layout
 
-- `src/` — Rust shell engine (`shell.rs`, `parser.rs`, `expand.rs`, `builtins.rs`, `arith.rs`, `path.rs`, `proc.rs`, `fast.rs`, `jobs.rs`, `timeout.rs`, `main.rs`, `tests.rs`) and in-process built-in applets (`src/applets/`)
+- `src/` — Rust shell engine (`shell.rs`, `parser.rs`, `ast.rs`, `expand.rs`, `pattern.rs`, `builtins.rs`, `arith.rs`, `path.rs`, `proc.rs`, `fast.rs`, `jobs.rs`, `timeout.rs`, `main.rs`, `tests.rs`) and in-process built-in applets (`src/applets/`)
 - `tests/` — conformance, `jq`, Windows, `awk`, arithmetic, process-tree, and `read`-fuzz test suites
 - `winsuite/` & `winsuite-src/` — Windows differential test corpus and benchmark runner
 - `bench/` — startup, throughput, and binary-size profiling scripts

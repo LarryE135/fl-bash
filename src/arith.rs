@@ -285,6 +285,7 @@ struct P {
     t: Vec<T>,
     offs: Vec<u32>,
     i: usize,
+    depth: usize,
 }
 
 fn prec(op: &str) -> Option<(u8, bool)> {
@@ -426,11 +427,16 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> PR<E> {
+        if self.depth >= 256 {
+            return self.err("expression recursion level exceeded");
+        }
         match self.peek().cloned() {
             Some(T::Op(o)) if matches!(o, "+" | "-" | "!" | "~") => {
                 self.bump()?;
-                let e = self.unary()?;
-                Ok(E::Un(o, Box::new(e)))
+                self.depth += 1;
+                let e = self.unary();
+                self.depth -= 1;
+                Ok(E::Un(o, Box::new(e?)))
             }
             Some(T::Op(o)) if o == "++" || o == "--" => {
                 self.bump()?;
@@ -463,8 +469,14 @@ impl P {
                 Ok(E::Var(n, idx))
             }
             Some(T::Op("(")) => {
+                if self.depth >= 256 {
+                    return self.err("expression recursion level exceeded");
+                }
                 self.bump()?;
-                let e = self.comma()?;
+                self.depth += 1;
+                let e = self.comma();
+                self.depth -= 1;
+                let e = e?;
                 if !self.is_op(")") {
                     return self.err("missing `)'");
                 }
@@ -510,7 +522,7 @@ fn eval_depth(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, St
             if toks.is_empty() {
                 return Ok(0);
             }
-            let mut p = P { t: toks, offs, i: 0 };
+            let mut p = P { t: toks, offs, i: 0, depth: 0 };
             let parsed = (|| {
                 p.check_bad()?;
                 let e = p.comma()?;

@@ -81,6 +81,7 @@ struct Parser<'a> {
     mindepth: usize,
     depth_first: bool,
     has_action: bool,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -108,10 +109,15 @@ impl<'a> Parser<'a> {
         Ok(l)
     }
     fn not(&mut self) -> Result<E, String> {
+        if self.depth >= 128 {
+            return Err("expression nested too deeply".into());
+        }
         if self.i < self.a.len() && (self.a[self.i] == "!" || self.a[self.i] == "-not") {
             self.i += 1;
-            let e = self.not()?;
-            return Ok(E::Not(Box::new(e)));
+            self.depth += 1;
+            let e = self.not();
+            self.depth -= 1;
+            return Ok(E::Not(Box::new(e?)));
         }
         self.prim()
     }
@@ -126,8 +132,14 @@ impl<'a> Parser<'a> {
         };
         let e = match t.as_str() {
             "(" => {
+                if self.depth >= 128 {
+                    return Err("expression nested too deeply".into());
+                }
                 self.i += 1;
-                let e = self.or()?;
+                self.depth += 1;
+                let e = self.or();
+                self.depth -= 1;
+                let e = e?;
                 if self.a.get(self.i).map(|s| s.as_str()) != Some(")") {
                     return Err("invalid expression; you have too many '('".into());
                 }
@@ -287,7 +299,7 @@ fn run_common<'a>(args: Vec<String>, out_w: Box<dyn Write + 'a>, io: Option<&'a 
         paths.push(".".into());
     }
     let rest = &args[i..];
-    let mut p = Parser { a: rest, i: 0, maxdepth: None, mindepth: 0, depth_first: false, has_action: false };
+    let mut p = Parser { a: rest, i: 0, maxdepth: None, mindepth: 0, depth_first: false, has_action: false, depth: 0 };
     let mut expr = if rest.is_empty() {
         E::True
     } else {
@@ -486,7 +498,20 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
             (true, false)
         }
         E::Delete => {
-            let r = if Path::new(native).is_dir() { std::fs::remove_dir(native) } else { std::fs::remove_file(native) };
+            let meta = std::fs::symlink_metadata(native);
+            let is_real_dir = meta.as_ref().map(|m| m.file_type().is_dir()).unwrap_or(false);
+            let r = if is_real_dir {
+                std::fs::remove_dir(native)
+            } else {
+                std::fs::remove_file(native).or_else(|e| {
+                    // On Windows, a directory symlink / junction is removed via remove_dir (removes the link only).
+                    if cfg!(windows) && meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                        std::fs::remove_dir(native)
+                    } else {
+                        Err(e)
+                    }
+                })
+            };
             if let Err(err) = r {
                 if disp != "." {
                     ctx.err(&format!("find: cannot delete ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));

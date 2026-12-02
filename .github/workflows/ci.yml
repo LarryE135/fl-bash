@@ -32,7 +32,7 @@ jobs:
           bash --version | head -n 1
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -60,7 +60,7 @@ jobs:
         continue-on-error: true
         run: |
           python3 tests/conformance/run.py target/release/flash-sh --ref /bin/bash --json conformance-linux.json
-          python3 -c 'import json; j=json.load(open("conformance-linux.json")); print(f"### Linux Conformance vs GNU Bash: {j[\"passed\"]}/{j[\"total\"]}")' >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json; d = json.load(open("conformance-linux.json", encoding="utf-8")); p, t = d["passed"], d["total"]; print(f"### Linux Conformance vs GNU Bash: {p}/{t}")' >> "$GITHUB_STEP_SUMMARY"
 
   windows:
     name: Build & Test (Windows)
@@ -80,7 +80,7 @@ jobs:
           & "$env:GIT_BASH" --version | Select-Object -First 1
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry

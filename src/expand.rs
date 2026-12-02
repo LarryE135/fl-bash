@@ -345,20 +345,31 @@ impl Shell {
     fn process_subst(&mut self, prog: &Program, input: bool, io: &Io) -> R<String> {
         let dir = std::env::temp_dir();
         let n = PROCSUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let file = dir.join(format!("flash-sh-{}-{}.ps", std::process::id(), n));
+        let mut created = None;
+        for _ in 0..128 {
+            let tok = crate::shell::random_alnum(12);
+            let file = dir.join(format!("flash-sh-{}-{}-{}.ps", std::process::id(), n, tok));
+            match crate::shell::open_private_temp_file(&file) {
+                Ok(f) => {
+                    created = Some((file, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Ok(String::new()),
+            }
+        }
+        let Some((file, f)) = created else {
+            return Ok(String::new());
+        };
         crate::shell::register_temp(file.clone());
         if input {
-            let f = match std::fs::File::create(&file) {
-                Ok(f) => f,
-                Err(_) => return Ok(String::new()),
-            };
             let mut sub = self.subshell_clone();
             sub.paren_sub = true;
             let mut io2 = io.clone();
             io2.fds[1] = Some(std::sync::Arc::new(f));
             let _ = sub.run_program(prog, &io2);
         } else {
-            let _ = std::fs::File::create(&file);
+            drop(f);
             crate::shell::register_outsub(file.clone(), std::sync::Arc::new(prog.clone()), self.clone(), io.clone());
         }
         Ok(path::to_posix(&file))
@@ -989,16 +1000,31 @@ impl Shell {
                     if base.is_empty() {
                         acc = vec![String::new()];
                     }
-                    let mut stack = vec![base.clone()];
-                    while let Some(d) = stack.pop() {
+                    let mut visited = std::collections::HashSet::new();
+                    let root_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
+                    if let Ok(canon) = std::fs::canonicalize(&root_native) {
+                        visited.insert(canon);
+                    }
+                    let mut stack = vec![(base.clone(), 0usize)];
+                    while let Some((d, depth)) = stack.pop() {
+                        if depth >= 256 {
+                            continue;
+                        }
                         for name in self.list_dir(&d) {
                             if name.starts_with('.') && !self.opts.dotglob {
                                 continue;
                             }
                             let full = join_glob(&d, &name);
-                            if path::resolve(&self.cwd, &full).is_dir() {
+                            let resolved = path::resolve(&self.cwd, &full);
+                            if resolved.is_dir() {
                                 acc.push(full.clone());
-                                stack.push(full);
+                                let ok_recurse = match std::fs::canonicalize(&resolved) {
+                                    Ok(canon) => visited.insert(canon),
+                                    Err(_) => !resolved.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false),
+                                };
+                                if ok_recurse {
+                                    stack.push((full, depth + 1));
+                                }
                             } else if last {
                                 acc.push(full);
                             }

@@ -184,12 +184,11 @@ pub fn flush_out() {
 
 #[cfg(unix)]
 fn dup_std(n: i32) -> Option<File> {
-    use std::os::fd::{AsFd, BorrowedFd};
-    let b = unsafe { BorrowedFd::borrow_raw(n) };
-    if unsafe { libc::fcntl(n, libc::F_GETFD) } < 0 {
+    use std::os::fd::BorrowedFd;
+    if n < 0 || unsafe { libc::fcntl(n, libc::F_GETFD) } < 0 {
         return None;
     }
-    let _ = b.as_fd();
+    let b = unsafe { BorrowedFd::borrow_raw(n) };
     b.try_clone_to_owned().ok().map(File::from)
 }
 
@@ -2109,6 +2108,8 @@ impl Shell {
         }
         if is_applet {
             cmd.env("FLASH_SH_APPLET", "1");
+        } else {
+            cmd.env_remove("FLASH_SH_APPLET");
         }
         Ok(cmd)
     }
@@ -2719,6 +2720,24 @@ fn find_exe_variant(p: &std::path::Path, sh: &Shell) -> Option<PathBuf> {
 
 /// Windows only: how to run a `#!` script. Returns (program, extra args).
 fn shebang_for(p: &std::path::Path, sh: &Shell) -> Option<(PathBuf, Vec<String>)> {
+    thread_local! {
+        static SHEBANG_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHEBANG_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let depth = SHEBANG_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        cur
+    });
+    let _guard = Guard;
+    if depth >= 8 {
+        return None;
+    }
     let mut f = File::open(p).ok()?;
     let mut buf = [0u8; 256];
     let n = f.read(&mut buf).ok()?;
@@ -2923,7 +2942,7 @@ pub fn dev_pipe(random: bool) -> Option<Fd> {
 }
 
 /// Fill buf from the operating system's CSPRNG.
-fn fill_random(buf: &mut [u8]) -> bool {
+pub(crate) fn fill_random(buf: &mut [u8]) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
@@ -2934,4 +2953,56 @@ fn fill_random(buf: &mut [u8]) -> bool {
         use std::io::Read;
         std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
     }
+}
+
+/// Generate `len` cryptographically random ASCII alphanumeric characters (falling back to
+/// timestamp/PID mixing only if the OS CSPRNG is unavailable).
+pub(crate) fn random_alnum(len: usize) -> String {
+    const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut raw = vec![0u8; len.max(1)];
+    let ok = fill_random(&mut raw);
+    let mut out = String::with_capacity(len);
+    if ok {
+        for &b in &raw[..len] {
+            out.push(ALPH[(b as usize) % ALPH.len()] as char);
+        }
+        return out;
+    }
+    let mut state: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        ^ ((std::process::id() as u64) << 32)
+        ^ (&len as *const usize as u64);
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(ALPH[(state as usize) % ALPH.len()] as char);
+    }
+    out
+}
+
+/// Atomically create a new private file (`O_CREAT | O_EXCL`, mode `0600` on Unix).
+pub(crate) fn open_private_temp_file(path: &std::path::Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Atomically create a new private directory (mode `0700` on Unix).
+pub(crate) fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[allow(unused_mut)]
+    let mut db = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(path)
 }

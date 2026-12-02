@@ -180,3 +180,4 @@ passed = sum(r["ok"] for r in RESULTS)
 print(f"\nwindows tests: {passed}/{len(RESULTS)} passed")
 if "--json" in sys.argv:
     json.dump({"passed": passed, "total": len(RESULTS), "results": RESULTS}, open(sys.argv[sys.argv.index("--json") + 1], "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+sys.exit(0 if passed == len(RESULTS) else 1)

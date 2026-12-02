@@ -94,7 +94,7 @@ awk、sed、grep、find、xargs、diff 等小工具，以及 agent 常写的片�
 
 ## 重新生成题目（开发者用，需要 Linux + bash 5.2 + gawk）
 
-题目源在仓库的 `native/flash-sh/winsuite-src/`：
+题目源在仓库的 `winsuite/src/`（若存在离线题库生成器）或直接维护于 `winsuite/cases/`：
 
 ```
 python3 gen.py            # 写 cases/，并用本机 bash 5.2 生成 .out 和 @exit

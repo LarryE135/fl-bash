@@ -222,7 +222,7 @@ def main():
     expected_only = "--expected-only" in sys.argv
     real = None if expected_only else shutil.which("jq")
     exp_path = os.path.join(HERE, "expected.json")
-    expected = json.load(open(exp_path)) if os.path.exists(exp_path) else {}
+    expected = json.load(open(exp_path, encoding="utf-8")) if os.path.exists(exp_path) else {}
     if regen:
         if not real:
             sys.exit("--regen needs a real jq on PATH")
@@ -231,7 +231,7 @@ def main():
         for args, stdin in CASES:
             o, rc = run_real(real, args, stdin)
             out[json.dumps([args, stdin])] = [o, rc]
-        json.dump(out, open(exp_path, "w"), indent=1, ensure_ascii=False)
+        json.dump(out, open(exp_path, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
         print(f"wrote {exp_path} ({len(CASES)} cases, {ver})")
         return
     ok = 0

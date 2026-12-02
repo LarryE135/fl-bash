@@ -1562,19 +1562,8 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let tail = format!("{}{}", &template[end..], suffix);
     let xlen = end - start;
 
-    let mut state: u64 = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-        ^ ((std::process::id() as u64) << 32)
-        ^ (&xlen as *const usize as u64);
-    const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-
     for _ in 0..256 {
-        let mut rand_part = String::with_capacity(xlen);
-        for _ in 0..xlen {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            rand_part.push(ALPH[(state as usize) % ALPH.len()] as char);
-        }
+        let rand_part = crate::shell::random_alnum(xlen);
         let fname = format!("{}{}{}", prefix, rand_part, tail);
         let candidate = base_dir.join(&fname);
         let disp_out = || match rel_disp_prefix {
@@ -1589,9 +1578,9 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             continue;
         }
         let res = if is_dir {
-            fs::create_dir(&candidate)
+            crate::shell::create_private_temp_dir(&candidate)
         } else {
-            OpenOptions::new().write(true).create_new(true).open(&candidate).map(|_| ())
+            crate::shell::open_private_temp_file(&candidate).map(|_| ())
         };
         match res {
             Ok(()) => {
@@ -1641,10 +1630,16 @@ fn du_walk(
     block_size: u64,
     human: bool,
     sep: char,
+    ancestors: &mut Vec<PathBuf>,
     out: &mut String,
     io: &Io,
     st: &mut i32,
 ) -> u64 {
+    if depth >= 256 {
+        io.err(&format!("du: maximum directory nesting exceeded at '{}'\n", disp));
+        *st = 1;
+        return 0;
+    }
     let meta = if deref { fs::metadata(p) } else { fs::symlink_metadata(p) };
     let meta = match meta {
         Ok(m) => m,
@@ -1669,6 +1664,15 @@ fn du_walk(
     let mut total = own_bytes;
     let is_dir = meta.is_dir() && (!meta.file_type().is_symlink() || deref);
     if is_dir {
+        let canon = if deref { fs::canonicalize(p).ok() } else { None };
+        if let Some(ref c) = canon {
+            if ancestors.contains(c) {
+                io.err(&format!("du: warning: circular directory structure at '{}'\n", disp));
+                *st = 1;
+                return 0;
+            }
+            ancestors.push(c.clone());
+        }
         match fs::read_dir(p) {
             Ok(rd) => {
                 let mut ents: Vec<_> = rd.flatten().collect();
@@ -1676,13 +1680,16 @@ fn du_walk(
                 for ent in ents {
                     let name = ent.file_name().to_string_lossy().to_string();
                     let child_disp = if disp.ends_with('/') { format!("{}{}", disp, name) } else { format!("{}/{}", disp, name) };
-                    total += du_walk(&child_disp, &ent.path(), depth + 1, max_depth, all, apparent, deref, block_size, human, sep, out, io, st);
+                    total += du_walk(&child_disp, &ent.path(), depth + 1, max_depth, all, apparent, deref, block_size, human, sep, ancestors, out, io, st);
                 }
             }
             Err(e) => {
                 io.err(&format!("du: cannot read directory '{}': {}\n", disp, io_err(&e)));
                 *st = 1;
             }
+        }
+        if canon.is_some() {
+            ancestors.pop();
         }
     }
     let show = (is_dir || all || depth == 0) && max_depth.map_or(true, |md| depth <= md);
@@ -1768,9 +1775,10 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut out = String::new();
     let mut st = 0;
     let mut grand = 0u64;
+    let mut ancestors = Vec::new();
     for p in paths {
         let rp = path::resolve(cwd, &p);
-        grand += du_walk(&p, &rp, 0, max_depth, all, apparent, deref, block_size, human, sep, &mut out, io, &mut st);
+        grand += du_walk(&p, &rp, 0, max_depth, all, apparent, deref, block_size, human, sep, &mut ancestors, &mut out, io, &mut st);
     }
     if total_flag {
         let val = if human { human_size(grand) } else { format!("{}", (grand + block_size - 1) / block_size) };

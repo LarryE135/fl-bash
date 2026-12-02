@@ -384,7 +384,7 @@ fn canonical_literal(t: &str) -> String {
         }
         out.push('E');
         out.push(if adj >= 0 { '+' } else { '-' });
-        out.push_str(&adj.abs().to_string());
+        out.push_str(&adj.unsigned_abs().to_string());
     }
     out
 }
@@ -418,7 +418,7 @@ fn fmt_num(x: f64) -> String {
         out.push('e');
         let ex = decpt - 1;
         out.push(if ex < 0 { '-' } else { '+' });
-        out.push_str(&format!("{:02}", ex.abs()));
+        out.push_str(&format!("{:02}", ex.unsigned_abs()));
     } else if decpt <= 0 {
         out.push_str("0.");
         for _ in 0..(-decpt) {
@@ -1082,6 +1082,7 @@ fn compile(src: &str) -> Result<F, String> {
 
 struct Env {
     vars: Vec<(String, J)>,
+    env_vars: Option<Rc<Vec<(String, String)>>>,
 }
 
 fn index(v: &J, k: &J) -> Result<J, String> {
@@ -1139,10 +1140,16 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
         "*" => match (a, b) {
             (J::Num(x, _), J::Num(y, _)) => Ok(J::num(x * y)),
             (J::Str(s), J::Num(n, _)) | (J::Num(n, _), J::Str(s)) => {
-                if *n <= 0.0 {
+                const MAX_STR_MUL_BYTES: usize = 64 * 1024 * 1024;
+                if *n <= 0.0 || n.is_nan() {
                     Ok(J::Null)
+                } else if !n.is_finite() || *n > MAX_STR_MUL_BYTES as f64 {
+                    Err("String repeat result too large".into())
                 } else {
                     let k = if *n < 1.0 { 1 } else { *n as usize };
+                    if s.len().saturating_mul(k) > MAX_STR_MUL_BYTES {
+                        return Err("String repeat result too large".into());
+                    }
                     Ok(J::Str(s.repeat(k).into()))
                 }
             }
@@ -1312,7 +1319,15 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
         F::Var(n) => match env.vars.iter().rev().find(|(k, _)| k == n) {
             Some((_, j)) => out(j.clone()),
             None if n == "ENV" => {
-                let o: Vec<(Rc<str>, J)> = std::env::vars().map(|(k, v)| (Rc::from(k.as_str()), J::Str(v.into()))).collect();
+                let o: Vec<(Rc<str>, J)> = match &env.env_vars {
+                    Some(ev) => ev
+                        .iter()
+                        .map(|(k, v)| (Rc::from(k.as_str()), J::Str(v.as_str().into())))
+                        .collect(),
+                    None => std::env::vars()
+                        .map(|(k, v)| (Rc::from(k.as_str()), J::Str(v.into())))
+                        .collect(),
+                };
                 out(J::Obj(Rc::new(o)))
             }
             None => Err(format!("${} is not defined", n).into()),
@@ -1509,6 +1524,10 @@ struct Opts {
 }
 
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
+    run_with_env(args, io, cwd, None)
+}
+
+pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Option<Vec<(String, String)>>) -> i32 {
     let errw = |s: &str| io.write(2, s.as_bytes());
     let mut o = Opts { raw: false, join: false, compact: false, exit_status: false, null_input: false, slurp: false };
     let mut vars: Vec<(String, J)> = vec![];
@@ -1607,7 +1626,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             return 3;
         }
     };
-    let env = Env { vars };
+    let env = Env { vars, env_vars: env_override.map(Rc::new) };
 
     // read the input text(s)
     let mut inputs: Vec<(String, Vec<u8>)> = vec![];
@@ -1808,7 +1827,7 @@ mod tests {
         assert!(compile(&vec!["null"; 4000].join(" // ")).is_ok());
         assert!(compile(&vec!["1"; 6000].join("+")).unwrap_err().contains("too long"));
         // evaluation: a pipeline deeper than the limit is an error, not a stack overflow
-        let env = Env { vars: vec![] };
+        let env = Env { vars: vec![], env_vars: None };
         let deep = compile(&format!("{}length", "[.]|".repeat(600))).unwrap();
         let r = collect(&deep, &J::Null, &env);
         assert!(r.err().unwrap().msg.contains("nested too deeply"));
@@ -1826,6 +1845,21 @@ type Path = Vec<J>;
 /// The paths `f` refers to (jq's `path(f)`), each with the value found there. Only path
 /// expressions: `.`, `.a`, `.[e]`, `.[]`, `?`, `|`, `,`, `select(f)`, `empty`.
 fn paths(f: &F, v: &J, cur: &Path, env: &Env, out: &mut dyn FnMut(Path, J) -> R) -> R {
+    let d = EVAL_DEPTH.with(|c| {
+        let d = c.get() + 1;
+        c.set(d);
+        d
+    });
+    let r = if d > MAX_EVAL_DEPTH {
+        Err(JE::from(format!("filter nested too deeply when evaluated (more than {} levels)", MAX_EVAL_DEPTH)))
+    } else {
+        paths_inner(f, v, cur, env, out)
+    };
+    EVAL_DEPTH.with(|c| c.set(d - 1));
+    r
+}
+
+fn paths_inner(f: &F, v: &J, cur: &Path, env: &Env, out: &mut dyn FnMut(Path, J) -> R) -> R {
     match f {
         F::Identity => out(cur.clone(), v.clone()),
         F::Index(t, k) => {
@@ -1938,10 +1972,17 @@ fn setpath(v: &J, p: &[J], new: J) -> Result<J, JE> {
                 _ => vec![],
             };
             let J::Num(n, _) = k else { unreachable!() };
+            if !n.is_finite() {
+                return Err("Array index too large".to_string().into());
+            }
             let n = n.floor();
             let i = if n < 0.0 { a.len() as f64 + n } else { n };
             if i < 0.0 {
                 return Err("Out of bounds negative array index".to_string().into());
+            }
+            const MAX_JQ_ARRAY_IDX: f64 = 1_000_000.0;
+            if i > MAX_JQ_ARRAY_IDX {
+                return Err("Array index too large".to_string().into());
             }
             let i = i as usize;
             if i >= a.len() {

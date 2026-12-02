@@ -318,11 +318,12 @@ struct BrParser {
     cs: Vec<char>,
     pos: usize,
     groups: usize,
+    depth: usize,
 }
 
 impl BrParser {
     fn parse(ere: &str, icase: bool) -> Result<BackrefRegex, String> {
-        let mut p = Self { cs: ere.chars().collect(), pos: 0, groups: 0 };
+        let mut p = Self { cs: ere.chars().collect(), pos: 0, groups: 0, depth: 0 };
         let root = p.parse_alt()?;
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
@@ -331,12 +332,20 @@ impl BrParser {
     }
 
     fn parse_alt(&mut self) -> Result<BrNode, String> {
-        let mut branches = vec![self.parse_seq()?];
-        while self.pos < self.cs.len() && self.cs[self.pos] == '|' {
-            self.pos += 1;
-            branches.push(self.parse_seq()?);
+        if self.depth >= 128 {
+            return Err("regular expression nested too deeply".into());
         }
-        Ok(if branches.len() == 1 { branches.pop().unwrap() } else { BrNode::Alt(branches) })
+        self.depth += 1;
+        let res = (|| {
+            let mut branches = vec![self.parse_seq()?];
+            while self.pos < self.cs.len() && self.cs[self.pos] == '|' {
+                self.pos += 1;
+                branches.push(self.parse_seq()?);
+            }
+            Ok(if branches.len() == 1 { branches.pop().unwrap() } else { BrNode::Alt(branches) })
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_seq(&mut self) -> Result<BrNode, String> {
@@ -1197,7 +1206,10 @@ fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
     s.trim_end().to_string()
 }
 
-fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool) -> Result<Vec<Cmd>, String> {
+fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
+    if depth >= 128 {
+        return Err("too many nested `{' blocks".into());
+    }
     let mut cmds = Vec::new();
     loop {
         skip_sep(chars, pos);
@@ -1261,7 +1273,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool) -> Res
         let cmd_ch = chars[*pos];
         *pos += 1;
         let action = match cmd_ch {
-            '{' => Action::Block(parse_cmds(chars, pos, ere, true)?),
+            '{' => Action::Block(parse_cmds(chars, pos, ere, true, depth + 1)?),
             'd' => Action::Delete,
             'D' => Action::DeleteFirst,
             'p' => Action::Print,
@@ -1328,7 +1340,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool) -> Res
                         'p' => print = true,
                         'i' | 'I' => icase = true,
                         '0'..='9' => {
-                            nth = nth * 10 + (fc as u8 - b'0') as usize;
+                            nth = nth.saturating_mul(10).saturating_add((fc as u8 - b'0') as usize);
                         }
                         'w' => {
                             let f = read_word_arg(chars, pos);
@@ -1438,7 +1450,7 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
                 let done = match end {
                     AddrEnd::Addr(Addr::Line(en)) => line_no >= *en,
                     AddrEnd::Addr(ea) => addr_matches(ea, line_no, is_last, pat, last_re)?,
-                    AddrEnd::RelLines(n) => line_no >= spec.start_line + *n,
+                    AddrEnd::RelLines(n) => line_no >= spec.start_line.saturating_add(*n),
                     AddrEnd::MultStep(m) => *m == 0 || line_no % *m == 0,
                 };
                 if done {
@@ -2047,6 +2059,10 @@ impl<'a, W: Write> ExecState<'a, W> {
                     self.flush_appends().map_err(|e| e.to_string())?;
                     match self.src.next_line()? {
                         Some((nl, hs, last)) => {
+                            const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
+                            if self.pat.len().saturating_add(1).saturating_add(nl.len()) > MAX_SED_SPACE {
+                                return Err("pattern space size limit exceeded".into());
+                            }
                             self.pat.push(b'\n');
                             self.pat.extend_from_slice(&nl);
                             self.had_sep = hs;
@@ -2065,11 +2081,19 @@ impl<'a, W: Write> ExecState<'a, W> {
                 }
                 Action::HoldCopy => self.hold = self.pat.clone(),
                 Action::HoldAppend => {
+                    const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
+                    if self.hold.len().saturating_add(1).saturating_add(self.pat.len()) > MAX_SED_SPACE {
+                        return Err("hold space size limit exceeded".into());
+                    }
                     self.hold.push(b'\n');
                     self.hold.extend_from_slice(&self.pat);
                 }
                 Action::GetCopy => self.pat = self.hold.clone(),
                 Action::GetAppend => {
+                    const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
+                    if self.pat.len().saturating_add(1).saturating_add(self.hold.len()) > MAX_SED_SPACE {
+                        return Err("pattern space size limit exceeded".into());
+                    }
                     self.pat.push(b'\n');
                     self.pat.extend_from_slice(&self.hold);
                 }
@@ -2714,7 +2738,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let full_script = scripts.join("\n");
     let chars: Vec<char> = full_script.chars().collect();
     let mut pos = 0;
-    let mut cmds = match parse_cmds(&chars, &mut pos, ere, false) {
+    let mut cmds = match parse_cmds(&chars, &mut pos, ere, false, 0) {
         Ok(c) => c,
         Err(e) => {
             io.err(&format!("sed: -e expression #1: {}\n", e));
@@ -2730,6 +2754,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         let mut exit_code = 0;
         for fname in &files {
             let p = path::resolve(&cwd, fname);
+            let orig_perms = std::fs::symlink_metadata(&p).ok().map(|m| m.permissions());
             let mut out_buf: Vec<u8> = Vec::new();
             let mut file_cmds = cmds.clone();
             let r = match try_fast_subst(&file_cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true) {
@@ -2746,8 +2771,49 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                             continue;
                         }
                     }
-                    if let Err(e) = std::fs::write(&p, &out_buf) {
+                    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+                    let mut tmp_path = None;
+                    let mut tmp_file = None;
+                    for _ in 0..64 {
+                        let cand = parent.join(format!(".sed-{}-{}.tmp", std::process::id(), crate::shell::random_alnum(10)));
+                        match crate::shell::open_private_temp_file(&cand) {
+                            Ok(f) => {
+                                tmp_path = Some(cand);
+                                tmp_file = Some(f);
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => {
+                                io.err(&format!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                                exit_code = 2;
+                                break;
+                            }
+                        }
+                    }
+                    let (Some(tp), Some(mut tf)) = (tmp_path, tmp_file) else {
+                        if exit_code == 0 {
+                            io.err(&format!("sed: couldn't create temp file for {}\n", fname));
+                            exit_code = 2;
+                        }
+                        continue;
+                    };
+                    let write_res = tf.write_all(&out_buf).and_then(|_| tf.flush());
+                    drop(tf);
+                    if let Err(e) = write_res {
+                        let _ = std::fs::remove_file(&tp);
                         io.err(&format!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                        exit_code = 2;
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    if let Some(perms) = orig_perms {
+                        let _ = std::fs::set_permissions(&tp, perms);
+                    }
+                    #[cfg(not(unix))]
+                    let _ = orig_perms;
+                    if let Err(e) = std::fs::rename(&tp, &p) {
+                        let _ = std::fs::remove_file(&tp);
+                        io.err(&format!("sed: couldn't replace {}: {}\n", fname, crate::shell::io_err_text(&e)));
                         exit_code = 2;
                         continue;
                     }

@@ -32,7 +32,10 @@ pub struct Parser {
     line_memo: (usize, usize),
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
     in_cond: bool,
+    depth: usize,
 }
+
+const MAX_PARSE_DEPTH: usize = 256;
 
 /// `shopt -s extglob` has run in this process: later parses (eval, source, functions) accept extglob groups.
 pub static EXTGLOB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -66,7 +69,17 @@ pub fn parse_script(src: &str) -> PResult<Program> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), in_cond: false }
+        Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), in_cond: false, depth: 0 }
+    }
+
+    fn enter_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return self.err("syntax nested too deeply");
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     /// bash reads a script line by line, so `shopt -s extglob` only affects the lines after it.
@@ -364,6 +377,10 @@ impl Parser {
     // ------------------------------------------------------------- commands
 
     fn parse_command(&mut self) -> PResult<Command> {
+        self.enter_depth(|p| p.parse_command_inner())
+    }
+
+    fn parse_command_inner(&mut self) -> PResult<Command> {
         self.skip_blanks();
         let c = match self.peek() {
             None => return Err(self.unexpected()),
@@ -714,6 +731,10 @@ impl Parser {
     }
 
     fn parse_cond_not(&mut self) -> PResult<CondExpr> {
+        self.enter_depth(|p| p.parse_cond_not_inner())
+    }
+
+    fn parse_cond_not_inner(&mut self) -> PResult<CondExpr> {
         self.cond_skip()?;
         if self.peek() == Some('!') && matches!(self.peek_at(1), Some(' ') | Some('\t') | Some('(')) {
             self.pos += 1;
@@ -1035,6 +1056,10 @@ impl Parser {
     // ------------------------------------------------------------ word parts
 
     fn parse_parts(&mut self, mode: Mode, stop: &dyn Fn(&Parser) -> bool) -> PResult<Vec<WordPart>> {
+        self.enter_depth(|p| p.parse_parts_inner(mode, stop))
+    }
+
+    fn parse_parts_inner(&mut self, mode: Mode, stop: &dyn Fn(&Parser) -> bool) -> PResult<Vec<WordPart>> {
         let mut parts: Vec<WordPart> = vec![];
         let word_start = self.pos;
         loop {
@@ -1430,6 +1455,10 @@ impl Parser {
     }
 
     fn parse_brace_param(&mut self, mode: Mode) -> PResult<ParamExp> {
+        self.enter_depth(|p| p.parse_brace_param_inner(mode))
+    }
+
+    fn parse_brace_param_inner(&mut self, mode: Mode) -> PResult<ParamExp> {
         let in_dq = matches!(mode, Mode::DQ | Mode::ParamDQ | Mode::Heredoc);
         let wmode = if in_dq { Mode::ParamDQ } else { Mode::Param };
         let mut prefix_op = None;

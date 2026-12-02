@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "flash-sh"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "md-5",

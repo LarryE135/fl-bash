@@ -15,13 +15,13 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static JOB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 #[cfg(unix)]
-static mut OWN_GROUPS: bool = false;
+static OWN_GROUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(unix)]
-static mut SIG_PIPE_W: libc::c_int = -1;
+static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 #[cfg(unix)]
-static mut SIG_PIPE_R: libc::c_int = -1;
+static SIG_PIPE_R: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// The helper thread that reads the self-pipe is started lazily, just before the first child
 /// process (see `configure`): a script that never runs one does not pay for a thread at startup.
@@ -31,6 +31,36 @@ static SIG_THREAD: std::sync::Once = std::sync::Once::new();
 static SIG_THREAD_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(unix)]
+unsafe fn errno_ptr() -> Option<*mut libc::c_int> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+    {
+        Some(libc::__errno_location())
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        Some(libc::__error())
+    }
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    {
+        Some(libc::__errno())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     if !SIG_THREAD_UP.load(std::sync::atomic::Ordering::SeqCst) {
         // no child process was ever started, so there is nothing to kill: leave right here
@@ -38,21 +68,29 @@ extern "C" fn on_signal(sig: libc::c_int) {
         unsafe { libc::_exit(128 + sig) }
     }
     let b = sig as u8;
-    unsafe {
-        libc::write(SIG_PIPE_W, &b as *const u8 as *const libc::c_void, 1);
+    let wr = SIG_PIPE_W.load(std::sync::atomic::Ordering::Relaxed);
+    if wr >= 0 {
+        unsafe {
+            let ep = errno_ptr();
+            let saved = ep.map(|p| *p);
+            let _ = libc::write(wr, &b as *const u8 as *const libc::c_void, 1);
+            if let (Some(p), Some(e)) = (ep, saved) {
+                *p = e;
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 fn start_sig_thread() {
-    SIG_THREAD.call_once(|| unsafe {
-        let rd = SIG_PIPE_R;
+    SIG_THREAD.call_once(|| {
+        let rd = SIG_PIPE_R.load(std::sync::atomic::Ordering::SeqCst);
         if rd < 0 {
             return;
         }
-        let spawned = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || loop {
+        let spawned = std::thread::Builder::new().spawn(move || loop {
             let mut b = [0u8; 1];
-            let n = libc::read(rd, b.as_mut_ptr() as *mut libc::c_void, 1);
+            let n = unsafe { libc::read(rd, b.as_mut_ptr() as *mut libc::c_void, 1) };
             if n == 1 {
                 kill_all_and_exit(128 + b[0] as i32, None);
             }
@@ -70,7 +108,7 @@ fn start_sig_thread() {
 pub fn init() {
     #[cfg(unix)]
     unsafe {
-        OWN_GROUPS = libc::isatty(0) == 0;
+        OWN_GROUPS.store(libc::isatty(0) == 0, std::sync::atomic::Ordering::SeqCst);
         // Self-pipe: the handler only writes the signal number into a pipe; a helper thread
         // reads it and does the real work (killing children is not async-signal-safe).
         // Earlier versions *blocked* the signals and used sigwait, but a blocked mask is
@@ -80,7 +118,12 @@ pub fn init() {
             for fd in fds {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
-            SIG_PIPE_W = fds[1];
+            let fl = libc::fcntl(fds[1], libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(fds[1], libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            SIG_PIPE_W.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+            SIG_PIPE_R.store(fds[0], std::sync::atomic::Ordering::SeqCst);
             for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 let mut sa: libc::sigaction = std::mem::zeroed();
                 sa.sa_sigaction = on_signal as usize;
@@ -88,7 +131,6 @@ pub fn init() {
                 libc::sigemptyset(&mut sa.sa_mask);
                 libc::sigaction(s, &sa, std::ptr::null_mut());
             }
-            SIG_PIPE_R = fds[0];
             // the reader thread starts with the first child process (start_sig_thread)
         }
     }
@@ -131,6 +173,8 @@ pub fn ensure_job() {
                 );
                 if AssignProcessToJobObject(job, GetCurrentProcess()) != 0 {
                     JOB.store(job as isize, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    windows_sys::Win32::Foundation::CloseHandle(job);
                 }
             }
         });
@@ -143,8 +187,8 @@ pub fn configure(_cmd: &mut Command) {
     #[cfg(unix)]
     start_sig_thread();
     #[cfg(unix)]
-    unsafe {
-        if OWN_GROUPS {
+    {
+        if OWN_GROUPS.load(std::sync::atomic::Ordering::SeqCst) {
             use std::os::unix::process::CommandExt;
             _cmd.process_group(0);
         }
@@ -156,16 +200,23 @@ pub fn register(c: &Child) {
 }
 
 pub fn unregister(pid: u32) {
-    let mut v = CHILDREN.lock().unwrap();
-    if let Some(i) = v.iter().position(|&p| p == pid) {
-        v.swap_remove(i);
+    {
+        let mut v = CHILDREN.lock().unwrap();
+        if let Some(i) = v.iter().position(|&p| p == pid) {
+            v.swap_remove(i);
+        }
     }
+    crate::jobs::unnote_child(pid);
 }
 
 pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
+    use std::io::Write;
+    crate::shell::flush_out();
+    let _ = std::io::stdout().flush();
     if let Some(m) = msg {
         eprintln!("{}", m);
     }
+    let _ = std::io::stderr().flush();
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -176,6 +227,9 @@ pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
+            if pid == 0 {
+                continue;
+            }
             let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
             if !h.is_null() {
                 TerminateProcess(h, code as u32);
@@ -185,21 +239,38 @@ pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
     }
     #[cfg(unix)]
     unsafe {
+        let own = OWN_GROUPS.load(std::sync::atomic::Ordering::SeqCst);
         for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
-            if OWN_GROUPS {
+            if pid == 0 || pid > i32::MAX as u32 {
+                continue;
+            }
+            if own && pid > 1 {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
-    use std::io::Write;
     let _ = std::io::stdout().flush();
     std::process::exit(code)
 }
 
+/// Convert a non-negative finite timeout in seconds into a `Duration`, clamped to 100 years
+/// so extreme values never panic in `Duration::from_secs_f64` or overflow `Instant`.
+pub fn safe_duration(secs: f64) -> Option<std::time::Duration> {
+    const MAX_TIMEOUT_SECS: f64 = 3_153_600_000.0; // 100 years
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let clamped = secs.min(MAX_TIMEOUT_SECS);
+    std::time::Duration::try_from_secs_f64(clamped).ok()
+}
+
 pub fn start_timeout(secs: f64) {
+    let Some(dur) = safe_duration(secs) else {
+        return;
+    };
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+        std::thread::sleep(dur);
         kill_all_and_exit(124, Some(&format!("flash-sh: timed out after {}s, process tree killed", secs)));
     });
 }

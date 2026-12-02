@@ -49,7 +49,17 @@ pub fn note_child(pid: u32) {
         let sig = j.cancel.load(Ordering::SeqCst);
         j.children.lock().unwrap().push(pid);
         if sig != 0 {
-            signal_pid(pid, sig);
+            signal_pgid(pid, sig);
+        }
+    }
+}
+
+/// Called when a child process is reaped so its PID is not later signalled after OS PID reuse.
+pub fn unnote_child(pid: u32) {
+    if let Some(j) = current() {
+        let mut v = j.children.lock().unwrap();
+        if let Some(i) = v.iter().position(|&p| p == pid) {
+            v.swap_remove(i);
         }
     }
 }
@@ -155,14 +165,14 @@ impl Table {
     }
 }
 
-/// Send `sig` to one OS process. Returns false if it does not exist / cannot be signalled.
+/// Send `sig` to one OS process (never a process group broadcast).
+/// Returns false if `pid`/`sig` is out of range or the process cannot be signalled.
 pub fn signal_pid(pid: u32, sig: i32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 || !(0..=64).contains(&sig) {
+        return false;
+    }
     #[cfg(unix)]
     unsafe {
-        // children run in their own process group when flash-sh is not on a terminal
-        if sig != 0 && libc::kill(-(pid as i32), sig) == 0 {
-            return true;
-        }
         libc::kill(pid as i32, sig) == 0
     }
     #[cfg(windows)]
@@ -183,6 +193,26 @@ pub fn signal_pid(pid: u32, sig: i32) -> bool {
     }
 }
 
+/// Send `sig` to a shell-owned child's process group (Unix) or process (Windows).
+/// Refuses `pgid <= 1` and `pgid > i32::MAX` so `kill(-1, ...)` / `kill(0, ...)` can never happen.
+pub fn signal_pgid(pgid: u32, sig: i32) -> bool {
+    if pgid <= 1 || pgid > i32::MAX as u32 || !(0..=64).contains(&sig) {
+        return false;
+    }
+    #[cfg(unix)]
+    unsafe {
+        // children run in their own process group when flash-sh is not on a terminal
+        if sig != 0 && libc::kill(-(pgid as i32), sig) == 0 {
+            return true;
+        }
+        libc::kill(pgid as i32, sig) == 0
+    }
+    #[cfg(windows)]
+    {
+        signal_pid(pgid, sig)
+    }
+}
+
 /// Signal a job: a child process directly, a thread job through its control block.
 pub fn signal_entry(e: &Entry, sig: i32) -> bool {
     match &e.kind {
@@ -190,7 +220,7 @@ pub fn signal_entry(e: &Entry, sig: i32) -> bool {
             if e.status.is_some() {
                 return false;
             }
-            signal_pid(c.id(), sig)
+            signal_pgid(c.id(), sig)
         }
         Kind::Thread(h) => {
             if e.status.is_some() || h.as_ref().map_or(true, |h| h.is_finished()) {
@@ -201,7 +231,7 @@ pub fn signal_entry(e: &Entry, sig: i32) -> bool {
             }
             e.ctl.cancel.store(sig, Ordering::SeqCst);
             for &p in e.ctl.children.lock().unwrap().iter() {
-                signal_pid(p, sig);
+                signal_pgid(p, sig);
             }
             true
         }

@@ -12,6 +12,29 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLASH_SH_NO_INPROC").is_none())
 }
 
+fn awk_needs_shell_env(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a.contains("ENVIRON")
+            || a.contains("system")
+            || a.contains('|')
+            || a == "-f"
+            || a.starts_with("-f")
+            || a == "--file"
+            || a.starts_with("--file=")
+    })
+}
+
+fn jq_needs_shell_env(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a.contains("ENV") || a == "-f" || a == "--from-file" || a.starts_with("--from-file=")
+    })
+}
+
+fn find_needs_subprocess(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-newer"))
+}
+
 /// True if `argv[0]` with `args` can execute completely statelessly (needs only `cwd`, optional
 /// `TZ`, and `&Io` — no `&Shell` clone needed for pipeline stages).
 pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
@@ -20,9 +43,11 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
         | "comm" | "nl" | "fold" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
         | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
         | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami" | "sed"
-        | "grep" | "egrep" | "fgrep" | "awk" | "gawk" | "diff" | "jq" | "cygpath" | "md5sum"
+        | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
         | "sha256sum" | "nproc" | "cmp" => true,
-        "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-newer")),
+        "awk" | "gawk" => !awk_needs_shell_env(args),
+        "jq" => !jq_needs_shell_env(args),
+        "find" => !find_needs_subprocess(args),
         _ => false,
     }
 }
@@ -83,19 +108,33 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
             }
             Some(crate::applets::grep::run(a, io, cwd.to_path_buf()))
         }
-        "awk" | "gawk" => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf())),
+        "awk" | "gawk" if !awk_needs_shell_env(args) => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf())),
         "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf())),
-        "jq" => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
+        "jq" if !jq_needs_shell_env(args) => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
         "cygpath" => Some(crate::path::cygpath(args, io)),
         "md5sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Md5, args.to_vec(), io, cwd.to_path_buf())),
         "sha256sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Sha256, args.to_vec(), io, cwd.to_path_buf())),
         "nproc" => Some(small::nproc(args, io)),
         "cmp" => Some(small::cmp(args, io, cwd)),
-        "find" if !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-newer")) => {
+        "find" if !find_needs_subprocess(args) => {
             Some(crate::applets::find::run_inproc(args.to_vec(), io, cwd.to_path_buf()))
         }
         _ => None,
     }
+}
+
+fn merged_env(sh: &Shell, temps: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = sh.export_env();
+    for (k, v) in temps {
+        if let Some(e) = env.iter_mut().find(|(ek, _)| {
+            if crate::path::IS_WIN { ek.eq_ignore_ascii_case(k) } else { ek == k }
+        }) {
+            e.1 = v.clone();
+        } else {
+            env.push((k.clone(), v.clone()));
+        }
+    }
+    env
 }
 
 /// Try to run `argv` in-process. `None` = fall back to spawning the applet process.
@@ -108,6 +147,22 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             let tz_tmp = temps.iter().rev().find(|(k, _)| k == "TZ").map(|(_, v)| v.clone());
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
             Some(sys_ops::date(args, io, &sh.cwd, tz.as_deref()))
+        }
+        "awk" | "gawk" => {
+            let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
+                Some(merged_env(sh, temps))
+            } else {
+                None
+            };
+            Some(crate::applets::awk::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev))
+        }
+        "jq" => {
+            let ev = if jq_needs_shell_env(args) || !temps.is_empty() {
+                Some(merged_env(sh, temps))
+            } else {
+                None
+            };
+            Some(crate::applets::jq::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev))
         }
         _ => try_run_stateless(argv, &sh.cwd, None, io),
     }
