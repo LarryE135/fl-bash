@@ -609,15 +609,15 @@ fn audit7_regressions() {
     let (_, _, rc) = run_with_err("awk 'function f(){return f()} BEGIN{f()}'", &std::env::temp_dir());
     assert_ne!(rc, 0, "awk infinite recursion must error cleanly");
 
-    // F-P1-4: jq string mul & huge array setpath limits
-    let (_, _, rc) = run_with_err(r#"jq -n '"a" * 1e20'"#, &std::env::temp_dir());
+    // F-P1-4: jq string mul & huge array setpath limits (clear PATH so built-in jq is always tested)
+    let (_, _, rc) = run_with_err(r#"PATH=''; jq -n '"a" * 1e20'"#, &std::env::temp_dir());
     assert_ne!(rc, 0, "jq huge string repeat must error cleanly");
-    let (_, _, rc) = run_with_err(r#"jq -n '.[1000000000] = 1'"#, &std::env::temp_dir());
+    let (_, _, rc) = run_with_err(r#"PATH=''; jq -n '.[1000000000] = 1'"#, &std::env::temp_dir());
     assert_ne!(rc, 0, "jq huge array index must error cleanly");
 
     // F-P2-1: jq $ENV and awk ENVIRON see shell-exported vars both standalone and in pipelines
-    assert_eq!(out(r#"export AUDIT7_ENV=hello_jq; jq -n -r '$ENV.AUDIT7_ENV'"#), "hello_jq\n");
-    assert_eq!(out(r#"export AUDIT7_ENV=pipe_jq; echo '{}' | jq -r '$ENV.AUDIT7_ENV'"#), "pipe_jq\n");
+    assert_eq!(out(r#"PATH=''; export AUDIT7_ENV=hello_jq; jq -n -r '$ENV.AUDIT7_ENV'"#), "hello_jq\n");
+    assert_eq!(out(r#"PATH=''; export AUDIT7_ENV=pipe_jq; echo '{}' | jq -r '$ENV.AUDIT7_ENV'"#), "pipe_jq\n");
     assert_eq!(out(r#"export AUDIT7_ENV=hello_awk; awk 'BEGIN{print ENVIRON["AUDIT7_ENV"]}'"#), "hello_awk\n");
     assert_eq!(out(r#"export AUDIT7_ENV=pipe_awk; echo x | awk '{print ENVIRON["AUDIT7_ENV"]}'"#), "pipe_awk\n");
 
