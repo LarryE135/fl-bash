@@ -18,6 +18,12 @@ s=hello-world-hello; echo ${s/hello/bye} ${s//hello/bye} ${s/#hello/X} ${s/%hell
 s=hello; echo ${s^} ${s^^}; t=WORLD; echo ${t,} ${t,,}
 ### var-indirect
 a=b; b=target; echo ${!a}
+### var-indirect-forms
+arr=(a b c); i=1; x='arr[i+1]'; echo ${!x}; x='arr[$i]'; echo ${!x}; x='arr[@]'; echo ${!x}; set -- p1 p2; x=2; echo ${!x}; x='#'; echo ${!x}
+### var-indirect-invalid-name
+x='a}$(echo RAN)${b'; echo "[${!x}]"; echo after
+### var-indirect-invalid-name-2
+x='foo:-$(echo RAN)'; echo "[${!x}]"; echo after
 ### var-error
 unset zz; echo ${zz:?must be set}; echo after
 ### cmd-subst
