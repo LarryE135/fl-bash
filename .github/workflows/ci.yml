@@ -51,7 +51,7 @@ jobs:
         run: cargo test --release --locked
 
       - name: Built-in jq test suite (181 cases)
-        run: python3 tests/jq/run.py target/release/flash-sh
+        run: python3 tests/jq/run.py target/release/flash-sh --expected-only
 
       - name: Process isolation & timeout tests
         run: bash tests/process/run.sh "$(pwd)/target/release/flash-sh"
@@ -108,7 +108,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
-          python tests\jq\run.py target\release\flash-sh.exe 2>&1 | Out-Host
+          python tests\jq\run.py target\release\flash-sh.exe --expected-only 2>&1 | Out-Host
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Windows-specific tests (paths, PATHEXT, Job Object kill tree)

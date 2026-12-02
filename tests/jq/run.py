@@ -211,12 +211,16 @@ def run_flash(fsh, args, stdin):
 
 def run_real(jq, args, stdin):
     p = subprocess.run([jq] + args, input=stdin.encode(), capture_output=True, timeout=20)
-    return p.stdout.decode("utf-8", "replace"), p.returncode
+    out = p.stdout.decode("utf-8", "replace")
+    if os.name == "nt":
+        out = out.replace("\r\n", "\n")
+    return out, p.returncode
 
 def main():
     fsh = sys.argv[1]
     regen = "--regen" in sys.argv
-    real = shutil.which("jq")
+    expected_only = "--expected-only" in sys.argv
+    real = None if expected_only else shutil.which("jq")
     exp_path = os.path.join(HERE, "expected.json")
     expected = json.load(open(exp_path)) if os.path.exists(exp_path) else {}
     if regen:
