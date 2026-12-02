@@ -2,13 +2,13 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
-## [0.1.9] - 2026-11-26 (Public Source Release: 2026-12-02)
+## [1.0.0] - 2026-12-02
 
 ### Highlights
-- **Initial public open-source release** of the complete `flash-sh` Rust source code, test suites (`tests/`, `winsuite/`), and GitHub Actions CI under the MIT License.
-- **Prebuilt Windows x64 binary (`1,725,952 B`, 1.65 MB)** — SHA-256 `04c44cee9ad5ebbf8726fc11269f70c9b7f6bcf5d5f55ecb6ba09cac13a60cd1` (18 normal Rust crate dependencies, zero non-system DLLs, zero build-host paths).
+- **First public open-source stable release (`v1.0.0`)** of the complete `flash-sh` (`fl-bash`) Rust source code, test suites (`tests/`, `winsuite/`), and Linux/Windows GitHub Actions CI under the MIT License (graduating the finalized `0.1.9` release codebase to `1.0.0`).
+- **Prebuilt Windows x64 binary (`1,725,952 B`, 1.65 MB)** — SHA-256 `bfe811d4b5694d8ca0c0bcec0781e29df065086e82fb324e7738038b984df12e` (`--version`: `flash-sh 1.0.0 (bash-compatible subset)`, 18 normal Rust crate dependencies, zero non-system DLLs, zero build-host paths).
 
-### Changed & Fixed (since 0.1.8)
+### Included Engine Milestones (from 0.1.8 / 0.1.9 pre-release)
 - **`--standby` handshake & stdin isolation (`src/main.rs`)**: emit and flush the 4-byte `"FSHR"` readiness magic after process & Job Object initialization before reading a single `FSH1` frame, then redirect command fd 0 (stdin) to `NUL` / `/dev/null`.
 - **`sed` iterative backref VM (`src/applets/sed.rs`)**: replaced recursive backtracking with an iterative heap-stack bytecode VM (eliminating stack overflow on pathological patterns and returning exit code `1` on step-budget exhaustion); continue processing subsequent files when an input file is missing.
 - **`awk` raw-byte / GBK safety (`src/applets/awk.rs`)**: preserved non-UTF-8 / GBK raw bytes without adding `unsafe`.

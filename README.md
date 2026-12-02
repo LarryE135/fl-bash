@@ -16,7 +16,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 - **Single static binary (~1.65 MB)**: Only **18** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
   - Standard stable release build (`cargo build --release`): ~2.3 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **1.65 MB** (`1,725,952 B` in `v0.1.9`)
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **1.65 MB** (`1,725,952 B` in `v1.0.0`)
 - **Bash-compatible subset**: pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines):
   - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GBK/raw-byte safe), `awk` (POSIX + common gawk extensions, raw-byte / GBK safe), `grep`, `jq` (1.7 subset, 181/181 tests), `diff` (Myers), `sort` (Schwartzian key sort), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
@@ -30,7 +30,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Performance (Windows x64)
 
-Measured on Windows x64 comparing standalone `flash-sh.exe` (`0.1.9`) against `cmd.exe`, `gitbash -c`, `gitbash -lc`, and `pwsh -NoProfile`:
+Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` engine) against `cmd.exe`, `gitbash -c`, `gitbash -lc`, and `pwsh -NoProfile`:
 
 ### Startup & Memory
 
@@ -74,7 +74,7 @@ Measured on Windows x64 comparing standalone `flash-sh.exe` (`0.1.9`) against `c
 
 ### Download Prebuilt Binary (Windows x64)
 
-Download `flash-sh.exe` or `flash-sh-0.1.9-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.0.0-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
