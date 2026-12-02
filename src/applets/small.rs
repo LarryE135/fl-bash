@@ -1,0 +1,209 @@
+//! Small applets (`nproc`, `cmp`), runnable both in-process via `&Io` and as standalone applets.
+use crate::shell::Io;
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+
+/// `nproc [--all] [--ignore=N]` (GNU): honours OMP_NUM_THREADS / OMP_THREAD_LIMIT like GNU nproc.
+pub fn nproc(args: &[String], io: &Io) -> i32 {
+    let mut all = false;
+    let mut ignore: usize = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--all" {
+            all = true;
+        } else if let Some(v) = a.strip_prefix("--ignore=") {
+            match v.parse() {
+                Ok(n) => ignore = n,
+                Err(_) => {
+                    io.err(&format!("nproc: invalid number: '{}'\n", v));
+                    return 1;
+                }
+            }
+        } else if a == "--ignore" {
+            i += 1;
+            match args.get(i).and_then(|v| v.parse().ok()) {
+                Some(n) => ignore = n,
+                None => {
+                    io.err(&format!("nproc: invalid number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or("")));
+                    return 1;
+                }
+            }
+        } else if a == "--help" {
+            io.out("Usage: nproc [--all] [--ignore=N]\n");
+            return 0;
+        } else if a == "--version" {
+            io.out("nproc (flash-sh)\n");
+            return 0;
+        } else {
+            io.err(&format!("nproc: extra operand '{}'\n", a));
+            return 1;
+        }
+        i += 1;
+    }
+    let mut n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if !all {
+        let env_n = |k: &str| std::env::var(k).ok().and_then(|v| v.split(',').next().and_then(|x| x.trim().parse::<usize>().ok())).filter(|&x| x > 0);
+        if let Some(t) = env_n("OMP_NUM_THREADS") {
+            n = t;
+        }
+        if let Some(l) = env_n("OMP_THREAD_LIMIT") {
+            n = n.min(l);
+        }
+    }
+    let n = n.saturating_sub(ignore).max(1);
+    io.out(&format!("{}\n", n));
+    0
+}
+
+fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<Box<dyn Read>> {
+    if name == "-" {
+        match io.fds[0].as_deref().and_then(|f| f.try_clone().ok()) {
+            Some(f) => Ok(Box::new(f)),
+            None => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Bad file descriptor")),
+        }
+    } else {
+        Ok(Box::new(std::fs::File::open(crate::path::resolve(cwd, name))?))
+    }
+}
+
+/// `cmp [-s|--silent|--quiet] [-l|--verbose] [-b|--print-bytes] FILE1 [FILE2]` (GNU diffutils
+/// subset). Exit 0 same, 1 different, 2 trouble.
+pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    let mut silent = false;
+    let mut verbose = false;
+    let mut bytes = false;
+    let mut files: Vec<String> = vec![];
+    let mut opts_done = false;
+    for a in args {
+        if !opts_done && a.starts_with('-') && a.len() > 1 {
+            match a.as_str() {
+                "--" => opts_done = true,
+                "-s" | "--silent" | "--quiet" => silent = true,
+                "-l" | "--verbose" => verbose = true,
+                "-b" | "--print-bytes" => bytes = true,
+                s if !s.starts_with("--") && s[1..].chars().all(|c| "slb".contains(c)) => {
+                    silent |= s.contains('s');
+                    verbose |= s.contains('l');
+                    bytes |= s.contains('b');
+                }
+                _ => {
+                    io.err(&format!("cmp: unrecognized option '{}'\n", a));
+                    return 2;
+                }
+            }
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if files.is_empty() || files.len() > 2 {
+        io.err(&format!("cmp: {}\n", if files.is_empty() { "missing operand" } else { "extra operand" }));
+        return 2;
+    }
+    if files.len() == 1 {
+        files.push("-".into());
+    }
+    let (n1, n2) = (files[0].clone(), files[1].clone());
+    let mut r1 = match open_in(&n1, io, cwd) {
+        Ok(r) => BufReader::with_capacity(64 * 1024, r),
+        Err(e) => {
+            io.err(&format!("cmp: {}: {}\n", n1, crate::shell::io_err_text(&e)));
+            return 2;
+        }
+    };
+    let mut r2 = match open_in(&n2, io, cwd) {
+        Ok(r) => BufReader::with_capacity(64 * 1024, r),
+        Err(e) => {
+            io.err(&format!("cmp: {}: {}\n", n2, crate::shell::io_err_text(&e)));
+            return 2;
+        }
+    };
+    let out_fd = match io.fds[1].as_deref() {
+        Some(f) => f,
+        None => return 2,
+    };
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, out_fd);
+    let (mut byte, mut line) = (0u64, 1u64);
+    let mut differ = false;
+    let mut b1 = [0u8; 1];
+    let mut b2 = [0u8; 1];
+    let mut last = 0u8;
+    loop {
+        let g1 = r1.read(&mut b1).unwrap_or(0);
+        let g2 = r2.read(&mut b2).unwrap_or(0);
+        if g1 == 0 || g2 == 0 {
+            if g1 == g2 {
+                break;
+            }
+            if !silent {
+                let short = if g1 == 0 { &n1 } else { &n2 };
+                if byte == 0 {
+                    io.err(&format!("cmp: EOF on {} which is empty\n", short));
+                } else if last == b'\n' {
+                    io.err(&format!("cmp: EOF on {} after byte {}, line {}\n", short, byte, line - 1));
+                } else {
+                    io.err(&format!("cmp: EOF on {} after byte {}, in line {}\n", short, byte, line));
+                }
+            }
+            let _ = out.flush();
+            return 1;
+        }
+        byte += 1;
+        if b1[0] != b2[0] {
+            differ = true;
+            if silent {
+                return 1;
+            }
+            if verbose {
+                if bytes {
+                    let _ = writeln!(out, "{} {:3o} {:<4} {:3o} {}", byte, b1[0], show(b1[0]), b2[0], show(b2[0]));
+                } else {
+                    let _ = writeln!(out, "{} {:3o} {:3o}", byte, b1[0], b2[0]);
+                }
+            } else {
+                if bytes {
+                    let _ = writeln!(out, "{} {} differ: byte {}, line {} is {:3o} {} {:3o} {}", n1, n2, byte, line, b1[0], show(b1[0]), b2[0], show(b2[0]));
+                } else {
+                    let _ = writeln!(out, "{} {} differ: {} {}, line {}", n1, n2, unit_word(), byte, line);
+                }
+                let _ = out.flush();
+                return 1;
+            }
+        }
+        if b1[0] == b'\n' {
+            line += 1;
+        }
+        last = b1[0];
+    }
+    let _ = out.flush();
+    if differ { 1 } else { 0 }
+}
+
+/// `cmp -b` character display: printable as is, others as GNU's ^X / M-x notation.
+fn show(b: u8) -> String {
+    let mut s = String::new();
+    let mut c = b;
+    if c >= 128 {
+        s.push_str("M-");
+        c -= 128;
+    }
+    if c < 32 {
+        s.push('^');
+        s.push((c + 64) as char);
+    } else if c == 127 {
+        s.push_str("^?");
+    } else {
+        s.push(c as char);
+    }
+    s
+}
+
+fn unit_word() -> &'static str {
+    let loc = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    match loc.as_deref() {
+        Some("C") | Some("POSIX") => "char",
+        Some(_) => "byte",
+        None if crate::path::IS_WIN => "byte",
+        None => "char",
+    }
+}

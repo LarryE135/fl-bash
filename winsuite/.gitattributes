@@ -1,0 +1,3 @@
+# 题目集按字节比对：.sh/.out/.stdin 一律不做换行转换
+* -text
+*.cmd text eol=crlf

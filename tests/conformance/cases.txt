@@ -1,0 +1,1123 @@
+### echo-basic
+echo hello world; echo -n no-newline; echo; echo -e 'a\tb\nc'; echo -E 'x\ty'
+### quotes
+echo 'single $HOME' "double $((1+2))" \$escaped "a\"b" 'it'\''s'
+### ansi-c
+echo $'tab\there' $'nl\nx' $'\x41\101'
+### var-default
+unset x; echo "${x:-def}" "${x-dash}"; x=; echo "[${x:-d2}]" "[${x-d3}]"; echo "${x:=set}"; echo "$x"
+### var-alt
+x=v; echo "${x:+alt}" "[${y:+alt}]"
+### var-length-substr
+s=abcdefgh; echo ${#s} ${s:2} ${s:2:3} ${s: -3} ${s: -3:2} ${s:1:-2}
+### var-prefix-suffix
+p=/usr/local/lib/libfoo.so.1; echo ${p#*/} ${p##*/} ${p%.*} ${p%%.*}
+### var-replace
+s=hello-world-hello; echo ${s/hello/bye} ${s//hello/bye} ${s/#hello/X} ${s/%hello/Y} ${s//o}
+### var-case
+s=hello; echo ${s^} ${s^^}; t=WORLD; echo ${t,} ${t,,}
+### var-indirect
+a=b; b=target; echo ${!a}
+### var-error
+unset zz; echo ${zz:?must be set}; echo after
+### cmd-subst
+x=$(echo hi; echo there); echo "$x"; y=`echo back`; echo $y; echo "$(echo "nested $(echo deep)")"
+### cmd-subst-trailing-nl
+x=$(printf 'a\n\n\n'); echo "[$x]"
+### arith
+echo $((1+2*3)) $(( (1+2)*3 )) $((10/3)) $((10%3)) $((2**8)) $((-7/2)) $((1<<4)) $((0x10)) $((010)) $((2#101))
+### arith-vars
+a=5; b=3; echo $((a+b)) $((a*b)); ((a++)); echo $a; ((c=a*2)); echo $c; echo $((a>b ? a : b))
+### arith-cmd-status
+((0)); echo $?; ((5)); echo $?; let x=3+4; echo $x
+### arith-assign-ops
+i=10; ((i+=5)); ((i-=2)); ((i*=2)); ((i/=3)); ((i%=5)); echo $i
+### glob-basic
+touch f1.txt f2.txt g.log; echo *.txt; echo f?.txt; echo [fg]*; echo *.none
+### glob-quoted
+touch q1.txt; echo "*.txt" '*.txt'
+### glob-subdir
+mkdir -p d/e; touch d/x.c d/e/y.c; echo d/*.c d/*/*.c
+### brace
+echo {a,b,c}x pre{1..4} {c..a} {01..03} {1..10..3}
+### pipe-basic
+printf 'b\na\nc\n' | sort | head -2
+### pipe-status
+false | true; echo $?; true | false; echo $?
+### pipefail
+set -o pipefail; false | true; echo $?
+### andor
+true && echo yes || echo no; false && echo yes || echo no; false || false || echo third
+### semicolon-bg
+echo one; echo two & wait; echo three
+### redir-out
+echo first > o.txt; echo second >> o.txt; cat o.txt; cat < o.txt | wc -l
+### redir-stderr
+ls /nonexistent-xyz 2> err.txt; echo "rc=$?"; test -s err.txt && echo has-err
+### redir-2to1
+{ echo out; echo err >&2; } 2>&1 | sort
+### redir-amp
+{ echo o; echo e >&2; } &> both.txt; sort both.txt
+### redir-devnull
+echo gone > /dev/null; ls /nope 2>/dev/null || echo failed
+### heredoc
+cat <<EOF
+line1 $((2+2))
+  indented
+EOF
+### heredoc-quoted
+x=val
+cat <<'EOF'
+no $x expansion `here`
+EOF
+### heredoc-dash
+cat <<-EOF
+	tab stripped
+	EOF
+echo done
+### heredoc-pipe
+cat <<EOF | grep b
+a
+b
+c
+EOF
+### herestring
+read a b <<< "one two three"; echo "$a|$b"; cat <<< hi
+### if-elif
+for n in 1 2 3; do if [ $n -eq 1 ]; then echo one; elif [ $n -eq 2 ]; then echo two; else echo other; fi; done
+### for-in
+for x in a "b c" d; do echo "[$x]"; done
+### for-positional
+set -- p1 p2 "p 3"; for a; do echo "<$a>"; done
+### for-arith
+for ((i=0; i<5; i+=2)); do echo $i; done
+### while-until
+i=0; while [ $i -lt 3 ]; do echo w$i; i=$((i+1)); done; until [ $i -eq 0 ]; do echo u$i; i=$((i-1)); done
+### while-read
+printf 'l1\nl2 x\n' | while read -r a b; do echo "a=$a b=$b"; done
+### break-continue
+for i in 1 2 3 4 5; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done; for i in 1 2; do for j in a b; do [ $j = b ] && continue 2; echo $i$j; done; done
+### case
+for w in apple banana cherry 42 x; do case $w in a*) echo A;; b*|c*) echo BC;; [0-9]*) echo num;; *) echo other;; esac; done
+### case-fallthrough
+case x in x) echo one;& y) echo two;; z) echo three;; esac
+### function
+f() { echo "args: $# $1 $2"; return 3; }; f a b; echo rc=$?
+### function-keyword
+function g { echo "in g $1"; }; g z
+### local
+x=global; f() { local x=inner; echo $x; }; f; echo $x
+### local-dynamic-scope
+f() { local v=1; g; }; g() { echo "g sees $v"; }; f; echo "outside [$v]"
+### recursion
+fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(( $1 - 1 ))) )); fi; }; fact 6
+### special-params
+set -- a b c; echo $# "$@" "$*"; shift; echo $1 $#; shift 2; echo $#
+### dollar-at-quoting
+set -- "a b" c; for x in "$@"; do echo "[$x]"; done; for x in $@; do echo "<$x>"; done
+### dollar-star-ifs
+set -- a b c; IFS=,; echo "$*"
+### exit-status
+false; echo $?; (exit 7); echo $?
+### subshell
+x=1; (x=2; echo in $x); echo out $x
+### brace-group
+{ echo a; echo b; } | wc -l
+### set-e
+set -e; echo before; false; echo after
+### set-e-cond
+set -e; if false; then echo no; fi; false || echo handled; ! false; echo survived
+### set-u
+set -u; echo ${undefined_var}; echo after
+### set-u-default
+set -u; echo ${undefined_var:-ok}
+### export-env
+export FOO=bar; env | grep '^FOO='; BAR=tmp env | grep '^BAR='; echo "[${BAR}]"
+### unset
+x=1; unset x; echo "[${x-unset}]"; f() { :; }; unset -f f; type f >/dev/null 2>&1 || echo nofunc
+### test-strings
+[ "a" = "a" ] && echo eq; [ "a" != "b" ] && echo ne; [ -z "" ] && echo z; [ -n "x" ] && echo n; test abc \< abd && echo lt
+### test-numbers
+[ 3 -gt 2 ] && echo gt; [ 2 -le 2 ] && echo le; [ 1 -ne 1 ] || echo notne
+### test-files
+touch tf; mkdir -p td; [ -f tf ] && echo file; [ -d td ] && echo dir; [ -e nope ] || echo missing; [ -s tf ] || echo empty
+### test-logic
+[ 1 -eq 1 -a 2 -eq 2 ] && echo and; [ 1 -eq 2 -o 2 -eq 2 ] && echo or; [ ! -e nope ] && echo not
+### dbracket
+x=hello; [[ $x == h* ]] && echo glob; [[ $x =~ ^h(el)lo$ ]] && echo "re ${BASH_REMATCH[1]}"; [[ -n $x && $x != world ]] && echo both; [[ a < b ]] && echo lt
+### dbracket-nosplit
+x="a b"; [[ $x == "a b" ]] && echo same
+### printf
+printf '%s-%s\n' a b c d; printf '%5d|%-5s|%05.2f\n' 42 hi 3.14159; printf '%x %o %X %c\n' 255 8 255 z; printf '%%\n'
+### printf-v
+printf -v out '%03d' 7; echo $out
+### printf-b-q
+printf '%b\n' 'a\tb'; printf '%q\n' "it's here"
+### read-ifs
+IFS=: read -r a b c <<< "x:y:z:w"; echo "$a $b $c"
+### read-raw
+printf 'a\\b\n' | { read x; echo "$x"; }; printf 'a\\b\n' | { read -r x; echo "$x"; }
+### cd-pwd
+mkdir -p cdtest/sub; cd cdtest/sub; basename "$(pwd)"; cd ..; basename $PWD; cd - >/dev/null; basename $PWD
+### source
+echo 'sv=sourced; sf() { echo func $1; }' > lib.sh; source ./lib.sh; echo $sv; sf x; . ./lib.sh; echo ok
+### eval
+cmd='echo evaluated $((3*3))'; eval "$cmd"; eval 'v=5'; echo $v
+### arrays
+a=(one two three); echo ${a[1]} ${#a[@]} "${a[@]}"; a+=(four); echo ${a[3]} ${a[-1]}; a[5]=six; echo ${#a[@]} ${!a[@]}
+### array-iter
+arr=("x y" z); for e in "${arr[@]}"; do echo "<$e>"; done; echo "${arr[*]}"
+### assoc
+declare -A m; m[k1]=v1; m[k2]=v2; echo ${m[k1]} ${#m[@]}; for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done | sort
+### getopts
+f() { while getopts "ab:c" o; do case $o in a) echo A;; b) echo "B=$OPTARG";; c) echo C;; esac; done; shift $((OPTIND-1)); echo rest "$@"; }; f -a -b val -c x y
+### trap-exit
+trap 'echo cleanup' EXIT; echo body
+### command-not-found
+nonexistent_cmd_xyz 2>/dev/null; echo $?
+### wc-sort-uniq
+printf 'b\na\nb\nc\na\n' | sort | uniq -c | sort -rn | head -1 | tr -s ' '
+### cut-tr
+echo "a:b:c" | cut -d: -f2; echo hello | tr a-z A-Z; echo "a  b" | tr -s ' '
+### head-tail
+seq 1 10 | head -3; seq 1 10 | tail -2; seq 1 10 | tail -n +9
+### grep-basic
+printf 'apple\nbanana\nApple pie\ncherry\n' > g.txt; grep apple g.txt; grep -i apple g.txt; grep -c a g.txt; grep -n cherry g.txt; grep -v a g.txt
+### grep-ere
+printf 'a1\nb22\nc333\n' | grep -E '[0-9]{2,}'; printf 'foo\nbar\n' | grep -E 'fo+|ba.'
+### grep-o-w-x
+echo "cat catalog cat" | grep -o cat | wc -l; printf 'cat\ncatalog\n' | grep -w cat; printf 'ab\nabc\n' | grep -x ab
+### grep-r
+mkdir -p gr/sub; echo needle > gr/a.txt; echo hay > gr/b.txt; echo needle > gr/sub/c.md; grep -r needle gr | sort; grep -rl needle gr --include='*.md'
+### grep-status
+echo x | grep -q y; echo $?; echo x | grep -q x; echo $?
+### grep-context
+seq 1 10 | grep -A1 -B1 5
+### grep-bre
+printf 'aa\nab\n' | grep 'a\(a\|c\)'; echo 'x+y' | grep 'x+y'
+### sed-basic
+echo hello world | sed 's/world/there/'; printf 'a\nb\nc\n' | sed -n '2p'; printf 'a\nb\nc\n' | sed '2d'; echo aaa | sed 's/a/b/g'
+### sed-inplace
+printf 'x=1\ny=2\n' > s.txt; sed -i 's/=/: /' s.txt; cat s.txt
+### sed-regex
+echo "foo123bar" | sed -E 's/[0-9]+/#/'; echo "abc" | sed 's/\(b\)/[\1]/'
+### find-basic
+mkdir -p fd/a/b; touch fd/1.txt fd/a/2.txt fd/a/b/3.log; find fd -name '*.txt' | sort; find fd -type d | sort; find fd -maxdepth 1 -type f
+### find-exec
+mkdir -p fe; touch fe/x fe/y; find fe -type f -exec echo got {} \; | sort; find fe -type f -exec echo {} + | wc -w
+### xargs
+printf 'a\nb\nc\n' | xargs echo; printf 'a b c' | xargs -n1 echo; printf 'x\ny\n' | xargs -I{} echo item-{}
+### ls-mkdir-rm
+mkdir -p lsd; touch lsd/b lsd/a; ls lsd; rm lsd/a; ls lsd; rm -r lsd; ls lsd 2>/dev/null || echo gone
+### cp-mv
+echo data > c1; cp c1 c2; mv c2 c3; cat c3; ls c2 2>/dev/null || echo nomv
+### basename-dirname
+basename /a/b/c.txt; basename /a/b/c.txt .txt; dirname /a/b/c.txt
+### seq-paste
+seq 3 | paste -sd+ ; seq 5 | paste - -
+### cat-n
+printf 'x\ny\n' | cat -n
+### tee
+echo teed | tee t1.txt > /dev/null; cat t1.txt
+### wc
+printf 'one two\nthree\n' > w.txt; wc -l < w.txt; wc -w < w.txt; wc -c < w.txt
+### nested-quotes-subst
+name="World"; echo "Hello, $(echo "$name" | tr a-z A-Z)!"
+### word-split
+x="a   b  c"; set -- $x; echo $#; y=""; set -- $y; echo $#; set -- "$y"; echo $#
+### ifs-split
+IFS=: ; x="a:b::c"; for f in $x; do echo "[$f]"; done
+### assignment-no-split
+x="a b"; y=$x; echo "$y"; z=*; echo "$z"
+### tilde
+[ ~ = "$HOME" ] && echo tilde-ok; x=~/foo; [ "$x" = "$HOME/foo" ] && echo assign-tilde
+### comments
+echo a # comment
+# full line
+echo b#notcomment
+### line-continuation
+echo one \
+  two
+### multiline-if
+if true
+then
+  echo multi
+fi
+### nested-functions
+outer() { inner() { echo inner-called; }; inner; }; outer; inner
+### return-value
+f() { return 42; }; f; echo $?; g() { false; }; g || echo g-failed
+### string-compare-sort
+for w in banana apple cherry; do echo $w; done | sort -r
+### type-command
+type echo; command -v cd; f(){ :; }; type f | head -1
+### declare
+declare -i n=5; n+=3; echo $n; declare -r ro=1; ro=2 2>/dev/null; echo $ro; declare -a arr=(1 2); echo ${arr[1]}
+### local-array
+f() { local -a la=(x y z); echo ${#la[@]} ${la[2]}; }; f
+### exit-code-propagation
+sh_rc() { (exit 3); }; sh_rc; echo $?
+### exit-in-subshell
+(echo inside; exit 5; echo no); echo rc=$?
+### exit-script
+echo before; exit 9; echo after
+### noglob
+set -f; echo *; set +f
+### nullglob
+shopt -s nullglob; echo start *.nomatch end
+### arithmetic-compare
+a=10; if (( a > 5 && a < 20 )); then echo in-range; fi
+### string-ops-loop
+s=""; for i in 1 2 3; do s="$s$i,"; done; echo ${s%,}
+### mapfile
+printf 'l1\nl2\nl3\n' > mf.txt; mapfile -t lines < mf.txt; echo ${#lines[@]} ${lines[1]}
+### readarray-pipe-subshell
+x=1; echo 2 | read x; echo $x
+### dev-stderr
+echo to-err >&2 2>/dev/null; echo done
+### pwd-after-subshell-cd
+d=$(pwd); (cd /); [ "$(pwd)" = "$d" ] && echo unchanged
+### command-subst-status
+x=$(false); echo $?; y=$(exit 4); echo $?
+### double-quote-escapes
+echo "a\$b \`c\` \\d \e"
+### empty-args
+f() { echo $#; }; f "" ""; f
+### unicode
+LC_ALL=C.UTF-8; s="héllo 世界"; echo ${#s}; echo "$s" | wc -c
+### long-pipeline
+seq 1 2000 | grep 1 | sort -n | tail -1 | wc -c
+### big-output
+seq 1 50000 | tail -1
+### printf-repeat
+printf '%s=%s\n' k1 v1 k2 v2 k3
+### test-bracket-error
+[ 1 -eq ] 2>/dev/null; echo $?
+### syntax-error
+echo ok; if then
+### case-patterns-classes
+for c in a Z 5 _; do case $c in [[:lower:]]) echo lower;; [[:upper:]]) echo upper;; [[:digit:]]) echo digit;; *) echo other;; esac; done
+### shift-error
+set -- a; shift 3; echo $?
+### var-in-heredoc-arith
+n=3; cat <<EOF
+n=$n twice=$((n*2)) cmd=$(echo sub)
+EOF
+### for-glob-loop
+touch L1.dat L2.dat; for f in *.dat; do echo "file: $f"; done
+### arith-for-nested
+for ((i=1;i<=2;i++)); do for ((j=1;j<=2;j++)); do printf '%d%d ' $i $j; done; done; echo
+### until-break
+n=0; until false; do n=$((n+1)); [ $n -ge 3 ] && break; done; echo $n
+### while-read-file
+printf 'k1 v1\nk2 v2\n' > kv.txt; while read k v; do echo "$v<-$k"; done < kv.txt
+### concat-assign
+a=foo; a+=bar; echo $a
+### special-dollar-dollar
+[ "$$" -gt 0 ] && echo pid-ok
+### positional-ten
+set -- 1 2 3 4 5 6 7 8 9 10 11; echo ${10} ${11} $10
+### quoted-at-empty
+set --; for x in "$@"; do echo never; done; echo none
+### here-in-func
+f() { cat <<EOF
+in func $1
+EOF
+}; f arg
+### nested-cmdsub-quotes
+echo "$(echo "a b" | sed "s/ /_/")"
+### readonly-assign-fail
+readonly R=1; R=2; echo unreachable
+### env-prefix-function
+f() { echo "V=$V"; }; V=1 f; echo "after [$V]"
+### date-runs
+date +%Y | grep -qE '^[0-9]{4}$' && echo year-ok
+### sort-options
+printf '10\n9\n100\n' | sort -n; printf 'b,2\na,1\n' | sort -t, -k2 -n
+### uniq-d
+printf 'a\na\nb\n' | uniq -d
+### expr-basic
+expr 3 + 4; expr length hello
+### dirname-loop
+for p in /a/b/c a/b c; do dirname $p; done
+### b2-heredoc-in-cmdsub
+x=$(cat <<EOF
+inside heredoc
+EOF
+); echo "got: $x"
+### b2-while-ifs-read
+printf '  lead\ttab  \nsecond\n' > r.txt; while IFS= read -r line; do echo "[$line]"; done < r.txt
+### b2-for-ls
+touch m1 m2; for f in $(ls m*); do echo item $f; done
+### b2-or-group-exit
+false || { echo failed; exit 3; }; echo unreachable
+### b2-set-euo
+set -euo pipefail; x=${UNSET_THING:-fallback}; echo $x; false | true; echo unreachable
+### b2-mkdir-brace
+mkdir -p proj/{src,test}/lib; find proj -type d | sort
+### b2-array-slice
+a=(a b c d e); echo "${a[@]:1:2}"; printf '%s\n' "${a[@]: -2}"
+### b2-ifs-read-array
+IFS=, read -ra parts <<< "x,y,z"; echo ${#parts[@]} ${parts[2]}; read -a w <<< "1 2 3"; echo ${w[1]}
+### b2-array-contains
+arr=(a b c); [[ " ${arr[*]} " == *" b "* ]] && echo contains
+### b2-arith-post-inc-errexit
+set -e; c=0; ((c++)); echo not-reached
+### b2-arith-pre-inc-ok
+set -e; c=0; ((++c)); echo reached $c
+### b2-pattern-class-replace
+s="Hello, World 123!"; echo "${s//[^a-zA-Z]/}"; echo "${s//[[:digit:]]/#}"
+### b2-quoted-pattern-prefix
+p='*.'; f='*.txt'; echo "${f#"$p"}" "${f#$p}"
+### b2-brace-combo
+echo {a..c}{1..2}
+### b2-dollar-zero-default
+f() { local x=${1:-default}; echo $x; }; f; f given
+### b2-case-options
+parse() { case "$1" in --help|-h) echo help;; --v*) echo verbose;; -*) echo "unknown $1";; *) echo "arg $1";; esac; }; parse -h; parse --verbose; parse -z; parse file
+### b2-wc-file
+printf 'a\nb\n' > wf.txt; wc -l wf.txt
+### b2-sed-range
+printf 'x\nstart\na\nend\ny\n' | sed -n '/start/,/end/p'
+### b2-tr-delete
+printf 'a\nb\nc\n' | tr -d '\n'; echo
+### b2-head-c
+echo abcdefgh | head -c 5; echo
+### b2-printf-pad
+printf '%-6s|%6s|\n' ab cd
+### b2-seq-w
+seq -w 8 10
+### b2-sort-u-k
+printf 'b 2\na 1\nb 2\nc 0\n' | sort -u | sort -k2 -n
+### b2-cut-c
+echo abcdef | cut -c2-4
+### b2-grep-rn-include
+mkdir -p gp; echo 'def foo(): pass' > gp/a.py; echo 'foo' > gp/b.txt; grep -rn foo gp --include='*.py'
+### b2-find-print0-xargs0
+mkdir -p fz; touch 'fz/a b' fz/c; find fz -type f -print0 | sort -z | xargs -0 -n1 echo
+### b2-rm-rf
+mkdir -p rr/x/y; touch rr/x/y/z; rm -rf rr; [ -d rr ] || echo removed
+### b2-cp-r
+mkdir -p cr/a; echo 1 > cr/a/f; cp -r cr cr2; cat cr2/a/f
+### b2-mv-into-dir
+touch mv1 mv2; mkdir mvd; mv mv1 mv2 mvd/; ls mvd
+### b2-cat-heredoc-file
+cat > hf.txt <<EOF
+written $((6*7))
+EOF
+cat hf.txt
+### b2-two-heredocs
+cat <<A; cat <<B
+first
+A
+second
+B
+### b2-heredoc-dq-delim
+cat <<"END"
+$not_expanded
+END
+### b2-read-herestring-loop
+v=$'l1\nl2'; while read -r a; do echo "<$a>"; done <<< "$v"
+### b2-group-redirect
+{ echo g1; echo g2; } > grp.txt; cat grp.txt
+### b2-function-paren-keyword
+function both() { echo both-style; }; both
+### b2-if-not
+if ! grep -q zzz /dev/null; then echo not-found; fi
+### b2-test-double-eq
+a=x; [ "$a" == "x" ] && echo deq
+### b2-test-int-error
+test abc -eq 5; echo $?
+### b2-exit-in-function
+f() { echo in-f; exit 4; }; f; echo unreachable
+### b2-return-toplevel
+return 2 2>/dev/null; echo after
+### b2-base16
+echo $((16#ff)) $((36#z))
+### b2-local-then-assign
+f() { local x; x=5; echo $x; }; f; echo "[${x:-}]"
+### b2-globstar
+mkdir -p gs/a/b; touch gs/a/x.c gs/a/b/y.c gs/z.c; shopt -s globstar; echo gs/**/*.c
+### b2-printf-glob
+touch pg1.txt pg2.txt; printf '%s\n' pg*.txt
+### b2-passthrough-args
+inner() { for a in "$@"; do echo "<$a>"; done; }; wrap() { inner "$@"; }; wrap "a b" c ""
+### b2-dbracket-string-cmp
+a=apple; b=banana; [[ $a < $b ]] && echo lt; [[ $b > $a ]] && echo gt
+### b2-arith-array
+arr=(5 10 15); i=1; echo $(( arr[i] + arr[2] )); (( arr[0] += 1 )); echo ${arr[0]}
+### b2-dollar-lt-file
+echo content > dl.txt; x=$(<dl.txt); echo "[$x]"
+### b2-procsub-input
+while read -r l; do echo "ps: $l"; done < <(printf 'p1\np2\n')
+### b2-procsub-diffish
+printf 'b\na\n' > u1; printf 'a\nb\n' > u2; cmp_it() { [ "$(cat "$1")" = "$(cat "$2")" ] && echo same || echo differ; }; cmp_it <(sort u1) <(sort u2)
+### b2-echo-n-wc
+echo -n "abc" | wc -c
+### b2-sleep-frac
+sleep 0.1 && echo slept
+### b2-random-mod
+echo $(( RANDOM % 1 ))
+### b2-funcname
+myfn() { echo "$FUNCNAME"; }; myfn
+### b2-set-dash-dash
+set -- -x -y; echo "$1 $2 $#"
+### b2-unset-array-elem
+a=(1 2 3); unset 'a[1]'; echo ${#a[@]} "${a[@]}"
+### b2-nested-loops-break2
+for i in 1 2 3; do for j in 1 2 3; do [ $j -eq 2 ] && break 2; echo $i$j; done; done; echo out
+### b2-while-cmd-cond
+n=0; while grep -q x <<< "x" && [ $n -lt 2 ]; do n=$((n+1)); done; echo $n
+### b2-pipeline-subshell-var
+count=0; printf 'a\nb\n' | while read l; do count=$((count+1)); done; echo $count
+### b2-export-in-subshell
+export EV=1; (export EV=2; printenv EV); printenv EV
+### b2-cmd-assign-env-only
+X=1 printenv X; echo "[${X:-}]"
+### b2-quote-removal-mixed
+echo a"b"'c'\d"$((1))"
+### b2-empty-string-arg
+printf '[%s]\n' "" x ''
+### b2-backslash-newline-in-dq
+echo "line\
+joined"
+### b2-semicolon-in-quotes
+echo "a; b" 'c && d'
+### b2-hash-in-word
+echo a#b x#y '#q'
+### b2-dollar-literal
+echo $ "$" '$' a$
+### b2-colon-builtin
+: ignored args; echo $?
+### b2-true-false
+true; echo $?; false; echo $?; ! true; echo $?
+### b2-nested-subshell-exit
+( ( exit 6 ); echo inner $? ); echo outer $?
+### b2-errexit-subshell
+set -e; (false); echo unreachable
+### b2-errexit-andor-last
+set -e; true && false; echo unreachable
+### b2-errexit-function-cond
+set -e; f() { false; echo in-f; }; if f; then echo f-ok; fi
+### b2-xtrace-stdout-clean
+set -x; echo traced 2>/dev/null
+### b2-tilde-in-path
+cd ~ && [ "$PWD" = "$HOME" ] && echo home-ok
+### b2-cd-nonexist
+cd /definitely/not/here 2>/dev/null; echo $?
+### b2-long-string-ops
+s=$(printf 'x%.0s' {1..1000}); echo ${#s}
+### b2-case-in-cmdsub
+r=$(case a in a) echo matched;; esac); echo $r
+### b2-arith-in-index-assign
+a=(); for i in 0 1 2; do a[i*2]=$i; done; echo ${!a[@]}
+### b2-declare-p
+x=5; declare -p x
+### b2-read-default-reply
+echo hello | { read; echo "$REPLY"; }
+### b2-read-eof-status
+printf 'noeol' | { read x; echo "$? $x"; }
+### b2-uniq-c
+printf 'a\na\nb\n' | uniq -c
+### b2-tac-rev
+printf '1\n2\n3\n' | tac
+### b2-nl
+printf 'a\nb\n' | nl
+### b2-du-runs
+mkdir -p dd; du -s dd >/dev/null && echo du-ok
+### b2-mktemp
+t=$(mktemp); [ -f "$t" ] && echo tmp-ok; rm -f "$t"
+### b2-env-u
+env -u HOME sh -c 'echo [${HOME:-none}]' 2>/dev/null || env -u HOME printenv HOME || echo no-home
+### b2-base64
+echo hi | base64; echo aGkK | base64 -d
+### b2-md5
+echo -n abc | md5sum
+### b3-positional-slice
+set -- a b c d; echo "${@:2}"; echo "${@:2:2}"; echo "${*: -1}"
+### b3-array-prefix-each
+inc=(src lib); echo "${inc[@]/#/-I}"; echo "${inc[@]/%/.h}"
+### b3-quoted-case-pattern
+x='*'; case "$x" in "*") echo literal-star;; *) echo any;; esac; case abc in "a*") echo no;; a*) echo glob;; esac
+### b3-dbracket-quoted-literal
+x='a*'; [[ $x == "a*" ]] && echo lit; [[ abc == "a*" ]] || echo not-glob; [[ -z $nothing ]] && echo empty
+### b3-arith-dollar-inside
+a=4; (( $a + 1 == 5 )) && echo ok; echo $(( $a * $(echo 3) ))
+### b3-loop-perf
+i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i
+### b3-read-fewer-fields
+while read -r a b c; do echo "[$a][$b][$c]"; done <<EOF
+one two
+x y z w
+EOF
+### b3-read-n
+echo abcdef | { read -n 3 x; echo $x; }
+### b3-read-d-empty
+printf 'l1\nl2' | { read -r -d '' all; echo "$all" | wc -l; }
+### b3-unicode-escape
+LC_ALL=C.UTF-8
+echo $'\u00e9\u4e2d'
+### b3-declare-g
+f() { declare -g GV=global-set; }; f; echo $GV
+### b3-func-redefine
+f() { echo one; }; f; f() { echo two; }; f
+### b3-subshell-trap
+( trap 'echo sub-exit' EXIT; echo in-sub ); echo after
+### b3-exit-in-cmdsub
+x=$(exit 3; echo no); echo "rc=$? x=[$x]"; echo still-running
+### b3-errexit-local-mask
+set -e; f() { local x=$(false); echo masked; }; f
+### b3-errexit-or-context
+set -e; f() { false; echo continued-in-f; }; f || echo or; echo end
+### b3-close-fd
+echo visible; echo hidden >&- 2>/dev/null; echo rc=$?
+### b3-redir-order
+{ echo out; echo err >&2; } 2>&1 >ro.txt | sed 's/^/pipe:/'; cat ro.txt
+### b3-exec-fd3
+exec 3>&1; echo via3 >&3; exec 3>&-; echo done
+### b3-group-fd3
+{ echo to3 >&3; } 3>f3.txt; cat f3.txt
+### b3-herestring-cmdsub
+cat <<< "$(seq 3)"
+### b3-heredoc-escapes
+cat <<EOF
+a \$x \\ b
+c \
+d
+EOF
+### b3-printf-percent
+printf '%5.1f%%\n' 12.345; printf '%d %d\n' 0x1F "'A"; printf '%s\n'
+### b3-arith-big-bits
+echo $((2**62)) $(( 7 & 3 | 8 ^ 1 )) $(( ~5 )) $(( 1 << 62 >> 60 ))
+### b3-let-quoted
+let "x = 5 * 3" "y = x + 1"; echo $x $y
+### b3-arith-comma
+echo $(( x = 3, y = x + 1 )); echo $x $y
+### b3-paste-join
+for i in {1..3}; do echo $i; done | paste -sd,
+### b3-array-from-cmdsub
+x=( $(echo a b c) ); echo ${#x[@]} ${x[2]}
+### b3-array-slice-from
+a=(1 2 3 4); echo ${a[@]:1}; echo ${a[@]:1:2}
+### b3-sparse-keys
+s=(); s[3]=c; s[10]=d; echo ${!s[@]} ${#s[@]}
+### b3-scalar-as-array
+v=scalar; echo ${v[@]} ${v[0]} ${#v[@]}
+### b3-rematch-zero
+s="abc123def"; [[ $s =~ [0-9]+ ]] && echo ${BASH_REMATCH[0]}
+### b3-regex-quoted-literal
+[[ abc =~ "a.c" ]] && echo yes || echo no; [[ a.c =~ "a.c" ]] && echo lit-yes
+### b3-regex-var
+re='^[a-z]+$'; [[ hello =~ $re ]] && echo matched; [[ Hello =~ $re ]] || echo nomatch
+### b3-case-leading-paren
+case b in (a) echo A;; (b) echo B;; esac
+### b3-shift-loop
+set -- -v -o out.txt file1; while [ $# -gt 0 ]; do case $1 in -v) echo verbose;; -o) shift; echo "output=$1";; *) echo "pos=$1";; esac; shift; done
+### b3-getopts-combined
+f() { local OPTIND o; while getopts "abc:" o; do echo "opt=$o arg=${OPTARG:-}"; done; }; f -ab -cX
+### b3-mktemp-d
+d=$(mktemp -d); [ -d "$d" ] && echo dir-ok; rm -r "$d"
+### b3-cd-space
+mkdir -p "dir with space"; cd "dir with space" && basename "$PWD"
+### b3-ls-1
+mkdir l1d; touch l1d/b l1d/a; ls -1 l1d
+### b3-sort-field
+printf 'x:1:30\ny:2:4\nz:3:100\n' | sort -t: -k3,3n
+### b3-uniq-u
+printf 'a\na\nb\nc\nc\n' | uniq -u
+### b3-head-neg
+seq 5 | head -n -2
+### b3-wc-m
+printf 'héllo' | LC_ALL=C.UTF-8 wc -m
+### b3-cut-tab
+printf 'a\tb\tc\n' | cut -f2-
+### b3-tr-classes
+echo Hello | tr '[:lower:]' '[:upper:]'; echo 'a1b2' | tr -d '[:digit:]'
+### b3-sed-nth
+echo aaaa | sed 's/a/b/2'; echo x1 | sed -e 's/x/y/' -e 's/1/2/'
+### b3-sed-insert-append
+printf 'mid\n' | sed '1i header'; printf 'mid\n' | sed '$a footer'
+### b3-sed-y
+echo abc | sed 'y/abc/xyz/'
+### b3-grep-alt-anchors
+printf 'apple\nbanana\ncherry\n' | grep -E '^(a|b)'; printf 'x\n\ny\n' | grep -c ''
+### b3-grep-L-h-m
+mkdir -p gl; echo hit > gl/1; echo miss > gl/2; grep -L hit gl/1 gl/2; grep -h hit gl/1 gl/2; printf 'a\na\na\n' | grep -m1 -n a
+### b3-find-not-path
+mkdir -p fn/skip fn/keep; touch fn/skip/a.txt fn/keep/b.txt; cd fn; find . -name '*.txt' -not -path './skip/*'
+### b3-find-depths-empty
+mkdir -p fdd/x/y; touch fdd/e fdd/x/f; echo data > fdd/x/g; find fdd -mindepth 1 -maxdepth 1 | sort; find fdd -empty | sort; find fdd -type f -size +0 | sort
+### b3-xargs-r-L
+printf '' | xargs -r echo never; printf 'a b\nc\n' | xargs -L1 echo
+### b3-seq-variants
+seq 5 -1 1 | paste -sd' '; seq -s, 3
+### b3-date-epoch
+date -u -d @0 +%Y-%m-%d
+### b3-basename-a
+basename -a a/b c/d.txt
+### b3-dollar-at-in-string
+set -- x y; echo "pre $@ post"; s="$@"; echo "$s"
+### b3-ifs-empty
+IFS=; x="a b c"; for w in $x; do echo "[$w]"; done
+### b3-nested-arrays-loop
+names=(alice bob); ages=(30 40); for i in "${!names[@]}"; do echo "${names[$i]}=${ages[$i]}"; done
+### b3-string-repeat-printf
+printf -- '-%.0s' {1..5}; echo
+### b3-return-in-loop-in-func
+f() { for i in 1 2 3; do [ $i = 2 ] && return 9; echo $i; done; }; f; echo rc=$?
+### b3-while-break-pipe
+seq 10 | while read n; do [ $n -gt 3 ] && break; echo $n; done
+### b3-assign-from-failed-cmdsub
+x=$(ls /nonexistent 2>/dev/null) || echo "failed rc=$?"
+### b3-test-empty-var-unquoted
+v=; [ -n "$v" ] && echo yes || echo no; [ -z $v ] && echo z-ok
+### b3-cmd-with-env-and-redirect
+LC_ALL=C sort <<EOF > sorted.txt
+b
+a
+EOF
+cat sorted.txt
+### fast-seq
+seq 3; seq 2 4; seq 10 -3 1; seq 5 1; seq -2 2; echo "[$(seq 0)]"
+### fast-cat
+printf 'a\nb\n' > f; cat f; cat < f; cat f - f < f; cat missing f 2>/dev/null; echo rc=$?; mkdir d; cat d 2>/dev/null; echo rc=$?
+### fast-wc
+printf 'a b\nc\n' > f; wc -l f; wc -w < f; wc -c f; cat f | wc -l; wc -l nofile 2>/dev/null; echo $?; printf 'no-newline' | wc -l; printf '  x  y\tz\n' | wc -w
+### fast-head-tail
+seq 20 > n; head -3 n; head -n 2 n; head -n2 < n; tail -2 n; tail -n +18 n; printf 'x\ny' | tail -1; echo; { head -n 2 >/dev/null; cat; } < n | wc -l; seq 5 | tail -n 0; head -n 0 n; echo end
+### fast-head-sigpipe
+seq 1 1000000 | head -3; set -o pipefail; seq 1 1000000 | head -1; echo "rc=$?"; yes | head -2
+### fast-basename-dirname
+basename /; basename a/b/; dirname /; dirname a; dirname //a//b//; basename x.txt .txt; basename .txt .txt; dirname /a/b/c.txt; basename ""; dirname ""
+### fast-grep-pipeline
+seq 1 300 | grep 7 | wc -l; printf 'Foo\nbar\nfoo\n' | grep -i foo; printf 'a\nb\n' > g.txt; grep -n b g.txt; grep -c x g.txt; echo $?; cd /; grep -l a "$OLDPWD/g.txt" | wc -l
+### fast-in-loop
+n=0; for i in $(seq 1 50); do c=$(echo "$i" | wc -c); n=$((n+c)); done; echo $n; for f in a b; do echo $f > $f.txt; done; cat a.txt b.txt | head -1
+### sums-check
+printf 'abc' > a; printf 'hello\n' > b; md5sum a b; sha256sum a; sha256sum < b; md5sum a b > s.md5; md5sum -c s.md5; echo x >> b; md5sum -c s.md5 2>/dev/null; echo rc=$?; md5sum --quiet -c s.md5 2>/dev/null; sha256sum missing 2>/dev/null; echo rc=$?; md5sum --tag a
+### timeout-basic
+timeout 5 sh -c 'echo inner; exit 3'; echo rc=$?; timeout 0.3 sleep 5; echo rc=$?; timeout --preserve-status 0.2 sleep 3; echo rc=$?; timeout -k 0.2 0.2 sleep 3; echo rc=$?; timeout 1 nonexist_cmd_x 2>/dev/null; echo rc=$?; timeout 2>/dev/null; echo rc=$?; timeout 0 sh -c 'echo zero'; X=1 timeout 2 sh -c 'echo $X'
+### timeout-tree
+start=$(date +%s); timeout 0.5 sh -c 'sleep 4 & sleep 4; echo never'; echo rc=$?; end=$(date +%s); [ $((end-start)) -lt 3 ] && echo fast
+### signal-reaches-child
+sh -c 'kill -TERM $$; sleep 1; echo survived'; echo rc=$?; sh -c 'kill -INT $$; echo survived2'; echo rc=$?; timeout --preserve-status 0.2 sleep 3; echo rc=$?
+### arith-cmd-error-nonfatal
+readonly r=1; (( r++ )); echo st=$?; (( r=5 )) || echo or; f(){ (( 1/0 )); echo in=$?; }; f; for ((i=0; i<2; r++ )); do i=$((i+1)); done; echo for=$? i=$i; echo after
+### arith-nounset-127
+{ set -u; echo $((zz+1)); echo after; } 2>&1 | sed 's/^[^:]*: line [0-9]*: //'; echo "[${PIPESTATUS[0]}]"
+### arith-nounset-dbrack-let
+for c in '[[ zz -eq 0 ]]' 'let zz+1' '(( zz ))' 'for ((i=0;i<zz;i++)); do :; done'; do bash_like=$( (set -u; eval "$c"; echo after) 2>/dev/null ); echo "$c => [$bash_like]"; done
+### arith-nounset-subshell-1
+set -u; (echo $zz) 2>/dev/null; echo $?; y=$(echo $((zz))) 2>/dev/null; echo $?
+### arith-readonly-dbrack
+readonly r=1; [[ r++ -eq 1 ]] 2>/dev/null; echo $? $r; [[ ! r++ -eq 1 ]] 2>/dev/null; echo $?; (( r++ )) 2>/dev/null; echo $? $r
+### arith-dbrack-error-false
+[[ 1/0 -eq 1 ]] 2>/dev/null; echo $?; [[ 1/0 -eq 1 || 1 -eq 1 ]] 2>/dev/null; echo $?; [[ ! 1 -eq 1/0 ]] 2>/dev/null; echo $?
+### arith-error-messages
+for e in '1/0' '1 / 0 + 2' '1+' '1 2' '08+1' '1+08' '2#3' '65#1' '2#' '0x1#2' '1 @ 2' '1=2' ' 1 ? ' '1 ? 2' 'x= ' '++' '2**-1+3' '1 + (2/0)+1' 'a[1+]' 'a [1]'; do ( echo "$((e))" ) 2>&1 | sed 's/^[^:]*: line [0-9]*: //'; done
+### arith-error-prefixes
+{ (( 1/0 )); echo $?; let 'x=1+' ; echo $?; [[ 1+ -eq 1 ]]; echo $?; for ((i=0;i<1/0;i++)); do :; done; echo $?; } 2>&1 | sed 's/^[^:]*: line [0-9]*: //'
+### arith-int-assign-fatal
+for c in 'declare -i n; n=1/0' 'declare -i n=5/0' 'declare -i n; n+=1/0' 'f() { local -i n=5/0; }; f'; do ( eval "$c"; echo not-reached ) 2>&1 | sed 's/^[^:]*: line [0-9]*: //'; echo "rc=$?"; done
+### arith-lex-bash
+echo $((0x)) $(( 5 ++ 3 )) $(( 5 -- 3 )) $(( 5 +- 3 )); x=5; echo $(( x ++ )) $x; a=(1 2 3); i=1; echo $((a[i]++)) ${a[@]} $((++a[i])) ${a[@]}; declare -A m; m[x+1]=4; echo $((m[x+1]))
+### extglob-next-line
+d=$(mktemp -d); cd "$d" && touch a b c ab abab
+shopt -s extglob
+echo @(a|b) / !(a|b) / +(ab) / *(ab)c / ?(a)b
+x='@(a|c)'; echo $x
+echo "@(a|b)" '@(a)' \@\(a\)
+for f in @(a|c); do echo "f=$f"; done
+shopt -u extglob
+x='@(a|c)'; echo $x
+cd / && rm -rf "$d"
+### extglob-nomatch
+d=$(mktemp -d); cd "$d" && touch a b; shopt -s extglob
+echo @(zz|yy) "[!(a)]" x+(1)
+shopt -s nullglob; echo "<"@(zz)">"; shopt -u nullglob
+cd / && rm -rf "$d"
+### p1-read-pipe-loop
+printf 'a\nb\n' | while read -r l; do echo "<$l>"; done; echo rc=$?
+### p1-read-find-loop
+d=$(mktemp -d); cd "$d" && touch f1 f2 f3 && mkdir s && touch s/f4
+find . -type f | sort | while read -r f; do echo "F:$f"; done
+cd / && rm -rf "$d"
+### p1-read-herestring-loop
+while read -r l; do echo "$l"; done <<< $'x\ny'; echo rc=$?
+### p1-read-heredoc-loop
+while read -r l; do echo "$l"; done <<EOF2
+l1
+l2
+EOF2
+echo rc=$?
+### p1-read-pipe-three
+printf '1\n2\n3\n' | { read -r a; read -r b; read -r c; echo "$a$b$c"; }
+### p1-read-seq-double
+seq 1 5 | while read -r n; do echo $((n*2)); done
+### p1-awk-herestring
+awk '{print}' <<< $'x\ny'
+### p1-read-then-cat-pipe
+printf 'h\nb1\nb2\n' | { read -r hdr; echo "hdr=$hdr"; cat; }
+### p1-read-then-cat-heredoc
+{ read -r a; echo "a=$a"; cat; } <<EOF2
+one
+two
+three
+EOF2
+### p1-read-then-cat-file
+d=$(mktemp -d); printf 'h\nr1\nr2\n' > "$d/f"
+{ read -r h; echo "h=$h"; cat; } < "$d/f"
+exec 3< "$d/f"; read -r x <&3; read -r y <&3; echo "$x/$y"; cat <&3; exec 3<&-
+rm -rf "$d"
+### p1-read-n-d-pipe
+printf 'abcdef:ghi\n' | { read -r -n 3 a; read -r -d : b; read -r c; echo "$a|$b|$c"; }
+### p1-read-t-pipe
+printf 'p\nq\n' | { read -r -t 5 a; read -r -t 5 b; echo "$a$b rc=$?"; }
+### p1-read-noeol-pipe
+printf 'a\nlast' | { while read -r l; do echo "L:$l"; done; echo "tail:$l"; }
+### p1-readarray-pipe
+printf 'x\ny\nz\n' | { readarray -t arr; echo "${#arr[@]}:${arr[*]}"; }
+### p1-read-many-pipe
+seq 1 3000 | { n=0; s=0; while read -r v; do n=$((n+1)); s=$((s+v)); done; echo "$n $s"; }
+### p2-read-subshell-pipe
+( printf 'a\nb\n' | while read -r l; do echo "<$l>"; done )
+### p2-read-func-pipe
+f(){ while read -r l; do echo "{$l}"; done; }; printf 'a\nb\n' | f
+### p2-read-nested-pipe
+printf '1\n2\n' | while read -r a; do printf 'x\ny\n' | while read -r b; do echo -n "$a$b "; done; done; echo
+### p2-read-1mb-line-file
+d=$(mktemp -d)
+awk 'BEGIN{s="x"; while (length(s) < 1000000) s = s s; print substr(s, 1, 1000000)}' > "$d/big"
+{ read -r l; echo -n ${#l}; } < "$d/big"; echo
+rm -rf "$d"
+### p2-read-1mb-line-pipe
+awk 'BEGIN{s="x"; while (length(s) < 1000000) s = s s; print substr(s, 1, 1000000)}' | { read -r l; echo -n ${#l}; }; echo
+### p2-read-then-head-pipe
+printf 'a\nb\nc\n' | { read -r x; head -n 1; echo "x=$x"; }
+### p2-read-then-head-heredoc
+{ read -r x; head -n 1; echo "x=$x"; } <<EOF2
+one
+two
+three
+EOF2
+### p2-read-then-awk-herestring
+{ read -r x; awk '{print "awk:" $0}'; echo "x=$x"; } <<< $'h1\nh2\nh3'
+### p2-read-cat-read-pipe
+printf '1\n2\n3\n4\n' | { read -r a; read -r b; cat; read -r c; echo "a=$a b=$b c=$c rc=$?"; }
+### p2-read-dup-fd-pipe
+printf '1\n2\n3\n4\n' | { exec 3<&0; read -r a; read -r -u 3 b; read -r c; read -r -u 3 d; echo "$a$b$c$d"; }
+### p2-read-loop-cat-each-pipe
+seq 1 6 | while read -r a; do read -r b; echo "$a+$b"; done
+### p2-read-t-timeout-pipe
+sleep 1 | { read -r -t 0.2 x; echo "rc=$? x=[$x]"; }
+### p2-read-loop-big-pipe
+seq 1 20000 | { n=0; s=0; while IFS= read -r v; do n=$((n+1)); s=$((s+v)); done; echo "$n $s"; }
+### p2-read-loop-big-heredoc
+n=0; while read -r v; do n=$((n+v)); done <<EOF2
+$(seq 1 5000)
+EOF2
+echo $n
+### p2-read-file-append-between
+d=$(mktemp -d); printf 'a\nb\nc\n' > "$d/f"
+{ read -r x; echo "Z" >> "$d/f"; read -r y; read -r z; read -r w; echo "$x$y$z$w"; } < "$d/f"
+rm -rf "$d"
+### p2-read-file-then-head
+d=$(mktemp -d); printf 'l1\nl2\nl3\nl4\n' > "$d/f"
+{ read -r a; read -r b; cat; } < "$d/f"
+{ read -r a; sed -n 1p; } < "$d/f"
+rm -rf "$d"
+### p2-read-backslash-across-window
+printf 'ab\\\ncd\nef\n' | { read a; read b; echo "$a|$b"; }
+### p2-mapfile-after-read-pipe
+printf 'h\n1\n2\n' | { read -r h; mapfile -t rest; echo "$h ${#rest[@]} ${rest[*]}"; }
+### p2-read-nul-delim-pipe
+printf 'a\0b\0c' | { while IFS= read -r -d '' x; do echo "<$x>"; done; echo "tail=<$x>"; }
+### p3-defer-break-wc-pipe
+seq 1 20000 | { while read -r l; do [ "$l" = 12345 ] && break; done; echo "l=$l"; wc -l | tr -d ' '; }
+### p3-defer-break-head-heredoc
+{ while read -r l; do [ "$l" = 3 ] && break; done; head -n 1; read -r m; echo "m=$m"; cat; } <<EOF2
+$(seq 1 8)
+EOF2
+### p3-defer-cmdsub-reads-stdin
+seq 1 5 | { read -r a; x=$(head -n 2); read -r b; echo "$a|$x|$b"; }
+### p3-defer-stage-reads-parent-stdin
+seq 1 6 | { read -r a; read -r b | cat; read -r c; { read -r d; echo "d=$d"; } | cat; read -r e; echo "$a$c$e"; }
+### p3-defer-subshell-func-eval-source
+d=$(mktemp -d); echo 'read -r s' > "$d/src"
+f(){ read -r fv; }
+seq 1 9 | { read -r a; (read -r b; echo "sub=$b"); f; eval 'read -r e'; . "$d/src"; read -r g; echo "$a $fv $e $s $g"; cat; }
+rm -rf "$d"
+### p3-defer-external-child-pipe
+seq 1 5 | { read -r a; /bin/sh -c 'read -r b; echo "child=$b"'; read -r c; echo "$a$c"; cat; }
+### p3-defer-two-fds-alternate
+seq 1 6 | { while read -r a && read -r -u 3 b; do echo "$a:$b"; done 3<<EOF2
+x
+y
+z
+EOF2
+cat; }
+### p3-defer-mapfile-after-loop
+seq 1 10 | { while read -r l; do [ $l = 4 ] && break; done; mapfile -t r; echo "${#r[@]} ${r[0]}"; }
+### p3-defer-file-break-head
+d=$(mktemp -d); seq 1 30000 > "$d/f"
+{ while read -r l; do [ "$l" = 23456 ] && break; done; head -n 1; read -r x; echo "x=$x"; } < "$d/f"
+exec 4< "$d/f"; read -r a <&4; read -r b <&4; /bin/sh -c 'read -r c; echo "c=$c"' <&4; read -r d <&4; echo "$a$b$d"; exec 4<&-
+rm -rf "$d"
+### p3-defer-file-write-between
+d=$(mktemp -d); printf '1\n2\n3\n' > "$d/f"
+{ read -r a; printf 'X\n' > "$d/f2"; read -r b; cat "$d/f" | wc -l | tr -d ' '; read -r c; echo "$a$b$c"; } < "$d/f"
+rm -rf "$d"
+### p3-defer-file-append-self
+d=$(mktemp -d); printf '1\n2\n' > "$d/f"
+{ read -r a; echo 3 >> "$d/f"; read -r b; read -r c; echo "$a$b$c"; } < "$d/f"
+rm -rf "$d"
+### p3-defer-lastpipe
+shopt -s lastpipe; seq 1 5 | { read -r a; read -r b; }; echo "$a$b"
+### p3-defer-count-big
+seq 1 200000 | { n=0; s=0; while read -r v; do n=$((n+1)); s=$((s+v)); done; echo "$n $s"; }
+### p3-defer-herestring-count
+s=$(seq 1 30000); n=0; while read -r v; do n=$((n+1)); done <<< "$s"; echo $n
+### p3-defer-read-t-after
+printf '1\n2\n' | { read -r a; read -r -t 1 b; echo "$a$b rc=$?"; read -r -t 0.2 c; echo "rc=$? c=[$c]"; }
+### p3-defer-fn-loop-then-cat
+f(){ while read -r l; do [ "$l" = 5 ] && return; done; }; seq 1 7 | { f; cat; }
+### p3-defer-nested-loops-same-fd
+seq 1 9 | while read -r a; do read -r b; read -r c; echo "$a$b$c"; done
+### p3-defer-crlf-lines
+printf 'a\r\nb\r\n' | { while IFS= read -r l; do echo "${#l}"; done; }
+### p3-defer-pipe-to-awk-after-loop
+seq 1 10 | { while read -r l; do [ $l = 6 ] && break; done; awk '{s+=$1} END{print s}'; }
+### p3-defer-file-count-big
+d=$(mktemp -d); seq 1 100000 > "$d/f"
+n=0; while read -r v; do n=$((n+1)); done < "$d/f"; echo $n
+{ n=0; while read -r v; do n=$((n+1)); [ $n = 70000 ] && break; done; wc -l | tr -d ' '; } < "$d/f"
+rm -rf "$d"
+### p3-defer-read-t-timeout-after-lines
+{ printf '1\n'; sleep 1; printf '2\n'; } | { read -r a; read -r -t 0.3 b; echo "rc=$? b=[$b]"; read -r c; echo "c=$c"; }
+### p3-defer-read-t0-after-lines
+{ printf '1\n'; sleep 1; printf '2\n'; } | { read -r a; read -t 0 && echo avail || echo none; read -r c; echo "c=$c"; }
+### p3-defer-read-t-data-after-lines
+{ printf '1\n2\n'; sleep 1; } | { read -r a; read -r -t 0.5 b; echo "rc=$? $a$b"; }
+### p4-defer-whitelist-builtins-pipe
+f(){ local q=1; return 0; }
+seq 1 30 | { read -r a; :; true; false; echo -n; printf ''; printf -v pv %s x; test 1; [ 1 ]; let x=1; declare y=2; typeset z=3; export q=1; readonly r=1; unset y; set -- a b; shift; cd .; pwd >/dev/null; OPTIND=1; getopts a o -a; shopt -s extglob; f; for i in 1 2; do continue; done; while :; do break; done; read -r b; echo "$a$b"; cat | wc -l | tr -d ' '; }
+### p4-defer-whitelist-builtins-file
+d=$(mktemp -d); seq 1 30 > "$d/f"
+f(){ local q=1; return 0; }
+{ read -r a; :; true; false; echo -n; printf ''; printf -v pv %s x; test 1; [ 1 ]; let x=1; declare y=2; typeset z=3; export q=1; readonly r=1; unset y; set -- a b; shift; cd .; pwd >/dev/null; OPTIND=1; getopts a o -a; shopt -s extglob; f; read -r b; echo "$a$b"; cat | wc -l | tr -d ' '; } < "$d/f"
+rm -rf "$d"
+### p4-defer-whitelist-args-with-cmdsub
+seq 1 9 | { read -r a; declare v=$(read -r q; echo "q$q"); echo "$v"; local_x=$(head -n 1); test -n "$(read -r w; echo $w)" && echo t; printf '%s\n' "$(read -r p; echo p$p)"; read -r b; echo "$a$b"; cat; }
+### p4-defer-test-t-and-p
+seq 1 3 | { read -r a; [ -t 0 ] && echo tty || echo notty; test -p /dev/stdin && echo pipe || echo nopipe; read -r b; echo "$a$b"; }
+### p4-defer-external-sh-read-pipe
+seq 1 6 | { read -r a; /bin/sh -c 'read -r b; echo "sh=$b"'; read -r c; sh -c 'read x; read y; echo "$x$y"'; read -r d; echo "$a$c$d"; cat; }
+### p4-defer-external-sh-read-heredoc
+{ read -r a; /bin/sh -c 'read -r b; echo "sh=$b"'; read -r c; echo "$a$c"; cat; } <<EOT
+l1
+l2
+l3
+l4
+EOT
+### p4-defer-external-head-file
+d=$(mktemp -d); seq 1 50 > "$d/f"
+{ read -r a; /usr/bin/head -n 2; read -r b; head -n 1; read -r c; echo "$a|$b|$c"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-external-cat-pipe-midstream
+seq 1 9 | { read -r a; read -r b; /bin/cat; read -r c; echo "$a$b[$c]rc=$?"; }
+### p4-defer-applets-consume-rest
+for c in 'sort -n' 'tr 0-9 a-j' 'sed s/1/X/' 'grep 5' 'cut -c1' 'uniq' 'tac' 'nl -ba' 'base64' 'paste -sd,' 'fold -w2' 'tail -n 2' 'wc -c' 'xargs echo' 'tee /dev/null' 'awk {print}' 'jq -c .' ; do
+  seq 1 6 | { read -r a; $c | tr -d ' ' | head -n 3; read -r b; echo "[$c] a=$a b=[$b] rc=$?"; }
+done
+### p4-defer-pipeline-stages
+seq 1 12 | { read -r a; cat | head -n 2; read -r b; echo "b=[$b]"; }
+seq 1 12 | { read -r a; read -r x | read -r y; read -r b; echo "$a $b"; read -r c | cat; read -r d; echo "$d"; }
+seq 1 5 | { read -r a; { read -r b; echo "in=$b"; } | { read -r c; echo "c=$c"; cat; }; read -r d; echo "$a $d"; }
+### p4-defer-pipeline-fd3-shared
+d=$(mktemp -d); seq 1 20 > "$d/f"
+exec 3< "$d/f"; read -r a <&3; read -r b <&3 | cat; read -r c <&3; echo "$a$c"; { read -r x <&3; echo "x=$x"; } | cat; read -r e <&3; echo "e=$e"; exec 3<&-
+seq 1 20 | { exec 4<&0; read -r a; read -r -u 4 b | cat; read -r c; echo "$a$c"; }
+rm -rf "$d"
+### p4-defer-background-default-stdin
+seq 1 6 | { read -r a; cat & wait; read -r b; echo "a=$a b=$b"; cat; }
+### p4-defer-background-explicit-stdin
+seq 1 6 | { read -r a; { read -r q; echo "bg=$q"; } <&0 & wait; read -r b; echo "a=$a b=$b"; cat; }
+### p4-defer-background-file-fd
+d=$(mktemp -d); seq 1 10 > "$d/f"
+exec 3< "$d/f"; read -r a <&3; { read -r q <&3; echo "bg=$q"; } & wait; read -r b <&3; echo "$a $b"; /bin/sh -c 'read z; echo "sh=$z"' <&3 & wait; read -r c <&3; echo "c=$c"; exec 3<&-
+rm -rf "$d"
+### p4-defer-cmdsub
+seq 1 9 | { read -r a; x=$(read -r y; echo "y$y"); read -r b; z=$(cat); echo "$a|$x|$b|$(echo "$z" | wc -l | tr -d ' ')"; }
+seq 1 9 | { read -r a; x=$(read -r y; read -r y2; echo "$y$y2"); y=$(read -r q; echo $q); read -r b; echo "$a $x $y $b"; }
+### p4-defer-cmdsub-file
+d=$(mktemp -d); seq 1 9 > "$d/f"
+{ read -r a; x=$(read -r y; echo "y$y"); read -r b; x2=$(head -n 1); read -r c; x3=$(/bin/sh -c 'read q; echo $q'); read -r e; echo "$a|$x|$b|$x2|$c|$x3|$e"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-procsub-in
+seq 1 6 | { read -r a; cat <(read -r z; echo "z=$z"); read -r b; echo "$a $b"; cat; }
+### p4-defer-procsub-in-file
+d=$(mktemp -d); seq 1 6 > "$d/f"
+{ read -r a; cat <(read -r z; echo "z=$z"); read -r b; echo "$a $b"; while read -r l; do echo "l=$l"; done < <(read -r w; echo "w=$w"); read -r c; echo "c=$c"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-procsub-out
+d=$(mktemp -d)
+seq 1 6 | { read -r a; echo hi > >(cat > "$d/o"); read -r b; echo "$a$b"; }
+sleep 0.3; cat "$d/o"
+rm -rf "$d"
+### p4-defer-subshell
+seq 1 8 | { read -r a; ( read -r b; echo "s=$b" ); ( cat | head -n 1 ); read -r c; echo "$a c=[$c]"; }
+seq 1 8 | { read -r a; ( read -r b; ( read -r c; echo "$b$c" ) ); read -r d; echo "$a$d"; (exit 3); read -r e; echo "e=$e"; }
+### p4-defer-subshell-file
+d=$(mktemp -d); seq 1 8 > "$d/f"
+{ read -r a; ( read -r b; echo "s=$b"; exit 2 ); read -r c; ( /bin/sh -c 'read q; echo "q=$q"' ); read -r e; echo "$a$c$e"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-exec-dup-stdin
+seq 1 8 | { exec 3<&0; read -r a; read -r -u 3 b; read -r c <&3; read -r d; echo "$a$b$c$d"; exec 3<&-; cat; }
+### p4-defer-exec-stdin-file
+d=$(mktemp -d); seq 1 5 > "$d/f"; seq 11 15 > "$d/g"
+exec 5<&0
+exec < "$d/f"; read -r a; read -r b; exec < "$d/g"; read -r c; exec <&5; echo "$a$b$c"
+exec 6< "$d/f"; read -u 6 x; exec 0<&6; read -r y; cat | tr -d '\n'; echo " $x$y"
+rm -rf "$d"
+### p4-defer-exec-close-stdin
+seq 1 5 | { read -r a; read -r b 0<&-; echo "rc=$?"; read -r c; echo "$a$c"; }
+### p4-defer-dup-fd-redirect
+d=$(mktemp -d); seq 1 9 > "$d/f"
+exec 3< "$d/f"; read -r a <&3; cat <&3 | head -n 2; read -r b <&3; echo "$a b=[$b]"; exec 3<&-
+exec 3< "$d/f"; read -r a <&3; head -n 1 <&3; read -r b 0<&3; /bin/sh -c 'read q; echo q=$q' 0<&3; read -r c <&3; echo "$a$b$c"; exec 3<&-
+rm -rf "$d"
+### p4-defer-source-eval
+d=$(mktemp -d); printf 'read -r s1\nread -r s2\ncat | head -n 1\n' > "$d/src"
+seq 1 9 | { read -r a; . "$d/src"; read -r b; echo "$a $s1 $s2 b=[$b]"; }
+seq 1 9 | { read -r a; eval 'read -r e1; read -r e2'; eval 'x=$(head -n 1)'; read -r b; echo "$a $e1 $e2 $x b=[$b]"; }
+rm -rf "$d"
+### p4-defer-trap-exit
+seq 1 6 | { trap 'read -r t; echo "t=$t"; cat' EXIT; read -r a; read -r b; echo "$a$b"; }
+### p4-defer-trap-err-return
+seq 1 9 | { trap 'read -r t; echo "err=$t"' ERR; read -r a; false; read -r b; f(){ trap 'read -r r; echo "ret=$r"' RETURN; read -r c; }; f; trap - RETURN; read -r d; echo "$a $b $c $d"; }
+### p4-defer-function-redirects
+d=$(mktemp -d); seq 1 9 > "$d/f"
+f(){ read -r x; read -r y; echo "$x$y"; } < "$d/f"
+f; f
+g(){ read -r x; cat | head -n1; read -r y; echo "g:$x[$y]"; }
+g < "$d/f"
+seq 1 9 | { read -r a; f; g; read -r b; echo "$a b=[$b]"; }
+h(){ while read -r l; do [ $l = 3 ] && return; done; }
+{ h; read -r m; echo "m=$m"; h; cat; } < "$d/f"
+rm -rf "$d"
+### p4-defer-read-u
+d=$(mktemp -d); seq 1 9 > "$d/f"; seq 21 29 > "$d/g"
+exec 3< "$d/f" 4< "$d/g"
+read -r -u 3 a; read -r -u 4 b; read -r -u 3 c; read -r -u 4 d; head -n 1 <&3; read -u 4 e; cat <&4 | wc -l | tr -d ' '; read -r -u 3 f; echo "$a $b $c $d $e $f"
+exec 3<&- 4<&-
+rm -rf "$d"
+### p4-defer-mapfile-u
+d=$(mktemp -d); seq 1 9 > "$d/f"
+exec 3< "$d/f"; read -r a <&3; mapfile -t -u 3 arr; echo "$a ${#arr[@]} ${arr[0]}"; exec 3<&-
+rm -rf "$d"
+### p4-defer-mapfile-n
+seq 1 9 | { read -r a; mapfile -t -n 2 arr; read -r b; echo "$a ${arr[*]} $b"; cat; }
+### p4-defer-exit-in-stage
+seq 1 100000 | { read -r a; exit 3; }; echo "rc=$? ${PIPESTATUS[*]}"
+seq 1 6 | { read -r a; ( exit 1 ); read -r b; echo "$a$b"; }
+d=$(mktemp -d); seq 1 9 > "$d/f"
+exec 3< "$d/f"; ( read -r -u 3 a; exit ); read -r -u 3 b; echo "b=$b"; { read -r -u 3 c; exit 0; } | cat; read -r -u 3 e; echo "e=$e"; exec 3<&-
+rm -rf "$d"
+### p4-defer-exit-in-cmdsub
+seq 1 9 | { v=$( { read -r a; read -r b; exit 4; } ; echo never ); echo "[$v] rc=$?"; read -r c; echo "c=$c"; }
+### p4-defer-awk-system-getline
+seq 1 9 | { read -r a; awk 'BEGIN{system("read z; echo z=$z")}'; read -r b; awk 'BEGIN{getline l < "-"; print "gl=" l}'; read -r c; echo "$a $b c=[$c]"; }
+### p4-defer-awk-system-file
+d=$(mktemp -d); seq 1 9 > "$d/f"; echo x > "$d/x"
+{ read -r a; awk 'BEGIN{system("read z; echo z=$z")}'; read -r b; awk '{print "awk:" $0; system("read w; echo w=$w")}' "$d/x"; read -r c; echo "$a $b $c"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-awk-cmd-getline
+seq 1 9 | { read -r a; awk 'BEGIN{ c="read z; echo z=$z"; c | getline v; print v; close(c) }'; read -r b; echo "$a $b"; }
+### p4-defer-sed-r-stdin
+d=$(mktemp -d); echo x > "$d/x"
+seq 1 5 | { read -r a; sed 'r /dev/stdin' "$d/x"; read -r b; echo "$a b=[$b]"; }
+rm -rf "$d"
+### p4-defer-sed-e
+d=$(mktemp -d); echo x > "$d/x"
+seq 1 5 | { read -r a; sed '1e read q; echo q=$q' "$d/x"; read -r b; echo "$a b=$b"; }
+rm -rf "$d"
+### p4-defer-find-exec
+d=$(mktemp -d); touch "$d/one"
+seq 1 9 | { read -r a; find "$d" -name one -exec sh -c 'read q; echo "find=$q"' \; ; read -r b; echo "$a $b"; }
+rm -rf "$d"
+### p4-defer-timeout
+seq 1 9 | { read -r a; timeout 5 sh -c 'read q; echo "to=$q"'; read -r b; echo "$a $b"; }
+### p4-defer-xargs
+seq 1 9 | { read -r a; echo x | xargs sh -c 'read q; echo "xa=[$q]"'; read -r e; echo "$a $e"; }
+### p4-defer-timeout-file
+d=$(mktemp -d); seq 1 9 > "$d/f"
+{ read -r a; timeout 5 sh -c 'read q; echo "to=$q"'; read -r b; timeout 5 cat | head -n 1; read -r c; echo "$a $b c=[$c]"; } < "$d/f"
+rm -rf "$d"
+### p4-defer-heredoc-big
+{ n=0; while read -r l; do n=$((n+1)); [ $n = 5000 ] && break; done; read -r x; echo "x=$x"; wc -l | tr -d ' '; } <<EOT
+$(seq 1 20000)
+EOT
+### p4-defer-herestring-midstream
+{ read -r a; /bin/sh -c 'read q; echo q=$q'; read -r b; echo "$a$b"; cat; } <<< "$(seq 1 5)"
+### p4-defer-while-read-nested-consumers
+seq 1 12 | while read -r a; do read -r b; case $a in 1) /bin/sh -c 'read q; echo "sh$q"';; 6) x=$(read -r q; echo $q); echo "cs$x";; esac; echo "$a-$b"; done
+### p4-defer-read-n-N-d-mixed
+printf 'abcdef\nghij:kl\nmn\0op\nqr\n' | { read -r -n 2 a; read -r -N 3 b; read -r c; read -r -d : d; /bin/sh -c 'read q; echo "q=$q"'; read -r -d '' e; read -r f; echo "$a|$b|$c|$d|$e|$f"; }
+### p4-defer-read-a-ifs
+printf 'a b c\nd:e:f\ng h\n' | { read -r -a arr; IFS=: read -r x y z; cat; echo "${arr[1]} $y"; }
+### p4-defer-two-pipes-switch
+seq 1 4 | { read -r a; seq 11 14 | { read -r b; read -r c; cat; }; read -r d; echo "$a $b $c $d"; cat; }
+### p4-defer-long-lines-pipe
+awk 'BEGIN{for(i=1;i<=50;i++){s=""; for(j=0;j<i*300;j++) s=s "x"; print i ":" length(s)}}' | { while IFS=: read -r n l; do [ "$n" = 20 ] && break; done; echo "n=$n"; /bin/sh -c 'read q; echo "q=$q"'; wc -l | tr -d ' '; }
+### p4-defer-pipe-writer-slow
+{ for i in 1 2 3 4 5; do echo $i; sleep 0.05; done; } | { read -r a; /bin/sh -c 'read q; echo q=$q'; read -r b; cat; echo "$a$b"; }
+### p4-defer-wait-jobs
+seq 1 6 | { read -r a; sleep 0.01 & wait $!; read -r b; jobs >/dev/null; read -r c; echo "$a$b$c"; }
+### p4-defer-command-builtin
+seq 1 6 | { read -r a; command cat | head -n1; read -r b; echo "$a b=[$b]"; }
+seq 1 6 | { read -r a; command read -r b; builtin read -r c; command -v cat >/dev/null; read -r d; echo "$a$b$c$d"; }
+### p4-defer-readonly-err
+seq 1 6 | { read -r a; readonly a; read -r a; echo "rc=$?"; read -r b; echo "$a$b"; }
+### p4-defer-trap-signal
+d=$(mktemp -d); seq 1 9 > "$d/f"
+exec 0< "$d/f"; trap 'read -r t; echo "usr1=$t"' USR1; read -r a; kill -USR1 $$; read -r b; echo "$a $b"
+rm -rf "$d"
+### p5-time-keyword-lines
+{ time true; } 2>&1 | wc -l | tr -d ' '
+{ time -p true; } 2>&1 | wc -l | tr -d ' '
+{ time -p true; } 2>&1 | cut -d' ' -f1 | tr '\n' ,; echo
+TIMEFORMAT=; { time true; } 2>&1 | wc -c | tr -d ' '
+time false; echo "rc=$?"
+### p5-time-format-shape
+{ time sleep 0.01; } 2>&1 | sed -n 2p | sed 's/[0-9]/N/g'
+TIMEFORMAT='R=%1R'; { time true; } 2>&1 | sed 's/[0-9]/N/g'
+### p5-read-p-not-a-tty
+echo x | { read -r -p "prompt> " v; echo "v=$v"; } 2>&1
+### p5-read-N-no-split
+printf '2\n3' | { read -N 2 -r v; echo ${#v}; }
+printf ' 2\n3' | { read -N 3 -r v w; echo "[$v][$w]"; }
+printf 'a b\n' | { read -N 4 -r v w; echo "[$v][$w]"; }
+### p5-mapfile-n-s-u-O
+seq 1 9 | { mapfile -t -n 2 a; read -r b; echo "${a[*]} $b"; mapfile -t -s 1 -n 2 c; echo "${c[*]}"; cat; }
+d=$(mktemp -d); seq 11 19 > "$d/f"; exec 3< "$d/f"; read -r x <&3; mapfile -t -u 3 -n 3 arr; mapfile -u3 -t rest; echo "$x ${arr[*]} ${#rest[@]}"; exec 3<&-
+arr=(a b c); mapfile -t -O 1 arr < <(printf 'X\nY\n'); echo "${arr[*]}"
+mapfile -n 0 -t all < "$d/f"; echo ${#all[@]}; rm -rf "$d"
+### p5-type-a
+type -a echo | head -n 1
+type -a nosuch_cmd_xyz; echo "rc=$?"
+f(){ :; }; type -a f | head -n 1; type -t f
+### p5-timeout-builtin
+timeout 5 echo ok; echo "rc=$?"
+timeout 5 printf '%s-%s\n' a b
+timeout 5 test 1 = 1; echo "rc=$?"
+timeout 5 false; echo "rc=$?"
+### p5-pipeline-stage-exit-trap
+seq 1 3 | { trap 'echo "trap $?"' EXIT; read -r a; echo "a=$a"; }
+echo x | ( trap 'echo sub-trap' EXIT; cat )
+### p5-background-output-order
+echo before; { echo bg; } & wait; echo after
+for i in 1 2 3; do echo "fg$i"; { echo "bg$i"; } & wait; done
+### p5-cmp-basic
+printf 'ab\n' > a; printf 'ab\nc' > b; printf 'xb\n' > c; printf 'ab' > f; : > e
+cmp a a; echo "rc=$?"; cmp a c; echo "rc=$?"; cmp -s a c; echo "rc=$?"; cmp -l a c; cmp -b a c
+cmp a b 2>&1; cmp f a 2>&1; cmp e a 2>&1; cmp a nosuch 2>/dev/null; echo "rc=$?"

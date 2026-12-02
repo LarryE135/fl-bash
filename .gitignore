@@ -1,0 +1,11 @@
+/target
+/target-*
+/prebuilt/*.exe
+/env.sh
+/conformance-*.json
+/wintest-*.json
+/bench-windows.json
+/ws-*/
+**/__pycache__/
+*.pyc
+*.tmp

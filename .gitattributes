@@ -1,0 +1,19 @@
+* text=auto eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.exe binary
+*.zip binary
+
+# Preserve test fixture bytes verbatim (including deliberate CRLF inputs in winsuite)
+winsuite/** -text
+winsuite/*.cmd text eol=crlf

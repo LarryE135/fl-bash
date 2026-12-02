@@ -1,0 +1,15 @@
+fl-bash / flash-sh
+Copyright (c) 2026 LarryE135
+
+flash-sh is licensed under the MIT License (see LICENSE in this repository).
+Source code: https://github.com/LarryE135/fl-bash
+
+Prebuilt Windows x64 binaries (`flash-sh.exe`, target `x86_64-pc-windows-gnu`) statically link
+18 permissive open-source Rust crates (MIT, Apache-2.0, MIT OR Apache-2.0, or Unlicense OR MIT),
+covering regex matching (`regex`, `regex-automata`, `regex-syntax`, `aho-corasick`, `memchr`),
+hashing (`md-5`, `sha2`, `rustc-hash`, RustCrypto support crates), and Windows API bindings
+(`windows-sys`, `windows-link`).
+
+The complete crate inventory and versions are listed in THIRD_PARTY_LICENSES.md.
+Full license texts and copyright notices (MIT chosen for all 18 crates) are provided in
+THIRD_PARTY_LICENSE_TEXTS.txt.

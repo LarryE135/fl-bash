@@ -1,0 +1,575 @@
+//! In-process unit tests (parser + executor with builtins only; applets need the real binary).
+use crate::parser::parse_script;
+use crate::shell::{make_pipe, Flow, Io, Shell};
+use std::io::Read;
+use std::sync::Arc;
+
+fn run(src: &str) -> (String, i32) {
+    let (r, w) = make_pipe().unwrap();
+    let (er, ew) = make_pipe().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut r = r;
+        let mut s = String::new();
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let ereader = std::thread::spawn(move || {
+        let mut r = er;
+        let mut s = String::new();
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let mut io = Io::default();
+    io.fds[1] = Some(Arc::new(w));
+    io.fds[2] = Some(Arc::new(ew));
+    let mut sh = Shell::new("flash-sh", vec![]);
+    sh.cwd = std::env::temp_dir();
+    let code = match sh.run_source(src, &io) {
+        Ok(s) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+        Err(_) => 0,
+    };
+    sh.status = code;
+    sh.run_exit_trap(&io);
+    crate::shell::flush_out(); // r4 output buffer holds a clone of the pipe until flushed
+    drop(io);
+    drop(sh);
+    let _ = ereader.join();
+    (reader.join().unwrap(), code)
+}
+
+fn out(src: &str) -> String {
+    run(src).0
+}
+
+#[test]
+fn parse_ok() {
+    for s in [
+        "echo a | b && c || d; e &",
+        "if a; then b; elif c; then d; else e; fi",
+        "for i in 1 2; do echo $i; done",
+        "for ((i=0;i<3;i++)); do :; done",
+        "while true; do break; done",
+        "case $x in a|b) echo;; *) ;; esac",
+        "f() { echo; }",
+        "function g { :; }",
+        "x=$(echo $(echo hi)) y=`echo b`",
+        "[[ $a == b* && -n $c ]]",
+        "cat <<EOF\nhi $x\nEOF\n",
+        "a=(1 2 [5]=x)",
+        "echo ${x:-${y:-z}} ${#a[@]} ${a[1]} ${s//a/b}",
+        "(( x = 1 + 2 ))",
+        "diff <(sort a) <(sort b)",
+        "echo \"a 'b' $c\" 'd \"e\"' $'f\\n'",
+    ] {
+        assert!(parse_script(s).is_ok(), "should parse: {}", s);
+    }
+}
+
+#[test]
+fn parse_errors() {
+    for s in ["if then", "echo (", "for do", "case x in", "echo \"unterminated", "f() {", "a && ", "| b"] {
+        assert!(parse_script(s).is_err(), "should fail: {}", s);
+    }
+}
+
+#[test]
+fn echo_and_quotes() {
+    assert_eq!(out("echo hello   world"), "hello world\n");
+    assert_eq!(out("echo 'a  b' \"c  d\""), "a  b c  d\n");
+    assert_eq!(out("x=1; echo \"$x\" '$x' \\$x"), "1 $x $x\n");
+    assert_eq!(out("echo -n a; echo -e 'b\\tc'"), "ab\tc\n");
+    assert_eq!(out("echo $'x\\ty'"), "x\ty\n");
+}
+
+#[test]
+fn params() {
+    assert_eq!(out("unset x; echo ${x:-d} ${x-e}"), "d e\n");
+    assert_eq!(out("x=abcdef; echo ${#x} ${x:1:3} ${x: -2}"), "6 bcd ef\n");
+    assert_eq!(out("p=a/b/c.txt; echo ${p##*/} ${p%.*} ${p#*/} ${p%%/*}"), "c.txt a/b/c b/c.txt a\n");
+    assert_eq!(out("s=aXbXc; echo ${s/X/-} ${s//X/-}"), "a-bXc a-b-c\n");
+    assert_eq!(out("s=hi; echo ${s^^} ${s^}"), "HI Hi\n");
+    assert_eq!(out("a=b; b=c; echo ${!a}"), "c\n");
+}
+
+#[test]
+fn arithmetic() {
+    assert_eq!(out("echo $((2+3*4)) $((2**5)) $((7%3)) $((-7/2))"), "14 32 1 -3\n");
+    assert_eq!(out("i=0; ((i++)); ((i+=5)); echo $i"), "6\n");
+    assert_eq!(run("((0))").1, 1);
+    assert_eq!(run("((3))").1, 0);
+}
+
+#[test]
+fn control_flow() {
+    assert_eq!(out("for i in 1 2 3; do [ $i = 2 ] && continue; echo $i; done"), "1\n3\n");
+    assert_eq!(out("i=0; while [ $i -lt 3 ]; do i=$((i+1)); done; echo $i"), "3\n");
+    assert_eq!(out("case foo in f*) echo yes;; *) echo no;; esac"), "yes\n");
+    assert_eq!(out("if false; then echo a; elif true; then echo b; fi"), "b\n");
+    assert_eq!(out("for ((i=0;i<3;i++)); do printf $i; done"), "012");
+}
+
+#[test]
+fn functions_and_locals() {
+    assert_eq!(out("f() { local x=in; echo $x $1; }; x=out; f arg; echo $x"), "in arg\nout\n");
+    assert_eq!(run("f() { return 7; }; f").1, 7);
+    assert_eq!(out("f() { echo $#; }; f a 'b c' \"\""), "3\n");
+}
+
+#[test]
+fn errexit_nounset_pipefail_builtins() {
+    assert_eq!(run("set -e; false; echo no"), (String::new(), 1));
+    assert_eq!(out("set -e; if false; then :; fi; false || true; echo ok"), "ok\n");
+    assert_eq!(run("set -u; echo $nope").1, 127);
+    assert_eq!(out("set -o pipefail; false | true; echo $?"), "1\n");
+    assert_eq!(out("false | true; echo $?"), "0\n");
+}
+
+#[test]
+fn redirections_and_heredoc() {
+    let d = std::env::temp_dir().join(format!("fsh-ut-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("o.txt");
+    let ps = p.to_string_lossy().replace('\\', "/");
+    assert_eq!(out(&format!("echo a > '{0}'; echo b >> '{0}'; while read l; do echo r$l; done < '{0}'", ps)), "ra\nrb\n");
+    assert_eq!(out("read a b <<< 'x y z'; echo $b"), "y z\n");
+    assert_eq!(out("x=1\nwhile read l; do echo \"$l\"; done <<EOF\nv=$x\nEOF\n"), "v=1\n");
+    assert_eq!(out("while read l; do echo \"$l\"; done <<'EOF'\nv=$x\nEOF\n"), "v=$x\n");
+    assert_eq!(out("{ echo o; echo e >&2; } 2>&1"), "o\ne\n");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn command_substitution_and_pipes() {
+    assert_eq!(out("x=$(echo hi; echo there); echo \"$x\""), "hi\nthere\n");
+    assert_eq!(out("echo `echo back`"), "back\n");
+    assert_eq!(out("echo a b | { read x y; echo $y$x; }"), "ba\n");
+    assert_eq!(out("printf '1\\n2\\n' | while read n; do echo n$n; done"), "n1\nn2\n");
+}
+
+#[test]
+fn arrays() {
+    assert_eq!(out("a=(x 'y z' w); echo ${#a[@]} ${a[1]} ${a[-1]}"), "3 y z w\n");
+    assert_eq!(out("a=(1 2); a+=(3); for i in \"${a[@]}\"; do printf $i; done"), "123");
+    assert_eq!(out("declare -A m; m[k]=v; echo ${m[k]} ${!m[@]}"), "v k\n");
+}
+
+#[test]
+fn test_builtin() {
+    assert_eq!(out("[ 1 -lt 2 ] && echo y; [ a = b ] || echo n; [ -z '' ] && echo z"), "y\nn\nz\n");
+    assert_eq!(out("[[ abc == a* ]] && echo g; [[ abc =~ ^a(b)c$ ]] && echo ${BASH_REMATCH[1]}"), "g\nb\n");
+}
+
+#[test]
+fn printf_builtin() {
+    assert_eq!(out("printf '%s-%d|%5.2f|%-3s|%03d\\n' a 7 3.14159 x 5"), "a-7| 3.14|x  |005\n");
+    assert_eq!(out("printf '%s\\n' a b"), "a\nb\n");
+    assert_eq!(out("printf '%x %o %e\\n' 255 8 1234.5"), "ff 10 1.234500e+03\n");
+}
+
+#[test]
+fn word_splitting_and_brace() {
+    assert_eq!(out("x='a  b'; set -- $x; echo $#; set -- \"$x\"; echo $#"), "2\n1\n");
+    assert_eq!(out("echo {a,b}{1..2}"), "a1 a2 b1 b2\n");
+    assert_eq!(out("IFS=:; x=a:b::c; set -- $x; echo $#"), "4\n");
+}
+
+#[test]
+fn eval_trap_getopts() {
+    assert_eq!(out("eval 'x=5; echo $x'"), "5\n");
+    assert_eq!(out("trap 'echo bye' EXIT; echo hi"), "hi\nbye\n");
+    assert_eq!(out("set -- -a -b v x; while getopts ab: o; do echo $o${OPTARG:-}; done; shift $((OPTIND-1)); echo $1"), "a\nbv\nx\n");
+}
+
+#[test]
+fn exit_codes() {
+    assert_eq!(run("exit 3").1, 3);
+    assert_eq!(run("(exit 4); echo $?").0, "4\n");
+    assert_eq!(run("if then").1, 2);
+}
+
+#[test]
+fn time_format_and_dev_names() {
+    use crate::shell::format_times;
+    assert_eq!(format_times("\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS", 61.2345, 0.5, 0.0), "\nreal\t1m1.234s\nuser\t0m0.500s\nsys\t0m0.000s");
+    assert_eq!(format_times("real %2R\nuser %2U\nsys %2S", 0.129, 0.01, 0.0), "real 0.12\nuser 0.01\nsys 0.00");
+    assert_eq!(format_times("%%|%0R|%1R", 2.75, 0.0, 0.0), "%|2|2.7");
+    assert_eq!(crate::shell::dev_kind("/dev/zero"), Some(false));
+    assert_eq!(crate::shell::dev_kind("/dev/urandom"), Some(true));
+    assert_eq!(crate::shell::dev_kind("/dev/null"), None);
+    assert!(crate::shell::self_shell("sh") == cfg!(windows) || std::env::var_os("FLASH_SH_SELF_SH").is_some());
+    assert!(!crate::shell::self_shell("zsh"));
+}
+
+#[test]
+fn bugfix_regressions() {
+    // Empty compound lists must be syntax errors (rc=2), never succeed or infinite-loop
+    for bad in [
+        "if then fi",
+        "if true; then fi",
+        "if true; then :; else fi",
+        "if true; then :; elif then :; fi",
+        "while do done",
+        "while true; do done",
+        "until do done",
+        "for x in a; do done",
+        "( )",
+        "{ }",
+    ] {
+        assert!(parse_script(bad).is_err(), "empty compound must fail parse: {}", bad);
+    }
+    // Empty case arms / empty case still valid
+    assert!(parse_script("case x in esac").is_ok());
+    assert!(parse_script("case x in a) ;; esac").is_ok());
+
+    // trap EXIT preserves exit code in subshell and $(...)
+    assert_eq!(out("(trap 'echo BYE:$?' EXIT; exit 5)"), "BYE:5\n");
+    assert_eq!(out("x=$(trap 'echo CS:$?' EXIT; exit 7); echo \"$x\""), "CS:7\n");
+
+    // FUNCNAME[0] and FUNCNAME[@]
+    assert_eq!(out("f() { echo \"${FUNCNAME[0]}:${FUNCNAME[1]}:${#FUNCNAME[@]}\"; }; f"), "f:main:2\n");
+
+    // SHLVL is set and numeric >= 1
+    let (shlvl_out, rc) = run("echo $SHLVL");
+    assert_eq!(rc, 0);
+    assert!(shlvl_out.trim().parse::<i64>().unwrap_or(0) >= 1);
+
+    // Parameter replacement slash escaping (including double-quoted, /#/ /%/ anchors, and Windows backslash)
+    assert_eq!(out(r#"s='a/b/c'; echo "${s////_}" "${s///_}" "${s///}" "${s/a/\/}""#), "a_b_c a/b/c abc //b/c\n");
+    assert_eq!(out(r#"p='C:\Windows\System32'; echo "${p//\\//}""#), "C:/Windows/System32\n");
+    assert_eq!(out(r#"inc=(src lib); echo "${inc[@]/#/-I}|${inc[@]/%/.h}""#), "-Isrc -Ilib|src.h lib.h\n");
+
+    // Sparse array slicing
+    assert_eq!(out("a=([2]=two [5]=five [9]=nine); echo \"${a[@]:2:2}|${a[@]:3:2}|${a[@]: -5:2}|${a[@]: -20:2}\""), "two five|five nine|five nine|\n");
+
+    // awk FS=""
+    assert_eq!(out("echo abc | awk -F '' '{print NF, $1, $2, $3}'"), "3 a b c\n");
+
+    // sed in-process + error handling (no panic on unknown command)
+    assert_eq!(out("printf 'a/b\\nc/d\\n' | sed -E 's#([a-z])/([a-z])#\\2:\\1#g'"), "b:a\nd:c\n");
+    assert_ne!(run("echo x | sed 'v'").1, 0);
+
+    // Coreutils in-process smoke tests
+    assert_eq!(out("printf 'b\\na\\nb\\n' | sort | uniq -c | tr -s ' '"), " 1 a\n 2 b\n");
+    assert_eq!(out("printf 'hello world' | base64 | base64 -d"), "hello world");
+    assert_eq!(out("seq -s, 1 4"), "1,2,3,4\n");
+    assert_eq!(out("seq 1 0.5 2"), "1.0\n1.5\n2.0\n");
+    assert_eq!(out("expr 3 + 4 \\* 2"), "11\n");
+    assert_eq!(out("TZ=UTC date -d @0 +%Y-%m-%dT%H:%M:%S"), "1970-01-01T00:00:00\n");
+
+    // Windows PATH splitting with mixed ; and :
+    if cfg!(windows) {
+        assert_eq!(
+            crate::shell::split_path_list(r"C:\Windows;/d/bin:C:\Tools:/c/usr/bin"),
+            vec![r"C:\Windows", "/d/bin", r"C:\Tools", "/c/usr/bin"]
+        );
+    }
+
+    // Tier-1 fixes: FUNCNEST / recursion cap, negative substr length, awk gsub \& vs \\&, POSIX regex classes
+    let (_, rc_nest) = run("FUNCNEST=5; f() { f; }; f");
+    assert_eq!(rc_nest, 1);
+    let (_, rc_deep) = run("f() { f; }; f");
+    assert_eq!(rc_deep, 1);
+    assert_eq!(out("s=abc; echo \"${s:1:-2}\""), "\n");
+    assert_eq!(run("s=abc; echo \"${s:1:-100}\"").1, 1);
+    assert_eq!(
+        out(r#"echo foo | awk '{a=$0; gsub(/o/, "\&", a); b=$0; gsub(/o/, "\\&", b); print a "|" b}'"#),
+        "foo|f&&\n"
+    );
+    // Verify trimmed regex feature set supports all POSIX classes & Unicode case-folding
+    for (pat, input, expect) in [
+        ("[[:alpha:]]+", "123abc456", "abc\n"),
+        ("[[:digit:]]+", "abc123def", "123\n"),
+        ("[[:alnum:]]+", "---a1_b---", "a1\nb\n"),
+        ("[[:upper:]]+", "abCD12", "CD\n"),
+        ("[[:lower:]]+", "ABcd12", "cd\n"),
+        ("[[:xdigit:]]+", "zz09aFzz", "09aF\n"),
+        ("[[:punct:]]+", "a!@#b", "!@#\n"),
+        ("[[:space:]]+", "a \tb", " \t\n"),
+        ("[[:blank:]]+", "a \tb", " \t\n"),
+        ("[[:word:]]+", "!a_1!", "a_1\n"),
+    ] {
+        assert_eq!(
+            out(&format!("printf '{}' | grep -Eo '{}'", input, pat)),
+            expect,
+            "POSIX class failed: {}",
+            pat
+        );
+    }
+    assert_eq!(out("printf 'Café\\n' | grep -i 'café'"), "Café\n");
+
+    // Self-audit fixes: pipeline user func overrides applet, sed empty-match-after-nonempty, date -d relative offset
+    assert_eq!(out("sort() { echo MY_SORT; }; printf 'b\\na\\n' | sort"), "MY_SORT\n");
+    assert_eq!(out("printf 'ab\\n' | sed 's/a*/X/g'"), "XbX\n");
+    assert_eq!(out("date -u -d '2026-01-10 +2 days' +%Y-%m-%d"), "2026-01-12\n");
+    assert_eq!(out("date -u -d '2026-01-10 3 days ago' +%Y-%m-%d"), "2026-01-07\n");
+
+    // Round-2 syntax audit fixes: nested parens inside (( ... )) and for (( ...; ...; (expr) ))
+    assert_eq!(
+        out("(( (1 + 2) * 3 > 5 )) && (( (8 >> 1) == 4 )) && (( (1 + (2 * 3)) == 7 )) && (( (1 + 2) )) && echo ok"),
+        "ok\n"
+    );
+    assert_eq!(out("((echo a); (echo b))"), "a\nb\n");
+    assert_eq!(out("for ((i=(0+0); (i)<3; i=(i+1))); do printf '%d' $i; done"), "012");
+}
+
+fn run_with_err(src: &str, cwd: &std::path::Path) -> (Vec<u8>, String, i32) {
+    let (r, w) = make_pipe().unwrap();
+    let (er, ew) = make_pipe().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut r = r;
+        let mut v = Vec::new();
+        let _ = r.read_to_end(&mut v);
+        v
+    });
+    let ereader = std::thread::spawn(move || {
+        let mut r = er;
+        let mut s = String::new();
+        let _ = r.read_to_string(&mut s);
+        s
+    });
+    let mut io = Io::default();
+    io.fds[1] = Some(Arc::new(w));
+    io.fds[2] = Some(Arc::new(ew));
+    let mut sh = Shell::new("flash-sh", vec![]);
+    sh.cwd = cwd.to_path_buf();
+    let code = match sh.run_source(src, &io) {
+        Ok(s) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+        Err(_) => 0,
+    };
+    sh.status = code;
+    sh.run_exit_trap(&io);
+    crate::shell::flush_out();
+    drop(io);
+    drop(sh);
+    (reader.join().unwrap(), ereader.join().unwrap(), code)
+}
+
+#[test]
+fn audit_018_regressions() {
+    let td = std::env::temp_dir().join(format!("fsh-018-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // N0: sed and cut must preserve non-UTF-8 (GBK) bytes without U+FFFD corruption
+    let gbk_in: Vec<u8> = vec![0xc4, 0xe3, 0xba, 0xc3, b' ', b'a', b'\n', 0xd6, 0xd0, b'\n'];
+    let gbk_exp: Vec<u8> = vec![0xc4, 0xe3, 0xba, 0xc3, b' ', b'b', b'\n', 0xd6, 0xd0, b'\n'];
+    let gbk_path = td.join("gbk.txt");
+    std::fs::write(&gbk_path, &gbk_in).unwrap();
+    let (_, _, rc) = run_with_err("sed -i 's/a/b/' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(std::fs::read(&gbk_path).unwrap(), gbk_exp, "N0 sed -i GBK bytes");
+    std::fs::write(&gbk_path, &gbk_in).unwrap();
+    let (b_np, _, rc) = run_with_err("sed -n p gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(b_np, gbk_in, "N0 sed -n p GBK bytes");
+    let (b_y, _, _) = run_with_err("sed 'y/a/b/' gbk.txt", &td);
+    assert_eq!(b_y, gbk_exp, "N0 sed y/// GBK bytes");
+    let (b_cut, _, _) = run_with_err("cut -c1-100 gbk.txt", &td);
+    assert_eq!(b_cut, gbk_in, "N0 cut -c GBK bytes");
+
+    // R2: sed $a / $i / $c / $r on lines without trailing newline
+    let (o, _, _) = run_with_err("printf 'x' | sed '$a added'", &td);
+    assert_eq!(o, b"x\nadded\n");
+    let (o, _, _) = run_with_err("printf 'a\\nb' | sed '$a z'", &td);
+    assert_eq!(o, b"a\nb\nz\n");
+    let (o, _, _) = run_with_err("printf 'x' | sed -n '$a added'", &td);
+    assert_eq!(o, b"added\n");
+    let (o, _, _) = run_with_err("printf 'x' | sed '$i pre'", &td);
+    assert_eq!(o, b"pre\nx");
+    let (o, _, _) = run_with_err("printf 'x' | sed '$c rep'", &td);
+    assert_eq!(o, b"rep\n");
+
+    // N1: sed s///N and s///Ng with empty-matching regex
+    assert_eq!(out("echo aaa | sed 's/a*/X/2'"), "aaa\n");
+    assert_eq!(out("echo abc | sed 's/b*/X/3'"), "abcX\n");
+    assert_eq!(out("echo abcbd | sed 's/b*/X/3g'"), "abcXdX\n");
+
+    // R4: sed regex backreferences \1..\9
+    assert_eq!(out("printf 'abab\\nabcd\\n' | sed -n '/\\(ab\\)\\1/p'"), "abab\n");
+    assert_eq!(out("printf 'aabbcc\\n' | sed 's/\\(.\\)\\1/\\1/g'"), "abc\n");
+
+    // R8: sed -s separate files; empty prior regex rc=1; sed -i missing file continues rc=2
+    std::fs::write(td.join("s1.txt"), "a1\na2\n").unwrap();
+    std::fs::write(td.join("s2.txt"), "b1\nb2\n").unwrap();
+    let (o, _, rc) = run_with_err("sed -s -n 1p s1.txt s2.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(o, b"a1\nb1\n");
+    let (_, _, rc_empty) = run_with_err("printf 'a\\n' | sed 's//X/'", &td);
+    assert_eq!(rc_empty, 1);
+    let (_, _, rc_miss) = run_with_err("sed -i 's/a1/A1/' nosuch_99.txt s1.txt", &td);
+    assert_eq!(rc_miss, 2);
+    assert_eq!(std::fs::read_to_string(td.join("s1.txt")).unwrap(), "A1\na2\n");
+
+    // R1: ls file operands sorting (name, -t, -S, -r, -U)
+    let ls_dir = td.join("ls_test");
+    std::fs::create_dir_all(&ls_dir).unwrap();
+    std::fs::write(ls_dir.join("o1.log"), "1").unwrap();
+    std::fs::write(ls_dir.join("o2.log"), "12345").unwrap();
+    std::fs::write(ls_dir.join("o3.log"), "12").unwrap();
+    let (_, _, _) = run_with_err("touch -d 2000-01-01 o1.log; touch -d 2010-01-01 o2.log; touch o3.log", &ls_dir);
+    let (o, _, _) = run_with_err("ls -t o1.log o2.log o3.log", &ls_dir);
+    assert_eq!(String::from_utf8_lossy(&o), "o3.log\no2.log\no1.log\n");
+    let (o, _, _) = run_with_err("ls -S o1.log o2.log o3.log", &ls_dir);
+    assert_eq!(String::from_utf8_lossy(&o), "o2.log\no3.log\no1.log\n");
+    let (o, _, _) = run_with_err("ls -r o1.log o3.log o2.log", &ls_dir);
+    assert_eq!(String::from_utf8_lossy(&o), "o3.log\no2.log\no1.log\n");
+    let (o, _, _) = run_with_err("ls o3.log o1.log o2.log", &ls_dir);
+    assert_eq!(String::from_utf8_lossy(&o), "o1.log\no2.log\no3.log\n");
+
+    // R13: ls -lh ceiling rounding (577786 -> 565K)
+    std::fs::write(ls_dir.join("big.bin"), vec![0u8; 577_786]).unwrap();
+    let (o, _, _) = run_with_err("ls -lh big.bin", &ls_dir);
+    assert!(String::from_utf8_lossy(&o).contains("565K"), "R13 ls -lh got: {}", String::from_utf8_lossy(&o));
+
+    // R14 & R15: mktemp relative template & cp -v original args
+    let (o, _, rc) = run_with_err("mktemp tmpXXXXXX", &ls_dir);
+    assert_eq!(rc, 0);
+    let mk_s = String::from_utf8_lossy(&o).trim().to_string();
+    assert!(mk_s.starts_with("tmp") && !mk_s.contains('/'), "R14 mktemp relative got: {}", mk_s);
+    let (o, _, rc) = run_with_err("cp -v o1.log o1_copy.log", &ls_dir);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "'o1.log' -> 'o1_copy.log'\n");
+
+    // R7: mv onto existing non-empty directory must fail with rc=1 and preserve source
+    let mv_dir = td.join("mv_test");
+    let (_, _, rc) = run_with_err("mkdir -p s1 t1/s1; echo new > s1/f; echo old > t1/s1/g; mv s1 t1/", &mv_dir);
+    assert_eq!(rc, 1, "R7 mv non-empty dir must fail");
+    assert!(mv_dir.join("s1/f").exists(), "R7 source must remain intact");
+    assert!(!mv_dir.join("t1/s1/f").exists(), "R7 target must not be merged");
+
+    // N2: date -d calendar arithmetic, T-split fix, space after sign, invalid tail rejection, bonus R3b
+    assert_eq!(out("date -u -d '2024-01-31 +1 month' +%F"), "2024-03-02\n");
+    assert_eq!(out("date -u -d '2024-01-15 +1 month' +%F"), "2024-02-15\n");
+    assert_eq!(out("date -u -d '2024-05-15 2 months ago' +%F"), "2024-03-15\n");
+    assert_eq!(out("date -u -d '2024-01-10 +1 minute' +%T"), "00:01:00\n");
+    assert_eq!(out("date -u -d '2024-01-01 + 1 week' +%F"), "2024-01-08\n");
+    assert_eq!(out("date -u -d '2024-01-01 +1 year' +%F"), "2025-01-01\n");
+    assert_eq!(out("date -u -d '2024-02-29 +1 year' +%F"), "2025-03-01\n");
+    assert_eq!(out("date -u -d '2024-01-01 +1 fortnight' +%F"), "2024-01-15\n");
+    assert_eq!(out("date -u -d '2024-01-01 last month' +%F"), "2023-12-01\n");
+    assert_eq!(out("date -u -d '2024-01-01 next monday' +%F"), "2024-01-01\n");
+    assert_eq!(run("date -u -d '2024-01-01 foo' +%F").1, 1);
+
+    // N5: TZ IANA names + DST + unknown warning
+    assert_eq!(out("TZ=Asia/Tokyo date -d @0 '+%H %Z'"), "09 JST\n");
+    assert_eq!(out("TZ=America/New_York date -d @0 '+%H %Z'"), "19 EST\n");
+    assert_eq!(out("TZ=America/New_York date -d '2024-07-01 12:00:00 UTC' '+%H %Z'"), "08 EDT\n");
+    let (_, err_tz, _) = run_with_err("TZ=Mars/Olympus date -d @0 +%H", &td);
+    assert!(err_tz.contains("unknown timezone"), "N5 unknown TZ should warn: {}", err_tz);
+
+    // R5 / R5c: sort -M and sort -R + Schwartzian -k
+    assert_eq!(out("printf 'Mar\\nJan\\nDec\\nFeb\\n' | sort -M"), "Jan\nFeb\nMar\nDec\n");
+    let (o_r, _, rc_r) = run_with_err("printf 'a\\nb\\na\\nc\\n' | sort -R", &td);
+    assert_eq!(rc_r, 0);
+    let rlines: Vec<&str> = std::str::from_utf8(&o_r).unwrap().lines().collect();
+    assert_eq!(rlines.len(), 4);
+    // Identical keys must be grouped adjacent in GNU sort -R
+    let a_pos: Vec<usize> = rlines.iter().enumerate().filter(|(_, &x)| x == "a").map(|(i, _)| i).collect();
+    assert_eq!(a_pos.len(), 2);
+    assert_eq!(a_pos[1] - a_pos[0], 1, "sort -R must keep equal keys adjacent");
+    assert_eq!(out("printf 'x 1 20\\ny 2 3\\nz 3 100\\n' | sort -t' ' -k3,3n"), "y 2 3\nx 1 20\nz 3 100\n");
+
+    // R6: join -a1 / -v2 attached forms
+    std::fs::write(td.join("j1.txt"), "1 a\n2 b\n").unwrap();
+    std::fs::write(td.join("j2.txt"), "2 B\n3 C\n").unwrap();
+    let (o, _, rc) = run_with_err("join -a1 j1.txt j2.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "1 a\n2 b B\n");
+    let (o, _, rc) = run_with_err("join -v2 j1.txt j2.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "3 C\n");
+
+    // R12: wc -l nosuch a.txt prints total row
+    std::fs::write(td.join("w.txt"), "a\nb\n").unwrap();
+    let (o, _, rc) = run_with_err("wc -l nosuch_wc.txt w.txt", &td);
+    assert_eq!(rc, 1);
+    assert_eq!(String::from_utf8_lossy(&o), "2 w.txt\n2 total\n");
+
+    // N3: shopt -s failglob in pipeline prints error only once
+    let (_, err_fg, rc_fg) = run_with_err("shopt -s failglob; echo x | ls *.definitely_no_match_999", &td);
+    assert_ne!(rc_fg, 0);
+    assert_eq!(err_fg.lines().count(), 1, "N3 failglob should print once, got: {:?}", err_fg);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn audit_019_regressions() {
+    let td = std::env::temp_dir().join(format!("flash_sh_019_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // #2 (D1): date two-digit relative offsets (+10..-23, +05) must not be swallowed as TZ offsets
+    assert_eq!(out("date -u -d '2024-01-10 +10 days' +%F"), "2024-01-20\n");
+    assert_eq!(out("date -u -d '2024-01-10 12:00:00 -15 minutes' '+%F %T'"), "2024-01-10 11:45:00\n");
+    assert_eq!(out("date -u -d '2024-01-10 +12 hours' '+%F %T'"), "2024-01-10 12:00:00\n");
+    assert_eq!(out("date -u -d '2024-01-10 +10 seconds' '+%F %T'"), "2024-01-10 00:00:10\n");
+    assert_eq!(out("date -u -d '2024-01-10 +05 days' +%F"), "2024-01-15\n");
+    assert_eq!(out("date -u -d '2024-01-10 -23 hours' '+%F %T'"), "2024-01-09 01:00:00\n");
+    assert_eq!(out("date -u -d '2024-01-10 12:00:00 +0800' '+%F %T'"), "2024-01-10 04:00:00\n");
+
+    // #7 (D2): invalid calendar dates must fail with rc=1
+    assert_eq!(run("date -u -d '2024-02-30' +%F").1, 1);
+    assert_eq!(run("date -u -d '2023-02-29' +%F").1, 1);
+    assert_eq!(run("date -u -d '2024-04-31' +%F").1, 1);
+    assert_eq!(out("date -u -d '2024-02-29' +%F"), "2024-02-29\n");
+
+    // #5 (B1/B2): sed iterative BackrefRegex VM (no stack overflow on 5000-char line + error on limit)
+    let mut long_match = vec![b'a'; 5000];
+    long_match.push(b'y');
+    long_match.push(b'\n');
+    std::fs::write(td.join("br_ok.txt"), &long_match).unwrap();
+    let (o, e, rc) = run_with_err(r"sed -n '/\(.*\)\1y/p' br_ok.txt", &td);
+    assert_eq!(rc, 0, "B1 matching 5000-char backref should succeed, err={}", e);
+    assert_eq!(o, long_match);
+
+    let mut long_nomatch = vec![b'a'; 5000];
+    long_nomatch.push(b'\n');
+    std::fs::write(td.join("br_boom.txt"), &long_nomatch).unwrap();
+    let (_, e, rc) = run_with_err(r"sed -n '/\(.*\)\1y/p' br_boom.txt", &td);
+    assert_ne!(rc, 0, "B2 exceeding backref step limit must exit non-zero");
+    assert!(e.contains("backtracking limit"), "B2 stderr should report limit, got: {}", e);
+
+    // Normal backref still works
+    assert_eq!(out(r"echo 'abab xyxy' | sed 's/\([a-z][a-z]\)\1/[\1]/g'"), "[ab] [xy]\n");
+
+    // #6 (A1): awk preserves non-UTF-8 / GBK bytes verbatim through stdout, field split, gsub, printf, and file redirection
+    let gbk_bytes: Vec<u8> = vec![
+        0xC4, 0xE3, 0xBA, 0xC3, b' ', b'a', b'\n', // "你好 a\n" in GBK
+        0xD6, 0xD0, b' ', 0xFF, 0xFE, 0x80, 0xC6, 0xA5, b'\n', // GBK + arbitrary high bytes + valid-2byte-looking pair
+    ];
+    std::fs::write(td.join("gbk.txt"), &gbk_bytes).unwrap();
+    let (o, _, rc) = run_with_err("awk '{print}' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(o, gbk_bytes, "awk print must preserve raw GBK bytes");
+    let (o, _, rc) = run_with_err("awk '{printf \"%s\\n\", $0}' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(o, gbk_bytes, "awk printf must preserve raw GBK bytes");
+    let (_, _, rc) = run_with_err("awk '{print > \"gbk_out.txt\"}' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(std::fs::read(td.join("gbk_out.txt")).unwrap(), gbk_bytes, "awk > file must preserve raw GBK bytes");
+    let (o, _, rc) = run_with_err("awk '{print $1}' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(o, vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n', 0xD6, 0xD0, b'\n']);
+    let (o, _, rc) = run_with_err("awk '{gsub(/a/, \"b\"); print}' gbk.txt", &td);
+    assert_eq!(rc, 0);
+    let mut expected_gsub = gbk_bytes.clone();
+    expected_gsub[5] = b'b';
+    assert_eq!(o, expected_gsub);
+
+    // #8: sed missing file without -i reports error, continues processing subsequent files, exits 2
+    std::fs::write(td.join("good.txt"), "a\n").unwrap();
+    let (o, e, rc) = run_with_err("sed 's/a/A/' missing_019.txt good.txt", &td);
+    assert_eq!(rc, 2, "sed fast path missing file rc=2");
+    assert_eq!(String::from_utf8_lossy(&o), "A\n", "sed fast path must still process good.txt");
+    assert!(e.contains("missing_019.txt"), "sed stderr must report missing file: {}", e);
+
+    let (o, e, rc) = run_with_err("sed '/a/s/a/A/' missing_019.txt good.txt", &td);
+    assert_eq!(rc, 2, "sed general path missing file rc=2");
+    assert_eq!(String::from_utf8_lossy(&o), "A\n", "sed general path must still process good.txt");
+    assert!(e.contains("missing_019.txt"), "sed general stderr must report missing file: {}", e);
+
+    let _ = std::fs::remove_dir_all(&td);
+}

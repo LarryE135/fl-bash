@@ -1,0 +1,3800 @@
+//! Shell builtins (commands that run inside the shell process).
+use crate::ast::Assign;
+use crate::path;
+use crate::shell::{Flow, Io, Shell, Value, Var, R};
+use std::collections::BTreeMap;
+use std::io::Read;
+
+pub const BUILTINS: &[&str] = &[
+    ":", "true", "false", "echo", "printf", "cd", "pwd", "export", "unset", "local", "declare", "typeset", "readonly",
+    "set", "shift", "exit", "return", "break", "continue", "eval", "source", ".", "test", "[", "read", "type", "command",
+    "which", "hash", "wait", "trap", "getopts", "let", "shopt", "exec", "pushd", "popd", "dirs", "umask", "alias",
+    "unalias", "mapfile", "readarray", "builtin", "kill", "jobs", "ulimit", "disown", "help", "times", "caller", "enable",
+];
+
+pub fn is_builtin(name: &str) -> bool {
+    // asked for every simple command: a `match` (compiled to length + byte compares) instead of
+    // walking the 52-entry list
+    matches!(
+        name,
+        ":" | "true" | "false" | "echo" | "printf" | "cd" | "pwd" | "export" | "unset" | "local" | "declare" | "typeset" | "readonly"
+            | "set" | "shift" | "exit" | "return" | "break" | "continue" | "eval" | "source" | "." | "test" | "[" | "read" | "type"
+            | "command" | "which" | "hash" | "wait" | "trap" | "getopts" | "let" | "shopt" | "exec" | "pushd" | "popd" | "dirs"
+            | "umask" | "alias" | "unalias" | "mapfile" | "readarray" | "builtin" | "kill" | "jobs" | "ulimit" | "disown" | "help"
+            | "times" | "caller" | "enable"
+    )
+}
+
+pub enum DeclArg {
+    Word(String),
+    Assign(Assign),
+}
+
+fn usage(sh: &Shell, io: &Io, msg: &str) -> i32 {
+    sh.errmsg(io, msg);
+    2
+}
+
+pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
+    let name = argv[0].as_str();
+    let args = &argv[1..];
+    Ok(match name {
+        ":" | "true" => 0,
+        "false" => 1,
+        "echo" => echo(args, io),
+        "printf" => return printf_builtin(sh, args, io),
+        "cd" => cd(sh, args, io),
+        "pwd" => {
+            let phys = args.iter().any(|a| a == "-P");
+            let p = if phys { std::fs::canonicalize(&sh.cwd).unwrap_or(sh.cwd.clone()) } else { sh.cwd.clone() };
+            io.out(&format!("{}\n", path::to_posix(&p)));
+            0
+        }
+        "export" | "local" | "declare" | "typeset" | "readonly" => {
+            let dargs: Vec<DeclArg> = args.iter().map(|a| DeclArg::Word(a.clone())).collect();
+            return declare(sh, name, dargs, io);
+        }
+        "unset" => {
+            let mut funcs = false;
+            let mut st = 0;
+            for a in args {
+                match a.as_str() {
+                    "-f" => funcs = true,
+                    "-v" => funcs = false,
+                    "-n" => {}
+                    _ => {
+                        if funcs {
+                            sh.funcs.remove(a);
+                        } else if let Some(open) = a.find('[') {
+                            let n = &a[..open];
+                            let key = a[open + 1..].trim_end_matches(']').to_string();
+                            let idx = crate::arith::eval(&key, sh).unwrap_or(-1);
+                            if let Some(v) = sh.lookup(n).cloned() {
+                                let mut v = v;
+                                match &mut v.val {
+                                    Value::Arr(m) => {
+                                        let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
+                                        m.remove(&(i.max(0) as usize));
+                                    }
+                                    Value::Assoc(m) => {
+                                        m.remove(&key);
+                                    }
+                                    _ => {}
+                                }
+                                set_whole(sh, n, v);
+                            }
+                        } else if let Err(e) = sh.unset_var(a) {
+                            sh.errmsg(io, &format!("unset: {}", e));
+                            st = 1;
+                        } else if !sh.globals.contains_key(a.as_str()) && sh.lookup(a).is_none() {
+                            sh.funcs.remove(a.as_str()).map(|_| ());
+                        }
+                    }
+                }
+            }
+            st
+        }
+        "set" => return set_builtin(sh, args, io),
+        "shift" => {
+            let n: usize = match args.first() {
+                None => 1,
+                Some(a) => match a.parse() {
+                    Ok(n) => n,
+                    Err(_) => return Ok(usage(sh, io, &format!("shift: {}: numeric argument required", a))),
+                },
+            };
+            if n > sh.pos.len() {
+                1
+            } else {
+                sh.pos.drain(..n);
+                0
+            }
+        }
+        "exit" => {
+            let code = match args.first() {
+                None => sh.status,
+                Some(a) => match a.parse::<i64>() {
+                    Ok(n) => (n & 0xff) as i32,
+                    Err(_) => {
+                        sh.errmsg(io, &format!("exit: {}: numeric argument required", a));
+                        2
+                    }
+                },
+            };
+            return Err(Flow::Exit(code));
+        }
+        "return" => {
+            let code = match args.first() {
+                None => sh.status,
+                Some(a) => match a.parse::<i64>() {
+                    Ok(n) => (n & 0xff) as i32,
+                    Err(_) => {
+                        sh.errmsg(io, &format!("return: {}: numeric argument required", a));
+                        2
+                    }
+                },
+            };
+            if sh.func_names.is_empty() && sh.source_depth == 0 {
+                sh.errmsg(io, "return: can only `return' from a function or sourced script");
+                return Ok(2);
+            }
+            return Err(Flow::Return(code));
+        }
+        "break" | "continue" => {
+            let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
+            if sh.loop_depth == 0 {
+                sh.errmsg(io, &format!("{}: only meaningful in a `for', `while', or `until' loop", name));
+                return Ok(0);
+            }
+            let n = n.min(sh.loop_depth);
+            return Err(if name == "break" { Flow::Break(n) } else { Flow::Continue(n) });
+        }
+        "eval" => {
+            let src = args.join(" ");
+            if src.trim().is_empty() {
+                return Ok(0);
+            }
+            return match crate::parser::parse_script(&src) {
+                Ok(p) => sh.run_program(&p, io),
+                Err(e) => {
+                    sh.errmsg(io, &format!("eval: {}", e.msg));
+                    Ok(2)
+                }
+            };
+        }
+        "source" | "." => return source(sh, args, io),
+        "test" => test_builtin(sh, args, io),
+        "[" => {
+            if args.last().map(|s| s.as_str()) != Some("]") {
+                sh.errmsg(io, "[: missing `]'");
+                2
+            } else {
+                test_builtin(sh, &args[..args.len() - 1], io)
+            }
+        }
+        "read" => {
+            crate::shell::flush_out();
+            read_builtin(sh, args, io)
+        }
+        "jobs" => jobs_builtin(sh, args, io),
+        "type" | "which" => type_builtin(sh, name, args, io),
+        "command" => return command_builtin(sh, args, io),
+        "builtin" => {
+            if args.is_empty() {
+                0
+            } else if is_builtin(&args[0]) {
+                return run(sh, args, io);
+            } else {
+                sh.errmsg(io, &format!("builtin: {}: not a shell builtin", args[0]));
+                1
+            }
+        }
+        "hash" => {
+            if args.iter().any(|a| a == "-r") {
+                crate::shell::cmd_cache_clear();
+            }
+            0
+        }
+        "disown" => {
+            let mut j = sh.jobs.lock().unwrap();
+            let specs: Vec<&String> = args.iter().filter(|a| !a.starts_with('-') || a.starts_with("%")).collect();
+            if specs.is_empty() || args.iter().any(|a| a == "-a") {
+                if args.iter().any(|a| a == "-a") || j.list.len() > 0 && specs.is_empty() {
+                    if specs.is_empty() && !args.iter().any(|a| a == "-a") {
+                        if let Some(e) = j.list.pop() {
+                            std::mem::forget(e);
+                        }
+                    } else {
+                        j.list.drain(..).for_each(std::mem::forget);
+                    }
+                }
+            }
+            for sp in specs {
+                if let Some(i) = j.find(sp) {
+                    std::mem::forget(j.list.remove(i));
+                }
+            }
+            0
+        }
+        "alias" | "unalias" | "enable" | "caller" | "times" => 0,
+        "ulimit" => {
+            io.out("unlimited\n");
+            0
+        }
+        "umask" => {
+            if args.is_empty() {
+                io.out("0022\n");
+            }
+            0
+        }
+        "help" => {
+            io.out(&format!("flash-sh {}: builtins: {}\n", env!("CARGO_PKG_VERSION"), BUILTINS.join(" ")));
+            io.out(&format!("applets: {}\n", crate::applets::names().join(" ")));
+            0
+        }
+        "wait" => wait_builtin(sh, args, io),
+        "trap" => trap(sh, args, io),
+        "getopts" => getopts(sh, args, io),
+        "let" => {
+            let mut v = 0;
+            if args.is_empty() {
+                sh.errmsg(io, "let: expression expected");
+                return Ok(1);
+            }
+            for a in args {
+                match crate::arith::eval(a, sh) {
+                    Ok(x) => v = x,
+                    Err(e) => {
+                        if crate::arith::is_expr_err(&e) {
+                            sh.errmsg(io, &format!("let: {}", e));
+                        } else {
+                            sh.errmsg(io, &e);
+                        }
+                        if crate::arith::is_unbound(&e) {
+                            return Err(crate::shell::Flow::Exit(sh.fatal_status()));
+                        }
+                        return Ok(1);
+                    }
+                }
+            }
+            if v == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        "shopt" => shopt(sh, args, io),
+        "pushd" => {
+            let target = match args.first() {
+                Some(t) => t.clone(),
+                None => {
+                    if sh.dir_stack.is_empty() {
+                        sh.errmsg(io, "pushd: no other directory");
+                        return Ok(1);
+                    }
+                    path::to_posix(sh.dir_stack.last().unwrap())
+                }
+            };
+            let old = sh.cwd.clone();
+            let st = cd(sh, &[target], &Io { fds: [None, None, io.fds[2].clone(), None, None, None, None, None, None, None] });
+            if st == 0 {
+                sh.dir_stack.push(old);
+                print_dirs(sh, io);
+            }
+            st
+        }
+        "popd" => match sh.dir_stack.pop() {
+            Some(d) => {
+                sh.set_cwd(d);
+                print_dirs(sh, io);
+                0
+            }
+            None => {
+                sh.errmsg(io, "popd: directory stack empty");
+                1
+            }
+        },
+        "dirs" => {
+            if args.iter().any(|a| a == "-c") {
+                sh.dir_stack.clear();
+            } else if args.iter().any(|a| a == "-p" || a == "-v") {
+                let mut v = vec![path::to_posix(&sh.cwd)];
+                for d in sh.dir_stack.iter().rev() {
+                    v.push(path::to_posix(d));
+                }
+                let verbose = args.iter().any(|a| a == "-v");
+                for (i, d) in v.iter().enumerate() {
+                    io.out(&if verbose { format!("{:2}  {}\n", i, d) } else { format!("{}\n", d) });
+                }
+            } else {
+                print_dirs(sh, io);
+            }
+            0
+        }
+        "mapfile" | "readarray" => mapfile(sh, args, io),
+        "kill" => kill(sh, args, io),
+        "exec" => 0,
+        _ => 127,
+    })
+}
+
+fn print_dirs(sh: &Shell, io: &Io) {
+    let mut v = vec![path::to_posix(&sh.cwd)];
+    for d in sh.dir_stack.iter().rev() {
+        v.push(path::to_posix(d));
+    }
+    io.out(&format!("{}\n", v.join(" ")));
+}
+
+fn set_whole(sh: &mut Shell, name: &str, v: Var) {
+    let owned = sh.resolve_ref(name).into_owned();
+    let name = owned.as_str();
+    for f in sh.locals.iter_mut().rev() {
+        if f.contains_key(name) {
+            f.insert(name.to_string(), v);
+            return;
+        }
+    }
+    sh.globals.insert(name.to_string(), v);
+}
+
+// ------------------------------------------------------------------ echo
+
+pub fn echo(args: &[String], io: &Io) -> i32 {
+    let mut newline = true;
+    let mut esc = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.len() >= 2 && a.starts_with('-') && a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+            for c in a[1..].chars() {
+                match c {
+                    'n' => newline = false,
+                    'e' => esc = true,
+                    _ => esc = false,
+                }
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::new();
+    let mut stop = false;
+    for (k, a) in args[i..].iter().enumerate() {
+        if k > 0 {
+            out.push(' ');
+        }
+        if esc {
+            let (s, st) = interpret_escapes(a, true);
+            out.push_str(&s);
+            if st {
+                stop = true;
+                break;
+            }
+        } else {
+            out.push_str(a);
+        }
+    }
+    if newline && !stop {
+        out.push('\n');
+    }
+    if !io.out(&out) {
+        return 1;
+    }
+    0
+}
+
+/// Backslash escapes for echo -e / printf %b. Returns (text, saw \c).
+pub fn interpret_escapes(s: &str, echo_style: bool) -> (String, bool) {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c != '\\' || i + 1 >= cs.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let e = cs[i + 1];
+        i += 2;
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'v' => out.push('\x0b'),
+            'e' | 'E' => out.push('\x1b'),
+            '\\' => out.push('\\'),
+            'c' => return (out, true),
+            '0' if echo_style => {
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < 3 && i < cs.len() && cs[i].is_digit(8) {
+                    v = v * 8 + cs[i].to_digit(8).unwrap();
+                    i += 1;
+                    k += 1;
+                }
+                out.push(char::from_u32(v).unwrap_or('\0'));
+            }
+            '0'..='7' if !echo_style => {
+                let mut v = e.to_digit(8).unwrap();
+                let mut k = 1;
+                while k < 3 && i < cs.len() && cs[i].is_digit(8) {
+                    v = v * 8 + cs[i].to_digit(8).unwrap();
+                    i += 1;
+                    k += 1;
+                }
+                out.push(char::from_u32(v).unwrap_or('\0'));
+            }
+            'x' => {
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < 2 && i < cs.len() && cs[i].is_ascii_hexdigit() {
+                    v = v * 16 + cs[i].to_digit(16).unwrap();
+                    i += 1;
+                    k += 1;
+                }
+                if k == 0 {
+                    out.push_str("\\x");
+                } else {
+                    out.push(char::from_u32(v).unwrap_or('?'));
+                }
+            }
+            'u' | 'U' => {
+                let max = if e == 'u' { 4 } else { 8 };
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < max && i < cs.len() && cs[i].is_ascii_hexdigit() {
+                    v = v * 16 + cs[i].to_digit(16).unwrap();
+                    i += 1;
+                    k += 1;
+                }
+                if k == 0 {
+                    out.push('\\');
+                    out.push(e);
+                } else {
+                    out.push(char::from_u32(v).unwrap_or('?'));
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    (out, false)
+}
+
+// ---------------------------------------------------------------- printf
+
+fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    let mut args = args;
+    let mut var = None;
+    if args.first().map(|s| s.as_str()) == Some("-v") && args.len() >= 2 {
+        var = Some(args[1].clone());
+        args = &args[2..];
+    }
+    if args.first().map(|s| s.as_str()) == Some("--") {
+        args = &args[1..];
+    }
+    if args.is_empty() {
+        sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
+        return Ok(2);
+    }
+    let (out, st, errs) = format_printf(&args[0], &args[1..]);
+    for e in errs {
+        sh.errmsg(io, &format!("printf: {}", e));
+    }
+    match var {
+        Some(v) => {
+            if let Some(open) = v.find('[') {
+                let n = &v[..open];
+                let k = v[open + 1..].trim_end_matches(']');
+                let i = crate::arith::eval(k, sh).unwrap_or(0);
+                let _ = sh.set_elem(n, k, i, out);
+            } else if let Err(e) = sh.set_var(&v, out) {
+                sh.errmsg(io, &e);
+                return Ok(1);
+            }
+        }
+        None => {
+            io.out(&out);
+        }
+    }
+    Ok(st)
+}
+
+fn parse_num_arg(a: &str, errs: &mut Vec<String>) -> (i64, bool) {
+    let t = a.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return (rest.chars().next().map_or(0, |c| c as i64), true);
+    }
+    if t.is_empty() {
+        return (0, true);
+    }
+    let (neg, body) = if let Some(b) = t.strip_prefix('-') { (true, b) } else { (false, t.strip_prefix('+').unwrap_or(t)) };
+    let v = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).ok()
+    } else if body.len() > 1 && body.starts_with('0') && body.chars().all(|c| c.is_digit(8)) {
+        i64::from_str_radix(&body[1..], 8).ok()
+    } else if !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) {
+        // 64-bit range like bash: out-of-range values clamp (bash warns and still succeeds)
+        let big = body.parse::<i128>().unwrap_or(i128::MAX);
+        let signed = if neg { -big } else { big };
+        if signed > i64::MAX as i128 || signed < i64::MIN as i128 {
+            errs.push(format!("warning: {}: Numerical result out of range", a));
+        }
+        return (signed.clamp(i64::MIN as i128, i64::MAX as i128) as i64, true);
+    } else {
+        body.parse::<i64>().ok()
+    };
+    match v {
+        Some(v) => (if neg { v.wrapping_neg() } else { v }, true),
+        None => {
+            // leading digits
+            let digits: String = body.chars().take_while(|c| c.is_ascii_digit()).collect();
+            errs.push(format!("{}: invalid number", a));
+            let v = digits.parse::<i64>().unwrap_or(0);
+            (if neg { -v } else { v }, false)
+        }
+    }
+}
+
+fn parse_float_arg(a: &str, errs: &mut Vec<String>) -> (f64, bool) {
+    let t = a.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return (rest.chars().next().map_or(0.0, |c| c as u32 as f64), true);
+    }
+    if t.is_empty() {
+        return (0.0, true);
+    }
+    match t.parse::<f64>() {
+        Ok(v) => (v, true),
+        Err(_) => {
+            let (i, ok) = parse_num_arg(t, &mut vec![]);
+            if ok {
+                (i as f64, true)
+            } else {
+                errs.push(format!("{}: invalid number", a));
+                (0.0, false)
+            }
+        }
+    }
+}
+
+pub fn c_exp(v: f64, prec: usize, upper: bool) -> String {
+    if v == 0.0 {
+        let m = format!("{:.*}", prec, 0.0);
+        return format!("{}{}+00", m, if upper { 'E' } else { 'e' });
+    }
+    let s = format!("{:.*e}", prec, v);
+    let (m, e) = s.split_once('e').unwrap();
+    let ev: i32 = e.parse().unwrap();
+    format!("{}{}{}{:02}", m, if upper { 'E' } else { 'e' }, if ev < 0 { '-' } else { '+' }, ev.abs())
+}
+
+pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
+    let p = if prec == 0 { 1 } else { prec };
+    if v == 0.0 {
+        return "0".into();
+    }
+    let exp = v.abs().log10().floor() as i32;
+    // use exponent of rounded value
+    let es = format!("{:.*e}", p - 1, v);
+    let exp = es.split_once('e').map(|(_, e)| e.parse::<i32>().unwrap_or(exp)).unwrap_or(exp);
+    let mut s = if exp < -4 || exp >= p as i32 {
+        c_exp(v, p - 1, upper)
+    } else {
+        format!("{:.*}", (p as i32 - 1 - exp).max(0) as usize, v)
+    };
+    if !alt {
+        if let Some(epos) = s.find(['e', 'E']) {
+            let (m, e) = s.split_at(epos);
+            let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+            s = format!("{}{}", m, e);
+        } else if s.contains('.') {
+            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+    }
+    s
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// strftime for printf `%(fmt)T`, in UTC (flash-sh does not read the time zone database).
+pub fn strftime_utc(fmt: &str, t: i64) -> String {
+    const WD: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MN: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    ];
+    let days = t.div_euclid(86400);
+    let secs = t.rem_euclid(86400);
+    let (y, m, d) = civil(days);
+    let (hh, mm, ss) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let wd = (days + 4).rem_euclid(7) as usize;
+    let jan1 = {
+        // days from 1970 to Jan 1 of year y
+        let mut lo = days - 366;
+        while civil(lo).0 < y {
+            lo += 1;
+        }
+        lo
+    };
+    let yday = days - jan1;
+    let mut o = String::new();
+    let c: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '%' || i + 1 >= c.len() {
+            o.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let k = c[i + 1];
+        i += 2;
+        let piece = match k {
+            'Y' => y.to_string(),
+            'C' => format!("{:02}", y / 100),
+            'y' => format!("{:02}", y.rem_euclid(100)),
+            'm' => format!("{:02}", m),
+            'd' => format!("{:02}", d),
+            'e' => format!("{:2}", d),
+            'H' => format!("{:02}", hh),
+            'k' => format!("{:2}", hh),
+            'I' => format!("{:02}", if hh % 12 == 0 { 12 } else { hh % 12 }),
+            'l' => format!("{:2}", if hh % 12 == 0 { 12 } else { hh % 12 }),
+            'M' => format!("{:02}", mm),
+            'S' => format!("{:02}", ss),
+            'p' => (if hh < 12 { "AM" } else { "PM" }).to_string(),
+            'P' => (if hh < 12 { "am" } else { "pm" }).to_string(),
+            'j' => format!("{:03}", yday + 1),
+            'a' => WD[wd][..3].to_string(),
+            'A' => WD[wd].to_string(),
+            'b' | 'h' => MN[m as usize - 1][..3].to_string(),
+            'B' => MN[m as usize - 1].to_string(),
+            'u' => (if wd == 0 { 7 } else { wd }).to_string(),
+            'w' => wd.to_string(),
+            's' => t.to_string(),
+            'F' => format!("{}-{:02}-{:02}", y, m, d),
+            'T' => format!("{:02}:{:02}:{:02}", hh, mm, ss),
+            'R' => format!("{:02}:{:02}", hh, mm),
+            'D' => format!("{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)),
+            'c' => format!("{} {} {:2} {:02}:{:02}:{:02} {}", &WD[wd][..3], &MN[m as usize - 1][..3], d, hh, mm, ss, y),
+            'x' => format!("{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)),
+            'X' => format!("{:02}:{:02}:{:02}", hh, mm, ss),
+            'Z' => "UTC".to_string(),
+            'z' => "+0000".to_string(),
+            'n' => "\n".to_string(),
+            't' => "\t".to_string(),
+            '%' => "%".to_string(),
+            other => format!("%{}", other),
+        };
+        o.push_str(&piece);
+    }
+    o
+}
+
+pub fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:,+@%^".contains(c) || (!c.is_ascii() && !c.is_control());
+    if s.chars().all(plain) {
+        return s.to_string();
+    }
+    let mut o = String::new();
+    for c in s.chars() {
+        if plain(c) {
+            o.push(c);
+        } else if c == '\n' {
+            return format!("$'{}'", s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\t', "\\t"));
+        } else {
+            o.push('\\');
+            o.push(c);
+        }
+    }
+    o
+}
+
+/// Returns (output, status, error messages)
+pub fn format_printf(fmt: &str, args: &[String]) -> (String, i32, Vec<String>) {
+    let f: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut st = 0;
+    let mut errs = vec![];
+    loop {
+        let start_ai = ai;
+        let mut i = 0;
+        let mut used_arg = false;
+        while i < f.len() {
+            let c = f[i];
+            if c == '\\' {
+                // escapes in format
+                let mut j = i + 1;
+                if j < f.len() && f[j].is_digit(8) {
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 3 && j < f.len() && f[j].is_digit(8) {
+                        v = v * 8 + f[j].to_digit(8).unwrap();
+                        j += 1;
+                        k += 1;
+                    }
+                    out.push(char::from_u32(v).unwrap_or('\0'));
+                    i = j;
+                    continue;
+                }
+                let seg: String = f[i..(i + 2).min(f.len())].iter().collect();
+                let (s, stop) = interpret_escapes(&seg, false);
+                if stop {
+                    return (out, st, errs);
+                }
+                // \x and \u need more chars
+                if matches!(f.get(i + 1), Some('x') | Some('u') | Some('U')) {
+                    let max = match f[i + 1] {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut j = i + 2;
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < max && j < f.len() && f[j].is_ascii_hexdigit() {
+                        v = v * 16 + f[j].to_digit(16).unwrap();
+                        j += 1;
+                        k += 1;
+                    }
+                    if k > 0 {
+                        out.push(char::from_u32(v).unwrap_or('?'));
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push_str(&s);
+                i += 2;
+                continue;
+            }
+            if c != '%' {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if f.get(i + 1) == Some(&'%') {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            // %[flags][width][.prec]conv
+            let mut j = i + 1;
+            let mut flags = String::new();
+            while j < f.len() && "-+ #0".contains(f[j]) {
+                flags.push(f[j]);
+                j += 1;
+            }
+            let mut width: Option<usize> = None;
+            if j < f.len() && f[j] == '*' {
+                let (w, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
+                ai += 1;
+                used_arg = true;
+                if w < 0 {
+                    flags.push('-');
+                }
+                width = Some(w.unsigned_abs() as usize);
+                j += 1;
+            } else {
+                let ws = j;
+                while j < f.len() && f[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > ws {
+                    width = f[ws..j].iter().collect::<String>().parse().ok();
+                }
+            }
+            let mut prec: Option<usize> = None;
+            if j < f.len() && f[j] == '.' {
+                j += 1;
+                if j < f.len() && f[j] == '*' {
+                    let (p, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
+                    ai += 1;
+                    used_arg = true;
+                    prec = Some(p.max(0) as usize);
+                    j += 1;
+                } else {
+                    let ps = j;
+                    while j < f.len() && f[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    prec = Some(f[ps..j].iter().collect::<String>().parse().unwrap_or(0));
+                }
+            }
+            if j < f.len() && f[j] == '(' {
+                if let Some(close) = f[j..].iter().position(|&c| c == ')').map(|k| j + k) {
+                    if f.get(close + 1) == Some(&'T') {
+                        let tf: String = f[j + 1..close].iter().collect();
+                        let arg = args.get(ai).cloned();
+                        ai += 1;
+                        used_arg = true;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let t = match arg.as_deref().map(str::trim) {
+                            None | Some("") | Some("-1") | Some("-2") => now,
+                            Some(a) => parse_num_arg(a, &mut errs).0,
+                        };
+                        let mut body = strftime_utc(&tf, t);
+                        if let Some(p) = prec {
+                            body = body.chars().take(p).collect();
+                        }
+                        let w = width.unwrap_or(0);
+                        if body.len() < w {
+                            let pad = " ".repeat(w - body.len());
+                            body = if flags.contains('-') { body + &pad } else { pad + &body };
+                        }
+                        out.push_str(&body);
+                        i = close + 2;
+                        continue;
+                    }
+                }
+            }
+            // length modifiers
+            while j < f.len() && "hlLjzt".contains(f[j]) {
+                j += 1;
+            }
+            if j >= f.len() {
+                out.extend(f[i..].iter());
+                break;
+            }
+            let conv = f[j];
+            i = j + 1;
+            let arg = args.get(ai).cloned();
+            if !matches!(conv, '%') {
+                ai += 1;
+                used_arg = true;
+            }
+            let left = flags.contains('-');
+            let zero = flags.contains('0') && !left;
+            let body: String = match conv {
+                's' => {
+                    let mut s = arg.unwrap_or_default();
+                    if let Some(p) = prec {
+                        s = s.chars().take(p).collect();
+                    }
+                    s
+                }
+                'b' => {
+                    let (s, stop) = interpret_escapes(&arg.unwrap_or_default(), true);
+                    if stop {
+                        out.push_str(&s);
+                        return (out, st, errs);
+                    }
+                    s
+                }
+                'q' => shell_quote(&arg.unwrap_or_default()),
+                'c' => arg.and_then(|a| a.chars().next()).map(|c| c.to_string()).unwrap_or_default(),
+                'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                    let (v, ok) = parse_num_arg(arg.as_deref().unwrap_or("0"), &mut errs);
+                    if !ok {
+                        st = 1;
+                    }
+                    let mut digits = match conv {
+                        'x' => format!("{:x}", v),
+                        'X' => format!("{:X}", v),
+                        'o' => format!("{:o}", v),
+                        'u' => (v as u64).to_string(),
+                        _ => v.unsigned_abs().to_string(),
+                    };
+                    if let Some(p) = prec {
+                        while digits.len() < p {
+                            digits.insert(0, '0');
+                        }
+                    }
+                    if flags.contains('#') && v != 0 {
+                        match conv {
+                            'x' => digits.insert_str(0, "0x"),
+                            'X' => digits.insert_str(0, "0X"),
+                            'o' => digits.insert(0, '0'),
+                            _ => {}
+                        }
+                    }
+                    let sign = if matches!(conv, 'd' | 'i') {
+                        if v < 0 {
+                            "-"
+                        } else if flags.contains('+') {
+                            "+"
+                        } else if flags.contains(' ') {
+                            " "
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    };
+                    if zero && prec.is_none() {
+                        let w = width.unwrap_or(0);
+                        while digits.len() + sign.len() < w {
+                            digits.insert(0, '0');
+                        }
+                    }
+                    format!("{}{}", sign, digits)
+                }
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                    let (v, ok) = parse_float_arg(arg.as_deref().unwrap_or("0"), &mut errs);
+                    if !ok {
+                        st = 1;
+                    }
+                    let p = prec.unwrap_or(6);
+                    let mut s = match conv {
+                        'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
+                        'f' | 'F' => format!("{:.*}", p, v.abs()),
+                        'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
+                        _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
+                    };
+                    if v.is_infinite() {
+                        s = "inf".into();
+                    }
+                    let sign = if v.is_sign_negative() && v != 0.0 {
+                        "-"
+                    } else if flags.contains('+') {
+                        "+"
+                    } else if flags.contains(' ') {
+                        " "
+                    } else {
+                        ""
+                    };
+                    if zero {
+                        let w = width.unwrap_or(0);
+                        while s.len() + sign.len() < w {
+                            s.insert(0, '0');
+                        }
+                    }
+                    format!("{}{}", sign, s)
+                }
+                other => {
+                    errs.push(format!("%{}: invalid format character", other));
+                    st = 1;
+                    return (out, st, errs);
+                }
+            };
+            // bash pads to a width in bytes, not characters
+            let len = body.len();
+            let w = width.unwrap_or(0);
+            if len < w {
+                let pad: String = " ".repeat(w - len);
+                if left {
+                    out.push_str(&body);
+                    out.push_str(&pad);
+                } else {
+                    out.push_str(&pad);
+                    out.push_str(&body);
+                }
+            } else {
+                out.push_str(&body);
+            }
+        }
+        if ai >= args.len() || !used_arg || ai == start_ai {
+            break;
+        }
+    }
+    (out, st, errs)
+}
+
+// -------------------------------------------------------------------- cd
+
+fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut args: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-L" | "-P" | "-e" | "-@")).collect();
+    if args.first().map(|s| s.as_str()) == Some("--") {
+        args.remove(0);
+    }
+    let mut print = false;
+    let target = match args.first() {
+        None => match sh.get_str("HOME") {
+            Some(h) => h,
+            None => {
+                sh.errmsg(io, "cd: HOME not set");
+                return 1;
+            }
+        },
+        Some(a) if a.as_str() == "-" => match sh.get_str("OLDPWD") {
+            Some(o) => {
+                print = true;
+                o
+            }
+            None => {
+                sh.errmsg(io, "cd: OLDPWD not set");
+                return 1;
+            }
+        },
+        Some(a) => (*a).clone(),
+    };
+    if args.len() > 1 {
+        sh.errmsg(io, "cd: too many arguments");
+        return 1;
+    }
+    let p = path::normalize(&path::resolve(&sh.cwd, &target));
+    if !p.is_dir() {
+        let why = if p.exists() { "Not a directory" } else { "No such file or directory" };
+        sh.errmsg(io, &format!("cd: {}: {}", target, why));
+        return 1;
+    }
+    if std::fs::read_dir(&p).is_err() {
+        sh.errmsg(io, &format!("cd: {}: Permission denied", target));
+        return 1;
+    }
+    sh.set_cwd(p);
+    if print {
+        io.out(&format!("{}\n", path::to_posix(&sh.cwd)));
+    }
+    0
+}
+
+// ------------------------------------------------------------- declare
+
+pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32> {
+    let mut flags_on = String::new();
+    let mut flags_off = String::new();
+    let mut items = vec![];
+    let mut opts_done = false;
+    for a in args {
+        match a {
+            DeclArg::Word(w) if !opts_done && (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 => {
+                if w == "--" {
+                    opts_done = true;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    flags_on.push_str(&w[1..]);
+                } else {
+                    flags_off.push_str(&w[1..]);
+                }
+            }
+            other => {
+                opts_done = true;
+                items.push(other)
+            }
+        }
+    }
+    let is_local = cmd == "local" || ((cmd == "declare" || cmd == "typeset") && !flags_on.contains('g') && !sh.func_names.is_empty());
+    if cmd == "local" && sh.func_names.is_empty() {
+        sh.errmsg(io, "local: can only be used in a function");
+        return Ok(1);
+    }
+    let export = cmd == "export" || flags_on.contains('x');
+    let unexport = flags_off.contains('x') || (cmd == "export" && flags_on.contains('n'));
+    let readonly = cmd == "readonly" || flags_on.contains('r');
+    if flags_on.contains('f') || flags_on.contains('F') {
+        // list functions
+        let mut names: Vec<&String> = sh.funcs.keys().collect();
+        names.sort();
+        let mut st = 0;
+        if items.is_empty() {
+            for n in names {
+                io.out(&format!("declare -f {}\n", n));
+            }
+        } else {
+            for i in &items {
+                if let DeclArg::Word(w) = i {
+                    if sh.funcs.contains_key(w) {
+                        if flags_on.contains('F') {
+                            io.out(&format!("{}\n", w));
+                        } else {
+                            io.out(&format!("{} ()\n{{\n    ...\n}}\n", w));
+                        }
+                    } else {
+                        st = 1;
+                    }
+                }
+            }
+        }
+        return Ok(st);
+    }
+    if items.is_empty() {
+        // print variables
+        let mut names: Vec<(String, Var)> = sh.globals.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for f in &sh.locals {
+            for (k, v) in f {
+                names.retain(|(n, _)| n != k);
+                names.push((k.clone(), v.clone()));
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in names {
+            if (export || cmd == "export") && !v.exported {
+                continue;
+            }
+            if readonly && !v.readonly {
+                continue;
+            }
+            io.out(&format!("{}\n", describe_var(&k, &v)));
+        }
+        return Ok(0);
+    }
+    let mut st = 0;
+    for it in items {
+        let (name, assign): (String, Option<Assign>) = match it {
+            DeclArg::Assign(a) => (a.name.clone(), Some(a)),
+            DeclArg::Word(w) => {
+                if let Some(eq) = w.find('=') {
+                    let (n, v) = w.split_at(eq);
+                    let (n, append) = match n.strip_suffix('+') {
+                        Some(x) => (x.to_string(), true),
+                        None => (n.to_string(), false),
+                    };
+                    let (n, index) = match n.find('[') {
+                        Some(o) => (n[..o].to_string(), Some(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(n[o + 1..].trim_end_matches(']').to_string())] })),
+                        None => (n, None),
+                    };
+                    let a = Assign {
+                        name: n.clone(),
+                        index,
+                        append,
+                        value: crate::ast::AssignValue::Scalar(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(v[1..].to_string())] }),
+                    };
+                    (n, Some(a))
+                } else {
+                    (w, None)
+                }
+            }
+        };
+        if !crate::parser::is_name(&name) {
+            sh.errmsg(io, &format!("{}: `{}': not a valid identifier", cmd, name));
+            st = 1;
+            continue;
+        }
+        if flags_on.contains('p') {
+            match sh.lookup(&name) {
+                Some(v) => {
+                    io.out(&format!("{}\n", describe_var(&name, v)));
+                }
+                None => {
+                    sh.errmsg(io, &format!("declare: {}: not found", name));
+                    st = 1;
+                }
+            }
+            continue;
+        }
+        if is_local {
+            let exists_here = sh.locals.last().map_or(false, |f| f.contains_key(&name));
+            if !exists_here {
+                sh.declare_local(&name);
+            }
+        }
+        if flags_on.contains('n') && cmd != "export" {
+            // nameref: store the target name itself, never resolved through
+            let target = match &assign {
+                Some(a) => match &a.value {
+                    crate::ast::AssignValue::Scalar(w) => sh.expand_nosplit(w, io)?,
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
+            let v = Var { nref: true, unset: assign.is_none(), ..Var::new(target) };
+            let mut placed = false;
+            for f in sh.locals.iter_mut().rev() {
+                if f.contains_key(&name) {
+                    f.insert(name.clone(), v.clone());
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                sh.globals.insert(name.clone(), v);
+            }
+            sh.has_nref = true;
+            continue;
+        }
+        // container type
+        if flags_on.contains('A') || flags_on.contains('a') {
+            let want_assoc = flags_on.contains('A');
+            let cur = sh.lookup(&name).cloned();
+            let needs = match &cur {
+                None => true,
+                Some(v) => v.unset || matches!((&v.val, want_assoc), (Value::Str(_), _) | (Value::Arr(_), true)),
+            };
+            if needs {
+                let mut v = cur.unwrap_or_else(|| Var::new(String::new()));
+                let keep_str = match &v.val {
+                    Value::Str(s) if !v.unset && !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                v.val = if want_assoc {
+                    Value::Assoc(crate::shell::AMap::default())
+                } else {
+                    let mut m = BTreeMap::new();
+                    if let Some(s) = keep_str {
+                        m.insert(0, s);
+                    }
+                    Value::Arr(m)
+                };
+                v.unset = assign.is_none() && v.unset;
+                set_whole(sh, &name, v);
+            }
+        }
+        if flags_on.contains('i') {
+            if sh.lookup(&name).is_none() {
+                sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
+            }
+            set_flag(sh, &name, |v| v.integer = true);
+        }
+        if let Some(a) = assign {
+            if sh.lookup(&name).map_or(false, |v| v.readonly) {
+                sh.errmsg(io, &format!("{}: readonly variable", name));
+                st = 1;
+                continue;
+            }
+            match sh.do_assign(&a, io, false)? {
+                Ok(()) => {}
+                Err(e) => {
+                    // an integer variable's arithmetic failing ends the script like bash
+                    // (`declare: 5/0: division by 0 ...`, status 1)
+                    if crate::arith::is_expr_err(&e) {
+                        sh.errmsg(io, &format!("{}: {}", cmd, e));
+                        return Err(crate::shell::Flow::Exit(1));
+                    }
+                    sh.errmsg(io, &e);
+                    if crate::arith::is_unbound(&e) {
+                        return Err(crate::shell::Flow::Exit(sh.fatal_status()));
+                    }
+                    st = 1;
+                    continue;
+                }
+            }
+        } else if (export || readonly) && sh.lookup(&name).is_none() {
+            sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
+        }
+        if export {
+            set_flag(sh, &name, |v| v.exported = true);
+        }
+        if unexport {
+            set_flag(sh, &name, |v| v.exported = false);
+        }
+        if readonly {
+            set_flag(sh, &name, |v| v.readonly = true);
+        }
+        if flags_on.contains('l') || flags_on.contains('u') {
+            if let Some(s) = sh.get_str(&name) {
+                let s = if flags_on.contains('l') { s.to_lowercase() } else { s.to_uppercase() };
+                let _ = sh.set_var(&name, s);
+            }
+        }
+    }
+    Ok(st)
+}
+
+fn set_flag(sh: &mut Shell, name: &str, f: impl Fn(&mut Var)) {
+    for fr in sh.locals.iter_mut().rev() {
+        if let Some(v) = fr.get_mut(name) {
+            f(v);
+            return;
+        }
+    }
+    if let Some(v) = sh.globals.get_mut(name) {
+        f(v);
+    }
+}
+
+fn describe_var(name: &str, v: &Var) -> String {
+    let mut fl = String::new();
+    match v.val {
+        Value::Arr(_) => fl.push('a'),
+        Value::Assoc(_) => fl.push('A'),
+        _ => {}
+    }
+    if v.integer {
+        fl.push('i');
+    }
+    if v.readonly {
+        fl.push('r');
+    }
+    if v.exported {
+        fl.push('x');
+    }
+    let fl = if fl.is_empty() { "--".to_string() } else { format!("-{}", fl) };
+    if v.unset {
+        return format!("declare {} {}", fl, name);
+    }
+    let val = match &v.val {
+        Value::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")),
+        Value::Arr(m) => {
+            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]=\"{}\"", k, v.replace('"', "\\\""))).collect();
+            format!("({})", items.join(" "))
+        }
+        Value::Assoc(m) => {
+            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]=\"{}\"", k, v.replace('"', "\\\""))).collect();
+            format!("({} )", items.join(" "))
+        }
+    };
+    format!("declare {} {}={}", fl, name, val)
+}
+
+// ------------------------------------------------------------------ set
+
+fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
+    match name {
+        "errexit" | "e" => sh.opts.errexit = on,
+        "nounset" | "u" => sh.opts.nounset = on,
+        "pipefail" => sh.opts.pipefail = on,
+        "xtrace" | "x" => sh.opts.xtrace = on,
+        "noglob" | "f" => sh.opts.noglob = on,
+        "noclobber" | "C" => sh.opts.noclobber = on,
+        "allexport" | "a" => sh.opts.allexport = on,
+        "verbose" | "v" | "posix" | "hashall" | "h" | "braceexpand" | "B" | "monitor" | "m" | "notify" | "b" | "vi"
+        | "emacs" | "interactive-comments" | "histexpand" | "H" | "history" | "ignoreeof" | "physical" | "P" | "functrace"
+        | "errtrace" | "E" | "T" | "noexec" | "n" | "keyword" | "k" | "onecmd" | "t" | "privileged" | "p" => {}
+        _ => return false,
+    }
+    true
+}
+
+fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    if args.is_empty() {
+        let mut names: Vec<(String, Var)> = sh.globals.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in names {
+            if let Some(s) = v.scalar() {
+                io.out(&format!("{}={}\n", k, shell_quote(&s)));
+            }
+        }
+        return Ok(0);
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            sh.pos = args[i + 1..].to_vec();
+            return Ok(0);
+        }
+        if a == "-" {
+            sh.opts.xtrace = false;
+            sh.pos = args[i + 1..].to_vec();
+            return Ok(0);
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let on = a.starts_with('-');
+            let chars: Vec<char> = a[1..].chars().collect();
+            for c in chars {
+                if c == 'o' {
+                    i += 1;
+                    match args.get(i) {
+                        Some(name) => {
+                            if !set_opt(sh, name, on) {
+                                sh.errmsg(io, &format!("set: {}: invalid option name", name));
+                                return Ok(2);
+                            }
+                        }
+                        None => {
+                            for (n, v) in [("errexit", sh.opts.errexit), ("nounset", sh.opts.nounset), ("pipefail", sh.opts.pipefail), ("xtrace", sh.opts.xtrace), ("noglob", sh.opts.noglob)] {
+                                io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+                            }
+                        }
+                    }
+                } else if !set_opt(sh, &c.to_string(), on) {
+                    sh.errmsg(io, &format!("set: -{}: invalid option", c));
+                    return Ok(2);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        sh.pos = args[i..].to_vec();
+        return Ok(0);
+    }
+    Ok(0)
+}
+
+fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut on = None;
+    let mut quiet = false;
+    let mut names = vec![];
+    for a in args {
+        match a.as_str() {
+            "-s" => on = Some(true),
+            "-u" => on = Some(false),
+            "-q" => quiet = true,
+            "-o" | "-p" => {}
+            n => names.push(n.to_string()),
+        }
+    }
+    let mut st = 0;
+    for n in &names {
+        let slot: Option<&mut bool> = match n.as_str() {
+            "nullglob" => Some(&mut sh.opts.nullglob),
+            "dotglob" => Some(&mut sh.opts.dotglob),
+            "globstar" => Some(&mut sh.opts.globstar),
+            "nocasematch" => Some(&mut sh.opts.nocasematch),
+            "failglob" => Some(&mut sh.opts.failglob),
+            "nocaseglob" => Some(&mut sh.opts.nocaseglob),
+            "extglob" | "expand_aliases" | "lastpipe" | "inherit_errexit" | "checkwinsize" | "histappend" | "extquote"
+            | "progcomp" | "promptvars" | "sourcepath" | "globasciiranges" | "cmdhist" | "complete_fullquote"
+            | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "shift_verbose"
+            | "xpg_echo" | "assoc_expand_once" | "localvar_inherit" | "localvar_unset" | "extdebug" | "gnu_errfmt"
+            | "dirspell" | "cdspell" | "autocd" | "cdable_vars" | "checkhash" | "checkjobs" | "direxpand" 
+            | "execfail" | "globskipdots" | "huponexit" | "lithist" | "login_shell" | "mailwarn" | "no_empty_cmd_completion"
+            | "noexpand_translation" | "progcomp_alias" | "restricted_shell" | "varredir_close" => None,
+            _ => {
+                sh.errmsg(io, &format!("shopt: {}: invalid shell option name", n));
+                st = 1;
+                continue;
+            }
+        };
+        // options without their own flag: on/off is remembered in misc_shopt (defaults as in bash)
+        let default_on = matches!(
+            n.as_str(),
+            "extquote" | "progcomp" | "promptvars" | "sourcepath" | "checkwinsize" | "cmdhist" | "complete_fullquote"
+                | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "globskipdots"
+                | "progcomp_alias"
+        );
+        let v = match (on, slot) {
+            (Some(v), Some(s)) => {
+                *s = v;
+                continue;
+            }
+            (None, Some(s)) => *s,
+            (Some(v), None) => {
+                if n == "extglob" {
+                    crate::parser::EXTGLOB.store(v, std::sync::atomic::Ordering::Relaxed);
+                }
+                let key_on = format!("{}=on", n);
+                let key_off = format!("{}=off", n);
+                sh.opts.misc_shopt.retain(|x| *x != key_on && *x != key_off);
+                sh.opts.misc_shopt.push(if v { key_on } else { key_off });
+                continue;
+            }
+            (None, None) => {
+                if sh.opts.misc_shopt.iter().any(|x| *x == format!("{}=on", n)) {
+                    true
+                } else if sh.opts.misc_shopt.iter().any(|x| *x == format!("{}=off", n)) {
+                    false
+                } else {
+                    default_on
+                }
+            }
+        };
+        if !quiet {
+            io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+        }
+        if !v {
+            st = 1;
+        }
+    }
+    st
+}
+
+// --------------------------------------------------------------- source
+
+fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    let file = match args.first() {
+        Some(f) => f,
+        None => {
+            sh.errmsg(io, "source: filename argument required");
+            return Ok(2);
+        }
+    };
+    let mut p = path::resolve(&sh.cwd, file);
+    if !p.is_file() && !file.contains('/') {
+        let pathv = sh.get_str("PATH").unwrap_or_default();
+        for d in crate::shell::split_path_list(&pathv) {
+            let c = path::resolve(&sh.cwd, &d).join(file);
+            if c.is_file() {
+                p = c;
+                break;
+            }
+        }
+    }
+    let src = match std::fs::read(&p) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            sh.errmsg(io, &format!("{}: {}", file, crate::shell::io_err_text(&e)));
+            return Ok(1);
+        }
+    };
+    let saved = if args.len() > 1 { Some(std::mem::replace(&mut sh.pos, args[1..].to_vec())) } else { None };
+    sh.source_depth += 1;
+    sh.source_stack.push(file.clone());
+    let r = match crate::parser::parse_script(&src) {
+        Ok(prog) => sh.run_program(&prog, io),
+        Err(e) => {
+            sh.errmsg(io, &format!("{}: line {}: {}", file, e.line, e.msg));
+            Ok(2)
+        }
+    };
+    sh.source_stack.pop();
+    sh.source_depth -= 1;
+    if let Some(s) = saved {
+        sh.pos = s;
+    }
+    match r {
+        Err(Flow::Return(n)) => Ok(n),
+        other => other,
+    }
+}
+
+// ----------------------------------------------------------------- test
+
+pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
+    let p = || path::resolve(&sh.cwd, a);
+    match op {
+        "-n" => !a.is_empty(),
+        "-z" => a.is_empty(),
+        "-e" | "-a" => p().exists(),
+        "-f" => p().is_file(),
+        "-d" => p().is_dir(),
+        "-s" => p().metadata().map(|m| m.len() > 0).unwrap_or(false),
+        "-L" | "-h" => p().symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false),
+        "-r" => p().exists() && (std::fs::File::open(p()).is_ok() || p().is_dir()),
+        "-w" => p().metadata().map(|m| !m.permissions().readonly()).unwrap_or(false),
+        "-x" => {
+            let pp = p();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                pp.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                if pp.is_dir() {
+                    return true;
+                }
+                let ext = pp.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                pp.is_file() && (matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "ps1" | "sh") || {
+                    let mut b = [0u8; 2];
+                    std::fs::File::open(&pp).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"#!"
+                })
+            }
+        }
+        "-p" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                p().metadata().map(|m| m.file_type().is_fifo()).unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+        "-S" | "-b" | "-c" | "-u" | "-g" | "-k" | "-G" | "-N" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                let m = match p().metadata() {
+                    Ok(m) => m,
+                    Err(_) => return false,
+                };
+                match op {
+                    "-S" => m.file_type().is_socket(),
+                    "-b" => m.file_type().is_block_device(),
+                    "-c" => m.file_type().is_char_device(),
+                    "-u" => m.mode() & 0o4000 != 0,
+                    "-g" => m.mode() & 0o2000 != 0,
+                    "-k" => m.mode() & 0o1000 != 0,
+                    "-G" => m.gid() == unsafe { libc::getegid() },
+                    _ => m.mtime() > m.atime(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                op == "-c" && a == "/dev/null"
+            }
+        }
+        "-O" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                p().metadata().map(|m| m.uid() == unsafe { libc::geteuid() }).unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                p().exists()
+            }
+        }
+        "-t" => {
+            use std::io::IsTerminal;
+            match a.parse::<i32>() {
+                Ok(0) => std::io::stdin().is_terminal(),
+                Ok(1) => std::io::stdout().is_terminal(),
+                Ok(2) => std::io::stderr().is_terminal(),
+                _ => false,
+            }
+        }
+        "-o" => match a {
+            "errexit" => sh.opts.errexit,
+            "nounset" => sh.opts.nounset,
+            "pipefail" => sh.opts.pipefail,
+            "xtrace" => sh.opts.xtrace,
+            _ => false,
+        },
+        "-v" => sh.is_set(a),
+        _ => false,
+    }
+}
+
+pub fn test_binary(sh: &Shell, op: &str, l: &str, r: &str) -> Option<bool> {
+    let int = |s: &str| -> Option<i64> { s.trim().parse::<i64>().ok() };
+    Some(match op {
+        "=" | "==" => l == r,
+        "!=" => l != r,
+        "<" => l < r,
+        ">" => l > r,
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let (a, b) = (int(l)?, int(r)?);
+            match op {
+                "-eq" => a == b,
+                "-ne" => a != b,
+                "-lt" => a < b,
+                "-le" => a <= b,
+                "-gt" => a > b,
+                _ => a >= b,
+            }
+        }
+        "-nt" | "-ot" => {
+            let m = |s: &str| path::resolve(&sh.cwd, s).metadata().and_then(|m| m.modified()).ok();
+            match (m(l), m(r)) {
+                (Some(a), Some(b)) => {
+                    if op == "-nt" {
+                        a > b
+                    } else {
+                        a < b
+                    }
+                }
+                (Some(_), None) => op == "-nt",
+                (None, Some(_)) => op == "-ot",
+                _ => false,
+            }
+        }
+        "-ef" => {
+            let c = |s: &str| std::fs::canonicalize(path::resolve(&sh.cwd, s)).ok();
+            match (c(l), c(r)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+        _ => return None,
+    })
+}
+
+const UNARY: &[&str] = &[
+    "-n", "-z", "-e", "-a", "-f", "-d", "-s", "-L", "-h", "-r", "-w", "-x", "-p", "-S", "-b", "-c", "-u", "-g", "-k", "-G",
+    "-N", "-O", "-t", "-o", "-v",
+];
+const BINARY: &[&str] = &["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
+
+struct TestP<'a> {
+    a: &'a [String],
+    i: usize,
+    err: Option<String>,
+}
+
+fn test_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let r = test_eval(sh, args);
+    match r {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            sh.errmsg(io, &format!("test: {}", e));
+            2
+        }
+    }
+}
+
+fn test_eval(sh: &Shell, a: &[String]) -> Result<bool, String> {
+    let s = |i: usize| a[i].as_str();
+    match a.len() {
+        0 => return Ok(false),
+        1 => return Ok(!a[0].is_empty()),
+        2 => {
+            if s(0) == "!" {
+                return Ok(a[1].is_empty());
+            }
+            if UNARY.contains(&s(0)) {
+                return Ok(test_unary(sh, s(0), s(1)));
+            }
+            return Err(format!("{}: unary operator expected", s(0)));
+        }
+        3 => {
+            if BINARY.contains(&s(1)) {
+                return test_binary(sh, s(1), s(0), s(2)).ok_or_else(|| format!("{}: integer expression expected", if s(0).trim().parse::<i64>().is_err() { s(0) } else { s(2) }));
+            }
+            if s(1) == "-a" || s(1) == "-o" {
+                let (l, r) = (!a[0].is_empty(), !a[2].is_empty());
+                return Ok(if s(1) == "-a" { l && r } else { l || r });
+            }
+            if s(0) == "!" {
+                return test_eval(sh, &a[1..]).map(|b| !b);
+            }
+            if s(0) == "(" && s(2) == ")" {
+                return Ok(!a[1].is_empty());
+            }
+            return Err(format!("{}: binary operator expected", s(1)));
+        }
+        4 if s(0) == "!" => return test_eval(sh, &a[1..]).map(|b| !b),
+        _ => {}
+    }
+    let mut p = TestP { a, i: 0, err: None };
+    let v = test_or(sh, &mut p);
+    if let Some(e) = p.err {
+        return Err(e);
+    }
+    if p.i < a.len() {
+        return Err("too many arguments".into());
+    }
+    Ok(v)
+}
+
+fn test_or(sh: &Shell, p: &mut TestP) -> bool {
+    let mut v = test_and(sh, p);
+    while p.i < p.a.len() && p.a[p.i] == "-o" {
+        p.i += 1;
+        let r = test_and(sh, p);
+        v = v || r;
+    }
+    v
+}
+fn test_and(sh: &Shell, p: &mut TestP) -> bool {
+    let mut v = test_not(sh, p);
+    while p.i < p.a.len() && p.a[p.i] == "-a" {
+        p.i += 1;
+        let r = test_not(sh, p);
+        v = v && r;
+    }
+    v
+}
+fn test_not(sh: &Shell, p: &mut TestP) -> bool {
+    if p.i < p.a.len() && p.a[p.i] == "!" {
+        p.i += 1;
+        return !test_not(sh, p);
+    }
+    test_prim(sh, p)
+}
+fn test_prim(sh: &Shell, p: &mut TestP) -> bool {
+    let a = p.a;
+    if p.i >= a.len() {
+        p.err = Some("argument expected".into());
+        return false;
+    }
+    if a[p.i] == "(" {
+        p.i += 1;
+        let v = test_or(sh, p);
+        if p.i < a.len() && a[p.i] == ")" {
+            p.i += 1;
+        } else {
+            p.err = Some("`)' expected".into());
+        }
+        return v;
+    }
+    if p.i + 2 < a.len() + 0 && p.i + 2 <= a.len() - 1 && BINARY.contains(&a[p.i + 1].as_str()) {
+        let r = test_binary(sh, &a[p.i + 1], &a[p.i], &a[p.i + 2]);
+        p.i += 3;
+        return match r {
+            Some(b) => b,
+            None => {
+                p.err = Some("integer expression expected".into());
+                false
+            }
+        };
+    }
+    if UNARY.contains(&a[p.i].as_str()) && p.i + 1 < a.len() {
+        let v = test_unary(sh, &a[p.i], &a[p.i + 1]);
+        p.i += 2;
+        return v;
+    }
+    let v = !a[p.i].is_empty();
+    p.i += 1;
+    v
+}
+
+// ----------------------------------------------------------------- read
+
+/// Where `read` gets its bytes.
+///
+/// * Regular files (confirmed seekable: `S_ISREG` on Unix, `GetFileType == FILE_TYPE_DISK` on
+///   Windows - std's `metadata().is_file()` is also true for anonymous pipes on Windows): a block
+///   at a time, and before `read` returns the shared file offset is moved to just after the bytes
+///   used - exactly what bash does. The unused rest of the block is kept as a *window* for the next
+///   `read` on the same open file, so a `while read` loop costs one seek per line instead of a read
+///   plus a seek. The window is only used while nothing else can have touched the file: same
+///   thread, and no command other than a handful of builtins that never read or write files has
+///   run since (`READ_GEN`), and no file was opened for writing (`WRITE_GEN`).
+/// * Pipes and FIFOs: `read` must never take more than the line - the rest belongs to whoever
+///   reads next (`read; cat`, a child process, another pipeline stage). Bash reads one byte per
+///   system call for that. We *peek* instead (`PeekNamedPipe` on Windows, `tee(2)` into a private
+///   pipe on Linux): that copies what is waiting without taking it, we look for the delimiter in
+///   the copy, and then read exactly up to it. Whatever was peeked but not used is still in the
+///   pipe, so there is nothing to hand back to anybody. The copy is kept as a prediction for the
+///   next `read` (same rules as the file window). It is never trusted: every byte is taken with a
+///   real read and compared with the prediction; if they differ (someone else read the pipe in
+///   between) the line is parsed again from the bytes really taken.
+/// * Everything else (console, devices, sockets, `FLASH_SH_READ_BYTES=1`): one byte per call.
+///
+/// Deferred hand-back (pipes and files this shell created itself and never gave to anything that
+/// runs alongside it - see `OWNED`): `read` does not take each line from the OS at all. A pipe's
+/// lines stay in the pipe and are taken in one go when the peeked copy is used up; a file's offset
+/// stays at the end of the block. The difference (`Window::os_at` vs `Window::start`) is settled -
+/// the pipe bytes really taken, the file offset moved back - before anything else can read the
+/// file: another command or applet, a child process, a thread, another fd's `read`, or the window
+/// being dropped. A file shared with anything that may run at the same time (an inherited fd, one
+/// handed to a child process, a background job, or to two pipeline stages) never defers.
+///
+/// If a file seek ever fails, the unused bytes are parked in a per-file pushback buffer (consumed
+/// by the next `read` on the same open file) and the file drops to byte-at-a-time reads.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SrcKind {
+    File,
+    Pipe,
+    Byte,
+}
+
+/// Bumped whenever something other than `read` may read (or move the offset of) any open file:
+/// a child process, an in-process applet, a builtin outside a short list. A window from before
+/// the bump is not used.
+static READ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bumped when a file is opened for writing (a file window could go stale).
+static WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_other_reader() {
+    settle_read_window();
+    READ_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Settle and drop this thread's `read` window (pay a deferred hand-back; see `Window`).
+pub fn settle_read_window() {
+    let w = READ_WIN.try_with(|w| w.borrow_mut().take()).ok().flatten();
+    drop(w);
+}
+
+/// Pipes and files this shell created (pipeline pipes, here-documents, `< file`), with a flag set
+/// once one may be read by something running at the same time as its owner. Only unshared ones
+/// defer the hand-back.
+static OWNED: std::sync::Mutex<Vec<(std::sync::Weak<std::fs::File>, bool)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn register_owned(f: &crate::shell::Fd) {
+    if let Ok(mut o) = OWNED.lock() {
+        o.retain(|(w, _)| w.strong_count() > 0);
+        o.push((std::sync::Arc::downgrade(f), false));
+    }
+}
+
+pub fn mark_shared(f: &crate::shell::Fd) {
+    if let Ok(mut o) = OWNED.lock() {
+        for e in o.iter_mut() {
+            if same(&e.0, f) {
+                e.1 = true;
+            }
+        }
+    }
+    READ_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Everything in `io` is handed to something that may run alongside this shell (a child
+/// process, a background job): settle this thread's window first, then never defer on them.
+pub fn hand_off(io: &Io) {
+    settle_read_window();
+    for f in io.fds.iter().flatten() {
+        mark_shared(f);
+    }
+}
+
+/// A pipeline is starting: its stages run at the same time, so a file two of them can reach is
+/// shared. Stage 0 gets the parent's fd 0 and every stage gets the parent's fds 1-9.
+pub fn hand_off_pipeline(io: &Io) {
+    settle_read_window();
+    READ_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for (i, f) in io.fds.iter().enumerate() {
+        let Some(f) = f else { continue };
+        if i > 0 || io.fds[1..].iter().flatten().any(|g| std::sync::Arc::ptr_eq(f, g)) {
+            mark_shared(f);
+        }
+    }
+}
+
+fn exclusive(f: &crate::shell::Fd) -> bool {
+    OWNED.lock().map(|o| o.iter().any(|(w, sh)| !*sh && same(w, f))).unwrap_or(false)
+}
+
+pub fn note_write_open() {
+    WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Builtins that never read input and never start anything that could: they leave `read`'s
+/// window alone (everything else invalidates it, see `note_other_reader`).
+pub fn keeps_read_window(name: &str) -> bool {
+    matches!(
+        name,
+        "read" | ":" | "true" | "false" | "echo" | "printf" | "test" | "[" | "let" | "local" | "declare" | "typeset"
+            | "export" | "readonly" | "unset" | "shift" | "set" | "return" | "break" | "continue" | "cd" | "pwd"
+            | "getopts" | "shopt"
+    )
+}
+
+fn gens() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (READ_GEN.load(Relaxed), WRITE_GEN.load(Relaxed))
+}
+
+const WIN_MIN: usize = 512;
+const WIN_MAX: usize = 64 * 1024;
+
+/// Bytes after the last line, kept for the next `read` on the same open file (see above).
+struct Window {
+    key: std::sync::Weak<std::fs::File>,
+    gens: (u64, u64),
+    kind: SrcKind,
+    /// file: the OS offset is at bytes[start]; pipe: bytes[start..] are still in the pipe, in
+    /// this order. bytes[..start] is spent: the block is handed on whole instead of copying the
+    /// rest into a new buffer after every line (that copy was O(block) per `read`)
+    bytes: Vec<u8>,
+    start: usize,
+    /// file: the OS offset is at bytes[os_at]; pipe: bytes[os_at..] are still in the pipe.
+    /// Equal to `start` unless the hand-back is deferred (`excl`); see `settle`
+    os_at: usize,
+    excl: bool,
+    next_w: usize,
+}
+
+impl Window {
+    /// Make the OS agree with what `read` used: take the used pipe bytes, move the file offset
+    /// back. Never blocks: only bytes seen waiting in the pipe are taken.
+    fn settle(&mut self) {
+        if self.os_at == self.start {
+            return;
+        }
+        let (os_at, start) = (self.os_at, self.start.min(self.bytes.len()));
+        self.os_at = self.start;
+        let Some(f) = self.key.upgrade() else { return };
+        match self.kind {
+            SrcKind::File => {
+                let back = os_at as i64 - start as i64;
+                let mut fr: &std::fs::File = &f;
+                if std::io::Seek::seek(&mut fr, std::io::SeekFrom::Current(-back)).is_err() {
+                    if back > 0 {
+                        put_pushback(&f, self.bytes[start..os_at].to_vec());
+                    }
+                    set_kind(&f, SrcKind::Byte);
+                }
+            }
+            SrcKind::Pipe if start > os_at => {
+                let want = start - os_at;
+                let n = pipe_avail(&f).map_or(want, |a| a.min(want));
+                let mut got = vec![];
+                read_full(&f, &mut got, n);
+                if got.len() < want || got[..] != self.bytes[os_at..os_at + got.len()] {
+                    // cannot happen while the file is exclusive; stop deferring on it
+                    mark_shared(&f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+/// How many bytes are waiting in pipe `f` (None: unknown).
+fn pipe_avail(f: &std::fs::File) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut avail: u32 = 0;
+        let ok = unsafe { PeekNamedPipe(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Some(0);
+        }
+        Some(avail as usize)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut n: libc::c_int = 0;
+        if unsafe { libc::ioctl(f.as_raw_fd(), libc::FIONREAD, &mut n) } != 0 {
+            return None;
+        }
+        Some(n.max(0) as usize)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+thread_local! {
+    /// last "what kind of fd is this?" answer for `read`, keyed like the output buffer
+    static READ_KIND: std::cell::RefCell<Option<(std::sync::Weak<std::fs::File>, SrcKind)>> = const { std::cell::RefCell::new(None) };
+    /// bytes taken from the OS but not used (a failed seek-back, or a pipe re-parse after
+    /// another reader got in between); handed to the next `read` on that file
+    static READ_PUSHBACK: std::cell::RefCell<Vec<(std::sync::Weak<std::fs::File>, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ_WIN: std::cell::RefCell<Option<Window>> = const { std::cell::RefCell::new(None) };
+}
+
+/// True only for an on-disk regular file we can seek in.
+fn is_seekable_file(f: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return false;
+        }
+        st.st_mode & libc::S_IFMT == libc::S_IFREG
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+        let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        if unsafe { GetFileType(h) } != FILE_TYPE_DISK {
+            return false;
+        }
+        // a directory handle is also FILE_TYPE_DISK; and make sure the handle really seeks
+        f.metadata().map(|m| !m.is_dir()).unwrap_or(false) && std::io::Seek::stream_position(&mut &*f).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+fn is_pipe(f: &std::fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return false;
+        }
+        st.st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+        unsafe { GetFileType(f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE) == FILE_TYPE_PIPE }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+fn classify(f: &std::fs::File) -> SrcKind {
+    if std::env::var_os("FLASH_SH_READ_BYTES").is_some() {
+        SrcKind::Byte
+    } else if is_seekable_file(f) {
+        SrcKind::File
+    } else if is_pipe(f) {
+        SrcKind::Pipe
+    } else {
+        SrcKind::Byte
+    }
+}
+
+fn same(w: &std::sync::Weak<std::fs::File>, f: &crate::shell::Fd) -> bool {
+    // pointer compare only (no weak-count traffic): the Weak keeps the allocation, so the address
+    // cannot have been reused by another file
+    std::ptr::eq(w.as_ptr(), std::sync::Arc::as_ptr(f))
+}
+
+fn set_kind(f: &crate::shell::Fd, v: SrcKind) {
+    READ_KIND.with(|k| *k.borrow_mut() = Some((std::sync::Arc::downgrade(f), v)));
+}
+
+fn kind_cached(f: &crate::shell::Fd) -> SrcKind {
+    let hit = READ_KIND.with(|k| match k.borrow().as_ref() {
+        Some((w, v)) if same(w, f) => Some(*v),
+        _ => None,
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let v = classify(f);
+    set_kind(f, v);
+    v
+}
+
+fn take_pushback(f: &crate::shell::Fd) -> Vec<u8> {
+    READ_PUSHBACK.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.is_empty() {
+            return vec![]; // the normal case: nothing parked
+        }
+        p.retain(|(w, _)| w.strong_count() > 0);
+        match p.iter().position(|(w, _)| same(w, f)) {
+            Some(i) => p.swap_remove(i).1,
+            None => vec![],
+        }
+    })
+}
+
+fn put_pushback(f: &crate::shell::Fd, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    READ_PUSHBACK.with(|p| {
+        let mut p = p.borrow_mut();
+        // keep the order: older parked bytes first
+        if let Some(e) = p.iter_mut().find(|(w, _)| same(w, f)) {
+            let mut b = bytes;
+            b.splice(0..0, std::mem::take(&mut e.1));
+            e.1 = b;
+        } else {
+            p.push((std::sync::Arc::downgrade(f), bytes));
+        }
+    });
+}
+
+fn has_pushback(f: &crate::shell::Fd) -> bool {
+    READ_PUSHBACK.with(|p| p.borrow().iter().any(|(w, b)| same(w, f) && !b.is_empty()))
+}
+
+/// The window for `f`, if it is still valid (see `Window`): (bytes, start, os_at, next_w, excl).
+/// Any other window is settled and dropped.
+fn take_window(f: &crate::shell::Fd, kind: SrcKind) -> Option<(Vec<u8>, usize, usize, usize, bool)> {
+    let old = READ_WIN.with(|w| w.borrow_mut().take())?;
+    let mut win = old;
+    if same(&win.key, f) && win.kind == kind {
+        let g = gens();
+        let ok = if kind == SrcKind::File { win.gens == g } else { win.gens.0 == g.0 };
+        if ok {
+            let s = win.start.min(win.bytes.len());
+            let os = if kind == SrcKind::File { win.os_at } else { win.os_at.min(s) };
+            // handed on whole: nothing left for Drop to settle
+            win.os_at = win.start;
+            return Some((std::mem::take(&mut win.bytes), s, os, win.next_w, win.excl));
+        }
+    }
+    drop(win); // settles a deferred hand-back
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_window(f: &crate::shell::Fd, kind: SrcKind, bytes: Vec<u8>, start: usize, os_at: usize, excl: bool, next_w: usize, gens_at_start: (u64, u64)) {
+    let win = Window { key: std::sync::Arc::downgrade(f), gens: gens_at_start, kind, bytes, start, os_at, excl, next_w };
+    // something else ran while we were reading (another thread): do not keep a prediction
+    // (dropping it settles a deferred hand-back)
+    if gens() != gens_at_start {
+        drop(win);
+        return;
+    }
+    let old = READ_WIN.with(|w| w.borrow_mut().replace(win));
+    drop(old);
+}
+
+enum Peek {
+    Data,
+    Empty,
+    Eof,
+    Unsupported,
+}
+
+#[cfg(target_os = "linux")]
+struct PrivPipe(libc::c_int, libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivPipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+            libc::close(self.1);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static PRIV_PIPE: std::cell::RefCell<Option<PrivPipe>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Copy up to `w` waiting bytes of pipe `f` into `out` without taking them out of the pipe.
+fn peek_pipe(f: &std::fs::File, out: &mut Vec<u8>, w: usize) -> Peek {
+    out.clear();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        out.resize(w, 0);
+        let mut got: u32 = 0;
+        let ok = unsafe { PeekNamedPipe(h, out.as_mut_ptr() as *mut core::ffi::c_void, w as u32, &mut got, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if ok == 0 {
+            out.clear();
+            return if unsafe { GetLastError() } == ERROR_BROKEN_PIPE { Peek::Eof } else { Peek::Unsupported };
+        }
+        out.truncate(got as usize);
+        if got == 0 {
+            Peek::Empty
+        } else {
+            Peek::Data
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        PRIV_PIPE.with(|pp| {
+            let mut pp = pp.borrow_mut();
+            if pp.is_none() {
+                let mut fds = [0 as libc::c_int; 2];
+                if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                    return Peek::Unsupported;
+                }
+                *pp = Some(PrivPipe(fds[0], fds[1]));
+            }
+            let p = pp.as_ref().unwrap();
+            let n = loop {
+                let n = unsafe { libc::tee(f.as_raw_fd(), p.1, w, libc::SPLICE_F_NONBLOCK) };
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break n;
+            };
+            if n < 0 {
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EAGAIN) => Peek::Empty,
+                    _ => Peek::Unsupported,
+                };
+            }
+            if n == 0 {
+                return Peek::Eof;
+            }
+            // drain the private pipe completely (it must be empty for the next tee)
+            let n = n as usize;
+            out.resize(n, 0);
+            let mut have = 0;
+            while have < n {
+                let r = unsafe { libc::read(p.0, out[have..].as_mut_ptr() as *mut libc::c_void, n - have) };
+                if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if r <= 0 {
+                    break;
+                }
+                have += r as usize;
+            }
+            if have < n {
+                // cannot happen; start over cleanly with a new private pipe and read byte-wise
+                *pp = None;
+                out.clear();
+                return Peek::Unsupported;
+            }
+            Peek::Data
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (f, w);
+        Peek::Unsupported
+    }
+}
+
+/// Read until `out` has `n` bytes or EOF / error.
+fn read_full(mut f: &std::fs::File, out: &mut Vec<u8>, n: usize) {
+    out.clear();
+    out.resize(n, 0);
+    let mut have = 0;
+    while have < n {
+        match f.read(&mut out[have..]) {
+            Ok(0) => break,
+            Ok(k) => have += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out.truncate(have);
+}
+
+struct ByteSrc<'a> {
+    fd: Option<&'a crate::shell::Fd>,
+    kind: SrcKind,
+    buf: Vec<u8>,
+    pos: usize,
+    /// pipe: `buf[..base]` has been taken from the OS (pushback, a blocking 1-byte read, or
+    /// checked); `buf[base..]` is a peeked copy that is still in the pipe.
+    /// file: the OS offset corresponds to `buf[base]` (it can be `buf.len()` after a read).
+    base: usize,
+    /// pipe: every byte taken from the OS by this `read` (to parse again after a mismatch)
+    taken: Vec<u8>,
+    /// pipe: a prediction did not match what was really read; see `read_builtin`
+    desync: bool,
+    next_w: usize,
+    gens: (u64, u64),
+    scratch: Vec<u8>,
+    /// the file is exclusive to this shell: defer the hand-back (see `Window`)
+    excl: bool,
+    /// pipe: where this read's bytes start in `buf` (before it: used by earlier reads whose
+    /// bytes are taken from the pipe now - deferred hand-back)
+    rstart: usize,
+}
+
+impl<'a> ByteSrc<'a> {
+    fn new(io: &'a Io, fd: usize) -> ByteSrc<'a> {
+        let a = io.fds[fd].as_ref();
+        let kind = a.map_or(SrcKind::Byte, kind_cached);
+        let gens = gens();
+        // leftovers from an earlier read come first; they are already taken from the OS
+        let mut buf = a.map(take_pushback).unwrap_or_default();
+        let parked = buf.len();
+        let mut next_w = WIN_MIN;
+        let mut base = parked;
+        // where this read starts in `buf`: a window is handed on whole, its spent head skipped
+        let mut start = 0;
+        let mut excl = false;
+        if let Some(f) = a {
+            if kind != SrcKind::Byte {
+                if parked > 0 {
+                    // parked bytes come first; any window is settled and dropped (file: a
+                    // window cannot coexist with parked bytes - a failed seek turns the file
+                    // into Byte; pipe: the prediction is simply peeked again)
+                    settle_read_window();
+                } else if let Some((w, ws, os, nw, ex)) = take_window(f, kind) {
+                    next_w = nw;
+                    buf = w;
+                    start = ws;
+                    excl = ex;
+                    // pipe: buf[..os] is taken from the pipe (os < start: the hand-back of
+                    // earlier reads is still owed); file: the OS offset is at buf[os]
+                    base = os;
+                } else {
+                    excl = exclusive(f);
+                }
+            }
+        }
+        let taken = if kind == SrcKind::Pipe && base > start { buf[start..base].to_vec() } else { vec![] };
+        ByteSrc { fd: a, kind, buf, pos: start, base, taken, desync: false, next_w, gens, scratch: vec![], excl, rstart: start }
+    }
+
+    fn force_bytes(&mut self) {
+        if self.kind == SrcKind::Pipe {
+            // keep only what is really taken (parked bytes); the peeked copy is dropped
+            self.buf.truncate(self.base);
+            self.kind = SrcKind::Byte;
+        }
+    }
+
+    /// Bytes already in hand (so a `-t` wait must not block). A peeked pipe byte counts: it
+    /// is in the pipe, so reading it will not block either.
+    fn buffered(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
+    /// Before waiting for input (`read -t`): with everything in hand used up, take the used pipe
+    /// bytes now, so that "is there input?" sees only bytes nobody has used (a deferred hand-back
+    /// leaves them in the pipe, and poll / PeekNamedPipe would count them).
+    fn settle_before_wait(&mut self) {
+        if self.kind == SrcKind::Pipe && !self.desync && self.pos >= self.buf.len() {
+            self.take_pipe(self.buf.len());
+        }
+    }
+
+    /// Pipe: take `buf[base..upto]` from the OS for real and check it against the copy.
+    fn take_pipe(&mut self, upto: usize) -> bool {
+        let Some(f) = self.fd else { return true };
+        if upto <= self.base {
+            return true;
+        }
+        let want = upto - self.base;
+        let mut got = std::mem::take(&mut self.scratch);
+        read_full(f, &mut got, want);
+        let ok = got[..] == self.buf[self.base..upto];
+        // bytes before `rstart` belong to earlier reads (deferred hand-back), not to this one
+        let skip = self.rstart.saturating_sub(self.base).min(got.len());
+        self.taken.extend_from_slice(&got[skip..]);
+        if !ok && skip > 0 {
+            // an earlier read's bytes did not match: something read this pipe after all
+            mark_shared(f);
+        }
+        self.scratch = got;
+        if ok {
+            self.base = upto;
+        } else {
+            self.desync = true;
+        }
+        ok
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        if self.pos < self.buf.len() {
+            self.pos += 1;
+            return Some(self.buf[self.pos - 1]);
+        }
+        if self.desync {
+            return None;
+        }
+        let f: &std::fs::File = self.fd?;
+        match self.kind {
+            SrcKind::Byte => {
+                self.buf.clear();
+                self.pos = 0;
+                self.base = 0;
+                let mut b = [0u8; 1];
+                let mut f = f;
+                loop {
+                    match f.read(&mut b) {
+                        Ok(0) => return None,
+                        Ok(_) => return Some(b[0]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                }
+            }
+            SrcKind::Pipe => {
+                // everything peeked so far is part of this read: take it, then look again
+                if !self.take_pipe(self.buf.len()) {
+                    return None;
+                }
+                let w = self.next_w;
+                let mut buf = std::mem::take(&mut self.buf);
+                let r = peek_pipe(f, &mut buf, w);
+                self.buf = buf;
+                self.pos = 0;
+                self.base = 0;
+                self.rstart = 0;
+                match r {
+                    Peek::Data => {
+                        self.next_w = (w * 4).min(WIN_MAX);
+                        self.pos = 1;
+                        Some(self.buf[0])
+                    }
+                    Peek::Eof => None,
+                    Peek::Empty | Peek::Unsupported => {
+                        if matches!(r, Peek::Unsupported) {
+                            if let Some(fd) = self.fd {
+                                set_kind(fd, SrcKind::Byte);
+                            }
+                            self.kind = SrcKind::Byte;
+                        }
+                        // nothing waiting: block for one byte like bash, then peek again
+                        let mut b = [0u8; 1];
+                        let mut f = f;
+                        loop {
+                            match f.read(&mut b) {
+                                Ok(0) => return None,
+                                Ok(_) => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => return None,
+                            }
+                        }
+                        if self.kind == SrcKind::Pipe {
+                            self.taken.push(b[0]);
+                            self.buf.push(b[0]);
+                            self.base = 1;
+                            self.pos = 1;
+                        }
+                        Some(b[0])
+                    }
+                }
+            }
+            SrcKind::File => {
+                let mut f = f;
+                // the OS offset must be at the end of what we have before reading on
+                let ahead = self.buf.len() as i64 - self.base as i64;
+                if ahead != 0 && std::io::Seek::seek(&mut f, std::io::SeekFrom::Current(ahead)).is_err() {
+                    return None;
+                }
+                let w = self.next_w;
+                self.next_w = (w * 4).min(WIN_MAX);
+                self.buf.clear();
+                self.buf.resize(w, 0);
+                self.pos = 0;
+                self.base = 0;
+                self.rstart = 0;
+                loop {
+                    match f.read(&mut self.buf) {
+                        Ok(0) => {
+                            self.buf.clear();
+                            return None;
+                        }
+                        Ok(n) => {
+                            self.buf.truncate(n);
+                            self.base = n;
+                            self.pos = 1;
+                            return Some(self.buf[0]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            self.buf.clear();
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bulk slice scan for `read -r` without `-n`/`-N`/`-t`: copies whole slices up to `delim`
+    /// while preserving all `ByteSrc` window/pipe invariants identically to byte-by-byte `next()`.
+    fn read_raw_until(&mut self, delim: u8, out: &mut Vec<u8>) -> (bool, bool) {
+        loop {
+            if self.pos < self.buf.len() {
+                let avail = &self.buf[self.pos..];
+                if let Some(rel) = avail.iter().position(|&b| b == delim) {
+                    out.extend_from_slice(&avail[..rel]);
+                    self.pos += rel + 1;
+                    return (true, false);
+                }
+                out.extend_from_slice(avail);
+                self.pos = self.buf.len();
+            }
+            match self.next() {
+                Some(b) if b == delim => return (true, false),
+                Some(b) => out.push(b),
+                None => return (false, true),
+            }
+        }
+    }
+
+    /// Bulk slice scan for non-raw `read` without `-n`/`-N`/`-t`: copies slices until `delim` or `\\`.
+    fn read_escaped_until(&mut self, delim: u8, out: &mut Vec<u8>, escaped: &mut Vec<usize>) -> (bool, bool) {
+        loop {
+            if self.pos < self.buf.len() {
+                let avail = &self.buf[self.pos..];
+                if let Some(rel) = avail.iter().position(|&b| b == delim || b == b'\\') {
+                    let hit = avail[rel];
+                    out.extend_from_slice(&avail[..rel]);
+                    self.pos += rel + 1;
+                    if hit == delim {
+                        return (true, false);
+                    }
+                    // hit == b'\\'
+                    match self.next() {
+                        Some(b'\n') => continue,
+                        Some(n) => {
+                            escaped.push(out.len());
+                            out.push(n);
+                            continue;
+                        }
+                        None => return (false, true),
+                    }
+                }
+                out.extend_from_slice(avail);
+                self.pos = self.buf.len();
+            }
+            match self.next() {
+                Some(b) if b == b'\\' => match self.next() {
+                    Some(b'\n') => continue,
+                    Some(n) => {
+                        escaped.push(out.len());
+                        out.push(n);
+                    }
+                    None => return (false, true),
+                },
+                Some(b) if b == delim => return (true, false),
+                Some(b) => out.push(b),
+                None => return (false, true),
+            }
+        }
+    }
+
+    /// Done with this `read`: leave the OS exactly after the last byte used and keep the rest
+    /// as a window (or park it). Returns false when a pipe prediction turned out wrong; the
+    /// bytes really taken are then parked and the caller parses them again.
+    fn finish(&mut self) -> bool {
+        let Some(fd) = self.fd else { return true };
+        let pos = self.pos.min(self.buf.len());
+        match self.kind {
+            SrcKind::Byte => {
+                // parked bytes not used (only possible with pushback) go back
+                if pos < self.buf.len() {
+                    put_pushback(fd, self.buf.split_off(pos));
+                }
+            }
+            SrcKind::Pipe => {
+                if !self.desync && self.excl && pos >= self.base {
+                    // exclusive: the used bytes stay in the pipe until the window is settled
+                    let os = self.base;
+                    store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), pos, os, true, self.next_w, self.gens);
+                    self.pos = 0;
+                    return true;
+                }
+                if !self.desync {
+                    self.take_pipe(pos);
+                }
+                if self.desync {
+                    put_pushback(fd, std::mem::take(&mut self.taken));
+                    READ_WIN.with(|w| *w.borrow_mut() = None);
+                    return false;
+                }
+                // taken but unused (parked bytes / the blocking byte) go back first; the peeked
+                // rest is still in the pipe and becomes the next prediction
+                if pos < self.base {
+                    put_pushback(fd, self.buf[pos..self.base].to_vec());
+                }
+                let at = self.base.max(pos);
+                store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), at, at, self.excl, self.next_w, self.gens);
+            }
+            SrcKind::File => {
+                let mut f: &std::fs::File = fd;
+                let back = self.base as i64 - pos as i64; // OS offset is this far past the last used byte
+                if self.excl && back >= 0 {
+                    // exclusive: the offset stays at the end of the block until the window is settled
+                    let os = self.base;
+                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, os, true, self.next_w, self.gens);
+                    self.pos = 0;
+                    return true;
+                }
+                if back != 0 && std::io::Seek::seek(&mut f, std::io::SeekFrom::Current(-back)).is_err() {
+                    if back > 0 {
+                        put_pushback(fd, self.buf[pos..self.base].to_vec());
+                    }
+                    set_kind(fd, SrcKind::Byte);
+                    READ_WIN.with(|w| *w.borrow_mut() = None);
+                } else {
+                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, pos, false, self.next_w, self.gens);
+                }
+            }
+        }
+        self.buf.clear();
+        self.pos = 0;
+        true
+    }
+}
+
+/// Wait until `fd` has input (or EOF). `None` waits forever; returns false on timeout.
+fn wait_readable(io: &Io, fd: usize, timeout: Option<std::time::Duration>) -> bool {
+    let Some(f) = io.fds[fd].as_ref() else { return true };
+    let Some(t) = timeout else { return true };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let deadline = std::time::Instant::now() + t;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let r = unsafe { libc::poll(&mut p, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+            if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return r != 0;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetFileType;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        if unsafe { GetFileType(h) } != 3 {
+            return true; // files and NUL are always readable
+        }
+        let deadline = std::time::Instant::now() + t;
+        loop {
+            let mut avail: u32 = 0;
+            let ok = unsafe { PeekNamedPipe(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) };
+            if ok == 0 || avail > 0 {
+                return true; // data, or the writer is gone (EOF)
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+thread_local! {
+    /// Reusable line buffer for `read_builtin` (eliminates per-line Vec/String allocations in `while read` loops).
+    static READ_LINE_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(256));
+}
+
+fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut timeout: Option<std::time::Duration> = None;
+    let mut raw = false;
+    let mut prompt: Option<&str> = None;
+    let mut arr: Option<&str> = None;
+    let mut delim: Option<u8> = Some(b'\n');
+    let mut nchars: Option<usize> = None;
+    let mut exact = false;
+    let mut fd = 0usize;
+    let mut first_name: Option<&str> = None;
+    let mut extra_names: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with('-') && a.len() > 1 && first_name.is_none() {
+            if a == "-r" {
+                raw = true;
+                i += 1;
+                continue;
+            }
+            let bytes = a.as_bytes();
+            let mut k = 1usize;
+            while k < bytes.len() {
+                let b = bytes[k];
+                let take = |i: &mut usize, k: usize| -> Option<&str> {
+                    if k + 1 < bytes.len() {
+                        Some(&a[k + 1..])
+                    } else {
+                        *i += 1;
+                        args.get(*i).map(|s| s.as_str())
+                    }
+                };
+                match b {
+                    b'r' => raw = true,
+                    b's' | b'e' => {}
+                    b'p' => {
+                        prompt = take(&mut i, k);
+                        break;
+                    }
+                    b'a' => {
+                        arr = take(&mut i, k);
+                        break;
+                    }
+                    b'd' => {
+                        let d = take(&mut i, k).unwrap_or_default();
+                        delim = if d.is_empty() { Some(0) } else { Some(d.as_bytes()[0]) };
+                        break;
+                    }
+                    b'n' | b'N' => {
+                        exact = b == b'N';
+                        nchars = take(&mut i, k).and_then(|s| s.parse().ok());
+                        break;
+                    }
+                    b't' => {
+                        let v = take(&mut i, k).unwrap_or_default();
+                        match v.parse::<f64>() {
+                            Ok(x) if x >= 0.0 && x.is_finite() => timeout = Some(std::time::Duration::from_secs_f64(x)),
+                            _ => {
+                                sh.errmsg(io, &format!("read: {}: invalid timeout specification", v));
+                                return 1;
+                            }
+                        }
+                        break;
+                    }
+                    b'u' => {
+                        fd = take(&mut i, k).and_then(|s| s.parse().ok()).unwrap_or(0).min(9);
+                        break;
+                    }
+                    _ => {
+                        let ch = a[k..].chars().next().unwrap_or('?');
+                        sh.errmsg(io, &format!("read: -{}: invalid option", ch));
+                        return 2;
+                    }
+                }
+                k += 1;
+            }
+        } else if first_name.is_none() {
+            first_name = Some(a);
+        } else {
+            extra_names.push(a);
+        }
+        i += 1;
+    }
+    if let Some(p) = prompt {
+        // bash shows the prompt (on stderr) only when the input is a terminal
+        use std::io::IsTerminal;
+        if io.fds[fd].as_ref().is_some_and(|f| f.is_terminal()) {
+            io.err(p);
+        }
+    }
+    if timeout == Some(std::time::Duration::ZERO) {
+        // -t 0: only report whether input is waiting; nothing is read. A deferred hand-back is
+        // settled first: bytes already used would otherwise count as waiting
+        settle_read_window();
+        if io.fds[fd].as_ref().is_some_and(has_pushback) {
+            return 0;
+        }
+        return if wait_readable(io, fd, timeout) { 0 } else { 1 };
+    }
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut timed_out;
+    let mut buf = READ_LINE_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    let mut got_delim;
+    let mut eof;
+    let mut escaped_positions: Vec<usize> = Vec::new();
+    let mut attempt = 0;
+    'parse: loop {
+    timed_out = false;
+    buf.clear();
+    got_delim = false;
+    eof = false;
+    escaped_positions.clear();
+    let mut src = ByteSrc::new(io, fd);
+    if attempt >= 2 {
+        // another reader keeps taking bytes from this pipe under us: plain byte reads
+        src.force_bytes();
+    }
+    if !exact && nchars.is_none() && deadline.is_none() {
+        if let Some(d) = delim {
+            let (gd, ef) = if raw {
+                src.read_raw_until(d, &mut buf)
+            } else {
+                src.read_escaped_until(d, &mut buf, &mut escaped_positions)
+            };
+            got_delim = gd;
+            eof = ef;
+        }
+    } else {
+        loop {
+            if let Some(n) = nchars {
+                if String::from_utf8_lossy(&buf).chars().count() >= n {
+                    break;
+                }
+            }
+            if let Some(d) = deadline.filter(|_| !src.buffered()) {
+                src.settle_before_wait();
+                if !wait_readable(io, fd, Some(d.saturating_duration_since(std::time::Instant::now()))) {
+                    timed_out = true;
+                    break;
+                }
+            }
+            let b = match src.next() {
+                Some(b) => b,
+                None => {
+                    eof = true;
+                    break;
+                }
+            };
+            if !raw && b == b'\\' {
+                match src.next() {
+                    Some(b'\n') => continue,
+                    Some(n) => {
+                        escaped_positions.push(buf.len());
+                        buf.push(n);
+                        continue;
+                    }
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if !exact && Some(b) == delim {
+                got_delim = true;
+                break;
+            }
+            buf.push(b);
+        }
+    }
+    if src.finish() {
+        break 'parse;
+    }
+    // a pipe prediction was wrong: the bytes really taken are parked, parse them again
+    attempt += 1;
+    }
+
+    let status = if timed_out {
+        142
+    } else if eof && !got_delim && nchars.is_none() {
+        1
+    } else if eof && !got_delim && buf.is_empty() {
+        1
+    } else {
+        0
+    };
+
+    // Zero-allocation fast path for the 99% case: single target variable (or REPLY), no -a, no escapes.
+    if arr.is_none() && extra_names.is_empty() && escaped_positions.is_empty() {
+        let mut slice_end = buf.len();
+        if delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
+            slice_end -= 1;
+        }
+        let lossy_owned;
+        let line_s: &str = match std::str::from_utf8(&buf[..slice_end]) {
+            Ok(s) => s,
+            Err(_) => {
+                lossy_owned = String::from_utf8_lossy(&buf[..slice_end]).into_owned();
+                lossy_owned.as_str()
+            }
+        };
+        let target = first_name.unwrap_or("REPLY");
+        let val_s = if first_name.is_none() || exact {
+            line_s
+        } else {
+            let ifs = sh.ifs_str();
+            if ifs.is_empty() {
+                line_s
+            } else {
+                let sp = ifs.contains(' ');
+                let tb = ifs.contains('\t');
+                let nl = ifs.contains('\n');
+                if sp || tb || nl {
+                    line_s.trim_matches(|c: char| (c == ' ' && sp) || (c == '\t' && tb) || (c == '\n' && nl))
+                } else {
+                    line_s
+                }
+            }
+        };
+        let r = sh.set_var_str(target, val_s);
+        if buf.capacity() <= 64 * 1024 {
+            READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
+        }
+        if let Err(e) = r {
+            sh.errmsg(io, &format!("read: {}", e));
+            return 1;
+        }
+        return status;
+    }
+
+    // General path: multiple variables, -a array, or backslash-escaped positions.
+    let mut line = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    if delim == Some(b'\n') && line.ends_with('\r') && path::IS_WIN {
+        line.pop();
+    }
+    let ifs = sh.ifs();
+    if exact && arr.is_none() && first_name.is_some() {
+        let first = first_name.unwrap();
+        if let Err(e) = sh.set_var(first, line) {
+            sh.errmsg(io, &format!("read: {}", e));
+            return 1;
+        }
+        for n in extra_names {
+            if let Err(e) = sh.set_var_str(n, "") {
+                sh.errmsg(io, &format!("read: {}", e));
+                return 1;
+            }
+        }
+        return status;
+    }
+    if let Some(a) = arr {
+        let fields: Vec<String> = split_ifs(&line, &ifs, usize::MAX);
+        let _ = sh.set_array(a, fields);
+        return status;
+    }
+    if first_name.is_none() {
+        let _ = sh.set_var("REPLY", line);
+        return status;
+    }
+    let mut names = Vec::with_capacity(1 + extra_names.len());
+    names.push(first_name.unwrap());
+    names.extend(extra_names);
+    let is_ws = |c: char| (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
+    let esc: Vec<bool> = line.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect();
+    let fields = split_ifs_esc(&line, &esc, &ifs, names.len());
+    for (k, n) in names.iter().enumerate() {
+        let mut v = fields.get(k).cloned().unwrap_or_default();
+        if k == names.len() - 1 && escaped_positions.is_empty() {
+            v = v.trim_end_matches(is_ws).to_string();
+        }
+        if let Err(e) = sh.set_var(n, v) {
+            sh.errmsg(io, &format!("read: {}", e));
+            return 1;
+        }
+    }
+    status
+}
+
+/// Split for `read`: at most `max` fields, the last one takes the rest of the line.
+fn split_ifs(line: &str, ifs: &str, max: usize) -> Vec<String> {
+    split_ifs_esc(line, &[], ifs, max)
+}
+
+/// Like split_ifs; `esc[i]` marks characters that were backslash-escaped (never separators).
+fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String> {
+    let cs: Vec<char> = line.chars().collect();
+    let e = |i: usize| esc.get(i).copied().unwrap_or(false);
+    let is_ws_at = |i: usize| !e(i) && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n') && ifs.contains(cs[i]);
+    let is_sep_at = |i: usize| !e(i) && ifs.contains(cs[i]);
+    let mut i = 0;
+    while i < cs.len() && is_ws_at(i) {
+        i += 1;
+    }
+    let mut out = vec![];
+    while i < cs.len() {
+        if out.len() + 1 == max {
+            let mut end = cs.len();
+            while end > i && is_ws_at(end - 1) {
+                end -= 1;
+            }
+            out.push(cs[i..end].iter().collect());
+            return out;
+        }
+        let st = i;
+        while i < cs.len() && !is_sep_at(i) {
+            i += 1;
+        }
+        out.push(cs[st..i].iter().collect());
+        // consume separator: ws* [nonws] ws*
+        while i < cs.len() && is_ws_at(i) {
+            i += 1;
+        }
+        if i < cs.len() && is_sep_at(i) && !is_ws_at(i) {
+            i += 1;
+            while i < cs.len() && is_ws_at(i) {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut trim = false;
+    let mut name = "MAPFILE".to_string();
+    let mut delim = b'\n';
+    let mut count = 0usize;
+    let mut skip = 0usize;
+    let mut origin: Option<usize> = None;
+    let mut fd = 0usize;
+    let mut i = 0;
+    let num = |v: Option<&String>| -> Option<usize> { v.and_then(|s| s.parse().ok()) };
+    while i < args.len() {
+        let a = args[i].as_str();
+        // -n2 / -u3 style (value glued to the option) as well as -n 2
+        let (opt, glued) = if a.len() > 2 && a.starts_with('-') && "dnsuOC".contains(&a[1..2]) { (&a[..2], Some(a[2..].to_string())) } else { (a, None) };
+        let val = |i: &mut usize| -> Option<String> {
+            if glued.is_some() {
+                glued.clone()
+            } else {
+                *i += 1;
+                args.get(*i).cloned()
+            }
+        };
+        match opt {
+            "-t" => trim = true,
+            "-d" => delim = val(&mut i).and_then(|s| s.bytes().next()).unwrap_or(0),
+            "-n" => match num(val(&mut i).as_ref()) {
+                Some(n) => count = n,
+                None => {
+                    sh.errmsg(io, "mapfile: invalid line count");
+                    return 1;
+                }
+            },
+            "-s" => skip = num(val(&mut i).as_ref()).unwrap_or(0),
+            "-O" => origin = num(val(&mut i).as_ref()),
+            "-u" => match num(val(&mut i).as_ref()) {
+                Some(n) if n <= 9 && io.fds[n].is_some() => fd = n,
+                v => {
+                    sh.errmsg(io, &format!("mapfile: {}: invalid file descriptor specification", v.map(|n| n.to_string()).unwrap_or_default()));
+                    return 1;
+                }
+            },
+            "-C" | "-c" => {
+                let _ = val(&mut i);
+            }
+            "--" => {}
+            a => name = a.to_string(),
+        }
+        i += 1;
+    }
+    let mut items: Vec<String> = vec![];
+    let push = |items: &mut Vec<String>, mut cur: Vec<u8>, ended: bool| {
+        if trim && ended {
+            cur.pop();
+        }
+        items.push(String::from_utf8_lossy(&cur).into_owned());
+    };
+    if count > 0 {
+        // only `skip + count` records may be taken: the rest belongs to whoever reads next
+        // (bash reads them one at a time); read them like `read -r -d DELIM` does
+        let mut seen = 0usize;
+        while seen < skip + count {
+            match read_record(io, fd, delim) {
+                Some((rec, ended)) => {
+                    if seen >= skip {
+                        push(&mut items, rec, ended);
+                    }
+                    seen += 1;
+                }
+                None => break,
+            }
+        }
+    } else if let Some(f) = &io.fds[fd] {
+        // bytes a `read` took but did not use come first
+        let mut data = take_pushback(f);
+        let _ = (&**f).read_to_end(&mut data);
+        let mut cur = vec![];
+        let mut seen = 0usize;
+        for b in data {
+            cur.push(b);
+            if b == delim {
+                if seen >= skip {
+                    push(&mut items, std::mem::take(&mut cur), true);
+                } else {
+                    cur.clear();
+                }
+                seen += 1;
+            }
+        }
+        if !cur.is_empty() && seen >= skip {
+            push(&mut items, cur, false);
+        }
+    }
+    match origin {
+        None => {
+            let _ = sh.set_array(&name, items);
+        }
+        Some(o) => {
+            // -O: assign from index o on, keeping the elements before it
+            for (k, v) in items.into_iter().enumerate() {
+                let i = (o + k).to_string();
+                let _ = sh.set_elem(&name, &i, (o + k) as i64, v);
+            }
+        }
+    }
+    0
+}
+
+/// One record up to `delim` (included in the result, flagged by the bool) from fd, taken the
+/// same way `read` takes a line (exact, pipes peeked, files windowed). None at EOF with no data.
+fn read_record(io: &Io, fd: usize, delim: u8) -> Option<(Vec<u8>, bool)> {
+    let mut attempt = 0;
+    loop {
+        let mut buf = vec![];
+        let mut ended = false;
+        let mut src = ByteSrc::new(io, fd);
+        if attempt >= 2 {
+            src.force_bytes();
+        }
+        while let Some(b) = src.next() {
+            buf.push(b);
+            if b == delim {
+                ended = true;
+                break;
+            }
+        }
+        if src.finish() {
+            return if buf.is_empty() { None } else { Some((buf, ended)) };
+        }
+        attempt += 1;
+    }
+}
+
+// ------------------------------------------------------------ type etc.
+
+fn describe_cmd(sh: &Shell, n: &str) -> Option<(String, String)> {
+    // (kind, path-ish)
+    const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function", "[[", "]]", "{", "}", "!", "in", "time"];
+    if KW.contains(&n) {
+        return Some(("keyword".into(), n.into()));
+    }
+    if sh.funcs.contains_key(n) {
+        return Some(("function".into(), n.into()));
+    }
+    if is_builtin(n) {
+        return Some(("builtin".into(), n.into()));
+    }
+    match sh.resolve_command(n) {
+        crate::shell::Resolved::Applet(a) => Some(("applet".into(), a)),
+        crate::shell::Resolved::Path(p) => Some(("file".into(), path::to_posix(&p))),
+        crate::shell::Resolved::SelfShell => std::env::current_exe().ok().map(|p| ("file".to_string(), path::to_posix(&p))),
+        crate::shell::Resolved::NotFound => None,
+    }
+}
+
+fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
+    let mut st = 0;
+    let mut tflag = false;
+    let mut pflag = false;
+    let mut aflag = false;
+    for a in args {
+        match a.as_str() {
+            "-t" => {
+                tflag = true;
+                continue;
+            }
+            "-p" | "-P" => {
+                pflag = true;
+                continue;
+            }
+            "-a" => {
+                aflag = true;
+                continue;
+            }
+            "-f" => continue,
+            _ => {}
+        }
+        if aflag {
+            // every meaning of the name, in lookup order (keyword, function, builtin, applet, PATH)
+            let mut all: Vec<(String, String)> = vec![];
+            const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function", "[[", "]]", "{", "}", "!", "in", "time"];
+            if KW.contains(&a.as_str()) {
+                all.push(("keyword".into(), a.clone()));
+            }
+            if sh.funcs.contains_key(a.as_str()) {
+                all.push(("function".into(), a.clone()));
+            }
+            if is_builtin(a) {
+                all.push(("builtin".into(), a.clone()));
+            }
+            if !a.contains('/') {
+                match sh.resolve_command(a) {
+                    crate::shell::Resolved::Applet(x) => all.push(("applet".into(), x)),
+                    crate::shell::Resolved::SelfShell => {
+                        if let Ok(p) = std::env::current_exe() {
+                            all.push(("file".into(), path::to_posix(&p)));
+                        }
+                    }
+                    _ => {}
+                }
+                for p in sh.all_path_hits(a) {
+                    let p = path::to_posix(&p);
+                    if !all.iter().any(|(_, q)| *q == p) {
+                        all.push(("file".into(), p));
+                    }
+                }
+            } else if let Some(d) = describe_cmd(sh, a) {
+                all.push(d);
+            }
+            if all.is_empty() {
+                if name == "type" && !tflag {
+                    sh.errmsg(io, &format!("type: {}: not found", a));
+                }
+                st = 1;
+            }
+            for (kind, p) in all {
+                if name == "which" || pflag {
+                    if kind == "file" || kind == "applet" {
+                        io.out(&format!("{}\n", p));
+                    }
+                } else if tflag {
+                    let k = if kind == "applet" { "file" } else { kind.as_str() };
+                    io.out(&format!("{}\n", k));
+                } else {
+                    let s = match kind.as_str() {
+                        "keyword" => format!("{} is a shell keyword", a),
+                        "function" => format!("{} is a function", a),
+                        "builtin" => format!("{} is a shell builtin", a),
+                        "applet" => format!("{} is a flash-sh applet (built-in coreutils)", a),
+                        _ => format!("{} is {}", a, p),
+                    };
+                    io.out(&format!("{}\n", s));
+                }
+            }
+            continue;
+        }
+        match describe_cmd(sh, a) {
+            None => {
+                if name == "type" && !tflag {
+                    sh.errmsg(io, &format!("type: {}: not found", a));
+                }
+                st = 1;
+            }
+            Some((kind, p)) => {
+                if name == "which" || pflag {
+                    if kind == "file" || kind == "applet" {
+                        io.out(&format!("{}\n", p));
+                    } else if name == "which" {
+                        io.out(&format!("{}\n", a));
+                    }
+                } else if tflag {
+                    let k = if kind == "applet" { "file" } else { kind.as_str() };
+                    io.out(&format!("{}\n", k));
+                } else {
+                    let s = match kind.as_str() {
+                        "keyword" => format!("{} is a shell keyword", a),
+                        "function" => format!("{} is a function", a),
+                        "builtin" => format!("{} is a shell builtin", a),
+                        "applet" => format!("{} is a flash-sh applet (built-in coreutils)", a),
+                        _ => format!("{} is {}", a, p),
+                    };
+                    io.out(&format!("{}\n", s));
+                }
+            }
+        }
+    }
+    st
+}
+
+fn command_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    let mut i = 0;
+    let mut v = false;
+    let mut vv = false;
+    while i < args.len() && args[i].starts_with('-') {
+        match args[i].as_str() {
+            "-v" => v = true,
+            "-V" => vv = true,
+            "-p" => {}
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    let rest = &args[i..];
+    if rest.is_empty() {
+        return Ok(0);
+    }
+    if v || vv {
+        let mut st = 0;
+        for a in rest {
+            match describe_cmd(sh, a) {
+                Some((kind, p)) => {
+                    if vv {
+                        io.out(&format!("{} is {}\n", a, if kind == "file" { p } else { format!("a shell {}", kind) }));
+                    } else {
+                        io.out(&format!("{}\n", if kind == "file" { p } else { a.clone() }));
+                    }
+                }
+                None => st = 1,
+            }
+        }
+        return Ok(st);
+    }
+    // run skipping functions
+    if is_builtin(&rest[0]) {
+        return run(sh, rest, io);
+    }
+    sh.run_external(rest, &[], io)
+}
+
+// ----------------------------------------------------------------- trap
+
+fn trap_name(s: &str) -> Option<String> {
+    let u = s.to_ascii_uppercase();
+    let u = u.strip_prefix("SIG").unwrap_or(&u).to_string();
+    match u.as_str() {
+        "0" | "EXIT" => return Some("EXIT".into()),
+        "ERR" | "DEBUG" | "RETURN" => return Some(u),
+        _ => {}
+    }
+    crate::jobs::sig_num(&u).filter(|&n| n > 0).and_then(crate::jobs::sig_name).map(|n| n.to_string())
+}
+
+fn trap_sort_key(n: &str) -> (i32, String) {
+    match n {
+        "EXIT" => (0, String::new()),
+        "DEBUG" => (100, String::new()),
+        "ERR" => (101, String::new()),
+        "RETURN" => (102, String::new()),
+        _ => (crate::jobs::sig_num(n).unwrap_or(99), n.to_string()),
+    }
+}
+
+fn trap_display(n: &str) -> String {
+    if matches!(n, "EXIT" | "DEBUG" | "ERR" | "RETURN") {
+        n.to_string()
+    } else {
+        format!("SIG{}", n)
+    }
+}
+
+fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut args: Vec<String> = args.to_vec();
+    if args.first().map(|a| a == "--").unwrap_or(false) {
+        args.remove(0);
+    }
+    if args.is_empty() || args[0] == "-p" || args[0] == "-P" {
+        let want: Vec<String> = args.iter().skip(1).filter_map(|a| trap_name(a)).collect();
+        let mut v: Vec<(&String, &String)> = sh.traps.iter().filter(|(k, _)| want.is_empty() || want.contains(k)).collect();
+        v.sort_by_key(|(k, _)| trap_sort_key(k));
+        let mut out = String::new();
+        for (sig, cmd) in v {
+            out.push_str(&format!("trap -- '{}' {}\n", cmd.replace('\'', "'\\''"), trap_display(sig)));
+        }
+        io.out(&out);
+        return 0;
+    }
+    if args[0] == "-l" {
+        let mut s = String::new();
+        for (k, (n, name)) in crate::jobs::SIGNALS.iter().enumerate() {
+            s.push_str(&format!("{:>2}) SIG{}", n, name));
+            s.push(if k % 5 == 4 { '\n' } else { '\t' });
+        }
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        io.out(&s);
+        return 0;
+    }
+    // `trap N...` with a number first means "reset these"
+    let reset_form = args.len() == 1 || args[0].parse::<i32>().is_ok() && trap_name(&args[0]).is_some();
+    let (action, sigs): (Option<String>, &[String]) = if reset_form {
+        (None, &args[..])
+    } else if args[0] == "-" {
+        (None, &args[1..])
+    } else {
+        (Some(args[0].clone()), &args[1..])
+    };
+    let mut st = 0;
+    for s in sigs {
+        match trap_name(s) {
+            Some(name) => match &action {
+                None => {
+                    sh.traps.remove(&name);
+                }
+                Some(a) => {
+                    sh.traps.insert(name, a.clone());
+                }
+            },
+            None => {
+                sh.errmsg(io, &format!("trap: {}: invalid signal specification", s));
+                st = 1;
+            }
+        }
+    }
+    st
+}
+
+// -------------------------------------------------------------- getopts
+
+fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    if args.len() < 2 {
+        sh.errmsg(io, "getopts: usage: getopts optstring name [arg ...]");
+        return 2;
+    }
+    let optstring = &args[0];
+    let var = &args[1];
+    let params: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { sh.pos.clone() };
+    let silent = optstring.starts_with(':');
+    let mut optind: usize = sh.get_str("OPTIND").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    if optind == 1 && sh.getopts_sub == 0 {
+        sh.getopts_sub = 1;
+    }
+    let finish = |sh: &mut Shell, optind: usize| {
+        let _ = sh.set_var("OPTIND", optind.to_string());
+        let _ = sh.set_var(var, "?".into());
+        let _ = sh.unset_var("OPTARG");
+        sh.getopts_sub = 1;
+        1
+    };
+    let arg = match params.get(optind - 1) {
+        Some(a) => a.clone(),
+        None => return finish(sh, optind),
+    };
+    if sh.getopts_sub == 1 {
+        if arg == "--" {
+            return finish(sh, optind + 1);
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return finish(sh, optind);
+        }
+    }
+    let cs: Vec<char> = arg.chars().collect();
+    let sub = sh.getopts_sub.min(cs.len().saturating_sub(1)).max(1);
+    let c = cs[sub];
+    let mut next_sub = sub + 1;
+    let pos = optstring.trim_start_matches(':').find(c);
+    let takes = pos.map(|p| optstring.trim_start_matches(':')[p + c.len_utf8()..].starts_with(':')).unwrap_or(false);
+    let mut status = 0;
+    if pos.is_none() || c == ':' {
+        let _ = sh.set_var(var, "?".into());
+        if silent {
+            let _ = sh.set_var("OPTARG", c.to_string());
+        } else {
+            sh.errmsg(io, &format!("illegal option -- {}", c));
+            let _ = sh.unset_var("OPTARG");
+        }
+    } else if takes {
+        if next_sub < cs.len() {
+            let _ = sh.set_var("OPTARG", cs[next_sub..].iter().collect());
+            next_sub = cs.len();
+        } else if let Some(nx) = params.get(optind) {
+            let _ = sh.set_var("OPTARG", nx.clone());
+            optind += 1;
+        } else {
+            if silent {
+                let _ = sh.set_var(var, ":".into());
+                let _ = sh.set_var("OPTARG", c.to_string());
+            } else {
+                let _ = sh.set_var(var, "?".into());
+                sh.errmsg(io, &format!("option requires an argument -- {}", c));
+            }
+            optind += 1;
+            sh.getopts_sub = 1;
+            let _ = sh.set_var("OPTIND", optind.to_string());
+            return status;
+        }
+        let _ = sh.set_var(var, c.to_string());
+    } else {
+        let _ = sh.set_var(var, c.to_string());
+        let _ = sh.unset_var("OPTARG");
+    }
+    if next_sub >= cs.len() {
+        optind += 1;
+        sh.getopts_sub = 1;
+    } else {
+        sh.getopts_sub = next_sub;
+    }
+    let _ = sh.set_var("OPTIND", optind.to_string());
+    status = 0;
+    status
+}
+
+fn wait_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut any = false;
+    let mut ids = vec![];
+    for a in args {
+        match a.as_str() {
+            "-n" => any = true,
+            "-f" => {}
+            _ => ids.push(a.clone()),
+        }
+    }
+    if any && ids.is_empty() {
+        return sh.wait_any().unwrap_or(127);
+    }
+    if ids.is_empty() {
+        return sh.wait_jobs(None);
+    }
+    if any {
+        // wait -n ID...: first of the given jobs to finish
+        loop {
+            {
+                let mut j = sh.jobs.lock().unwrap();
+                let idx: Vec<usize> = ids.iter().filter_map(|x| j.find(x)).collect();
+                if idx.is_empty() {
+                    return 127;
+                }
+                for i in idx {
+                    if j.list[i].poll() {
+                        let e = j.list.remove(i);
+                        return e.status.unwrap_or(0);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    let mut st = 0;
+    for a in &ids {
+        st = match sh.wait_spec(a) {
+            Some(s) => s,
+            None => {
+                if a.starts_with('%') {
+                    sh.errmsg(io, &format!("wait: {}: no such job", a));
+                } else if a.parse::<u32>().is_ok() {
+                    sh.errmsg(io, &format!("wait: pid {} is not a child of this shell", a));
+                } else {
+                    sh.errmsg(io, &format!("wait: `{}': not a pid or valid job spec", a));
+                }
+                127
+            }
+        };
+    }
+    st
+}
+
+fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut only_pid = false;
+    let mut long = false;
+    let mut running_only = false;
+    let mut specs = vec![];
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for c in a[1..].chars() {
+                match c {
+                    'p' => only_pid = true,
+                    'l' => long = true,
+                    'r' => running_only = true,
+                    's' | 'n' => {}
+                    _ => {
+                        sh.errmsg(io, &format!("jobs: -{}: invalid option", c));
+                        return 2;
+                    }
+                }
+            }
+        } else {
+            specs.push(a.clone());
+        }
+    }
+    let mut j = sh.jobs.lock().unwrap();
+    let n = j.list.len();
+    let mut out = String::new();
+    let mut done = vec![];
+    for i in 0..n {
+        if !specs.is_empty() && !specs.iter().any(|s| j.find(s) == Some(i)) {
+            continue;
+        }
+        let finished = j.list[i].poll();
+        let e = &j.list[i];
+        if running_only && finished {
+            continue;
+        }
+        if only_pid {
+            out.push_str(&format!("{}\n", e.pid));
+            continue;
+        }
+        let mark = if i + 1 == n { '+' } else if i + 2 == n { '-' } else { ' ' };
+        let state = match e.status {
+            None => "Running".to_string(),
+            Some(0) => "Done".to_string(),
+            Some(s) if s > 128 => crate::jobs::sig_name(s - 128).map_or(format!("Exit {}", s), |n| match n {
+                "TERM" => "Terminated".into(),
+                "KILL" => "Killed".into(),
+                "INT" => "Interrupt".into(),
+                "HUP" => "Hangup".into(),
+                other => other.to_string(),
+            }),
+            Some(s) => format!("Exit {}", s),
+        };
+        let cmd = if finished { e.cmd.trim_end_matches(" &").to_string() } else { e.cmd.clone() };
+        if long {
+            out.push_str(&format!("[{}]{} {:>5} {:<24}{}\n", e.num, mark, e.pid, state, cmd));
+        } else {
+            out.push_str(&format!("[{}]{}  {:<24}{}\n", e.num, mark, state, cmd));
+        }
+        if finished {
+            done.push(i);
+        }
+    }
+    // like bash: a finished job is reported once, then forgotten
+    for i in done.into_iter().rev() {
+        j.list.remove(i);
+    }
+    drop(j);
+    io.out(&out);
+    0
+}
+
+fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    use crate::jobs;
+    let mut st = 0;
+    let mut sig = 15;
+    let mut i = 0;
+    let mut list = false;
+    let mut targets = vec![];
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            targets.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if a == "-l" || a == "-L" {
+            list = true;
+        } else if a == "-s" || a == "-n" {
+            i += 1;
+            let v = args.get(i).cloned().unwrap_or_default();
+            match jobs::sig_num(&v) {
+                Some(n) => sig = n,
+                None => {
+                    sh.errmsg(io, &format!("kill: {}: invalid signal specification", v));
+                    return 1;
+                }
+            }
+        } else if a.starts_with('-') && a.len() > 1 && !list {
+            match jobs::sig_num(&a[1..]) {
+                Some(n) => sig = n,
+                None => {
+                    sh.errmsg(io, &format!("kill: {}: invalid signal specification", &a[1..]));
+                    return 1;
+                }
+            }
+        } else {
+            targets.push(a.clone());
+        }
+        i += 1;
+    }
+    if list {
+        if targets.is_empty() {
+            let mut s = String::new();
+            for (k, (n, name)) in jobs::SIGNALS.iter().enumerate() {
+                s.push_str(&format!("{:>2}) SIG{}", n, name));
+                s.push(if k % 5 == 4 { '\n' } else { '\t' });
+            }
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            io.out(&s);
+            return 0;
+        }
+        for t in &targets {
+            if let Ok(n) = t.parse::<i32>() {
+                let n = if n > 128 { n - 128 } else { n };
+                match jobs::sig_name(n) {
+                    Some(name) => {
+                        io.out(&format!("{}\n", name));
+                    }
+                    None => {
+                        sh.errmsg(io, &format!("kill: {}: invalid signal specification", t));
+                        st = 1;
+                    }
+                }
+            } else {
+                match jobs::sig_num(t) {
+                    Some(n) => {
+                        io.out(&format!("{}\n", n));
+                    }
+                    None => {
+                        sh.errmsg(io, &format!("kill: {}: invalid signal specification", t));
+                        st = 1;
+                    }
+                }
+            }
+        }
+        return st;
+    }
+    if targets.is_empty() {
+        sh.errmsg(io, "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
+        return 2;
+    }
+    for t in &targets {
+        // our own jobs first (pid or %spec)
+        {
+            let j = sh.jobs.lock().unwrap();
+            if let Some(k) = j.find(t) {
+                if !jobs::signal_entry(&j.list[k], sig) {
+                    if sig != 0 {
+                        drop(j);
+                        sh.errmsg(io, &format!("kill: ({}) - No such process", t));
+                    }
+                    st = 1;
+                }
+                continue;
+            }
+        }
+        if t.starts_with('%') {
+            sh.errmsg(io, &format!("kill: {}: no such job", t));
+            st = 1;
+            continue;
+        }
+        let pid: u32 = match t.parse() {
+            Ok(p) => p,
+            Err(_) => {
+                sh.errmsg(io, &format!("kill: {}: arguments must be process or job IDs", t));
+                st = 1;
+                continue;
+            }
+        };
+        // the shell itself or the current subshell: behave like a delivered signal
+        if pid == sh.bashpid || pid == sh.shell_pid && sh.subshell == 0 {
+            if sig == 0 {
+                continue;
+            }
+            let name = jobs::sig_name(sig).unwrap_or("");
+            match sh.traps.get(name).cloned() {
+                Some(cmd) if cmd.is_empty() => continue, // ignored
+                Some(cmd) => {
+                    crate::shell::SIG_TRAP_PENDING.with(|p| p.borrow_mut().push(cmd));
+                    continue;
+                }
+                None => {
+                    if matches!(sig, 17 | 18 | 23 | 28) {
+                        continue; // CHLD CONT URG WINCH: ignored by default
+                    }
+                    crate::shell::SELF_SIGNAL.with(|s| s.set(sig));
+                    continue;
+                }
+            }
+        }
+        if pid == sh.shell_pid {
+            // `kill $$` from a subshell thread: signal the whole shell process
+            crate::shell::flush_out();
+            #[cfg(unix)]
+            {
+                unsafe {
+                    libc::kill(pid as i32, sig);
+                }
+                continue;
+            }
+            #[cfg(windows)]
+            crate::proc::kill_all_and_exit(128 + sig, None);
+        }
+        if !jobs::signal_pid(pid, sig) {
+            if sig != 0 {
+                sh.errmsg(io, &format!("kill: ({}) - No such process", pid));
+            }
+            st = 1;
+        }
+    }
+    st
+}
+
+#[cfg(test)]
+mod builtin_table_tests {
+    #[test]
+    fn is_builtin_matches_list() {
+        for b in super::BUILTINS {
+            assert!(super::is_builtin(b), "{}", b);
+        }
+        assert_eq!(super::BUILTINS.len(), 52);
+        assert!(!super::is_builtin("ls") && !super::is_builtin("") && !super::is_builtin("[["));
+    }
+}

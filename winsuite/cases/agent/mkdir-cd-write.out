@@ -1,0 +1,6 @@
+.:
+src
+
+./src:
+main.py
+1 src/main.py

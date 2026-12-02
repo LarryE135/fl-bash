@@ -1,0 +1,145 @@
+//! In-process fast paths for built-in applets: avoids Windows process-spawn latency (~15-20 ms
+//! per command) by executing applets directly on the current thread (pipeline stages already run
+//! on dedicated threads). `sleep`, `xargs`, `find -exec`, and `env CMD` spawn child processes
+//! so Job Object termination and external environment isolation work as expected.
+use crate::applets::{fs_ops, small, sys_ops, text};
+use crate::shell::{Io, Shell};
+use std::path::Path;
+
+pub fn enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLASH_SH_NO_INPROC").is_none())
+}
+
+/// True if `argv[0]` with `args` can execute completely statelessly (needs only `cwd`, optional
+/// `TZ`, and `&Io` — no `&Shell` clone needed for pipeline stages).
+pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
+    match name {
+        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "tac" | "paste"
+        | "comm" | "nl" | "fold" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
+        | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
+        | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami" | "sed"
+        | "grep" | "egrep" | "fgrep" | "awk" | "gawk" | "diff" | "jq" | "cygpath" | "md5sum"
+        | "sha256sum" | "nproc" | "cmp" => true,
+        "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-newer")),
+        _ => false,
+    }
+}
+
+/// Run a stateless built-in applet without needing a `&Shell` reference.
+pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io) -> Option<i32> {
+    let args = &argv[1..];
+    match argv[0].as_str() {
+        // Text utilities
+        "cat" => Some(text::cat(args, io, cwd)),
+        "head" => Some(text::head(args, io, cwd)),
+        "tail" => Some(text::tail(args, io, cwd)),
+        "wc" => Some(text::wc(args, io, cwd)),
+        "sort" => Some(text::sort(args, io, cwd)),
+        "uniq" => Some(text::uniq(args, io, cwd)),
+        "cut" => Some(text::cut(args, io, cwd)),
+        "tr" => Some(text::tr(args, io)),
+        "tee" => Some(text::tee(args, io, cwd)),
+        "tac" => Some(text::tac(args, io, cwd)),
+        "paste" => Some(text::paste(args, io, cwd)),
+        "comm" => Some(text::comm(args, io, cwd)),
+        "nl" => Some(text::nl(args, io, cwd)),
+        "fold" => Some(text::fold(args, io, cwd)),
+        "join" => Some(text::join(args, io, cwd)),
+        "split" => Some(text::split(args, io, cwd)),
+        "shuf" => Some(text::shuf(args, io, cwd)),
+        "base64" => Some(text::base64(args, io, cwd)),
+        "od" => Some(text::od(args, io, cwd)),
+        "seq" => Some(text::seq(args, io)),
+        "expr" => Some(text::expr(args, io)),
+        "basename" => Some(text::basename(args, io)),
+        "dirname" => Some(text::dirname(args, io)),
+        "yes" => Some(text::yes(args, io)),
+        // Filesystem utilities
+        "mkdir" => Some(fs_ops::mkdir(args, io, cwd)),
+        "rm" => Some(fs_ops::rm(args, io, cwd)),
+        "rmdir" => Some(fs_ops::rmdir(args, io, cwd)),
+        "cp" => Some(fs_ops::cp(args, io, cwd)),
+        "mv" => Some(fs_ops::mv(args, io, cwd)),
+        "touch" => Some(fs_ops::touch(args, io, cwd)),
+        "ls" => Some(fs_ops::ls(args, io, cwd)),
+        "ln" => Some(fs_ops::ln(args, io, cwd)),
+        "realpath" => Some(fs_ops::realpath(args, io, cwd)),
+        "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
+        "du" => Some(fs_ops::du(args, io, cwd)),
+        // System & time utilities
+        "date" => Some(sys_ops::date(args, io, cwd, tz)),
+        "uname" => Some(sys_ops::uname(args, io)),
+        "whoami" => Some(sys_ops::whoami(args, io)),
+        // Specialized applets
+        "sed" => Some(crate::applets::sed::run(args.to_vec(), io, cwd.to_path_buf())),
+        "grep" | "egrep" | "fgrep" => {
+            let mut a: Vec<String> = args.to_vec();
+            match argv[0].as_str() {
+                "egrep" => a.insert(0, "-E".into()),
+                "fgrep" => a.insert(0, "-F".into()),
+                _ => {}
+            }
+            Some(crate::applets::grep::run(a, io, cwd.to_path_buf()))
+        }
+        "awk" | "gawk" => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf())),
+        "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf())),
+        "jq" => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
+        "cygpath" => Some(crate::path::cygpath(args, io)),
+        "md5sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Md5, args.to_vec(), io, cwd.to_path_buf())),
+        "sha256sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Sha256, args.to_vec(), io, cwd.to_path_buf())),
+        "nproc" => Some(small::nproc(args, io)),
+        "cmp" => Some(small::cmp(args, io, cwd)),
+        "find" if !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-newer")) => {
+            Some(crate::applets::find::run_inproc(args.to_vec(), io, cwd.to_path_buf()))
+        }
+        _ => None,
+    }
+}
+
+/// Try to run `argv` in-process. `None` = fall back to spawning the applet process.
+pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io) -> Option<i32> {
+    let args = &argv[1..];
+    match argv[0].as_str() {
+        "printenv" => Some(sys_ops::printenv_inproc(sh, args, io)),
+        "env" => sys_ops::env_inproc(sh, args, io),
+        "date" => {
+            let tz_tmp = temps.iter().rev().find(|(k, _)| k == "TZ").map(|(_, v)| v.clone());
+            let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
+            Some(sys_ops::date(args, io, &sh.cwd, tz.as_deref()))
+        }
+        _ => try_run_stateless(argv, &sh.cwd, None, io),
+    }
+}
+
+pub fn dirname_of(s: &str) -> String {
+    if s.is_empty() {
+        return ".".into();
+    }
+    let t = s.trim_end_matches('/');
+    if t.is_empty() {
+        return "/".into();
+    }
+    match t.rfind('/') {
+        None => ".".into(),
+        Some(i) => {
+            let d = t[..i].trim_end_matches('/');
+            if d.is_empty() {
+                "/".into()
+            } else {
+                d.to_string()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod t {
+    #[test]
+    fn dirname() {
+        for (a, b) in [("a/b", "a"), ("/a", "/"), ("a", "."), ("/", "/"), ("a/b/", "a"), ("//a//b//", "//a"), ("", ".")] {
+            assert_eq!(super::dirname_of(a), b, "{}", a);
+        }
+    }
+}

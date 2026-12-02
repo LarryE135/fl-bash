@@ -1,0 +1,3459 @@
+//! A self-written `awk` (r4): the POSIX language plus the gawk bits agents use
+//! (`length(arr)`, `tolower`, `-v`, regex FS/RS, `printf %c`, `ENVIRON`, `getline` forms,
+//! `print > file`, `| getline`, `system`, `close`). Runs in-process on the shell's thread
+//! (see fast.rs) or as an applet process. Strings are UTF-8 and counted in characters
+//! (like gawk in a UTF-8 locale).
+use crate::shell::Io;
+use regex::Regex;
+use crate::shell::HashMap; // FxHash: variable and array lookups are the hot path (was SipHash)
+use std::io::{BufRead, Read, Write};
+use std::rc::Rc;
+use std::cell::RefCell;
+
+// ===================================================================== lexer
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Num(f64),
+    Str(String),
+    Ere(String),
+    Name(String),
+    FuncName(String), // name immediately followed by '('
+    Builtin(String),
+    Kw(&'static str),
+    Op(&'static str),
+    Newline,
+    Eof,
+}
+
+impl std::fmt::Display for Tok {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Tok::Num(n) => write!(f, "'{}'", n),
+            Tok::Str(s) => write!(f, "\"{}\"", s),
+            Tok::Ere(r) => write!(f, "/{}/", r),
+            Tok::Name(s) | Tok::FuncName(s) | Tok::Builtin(s) => write!(f, "'{}'", s),
+            Tok::Kw(k) | Tok::Op(k) => write!(f, "'{}'", k),
+            Tok::Newline => f.write_str("newline"),
+            Tok::Eof => f.write_str("end of input"),
+        }
+    }
+}
+
+const KEYWORDS: &[&str] = &[
+    "BEGIN", "END", "function", "func", "if", "else", "while", "for", "do", "break", "continue", "next", "nextfile", "exit",
+    "return", "delete", "in", "getline", "print", "printf",
+];
+const BUILTINS: &[&str] = &[
+    "length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "tolower", "toupper", "int", "sqrt", "exp", "log",
+    "sin", "cos", "atan2", "rand", "srand", "system", "close", "fflush",
+];
+const OPS: &[&str] = &[
+    "+=", "-=", "*=", "/=", "%=", "^=", "**=", "**", "==", "<=", ">=", "!=", "++", "--", "&&", "||", ">>", "!~", "+", "-", "*", "/",
+    "%", "^", "!", ">", "<", "|", "?", ":", "~", "$", "=", "(", ")", "[", "]", "{", "}", ",", ";",
+];
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let c: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut out: Vec<Tok> = vec![];
+    let regex_ok = |prev: Option<&Tok>| -> bool {
+        !matches!(
+            prev,
+            Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Name(_)) | Some(Tok::Builtin(_)) | Some(Tok::Ere(_))
+                | Some(Tok::Op(")")) | Some(Tok::Op("]")) | Some(Tok::Op("$")) | Some(Tok::Op("++")) | Some(Tok::Op("--"))
+        )
+    };
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' && i + 1 < c.len() && c[i + 1] == '\n' {
+            i += 2;
+            continue;
+        }
+        if ch == '\\' && i + 2 < c.len() && c[i + 1] == '\r' && c[i + 2] == '\n' {
+            i += 3;
+            continue;
+        }
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\n' {
+            out.push(Tok::Newline);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            let mut s = String::new();
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    i += 1;
+                    let e = c[i];
+                    match e {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        'r' => s.push('\r'),
+                        '\\' => s.push('\\'),
+                        '"' => s.push('"'),
+                        '/' => s.push('/'),
+                        'a' => s.push('\x07'),
+                        'b' => s.push('\x08'),
+                        'f' => s.push('\x0c'),
+                        'v' => s.push('\x0b'),
+                        '&' => s.push('&'),
+                        '\n' => {}
+                        '0'..='7' => {
+                            let mut v = 0u32;
+                            let mut k = 0;
+                            while k < 3 && i < c.len() && c[i].is_digit(8) {
+                                v = v * 8 + c[i].to_digit(8).unwrap();
+                                i += 1;
+                                k += 1;
+                            }
+                            i -= 1;
+                            s.push(char::from_u32(v).unwrap_or('?'));
+                        }
+                        other => {
+                            // gawk keeps the backslash for unknown escapes in strings used as regexps
+                            s.push('\\');
+                            s.push(other);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                s.push(c[i]);
+                i += 1;
+            }
+            if i >= c.len() {
+                return Err("unterminated string".into());
+            }
+            i += 1;
+            out.push(Tok::Str(s));
+            continue;
+        }
+        if ch == '/' && regex_ok(out.last()) {
+            let mut s = String::new();
+            i += 1;
+            let mut in_br = false;
+            while i < c.len() && (c[i] != '/' || in_br) {
+                if c[i] == '\n' {
+                    return Err("newline in regex".into());
+                }
+                if c[i] == '\\' && i + 1 < c.len() {
+                    if c[i + 1] == '/' {
+                        s.push('/');
+                    } else {
+                        s.push('\\');
+                        s.push(c[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c[i] == '[' && !in_br {
+                    in_br = true;
+                    s.push('[');
+                    i += 1;
+                    if i < c.len() && c[i] == '^' {
+                        s.push('^');
+                        i += 1;
+                    }
+                    if i < c.len() && c[i] == ']' {
+                        s.push(']');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c[i] == '[' && in_br && i + 1 < c.len() && c[i + 1] == ':' {
+                    // [:class:]
+                    while i < c.len() && !(c[i] == ']' && c[i - 1] == ':') {
+                        s.push(c[i]);
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        s.push(']');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c[i] == ']' && in_br {
+                    in_br = false;
+                }
+                s.push(c[i]);
+                i += 1;
+            }
+            if i >= c.len() {
+                return Err("unterminated regexp".into());
+            }
+            i += 1;
+            out.push(Tok::Ere(s));
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == '.' && i + 1 < c.len() && c[i + 1].is_ascii_digit()) {
+            let st = i;
+            if ch == '0' && i + 1 < c.len() && (c[i + 1] == 'x' || c[i + 1] == 'X') && i + 2 < c.len() && c[i + 2].is_ascii_hexdigit() {
+                i += 2;
+                while i < c.len() && c[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let h: String = c[st + 2..i].iter().collect();
+                out.push(Tok::Num(i64::from_str_radix(&h, 16).unwrap_or(0) as f64));
+                continue;
+            }
+            while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+                i += 1;
+            }
+            if i < c.len() && (c[i] == 'e' || c[i] == 'E') {
+                let save = i;
+                i += 1;
+                if i < c.len() && (c[i] == '+' || c[i] == '-') {
+                    i += 1;
+                }
+                if i < c.len() && c[i].is_ascii_digit() {
+                    while i < c.len() && c[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i = save;
+                }
+            }
+            let s: String = c[st..i].iter().collect();
+            // gawk: 017 in program text is octal (an extension), 018 is decimal
+            if s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                out.push(Tok::Num(i64::from_str_radix(&s, 8).unwrap_or(0) as f64));
+                continue;
+            }
+            out.push(Tok::Num(s.parse().unwrap_or(0.0)));
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let st = i;
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                i += 1;
+            }
+            let w: String = c[st..i].iter().collect();
+            if let Some(k) = KEYWORDS.iter().find(|k| **k == w) {
+                out.push(Tok::Kw(k));
+            } else if BUILTINS.contains(&w.as_str()) {
+                out.push(Tok::Builtin(w));
+            } else if i < c.len() && c[i] == '(' {
+                out.push(Tok::FuncName(w));
+            } else {
+                out.push(Tok::Name(w));
+            }
+            continue;
+        }
+        let rest: String = c[i..(i + 3).min(c.len())].iter().collect();
+        match OPS.iter().find(|o| rest.starts_with(**o)) {
+            Some(o) => {
+                out.push(Tok::Op(o));
+                i += o.chars().count();
+            }
+            None => return Err(format!("syntax error at '{}'", ch)),
+        }
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+// ===================================================================== AST
+
+/// Where a global variable lives in `Globals::vals`, found by name on first use and then
+/// remembered in the AST node (variable lookups were the hot path: a hash per access).
+#[derive(Debug, Clone)]
+struct Slot(std::cell::Cell<u32>);
+
+impl Slot {
+    fn new() -> Slot {
+        Slot(std::cell::Cell::new(u32::MAX))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Num(f64),
+    Str(String),
+    Ere(usize),
+    Var(String, Slot),
+    Field(Box<Expr>),
+    Index(String, Vec<Expr>, Slot),
+    Assign(&'static str, Box<Expr>, Box<Expr>),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    Plus(Box<Expr>),
+    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Cmp(&'static str, Box<Expr>, Box<Expr>),
+    Concat(Box<Expr>, Box<Expr>),
+    Match(bool, Box<Expr>, Box<Expr>),
+    In(Vec<Expr>, String),
+    Incr(bool, i8, Box<Expr>), // pre?, +1/-1
+    Call(String, Vec<Expr>),
+    Builtin(String, Vec<Expr>),
+    Getline(Option<Box<Expr>>, Option<Box<Expr>>, bool), // var, source, source is a command
+    Group(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+enum Stmt {
+    Expr(Expr),
+    Print(Vec<Expr>, Option<(&'static str, Expr)>),
+    Printf(Vec<Expr>, Option<(&'static str, Expr)>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    While(Expr, Box<Stmt>),
+    Do(Box<Stmt>, Expr),
+    For(Option<Box<Stmt>>, Option<Expr>, Option<Box<Stmt>>, Box<Stmt>),
+    ForIn(String, String, Box<Stmt>),
+    Block(Vec<Stmt>),
+    Next,
+    NextFile,
+    Exit(Option<Expr>),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Delete(String, Option<Vec<Expr>>),
+}
+
+enum Pattern {
+    All,
+    Expr(Expr),
+    Range(Expr, Expr),
+}
+
+struct Func {
+    params: Vec<String>,
+    body: Stmt,
+}
+
+struct Program {
+    begin: Vec<Stmt>,
+    end: Vec<Stmt>,
+    rules: Vec<(Pattern, Option<Stmt>)>,
+    funcs: HashMap<String, Rc<Func>>,
+    regexes: Vec<String>,
+}
+
+// ===================================================================== parser
+
+struct Parser {
+    t: Vec<Tok>,
+    p: usize,
+    regexes: Vec<String>,
+    no_gt: usize,
+    no_in: usize,
+}
+
+type PResult<T> = Result<T, String>;
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.t[self.p]
+    }
+    fn peek2(&self) -> &Tok {
+        self.t.get(self.p + 1).unwrap_or(&Tok::Eof)
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.t[self.p].clone();
+        if self.p + 1 < self.t.len() {
+            self.p += 1;
+        }
+        t
+    }
+    fn is_op(&self, o: &str) -> bool {
+        matches!(self.peek(), Tok::Op(x) if *x == o)
+    }
+    fn is_kw(&self, k: &str) -> bool {
+        matches!(self.peek(), Tok::Kw(x) if *x == k)
+    }
+    fn expect_op(&mut self, o: &str) -> PResult<()> {
+        if self.is_op(o) {
+            self.next();
+            Ok(())
+        } else {
+            Err(format!("syntax error: expected '{}' near {}", o, self.peek()))
+        }
+    }
+    fn skip_nl(&mut self) {
+        while matches!(self.peek(), Tok::Newline) {
+            self.next();
+        }
+    }
+    fn skip_terms(&mut self) {
+        while matches!(self.peek(), Tok::Newline) || self.is_op(";") {
+            self.next();
+        }
+    }
+
+    fn program(&mut self) -> PResult<Program> {
+        let mut prog = Program { begin: vec![], end: vec![], rules: vec![], funcs: HashMap::default(), regexes: vec![] };
+        self.skip_terms();
+        while !matches!(self.peek(), Tok::Eof) {
+            if self.is_kw("BEGIN") {
+                self.next();
+                self.skip_nl();
+                prog.begin.push(self.block()?);
+            } else if self.is_kw("END") {
+                self.next();
+                self.skip_nl();
+                prog.end.push(self.block()?);
+            } else if self.is_kw("function") || self.is_kw("func") {
+                self.next();
+                let name = match self.next() {
+                    Tok::FuncName(n) | Tok::Name(n) => n,
+                    t => return Err(format!("bad function name {}", t)),
+                };
+                self.expect_op("(")?;
+                let mut params = vec![];
+                while !self.is_op(")") {
+                    match self.next() {
+                        Tok::Name(n) => params.push(n),
+                        t => return Err(format!("bad parameter {}", t)),
+                    }
+                    if self.is_op(",") {
+                        self.next();
+                        self.skip_nl();
+                    }
+                }
+                self.next();
+                self.skip_nl();
+                let body = self.block()?;
+                prog.funcs.insert(name, Rc::new(Func { params, body }));
+            } else {
+                let pat = if self.is_op("{") {
+                    Pattern::All
+                } else {
+                    let a = self.expr()?;
+                    if self.is_op(",") {
+                        self.next();
+                        self.skip_nl();
+                        let b = self.expr()?;
+                        Pattern::Range(a, b)
+                    } else {
+                        Pattern::Expr(a)
+                    }
+                };
+                let act = if self.is_op("{") { Some(self.block()?) } else { None };
+                prog.rules.push((pat, act));
+            }
+            self.skip_terms();
+        }
+        prog.regexes = std::mem::take(&mut self.regexes);
+        Ok(prog)
+    }
+
+    fn block(&mut self) -> PResult<Stmt> {
+        self.expect_op("{")?;
+        let mut v = vec![];
+        self.skip_terms();
+        while !self.is_op("}") {
+            if matches!(self.peek(), Tok::Eof) {
+                return Err("unexpected end of program (missing '}')".into());
+            }
+            v.push(self.stmt()?);
+            self.skip_terms();
+        }
+        self.next();
+        Ok(Stmt::Block(v))
+    }
+
+    fn simple_end(&mut self) -> PResult<()> {
+        if self.is_op(";") || matches!(self.peek(), Tok::Newline) {
+            self.next();
+            return Ok(());
+        }
+        if self.is_op("}") || matches!(self.peek(), Tok::Eof) {
+            return Ok(());
+        }
+        Err(format!("syntax error near {}", self.peek()))
+    }
+
+    fn stmt_body(&mut self) -> PResult<Stmt> {
+        self.skip_nl();
+        if self.is_op(";") {
+            self.next();
+            return Ok(Stmt::Block(vec![]));
+        }
+        self.stmt()
+    }
+
+    fn stmt(&mut self) -> PResult<Stmt> {
+        if self.is_op("{") {
+            return self.block();
+        }
+        if let Tok::Kw(k) = self.peek().clone() {
+            match k {
+                "if" => {
+                    self.next();
+                    self.expect_op("(")?;
+                    let c = self.expr()?;
+                    self.expect_op(")")?;
+                    let th = self.stmt_body()?;
+                    // optional else (possibly after newlines / ;)
+                    let save = self.p;
+                    self.skip_terms();
+                    if self.is_kw("else") {
+                        self.next();
+                        let el = self.stmt_body()?;
+                        return Ok(Stmt::If(c, Box::new(th), Some(Box::new(el))));
+                    }
+                    self.p = save;
+                    return Ok(Stmt::If(c, Box::new(th), None));
+                }
+                "while" => {
+                    self.next();
+                    self.expect_op("(")?;
+                    let c = self.expr()?;
+                    self.expect_op(")")?;
+                    if self.is_op(";") {
+                        self.next();
+                        return Ok(Stmt::While(c, Box::new(Stmt::Block(vec![]))));
+                    }
+                    let b = self.stmt_body()?;
+                    return Ok(Stmt::While(c, Box::new(b)));
+                }
+                "do" => {
+                    self.next();
+                    let b = self.stmt_body()?;
+                    self.skip_terms();
+                    if !self.is_kw("while") {
+                        return Err("syntax error: do without while".into());
+                    }
+                    self.next();
+                    self.expect_op("(")?;
+                    let c = self.expr()?;
+                    self.expect_op(")")?;
+                    self.simple_end()?;
+                    return Ok(Stmt::Do(Box::new(b), c));
+                }
+                "for" => {
+                    self.next();
+                    self.expect_op("(")?;
+                    // for (k in arr)
+                    if let (Tok::Name(v), Tok::Kw("in")) = (self.peek().clone(), self.peek2().clone()) {
+                        let save = self.p;
+                        self.next();
+                        self.next();
+                        if let Tok::Name(a) = self.peek().clone() {
+                            self.next();
+                            if self.is_op(")") {
+                                self.next();
+                                let b = self.stmt_body()?;
+                                return Ok(Stmt::ForIn(v, a, Box::new(b)));
+                            }
+                        }
+                        self.p = save;
+                    }
+                    let init = if self.is_op(";") { None } else { Some(Box::new(self.simple_stmt()?)) };
+                    self.expect_op(";")?;
+                    self.skip_nl();
+                    let cond = if self.is_op(";") { None } else { Some(self.expr()?) };
+                    self.expect_op(";")?;
+                    self.skip_nl();
+                    let step = if self.is_op(")") { None } else { Some(Box::new(self.simple_stmt()?)) };
+                    self.expect_op(")")?;
+                    if self.is_op(";") {
+                        self.next();
+                        return Ok(Stmt::For(init, cond, step, Box::new(Stmt::Block(vec![]))));
+                    }
+                    let b = self.stmt_body()?;
+                    return Ok(Stmt::For(init, cond, step, Box::new(b)));
+                }
+                "break" => {
+                    self.next();
+                    self.simple_end()?;
+                    return Ok(Stmt::Break);
+                }
+                "continue" => {
+                    self.next();
+                    self.simple_end()?;
+                    return Ok(Stmt::Continue);
+                }
+                "next" => {
+                    self.next();
+                    self.simple_end()?;
+                    return Ok(Stmt::Next);
+                }
+                "nextfile" => {
+                    self.next();
+                    self.simple_end()?;
+                    return Ok(Stmt::NextFile);
+                }
+                "exit" => {
+                    self.next();
+                    let e = if self.at_stmt_end() { None } else { Some(self.expr()?) };
+                    self.simple_end()?;
+                    return Ok(Stmt::Exit(e));
+                }
+                "return" => {
+                    self.next();
+                    let e = if self.at_stmt_end() { None } else { Some(self.expr()?) };
+                    self.simple_end()?;
+                    return Ok(Stmt::Return(e));
+                }
+                _ => {}
+            }
+        }
+        let s = self.simple_stmt()?;
+        self.simple_end()?;
+        Ok(s)
+    }
+
+    fn at_stmt_end(&self) -> bool {
+        self.is_op(";") || self.is_op("}") || matches!(self.peek(), Tok::Newline | Tok::Eof)
+    }
+
+    fn simple_stmt(&mut self) -> PResult<Stmt> {
+        if self.is_kw("print") || self.is_kw("printf") {
+            let is_printf = self.is_kw("printf");
+            self.next();
+            let mut args = vec![];
+            if !self.at_stmt_end() && !self.is_op(">") && !self.is_op(">>") && !self.is_op("|") {
+                // print (a, b) > "f"  vs  print (a) (b)
+                self.no_gt += 1;
+                let r = self.expr_list();
+                self.no_gt -= 1;
+                args = r?;
+                if args.len() == 1 {
+                    if let Expr::Group(_) = &args[0] {}
+                }
+            }
+            // unwrap print (a,b): parsed as a grouping list
+            if args.len() == 1 {
+                if let Expr::Call(n, inner) = &args[0] {
+                    if n == "\u{0}list" {
+                        args = inner.clone();
+                    }
+                }
+            }
+            let dest = if self.is_op(">") || self.is_op(">>") || self.is_op("|") {
+                let op = match self.next() {
+                    Tok::Op(o) => o,
+                    _ => unreachable!(),
+                };
+                self.no_gt += 1;
+                let d = self.concat();
+                self.no_gt -= 1;
+                Some((op, d?))
+            } else {
+                None
+            };
+            return Ok(if is_printf { Stmt::Printf(args, dest) } else { Stmt::Print(args, dest) });
+        }
+        if self.is_kw("delete") {
+            self.next();
+            let name = match self.next() {
+                Tok::Name(n) => n,
+                t => return Err(format!("delete: bad target {}", t)),
+            };
+            if self.is_op("[") {
+                self.next();
+                let idx = self.expr_list()?;
+                self.expect_op("]")?;
+                return Ok(Stmt::Delete(name, Some(idx)));
+            }
+            return Ok(Stmt::Delete(name, None));
+        }
+        Ok(Stmt::Expr(self.expr()?))
+    }
+
+    fn expr_list(&mut self) -> PResult<Vec<Expr>> {
+        let mut v = vec![self.expr()?];
+        while self.is_op(",") {
+            self.next();
+            self.skip_nl();
+            v.push(self.expr()?);
+        }
+        Ok(v)
+    }
+
+    fn expr(&mut self) -> PResult<Expr> {
+        let lhs = self.ternary()?;
+        if let Tok::Op(o) = self.peek().clone() {
+            if matches!(o, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "**=") && is_lvalue(&lhs) {
+                self.next();
+                self.skip_nl();
+                let rhs = self.expr()?;
+                let o = if o == "**=" { "^=" } else { o };
+                return Ok(Expr::Assign(o, Box::new(lhs), Box::new(rhs)));
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn ternary(&mut self) -> PResult<Expr> {
+        let c = self.or()?;
+        if self.is_op("?") {
+            self.next();
+            self.skip_nl();
+            let a = self.expr()?;
+            self.skip_nl();
+            self.expect_op(":")?;
+            self.skip_nl();
+            let b = self.expr()?;
+            return Ok(Expr::Cond(Box::new(c), Box::new(a), Box::new(b)));
+        }
+        Ok(c)
+    }
+
+    fn or(&mut self) -> PResult<Expr> {
+        let mut a = self.and()?;
+        while self.is_op("||") {
+            self.next();
+            self.skip_nl();
+            let b = self.and()?;
+            a = Expr::Or(Box::new(a), Box::new(b));
+        }
+        Ok(a)
+    }
+
+    fn and(&mut self) -> PResult<Expr> {
+        let mut a = self.in_expr()?;
+        while self.is_op("&&") {
+            self.next();
+            self.skip_nl();
+            let b = self.in_expr()?;
+            a = Expr::And(Box::new(a), Box::new(b));
+        }
+        Ok(a)
+    }
+
+    fn in_expr(&mut self) -> PResult<Expr> {
+        let mut a = self.matching()?;
+        while self.is_kw("in") && self.no_in == 0 {
+            self.next();
+            let arr = match self.next() {
+                Tok::Name(n) => n,
+                t => return Err(format!("in: bad array {}", t)),
+            };
+            let keys = match a {
+                Expr::Call(ref n, ref v) if n == "\u{0}list" => v.clone(),
+                Expr::Group(e) => vec![*e],
+                e => vec![e],
+            };
+            a = Expr::In(keys, arr);
+        }
+        Ok(a)
+    }
+
+    fn matching(&mut self) -> PResult<Expr> {
+        let mut a = self.comparison()?;
+        loop {
+            if self.is_op("~") || self.is_op("!~") {
+                let neg = self.is_op("!~");
+                self.next();
+                let b = self.comparison()?;
+                a = Expr::Match(neg, Box::new(a), Box::new(b));
+            } else {
+                return Ok(a);
+            }
+        }
+    }
+
+    fn comparison(&mut self) -> PResult<Expr> {
+        let a = self.pipe_getline()?;
+        if let Tok::Op(o) = self.peek().clone() {
+            let ok = match o {
+                "<" | "<=" | "==" | "!=" | ">=" => true,
+                ">" => self.no_gt == 0,
+                _ => false,
+            };
+            if ok {
+                self.next();
+                let b = self.pipe_getline()?;
+                return Ok(Expr::Cmp(o, Box::new(a), Box::new(b)));
+            }
+        }
+        Ok(a)
+    }
+
+    fn pipe_getline(&mut self) -> PResult<Expr> {
+        let mut a = self.concat()?;
+        while self.is_op("|") && matches!(self.peek2(), Tok::Kw("getline")) {
+            self.next();
+            self.next();
+            let var = if self.starts_lvalue() { Some(Box::new(self.primary_lvalue()?)) } else { None };
+            a = Expr::Getline(var, Some(Box::new(a)), true);
+        }
+        Ok(a)
+    }
+
+    fn starts_concat_operand(&self) -> bool {
+        match self.peek() {
+            Tok::Num(_) | Tok::Str(_) | Tok::Ere(_) | Tok::Name(_) | Tok::FuncName(_) | Tok::Builtin(_) => true,
+            Tok::Op(o) => matches!(*o, "$" | "(" | "!" | "-" | "+" | "++" | "--"),
+            Tok::Kw(k) => *k == "getline" ,
+            _ => false,
+        }
+    }
+
+    fn concat(&mut self) -> PResult<Expr> {
+        let mut a = self.additive()?;
+        loop {
+            if self.is_kw("in") || !self.starts_concat_operand() {
+                return Ok(a);
+            }
+            // `a -1` / `a +1` are subtraction/addition (handled in additive); `!` would be odd
+            if self.is_op("-") || self.is_op("+") || self.is_op("!") {
+                return Ok(a);
+            }
+            let b = self.additive()?;
+            a = Expr::Concat(Box::new(a), Box::new(b));
+        }
+    }
+
+    fn additive(&mut self) -> PResult<Expr> {
+        let mut a = self.mult()?;
+        while self.is_op("+") || self.is_op("-") {
+            let o = if self.is_op("+") { "+" } else { "-" };
+            self.next();
+            self.skip_nl_soft();
+            let b = self.mult()?;
+            a = Expr::Bin(o, Box::new(a), Box::new(b));
+        }
+        Ok(a)
+    }
+
+    fn skip_nl_soft(&mut self) {}
+
+    fn mult(&mut self) -> PResult<Expr> {
+        let mut a = self.unary()?;
+        while self.is_op("*") || self.is_op("/") || self.is_op("%") {
+            let o = match self.next() {
+                Tok::Op(o) => o,
+                _ => unreachable!(),
+            };
+            let b = self.unary()?;
+            a = Expr::Bin(o, Box::new(a), Box::new(b));
+        }
+        Ok(a)
+    }
+
+    fn unary(&mut self) -> PResult<Expr> {
+        if self.is_op("!") {
+            self.next();
+            let e = self.unary()?;
+            return Ok(Expr::Not(Box::new(e)));
+        }
+        if self.is_op("-") {
+            self.next();
+            let e = self.unary()?;
+            return Ok(Expr::Neg(Box::new(e)));
+        }
+        if self.is_op("+") {
+            self.next();
+            let e = self.unary()?;
+            return Ok(Expr::Plus(Box::new(e)));
+        }
+        self.power()
+    }
+
+    fn power(&mut self) -> PResult<Expr> {
+        let a = self.postfix()?;
+        if self.is_op("^") || self.is_op("**") {
+            self.next();
+            // right associative, and binds tighter than unary minus on its left only
+            let b = if self.is_op("-") {
+                self.next();
+                Expr::Neg(Box::new(self.power()?))
+            } else {
+                self.power()?
+            };
+            return Ok(Expr::Bin("^", Box::new(a), Box::new(b)));
+        }
+        Ok(a)
+    }
+
+    fn postfix(&mut self) -> PResult<Expr> {
+        if self.is_op("++") || self.is_op("--") {
+            let d = if self.is_op("++") { 1 } else { -1 };
+            self.next();
+            let e = self.primary_lvalue()?;
+            return Ok(Expr::Incr(true, d, Box::new(e)));
+        }
+        let e = self.primary()?;
+        if is_lvalue(&e) && (self.is_op("++") || self.is_op("--")) {
+            let d = if self.is_op("++") { 1 } else { -1 };
+            self.next();
+            return Ok(Expr::Incr(false, d, Box::new(e)));
+        }
+        Ok(e)
+    }
+
+    fn starts_lvalue(&self) -> bool {
+        matches!(self.peek(), Tok::Name(_)) || self.is_op("$")
+    }
+
+    fn primary_lvalue(&mut self) -> PResult<Expr> {
+        if self.is_op("$") {
+            self.next();
+            let e = self.field_operand()?;
+            return Ok(Expr::Field(Box::new(e)));
+        }
+        match self.next() {
+            Tok::Name(n) => {
+                if self.is_op("[") {
+                    self.next();
+                    let idx = self.expr_list()?;
+                    self.expect_op("]")?;
+                    Ok(Expr::Index(n, idx, Slot::new()))
+                } else {
+                    Ok(Expr::Var(n, Slot::new()))
+                }
+            }
+            t => Err(format!("syntax error: expected variable near {}", t)),
+        }
+    }
+
+    fn field_operand(&mut self) -> PResult<Expr> {
+        // $ binds tighter than everything except grouping: $NF-1 is ($NF)-1, $i++ is ($i)++
+        if self.is_op("++") || self.is_op("--") {
+            let d = if self.is_op("++") { 1 } else { -1 };
+            self.next();
+            let e = self.primary_lvalue()?;
+            return Ok(Expr::Incr(true, d, Box::new(e)));
+        }
+        if self.is_op("-") {
+            self.next();
+            let e = self.field_operand()?;
+            return Ok(Expr::Neg(Box::new(e)));
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> PResult<Expr> {
+        let t = self.next();
+        match t {
+            Tok::Num(n) => Ok(Expr::Num(n)),
+            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Ere(r) => {
+                self.regexes.push(r);
+                Ok(Expr::Ere(self.regexes.len() - 1))
+            }
+            Tok::Op("$") => {
+                let e = self.field_operand()?;
+                Ok(Expr::Field(Box::new(e)))
+            }
+            Tok::Op("(") => {
+                self.no_gt += 0;
+                let saved_gt = std::mem::replace(&mut self.no_gt, 0);
+                let saved_in = std::mem::replace(&mut self.no_in, 0);
+                let r = self.expr_list();
+                self.no_gt = saved_gt;
+                self.no_in = saved_in;
+                let v = r?;
+                self.skip_nl();
+                self.expect_op(")")?;
+                if v.len() > 1 {
+                    return Ok(Expr::Call("\u{0}list".into(), v));
+                }
+                Ok(Expr::Group(Box::new(v.into_iter().next().unwrap())))
+            }
+            Tok::Op("-") => {
+                let e = self.unary()?;
+                Ok(Expr::Neg(Box::new(e)))
+            }
+            Tok::Op("+") => {
+                let e = self.unary()?;
+                Ok(Expr::Plus(Box::new(e)))
+            }
+            Tok::Op("!") => {
+                let e = self.unary()?;
+                Ok(Expr::Not(Box::new(e)))
+            }
+            Tok::Name(n) => {
+                if self.is_op("[") {
+                    self.next();
+                    let idx = self.expr_list()?;
+                    self.expect_op("]")?;
+                    Ok(Expr::Index(n, idx, Slot::new()))
+                } else {
+                    Ok(Expr::Var(n, Slot::new()))
+                }
+            }
+            Tok::FuncName(n) => {
+                self.expect_op("(")?;
+                let mut args = vec![];
+                self.skip_nl();
+                if !self.is_op(")") {
+                    let saved = std::mem::replace(&mut self.no_gt, 0);
+                    let r = self.expr_list();
+                    self.no_gt = saved;
+                    args = r?;
+                }
+                self.skip_nl();
+                self.expect_op(")")?;
+                Ok(Expr::Call(n, args))
+            }
+            Tok::Builtin(n) => {
+                if self.is_op("(") {
+                    self.next();
+                    let mut args = vec![];
+                    self.skip_nl();
+                    if !self.is_op(")") {
+                        let saved = std::mem::replace(&mut self.no_gt, 0);
+                        let r = self.expr_list();
+                        self.no_gt = saved;
+                        args = r?;
+                    }
+                    self.skip_nl();
+                    self.expect_op(")")?;
+                    Ok(Expr::Builtin(n, args))
+                } else if n == "length" {
+                    Ok(Expr::Builtin(n, vec![]))
+                } else {
+                    Err(format!("syntax error: {} needs (", n))
+                }
+            }
+            Tok::Kw("getline") => {
+                let var = if self.starts_lvalue() { Some(Box::new(self.primary_lvalue()?)) } else { None };
+                if self.is_op("<") {
+                    self.next();
+                    let saved = self.no_gt;
+                    self.no_gt = 1;
+                    let src = self.primary();
+                    self.no_gt = saved;
+                    let src = src?;
+                    return Ok(Expr::Getline(var, Some(Box::new(src)), false));
+                }
+                Ok(Expr::Getline(var, None, false))
+            }
+            t => Err(format!("syntax error near {}", t)),
+        }
+    }
+}
+
+fn is_lvalue(e: &Expr) -> bool {
+    matches!(e, Expr::Var(..) | Expr::Field(_) | Expr::Index(..))
+}
+
+// ===================================================================== values
+
+#[derive(Clone, Debug)]
+enum Val {
+    Uninit,
+    Num(f64),
+    Str(Rc<str>),
+    StrNum(Rc<str>, f64),
+}
+
+fn looks_numeric(s: &str) -> Option<f64> {
+    let t = s.trim_matches(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    if t.is_empty() {
+        return None;
+    }
+    let b = t.as_bytes();
+    let mut i = 0;
+    if b[i] == b'+' || b[i] == b'-' {
+        i += 1;
+    }
+    let ds = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == ds || (i == ds + 1 && b[ds] == b'.') {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let es = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > es {
+            i = j;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    t.parse().ok()
+}
+
+/// awk's string-to-number: the longest numeric prefix, 0 if none.
+fn str_to_num(s: &str) -> f64 {
+    let t = s.trim_start_matches(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let ds = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == ds || (i == ds + 1 && b[ds] == b'.') {
+        return 0.0;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let es = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > es {
+            i = j;
+        }
+    }
+    t[..i].parse().unwrap_or(0.0)
+}
+
+fn strnum(s: &str) -> Val {
+    match looks_numeric(s) {
+        Some(n) => Val::StrNum(Rc::from(s), n),
+        None => Val::Str(Rc::from(s)),
+    }
+}
+
+fn fmt_num(n: f64, fmt: &str) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if n == n.trunc() && n.abs() < 1e16 {
+        return format!("{}", n as i64);
+    }
+    sprintf(fmt, &[Val::Num(n)])
+}
+
+// ===================================================================== sprintf
+
+fn sprintf(fmt: &str, args: &[Val]) -> String {
+    let f: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut ai = 0;
+    let mut i = 0;
+    let next_arg = |ai: &mut usize| -> Val {
+        let v = args.get(*ai).cloned().unwrap_or(Val::Uninit);
+        *ai += 1;
+        v
+    };
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push(f[i]);
+            i += 1;
+            continue;
+        }
+        if f.get(i + 1) == Some(&'%') {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut flags = String::new();
+        while j < f.len() && "-+ #0".contains(f[j]) {
+            flags.push(f[j]);
+            j += 1;
+        }
+        let mut width: Option<usize> = None;
+        if j < f.len() && f[j] == '*' {
+            let w = num_of(&next_arg(&mut ai)) as i64;
+            if w < 0 {
+                flags.push('-');
+            }
+            width = Some(w.unsigned_abs() as usize);
+            j += 1;
+        } else {
+            let s = j;
+            while j < f.len() && f[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > s {
+                width = f[s..j].iter().collect::<String>().parse().ok();
+            }
+        }
+        let mut prec: Option<usize> = None;
+        if j < f.len() && f[j] == '.' {
+            j += 1;
+            if j < f.len() && f[j] == '*' {
+                prec = Some(num_of(&next_arg(&mut ai)).max(0.0) as usize);
+                j += 1;
+            } else {
+                let s = j;
+                while j < f.len() && f[j].is_ascii_digit() {
+                    j += 1;
+                }
+                prec = Some(f[s..j].iter().collect::<String>().parse().unwrap_or(0));
+            }
+        }
+        while j < f.len() && "hlLqjzt".contains(f[j]) {
+            j += 1;
+        }
+        if j >= f.len() {
+            out.extend(f[i..].iter());
+            break;
+        }
+        let conv = f[j];
+        i = j + 1;
+        let left = flags.contains('-');
+        let zero = flags.contains('0') && !left;
+        let body = match conv {
+            'd' | 'i' | 'o' | 'x' | 'X' | 'u' => {
+                let v = num_of(&next_arg(&mut ai));
+                let n = if v.is_finite() { v.trunc() } else { 0.0 };
+                let neg = n < 0.0;
+                let a = n.abs();
+                let mut digits = match conv {
+                    'o' => format!("{:o}", a as u64),
+                    'x' => format!("{:x}", a as u64),
+                    'X' => format!("{:X}", a as u64),
+                    _ => {
+                        if a < 1e18 {
+                            format!("{}", a as u64)
+                        } else {
+                            format!("{:.0}", a)
+                        }
+                    }
+                };
+                if let Some(p) = prec {
+                    while digits.len() < p {
+                        digits.insert(0, '0');
+                    }
+                    if p == 0 && a == 0.0 {
+                        digits.clear();
+                    }
+                }
+                if flags.contains('#') && a != 0.0 {
+                    match conv {
+                        'x' => digits.insert_str(0, "0x"),
+                        'X' => digits.insert_str(0, "0X"),
+                        'o' => digits.insert(0, '0'),
+                        _ => {}
+                    }
+                }
+                let sign = if neg {
+                    "-"
+                } else if flags.contains('+') && matches!(conv, 'd' | 'i') {
+                    "+"
+                } else if flags.contains(' ') && matches!(conv, 'd' | 'i') {
+                    " "
+                } else {
+                    ""
+                };
+                if zero && prec.is_none() {
+                    let w = width.unwrap_or(0);
+                    while digits.len() + sign.len() < w {
+                        digits.insert(0, '0');
+                    }
+                }
+                format!("{}{}", sign, digits)
+            }
+            'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
+                let v = num_of(&next_arg(&mut ai));
+                let p = prec.unwrap_or(6);
+                let mut s = if v.is_infinite() {
+                    "inf".to_string()
+                } else if v.is_nan() {
+                    "nan".to_string()
+                } else {
+                    match conv {
+                        'f' | 'F' => format!("{:.*}", p, v.abs()),
+                        'e' | 'E' => crate::builtins::c_exp(v.abs(), p, conv == 'E'),
+                        _ => crate::builtins::c_general(v.abs(), p, conv == 'G', flags.contains('#')),
+                    }
+                };
+                if flags.contains('#') && p == 0 && matches!(conv, 'f' | 'F') {
+                    s.push('.');
+                }
+                let sign = if v.is_sign_negative() && !(v == 0.0 && !v.is_sign_negative()) && (v != 0.0 || v.is_sign_negative()) && v < 0.0 {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                if zero && v.is_finite() {
+                    let w = width.unwrap_or(0);
+                    while s.len() + sign.len() < w {
+                        s.insert(0, '0');
+                    }
+                }
+                format!("{}{}", sign, s)
+            }
+            'c' => {
+                let v = next_arg(&mut ai);
+                match v {
+                    Val::Num(n) => char::from_u32(n as u32).map(|c| c.to_string()).unwrap_or_default(),
+                    Val::StrNum(ref s, _) | Val::Str(ref s) => s.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+                    Val::Uninit => String::new(),
+                }
+            }
+            's' => {
+                let v = next_arg(&mut ai);
+                let mut s = str_of(&v, "%.6g");
+                if let Some(p) = prec {
+                    s = s.chars().take(p).collect();
+                }
+                s
+            }
+            other => {
+                out.push('%');
+                out.push(other);
+                continue;
+            }
+        };
+        let len = body.chars().count();
+        let w = width.unwrap_or(0);
+        if len < w {
+            let pad = " ".repeat(w - len);
+            if left {
+                out.push_str(&body);
+                out.push_str(&pad);
+            } else {
+                out.push_str(&pad);
+                out.push_str(&body);
+            }
+        } else {
+            out.push_str(&body);
+        }
+    }
+    out
+}
+
+fn num_of(v: &Val) -> f64 {
+    match v {
+        Val::Uninit => 0.0,
+        Val::Num(n) | Val::StrNum(_, n) => *n,
+        Val::Str(s) => str_to_num(s),
+    }
+}
+
+fn str_of(v: &Val, convfmt: &str) -> String {
+    match v {
+        Val::Uninit => String::new(),
+        Val::Num(n) => fmt_num(*n, convfmt),
+        Val::Str(s) | Val::StrNum(s, _) => s.to_string(),
+    }
+}
+
+fn cmp_num(op: &str, x: f64, y: f64) -> bool {
+    match op {
+        "<" => x < y,
+        "<=" => x <= y,
+        ">" => x > y,
+        ">=" => x >= y,
+        "==" => x == y,
+        _ => x != y,
+    }
+}
+
+fn truthy(v: &Val) -> bool {
+    match v {
+        Val::Uninit => false,
+        Val::Num(n) => *n != 0.0,
+        Val::StrNum(_, n) => *n != 0.0,
+        Val::Str(s) => !s.is_empty(),
+    }
+}
+
+// ===================================================================== runtime
+
+type Arr = Rc<RefCell<OrdMap>>;
+
+/// Insertion-ordered map (so `for (k in a)` is stable and predictable).
+#[derive(Default)]
+struct OrdMap {
+    map: HashMap<String, (u64, Val)>,
+    seq: u64,
+}
+
+impl OrdMap {
+    fn get(&self, k: &str) -> Option<&Val> {
+        self.map.get(k).map(|(_, v)| v)
+    }
+    fn set(&mut self, k: String, v: Val) {
+        if let Some(e) = self.map.get_mut(&k) {
+            e.1 = v;
+        } else {
+            self.seq += 1;
+            self.map.insert(k, (self.seq, v));
+        }
+    }
+    /// `m[k] += d` for a numeric step: (old, new) value; the key is copied only when it is new
+    fn add_num(&mut self, k: &str, d: f64) -> (f64, f64) {
+        if let Some(e) = self.map.get_mut(k) {
+            let old = num_of(&e.1);
+            e.1 = Val::Num(old + d);
+            return (old, old + d);
+        }
+        self.seq += 1;
+        self.map.insert(k.to_string(), (self.seq, Val::Num(d)));
+        (0.0, d)
+    }
+    fn keys(&self) -> Vec<String> {
+        let mut v: Vec<(&u64, &String)> = self.map.iter().map(|(k, (s, _))| (s, k)).collect();
+        v.sort();
+        v.into_iter().map(|(_, k)| k.clone()).collect()
+    }
+}
+
+#[derive(Clone)]
+enum Cell {
+    Scalar(Val),
+    Array(Arr),
+}
+
+/// Global variables: values in a Vec (AST nodes cache their index, see `Slot`), names in a
+/// map for lookups by name. A name, once it has a slot, keeps it (nothing is ever removed;
+/// a missing name and an uninitialized scalar behave the same everywhere).
+#[derive(Default)]
+struct Globals {
+    idx: HashMap<String, u32>,
+    vals: Vec<Cell>,
+}
+
+impl Globals {
+    fn get(&self, k: &str) -> Option<&Cell> {
+        self.idx.get(k).map(|&i| &self.vals[i as usize])
+    }
+    fn get_mut(&mut self, k: &str) -> Option<&mut Cell> {
+        match self.idx.get(k) {
+            Some(&i) => Some(&mut self.vals[i as usize]),
+            None => None,
+        }
+    }
+    fn insert(&mut self, k: String, c: Cell) {
+        let i = self.slot_of(&k);
+        self.vals[i] = c;
+    }
+    /// the slot for `k`, created (uninitialized) if needed
+    fn slot_of(&mut self, k: &str) -> usize {
+        if let Some(&i) = self.idx.get(k) {
+            return i as usize;
+        }
+        let i = self.vals.len();
+        self.idx.insert(k.to_string(), i as u32);
+        self.vals.push(Cell::Scalar(Val::Uninit));
+        i
+    }
+    /// `slot_of` remembered in the AST node
+    fn slot(&mut self, k: &str, cache: &Slot) -> usize {
+        let c = cache.0.get();
+        if c != u32::MAX {
+            return c as usize;
+        }
+        let i = self.slot_of(k);
+        cache.0.set(i as u32);
+        i
+    }
+}
+
+/// Slots of the special variables read per record (fixed at start-up, see `run`).
+#[derive(Default, Clone, Copy)]
+struct Specials {
+    nr: usize,
+    fnr: usize,
+    fs: usize,
+    rs: usize,
+    ofs: usize,
+    ors: usize,
+    convfmt: usize,
+    ofmt: usize,
+}
+
+enum Ctl {
+    Next,
+    NextFile,
+    Exit(i32),
+    Return(Val),
+    Break,
+    Continue,
+    Err(String),
+}
+
+type EResult<T> = Result<T, Ctl>;
+
+enum OutStream {
+    File(std::io::BufWriter<std::fs::File>),
+    Cmd(std::process::Child),
+}
+
+enum InStream {
+    File(Box<dyn BufRead>),
+    Cmd(std::process::Child, Box<dyn BufRead>),
+}
+
+struct Interp<'a> {
+    prog: &'a Program,
+    regs: Vec<Regex>,
+    dyn_re: HashMap<String, Regex>,
+    globals: Globals,
+    sp: Specials,
+    frames: Vec<HashMap<String, Cell>>,
+    fields: Vec<String>, // fields[0] = $0
+    fields_valid: bool,
+    record_valid: bool,
+    nf: usize,
+    out: std::io::BufWriter<Box<dyn Write + 'a>>,
+    outs: HashMap<String, OutStream>,
+    ins: HashMap<String, InStream>,
+    io: &'a Io,
+    cwd: std::path::PathBuf,
+    // main input
+    files: Vec<String>,
+    file_idx: usize,
+    cur: Option<Box<dyn BufRead + 'a>>,
+    range_on: Vec<bool>,
+    rand_seed: f64,
+    rng: u64,
+    exiting: Option<i32>,
+    broken: bool,
+}
+
+fn special_scalar(name: &str) -> bool {
+    matches!(name, "NF" | "NR" | "FNR" | "FS" | "OFS" | "ORS" | "RS" | "SUBSEP" | "RSTART" | "RLENGTH" | "FILENAME" | "CONVFMT" | "OFMT")
+}
+
+impl<'a> Interp<'a> {
+    fn err(&self, msg: &str) {
+        self.io.err(&format!("awk: {}\n", msg));
+    }
+
+    fn get_var(&mut self, name: &str) -> Val {
+        if name == "NF" {
+            self.split_fields();
+            return Val::Num(self.nf as f64);
+        }
+        for f in self.frames.iter().rev().take(1) {
+            if let Some(c) = f.get(name) {
+                return match c {
+                    Cell::Scalar(v) => v.clone(),
+                    Cell::Array(_) => Val::Uninit,
+                };
+            }
+        }
+        match self.globals.get(name) {
+            Some(Cell::Scalar(v)) => v.clone(),
+            _ => Val::Uninit,
+        }
+    }
+
+    /// a Var node: function parameter by name, else its cached global slot
+    fn get_var_at(&mut self, name: &str, slot: &Slot) -> Val {
+        if name == "NF" || self.frames.last().map_or(false, |f| f.contains_key(name)) {
+            return self.get_var(name);
+        }
+        let i = self.globals.slot(name, slot);
+        match &self.globals.vals[i] {
+            Cell::Scalar(v) => v.clone(),
+            Cell::Array(_) => Val::Uninit,
+        }
+    }
+
+    fn set_var_at(&mut self, name: &str, slot: &Slot, v: Val) {
+        if name == "NF" || self.frames.last().map_or(false, |f| f.contains_key(name)) {
+            return self.set_var(name, v);
+        }
+        let i = self.globals.slot(name, slot);
+        self.globals.vals[i] = Cell::Scalar(v);
+    }
+
+    fn get_array_at(&mut self, name: &str, slot: &Slot) -> Arr {
+        if self.frames.last().map_or(false, |f| f.contains_key(name)) {
+            return self.get_array(name);
+        }
+        let i = self.globals.slot(name, slot);
+        match &self.globals.vals[i] {
+            Cell::Array(a) => a.clone(),
+            _ => {
+                let a: Arr = Rc::new(RefCell::new(OrdMap::default()));
+                self.globals.vals[i] = Cell::Array(a.clone());
+                a
+            }
+        }
+    }
+
+    /// a special variable's string value by its fixed slot (FS, RS, OFS, ORS per record)
+    fn sget_slot(&self, i: usize) -> Rc<str> {
+        match &self.globals.vals[i] {
+            Cell::Scalar(Val::Str(s)) | Cell::Scalar(Val::StrNum(s, _)) => s.clone(),
+            Cell::Scalar(Val::Uninit) | Cell::Array(_) => Rc::from(""),
+            Cell::Scalar(v) => {
+                let cf = self.convfmt();
+                Rc::from(str_of(v, &cf))
+            }
+        }
+    }
+
+    fn sget(&mut self, name: &str) -> String {
+        let v = self.get_var(name);
+        if let Val::Num(_) = v {
+            let cf = self.convfmt();
+            return str_of(&v, &cf);
+        }
+        str_of(&v, "")
+    }
+
+    /// `sget` for per-record lookups (RS, FS): a string value is shared, not copied.
+    #[allow(dead_code)]
+    fn sget_rc(&mut self, name: &str) -> Rc<str> {
+        match self.get_var(name) {
+            Val::Str(s) | Val::StrNum(s, _) => s,
+            Val::Uninit => Rc::from(""),
+            v => {
+                let cf = self.convfmt();
+                Rc::from(str_of(&v, &cf))
+            }
+        }
+    }
+
+    /// CONVFMT, shared (no copy per use)
+    fn convfmt(&self) -> Rc<str> {
+        self.fmt_slot(self.sp.convfmt)
+    }
+
+    fn ofmt(&self) -> Rc<str> {
+        self.fmt_slot(self.sp.ofmt)
+    }
+
+    fn fmt_slot(&self, i: usize) -> Rc<str> {
+        match self.globals.vals.get(i) {
+            Some(Cell::Scalar(Val::Str(s))) | Some(Cell::Scalar(Val::StrNum(s, _))) => s.clone(),
+            Some(Cell::Scalar(v)) => Rc::from(str_of(v, "%.6g")),
+            _ => Rc::from("%.6g"),
+        }
+    }
+
+    fn set_var(&mut self, name: &str, v: Val) {
+        if name == "NF" {
+            self.split_fields();
+            let n = num_of(&v).max(0.0) as usize;
+            self.fields.resize(n + 1, String::new());
+            self.nf = n;
+            self.rebuild_record();
+            return;
+        }
+        if let Some(f) = self.frames.last_mut() {
+            if let Some(c) = f.get_mut(name) {
+                *c = Cell::Scalar(v);
+                return;
+            }
+        }
+        if let Some(c) = self.globals.get_mut(name) {
+            *c = Cell::Scalar(v);
+            return;
+        }
+        self.globals.insert(name.to_string(), Cell::Scalar(v));
+    }
+
+    fn get_array(&mut self, name: &str) -> Arr {
+        if let Some(f) = self.frames.last_mut() {
+            if let Some(c) = f.get_mut(name) {
+                return match c {
+                    Cell::Array(a) => a.clone(),
+                    Cell::Scalar(_) => {
+                        let a: Arr = Rc::new(RefCell::new(OrdMap::default()));
+                        *c = Cell::Array(a.clone());
+                        a
+                    }
+                };
+            }
+        }
+        match self.globals.get(name) {
+            Some(Cell::Array(a)) => a.clone(),
+            _ => {
+                let a: Arr = Rc::new(RefCell::new(OrdMap::default()));
+                self.globals.insert(name.to_string(), Cell::Array(a.clone()));
+                a
+            }
+        }
+    }
+
+    fn regex(&mut self, src: &str) -> Result<Regex, Ctl> {
+        if let Some(r) = self.dyn_re.get(src) {
+            return Ok(r.clone());
+        }
+        let r = compile_re(src).map_err(Ctl::Err)?;
+        if self.dyn_re.len() > 500 {
+            self.dyn_re.clear();
+        }
+        self.dyn_re.insert(src.to_string(), r.clone());
+        Ok(r)
+    }
+
+    fn re_of(&mut self, e: &Expr) -> EResult<Regex> {
+        if let Expr::Ere(i) = e {
+            return Ok(self.regs[*i].clone());
+        }
+        let v = self.eval(e)?;
+        let cf = self.convfmt();
+        let s = str_of(&v, &cf);
+        self.regex(&s)
+    }
+
+    // ---------------------------------------------------------------- fields
+
+    fn set_record(&mut self, s: String) {
+        // keep the old field strings: the next split reuses their buffers
+        if self.fields.is_empty() {
+            self.fields.push(s);
+        } else {
+            self.fields[0] = s;
+        }
+        self.fields_valid = false;
+        self.record_valid = true;
+    }
+
+    fn split_fields(&mut self) {
+        if self.fields_valid {
+            return;
+        }
+        let rec = std::mem::take(&mut self.fields[0]);
+        let fs = self.sget_slot(self.sp.fs);
+        let rs_empty = self.sget_slot(self.sp.rs).is_empty();
+        if !rs_empty && (&*fs == " " || (fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(&*fs))) {
+            // common cases (default blanks, one plain character): split into the existing
+            // field strings, reusing their buffers instead of allocating every field
+            let mut n = 0;
+            let fields = &mut self.fields;
+            let mut put = |part: &str| {
+                n += 1;
+                if n < fields.len() {
+                    let f = &mut fields[n];
+                    f.clear();
+                    f.push_str(part);
+                } else {
+                    fields.push(part.to_string());
+                }
+            };
+            if !rec.is_empty() {
+                if &*fs == " " {
+                    rec.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|x| !x.is_empty()).for_each(&mut put);
+                } else {
+                    let c = fs.chars().next().unwrap();
+                    rec.split(c).for_each(&mut put);
+                }
+            }
+            self.fields.truncate(n + 1);
+            self.fields[0] = rec;
+            self.nf = n;
+            self.fields_valid = true;
+            return;
+        }
+        let parts = self.split_with(&rec, &fs, rs_empty);
+        self.fields[0] = rec;
+        self.fields.truncate(1);
+        self.nf = parts.len();
+        self.fields.extend(parts);
+        self.fields_valid = true;
+    }
+
+    fn split_with(&mut self, s: &str, fs: &str, paragraph: bool) -> Vec<String> {
+        if s.is_empty() {
+            return vec![];
+        }
+        if fs.is_empty() {
+            return s.chars().map(|c| c.to_string()).collect();
+        }
+        if fs == " " {
+            return s.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|x| !x.is_empty()).map(String::from).collect();
+        }
+        let mut v: Vec<String> = if fs.chars().count() == 1 && fs != "\\" {
+            let c = fs.chars().next().unwrap();
+            if c == '\t' || !"^$.[]|()*+?{}".contains(c) {
+                s.split(c).map(String::from).collect()
+            } else {
+                let esc = regex::escape(fs);
+                match self.regex(&esc) {
+                    Ok(r) => r.split(s).map(String::from).collect(),
+                    Err(_) => vec![s.to_string()],
+                }
+            }
+        } else {
+            match self.regex(fs) {
+                Ok(r) => r.split(s).map(String::from).collect(),
+                Err(_) => vec![s.to_string()],
+            }
+        };
+        if paragraph && fs != " " {
+            // in paragraph mode newline is always a separator too
+            v = v.into_iter().flat_map(|x| x.split('\n').map(String::from).collect::<Vec<_>>()).collect();
+        }
+        v
+    }
+
+    fn rebuild_record(&mut self) {
+        let ofs = self.sget("OFS");
+        let r = self.fields[1..=self.nf].join(&ofs);
+        self.fields[0] = r;
+    }
+
+    fn get_field(&mut self, i: usize) -> Val {
+        if i == 0 {
+            return strnum(&self.fields[0]);
+        }
+        self.split_fields();
+        if i <= self.nf {
+            strnum(&self.fields[i])
+        } else {
+            // gawk: a field past NF is the null string, compared as a string
+            // (`$9 == 0` is false, `$9 == ""` and `$9 < 1` are true)
+            Val::Str(Rc::from(""))
+        }
+    }
+
+    fn set_field(&mut self, i: usize, s: String) {
+        if i == 0 {
+            self.set_record(s);
+            return;
+        }
+        self.split_fields();
+        if i > self.nf {
+            self.fields.resize(i + 1, String::new());
+            self.nf = i;
+        }
+        self.fields[i] = s;
+        self.rebuild_record();
+    }
+
+    // ---------------------------------------------------------------- lvalues
+
+    fn assign(&mut self, lv: &Expr, v: Val) -> EResult<Val> {
+        match lv {
+            Expr::Var(n, slot) => self.set_var_at(n, slot, v.clone()),
+            Expr::Field(e) => {
+                let i = num_of(&self.eval(e)?);
+                if i < 0.0 {
+                    return Err(Ctl::Err(format!("attempt to access field {}", i)));
+                }
+                let cf = self.convfmt();
+                self.set_field(i as usize, str_of(&v, &cf));
+            }
+            Expr::Index(n, idx, slot) => {
+                let k = self.subscript(idx)?;
+                let a = self.get_array_at(n, slot);
+                a.borrow_mut().set(k, v.clone());
+            }
+            Expr::Group(e) => return self.assign(e, v),
+            _ => return Err(Ctl::Err("assignment to non-lvalue".into())),
+        }
+        Ok(v)
+    }
+
+    fn subscript(&mut self, idx: &[Expr]) -> EResult<String> {
+        if idx.len() == 1 {
+            // `a[$1]`: the field text is the key (no intermediate value)
+            if let Expr::Field(fe) = &idx[0] {
+                if let Expr::Num(k) = **fe {
+                    if k >= 0.0 {
+                        return Ok(self.field_str(k as usize).to_string());
+                    }
+                }
+            }
+            let v = self.eval(&idx[0])?;
+            if let Val::Num(_) = v {
+                let cf = self.convfmt();
+                return Ok(str_of(&v, &cf));
+            }
+            return Ok(str_of(&v, ""));
+        }
+        let cf = self.convfmt();
+        let sep = self.sget("SUBSEP");
+        let mut parts = vec![];
+        for e in idx {
+            let v = self.eval(e)?;
+            parts.push(str_of(&v, &cf));
+        }
+        Ok(parts.join(&sep))
+    }
+
+    // ---------------------------------------------------------------- expressions
+
+    /// $i as text, without making a value ("" past NF)
+    fn field_str(&mut self, i: usize) -> &str {
+        if i == 0 {
+            return &self.fields[0];
+        }
+        self.split_fields();
+        if i <= self.nf {
+            &self.fields[i]
+        } else {
+            ""
+        }
+    }
+
+    /// An expression in numeric context. Same result as `num_of(&self.eval(e)?)`, but `$i`
+    /// and literals are converted in place (no string value made per record).
+    fn eval_num(&mut self, e: &Expr) -> EResult<f64> {
+        match e {
+            Expr::Num(n) => Ok(*n),
+            Expr::Field(fe) => {
+                if let Expr::Num(k) = **fe {
+                    if k >= 0.0 {
+                        return Ok(str_to_num(self.field_str(k as usize)));
+                    }
+                }
+                Ok(num_of(&self.eval(e)?))
+            }
+            Expr::Group(x) => self.eval_num(x),
+            _ => Ok(num_of(&self.eval(e)?)),
+        }
+    }
+
+    fn eval(&mut self, e: &Expr) -> EResult<Val> {
+        Ok(match e {
+            Expr::Num(n) => Val::Num(*n),
+            Expr::Str(s) => Val::Str(Rc::from(s.as_str())),
+            Expr::Ere(i) => {
+                Val::Num(self.regs[*i].is_match(&self.fields[0]) as i32 as f64)
+            }
+            Expr::Var(n, slot) => self.get_var_at(n, slot),
+            Expr::Field(i) => {
+                let n = self.eval_num(i)?;
+                if n < 0.0 {
+                    return Err(Ctl::Err(format!("attempt to access field {}", n)));
+                }
+                self.get_field(n as usize)
+            }
+            Expr::Index(n, idx, slot) => {
+                let k = self.subscript(idx)?;
+                let a = self.get_array_at(n, slot);
+                let v = a.borrow().get(&k).cloned();
+                match v {
+                    Some(v) => v,
+                    None => {
+                        a.borrow_mut().set(k, Val::Uninit);
+                        Val::Uninit
+                    }
+                }
+            }
+            Expr::Group(e) => self.eval(e)?,
+            Expr::Assign(op, lv, rhs) => {
+                if *op != "=" {
+                    let r = self.eval_num(rhs)?;
+                    // `a[k] += x`: the key is computed once, one map access
+                    if let Expr::Index(n, idx, slot) = &**lv {
+                        let k = self.subscript(idx)?;
+                        let a = self.get_array_at(n, slot);
+                        let mut m = a.borrow_mut();
+                        let l = m.get(&k).map_or(0.0, num_of);
+                        let v = Val::Num(arith(&op[..1], l, r)?);
+                        m.set(k, v.clone());
+                        return Ok(v);
+                    }
+                    let l = self.eval_num(lv)?;
+                    let v = Val::Num(arith(&op[..1], l, r)?);
+                    return self.assign(lv, v);
+                }
+                let r = self.eval(rhs)?;
+                self.assign(lv, r)?
+            }
+            Expr::Cond(c, a, b) => {
+                let c = self.eval(c)?;
+                if truthy(&c) {
+                    self.eval(a)?
+                } else {
+                    self.eval(b)?
+                }
+            }
+            Expr::And(a, b) => {
+                let x = self.eval(a)?;
+                Val::Num((truthy(&x) && truthy(&self.eval(b)?)) as i32 as f64)
+            }
+            Expr::Or(a, b) => {
+                let x = self.eval(a)?;
+                Val::Num((truthy(&x) || truthy(&self.eval(b)?)) as i32 as f64)
+            }
+            Expr::Not(a) => {
+                let x = self.eval(a)?;
+                Val::Num(!truthy(&x) as i32 as f64)
+            }
+            Expr::Neg(a) => Val::Num(-self.eval_num(a)?),
+            Expr::Plus(a) => Val::Num(self.eval_num(a)?),
+            Expr::Bin(op, a, b) => {
+                let x = self.eval_num(a)?;
+                let y = self.eval_num(b)?;
+                Val::Num(arith(op, x, y)?)
+            }
+            Expr::Cmp(op, a, b) => {
+                // `$3 > 500`: a field that looks numeric against a number compares as numbers,
+                // read straight from the field text
+                if let (Expr::Field(fe), Expr::Num(y)) = (&**a, &**b) {
+                    if let Expr::Num(k) = **fe {
+                        if k >= 0.0 {
+                            // only a field that exists and looks numeric (an empty field is a
+                            // string, one past NF is uninitialized: both take the general path)
+                            let k = k as usize;
+                            let fx = if k == 0 || { self.split_fields(); k <= self.nf } { looks_numeric(self.field_str(k)) } else { None };
+                            if let Some(x) = fx {
+                                return Ok(Val::Num(cmp_num(op, x, *y) as i32 as f64));
+                            }
+                        }
+                    }
+                }
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                let numeric = |v: &Val| matches!(v, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
+                let ord = if numeric(&x) && numeric(&y) {
+                    num_of(&x).partial_cmp(&num_of(&y)).unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    let cf = self.convfmt();
+                    str_of(&x, &cf).cmp(&str_of(&y, &cf))
+                };
+                use std::cmp::Ordering::*;
+                let r = match *op {
+                    "<" => ord == Less,
+                    "<=" => ord != Greater,
+                    ">" => ord == Greater,
+                    ">=" => ord != Less,
+                    "==" => ord == Equal,
+                    _ => ord != Equal,
+                };
+                Val::Num(r as i32 as f64)
+            }
+            Expr::Concat(a, b) => {
+                let cf = self.convfmt();
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                let mut s = str_of(&x, &cf);
+                s.push_str(&str_of(&y, &cf));
+                Val::Str(Rc::from(s))
+            }
+            Expr::Match(neg, a, b) => {
+                let x = self.eval(a)?;
+                let cf = self.convfmt();
+                let s = str_of(&x, &cf);
+                let r = self.re_of(b)?;
+                Val::Num((r.is_match(&s) != *neg) as i32 as f64)
+            }
+            Expr::In(keys, arr) => {
+                let k = self.subscript(keys)?;
+                let a = self.get_array(arr);
+                let has = a.borrow().map.contains_key(&k);
+                Val::Num(has as i32 as f64)
+            }
+            Expr::Incr(pre, d, lv) => {
+                // `c[$1]++`: one key, one map access
+                if let Expr::Index(n, idx, slot) = &**lv {
+                    if let [Expr::Field(fe)] = idx.as_slice() {
+                        if let Expr::Num(kf) = **fe {
+                            if kf >= 0.0 {
+                                // the field text is the key: look it up borrowed, allocate only
+                                // for a new key (one hash per record instead of two)
+                                let a = self.get_array_at(n, slot);
+                                let k = self.field_str(kf as usize);
+                                let (old, new) = a.borrow_mut().add_num(k, *d as f64);
+                                return Ok(Val::Num(if *pre { new } else { old }));
+                            }
+                        }
+                    }
+                    let k = self.subscript(idx)?;
+                    let a = self.get_array_at(n, slot);
+                    let mut m = a.borrow_mut();
+                    let old = m.get(&k).map_or(0.0, num_of);
+                    let new = old + *d as f64;
+                    m.set(k, Val::Num(new));
+                    return Ok(Val::Num(if *pre { new } else { old }));
+                }
+                let old = self.eval_num(lv)?;
+                let new = old + *d as f64;
+                self.assign(lv, Val::Num(new))?;
+                Val::Num(if *pre { new } else { old })
+            }
+            Expr::Call(name, args) => {
+                if name == "\u{0}list" {
+                    // (a, b) outside `in`: concatenate with SUBSEP like gawk's grouping
+                    let k = self.subscript(args)?;
+                    return Ok(Val::Str(Rc::from(k)));
+                }
+                self.call(name, args)?
+            }
+            Expr::Builtin(name, args) => self.builtin(name, args)?,
+            Expr::Getline(var, src, is_cmd) => self.getline(var.as_deref(), src.as_deref(), *is_cmd)?,
+        })
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
+        let f = match self.prog.funcs.get(name) {
+            Some(f) => f.clone(),
+            None => return Err(Ctl::Err(format!("function `{}' not defined", name))),
+        };
+        if self.frames.len() > 10000 {
+            return Err(Ctl::Err("function call nesting too deep".into()));
+        }
+        let mut frame: HashMap<String, Cell> = HashMap::default();
+        for (i, p) in f.params.iter().enumerate() {
+            let cell = match args.get(i) {
+                Some(Expr::Var(n, _)) if self.is_array_name(n) => Cell::Array(self.get_array(n)),
+                Some(Expr::Var(n, _)) if self.is_untyped(n) => {
+                    // may be used as an array by the callee: pass a fresh shared array lazily
+                    let v = self.get_var(n);
+                    Cell::Scalar(v)
+                }
+                Some(e) => Cell::Scalar(self.eval(e)?),
+                None => Cell::Scalar(Val::Uninit),
+            };
+            frame.insert(p.clone(), cell);
+        }
+        // untyped variables the callee turns into arrays must be visible to the caller
+        let mut back: Vec<(String, String)> = vec![];
+        for (i, p) in f.params.iter().enumerate() {
+            if let Some(Expr::Var(n, _)) = args.get(i) {
+                if self.is_untyped(n) {
+                    back.push((p.clone(), n.clone()));
+                }
+            }
+        }
+        self.frames.push(frame);
+        let r = self.exec(&f.body);
+        let frame = self.frames.pop().unwrap();
+        for (p, n) in back {
+            if let Some(Cell::Array(a)) = frame.get(&p) {
+                if let Some(fr) = self.frames.last_mut() {
+                    if fr.contains_key(&n) {
+                        fr.insert(n, Cell::Array(a.clone()));
+                        continue;
+                    }
+                }
+                self.globals.insert(n, Cell::Array(a.clone()));
+            }
+        }
+        match r {
+            Ok(()) => Ok(Val::Uninit),
+            Err(Ctl::Return(v)) => Ok(v),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_array_name(&self, n: &str) -> bool {
+        if let Some(f) = self.frames.last() {
+            if let Some(c) = f.get(n) {
+                return matches!(c, Cell::Array(_));
+            }
+        }
+        matches!(self.globals.get(n), Some(Cell::Array(_)))
+    }
+
+    fn is_untyped(&self, n: &str) -> bool {
+        if let Some(f) = self.frames.last() {
+            if let Some(c) = f.get(n) {
+                return matches!(c, Cell::Scalar(Val::Uninit));
+            }
+        }
+        !special_scalar(n) && matches!(self.globals.get(n), None | Some(Cell::Scalar(Val::Uninit)))
+    }
+
+    fn builtin(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
+        let cf = self.convfmt();
+        macro_rules! s {
+            ($i:expr) => {{
+                let v = match args.get($i) {
+                    Some(e) => self.eval(e)?,
+                    None => Val::Uninit,
+                };
+                str_of(&v, &cf)
+            }};
+        }
+        macro_rules! n {
+            ($i:expr) => {{
+                let v = match args.get($i) {
+                    Some(e) => self.eval(e)?,
+                    None => Val::Uninit,
+                };
+                num_of(&v)
+            }};
+        }
+        Ok(match name {
+            "length" => {
+                if args.is_empty() {
+                    let r = self.fields[0].clone();
+                    return Ok(Val::Num(r.chars().count() as f64));
+                }
+                if let Expr::Var(n, _) = &args[0] {
+                    if self.is_array_name(n) {
+                        let a = self.get_array(n);
+                        let l = a.borrow().map.len();
+                        return Ok(Val::Num(l as f64));
+                    }
+                }
+                Val::Num(s!(0).chars().count() as f64)
+            }
+            "substr" => {
+                // gawk 5.2 rules (fitted against gawk over start/length -2..6 step .25):
+                // start < 1 (or NaN) counts from 1 without shortening length; a fractional
+                // start or length is truncated; length < 1 (or NaN) gives "".
+                let st = s!(0);
+                let m = n!(1);
+                let start = if m.is_nan() || m < 1.0 { 1.0 } else { m.trunc() };
+                let len = if args.len() > 2 {
+                    let l = n!(2);
+                    if !(l >= 1.0) {
+                        return Ok(Val::Str(Rc::from("")));
+                    }
+                    l.trunc()
+                } else {
+                    f64::INFINITY
+                };
+                let nchars = st.chars().count() as f64;
+                if start > nchars {
+                    Val::Str(Rc::from(""))
+                } else {
+                    let skip = start as usize - 1;
+                    let take = if len >= nchars { usize::MAX } else { len as usize };
+                    Val::Str(Rc::from(st.chars().skip(skip).take(take).collect::<String>()))
+                }
+            }
+            "index" => {
+                let a = s!(0);
+                let b = s!(1);
+                match a.find(&b) {
+                    Some(p) => Val::Num((a[..p].chars().count() + 1) as f64),
+                    None => Val::Num(0.0),
+                }
+            }
+            "split" => {
+                let st = s!(0);
+                let arr = match args.get(1) {
+                    Some(Expr::Var(n, _)) => n.clone(),
+                    _ => return Err(Ctl::Err("split: second argument is not an array".into())),
+                };
+                let parts = if args.len() > 2 {
+                    if let Some(Expr::Ere(i)) = args.get(2) {
+                        let r = self.regs[*i].clone();
+                        if st.is_empty() {
+                            vec![]
+                        } else {
+                            r.split(&st).map(String::from).collect()
+                        }
+                    } else {
+                        let fs = s!(2);
+                        if fs.is_empty() {
+                            st.chars().map(|c| c.to_string()).collect()
+                        } else {
+                            self.split_with(&st, &fs, false)
+                        }
+                    }
+                } else {
+                    let fs = self.sget("FS");
+                    self.split_with(&st, &fs, false)
+                };
+                let a = self.get_array(&arr);
+                let mut m = a.borrow_mut();
+                *m = OrdMap::default();
+                for (i, p) in parts.iter().enumerate() {
+                    m.set((i + 1).to_string(), strnum(p));
+                }
+                Val::Num(parts.len() as f64)
+            }
+            "sub" | "gsub" => {
+                let re = match args.first() {
+                    Some(e) => self.re_of(e)?,
+                    None => return Err(Ctl::Err(format!("{}: missing arguments", name))),
+                };
+                let repl = s!(1);
+                let target = args.get(2).cloned().unwrap_or(Expr::Field(Box::new(Expr::Num(0.0))));
+                let tv = self.eval(&target)?;
+                let src = str_of(&tv, &cf);
+                let (res, n) = substitute(&re, &src, &repl, name == "gsub");
+                if n > 0 {
+                    self.assign(&target, Val::Str(Rc::from(res)))?;
+                }
+                Val::Num(n as f64)
+            }
+            "match" => {
+                let st = s!(0);
+                let re = match args.get(1) {
+                    Some(e) => self.re_of(e)?,
+                    None => return Err(Ctl::Err("match: missing regexp".into())),
+                };
+                let (start, len) = match re.find(&st) {
+                    Some(m) => ((st[..m.start()].chars().count() + 1) as f64, m.as_str().chars().count() as f64),
+                    None => (0.0, -1.0),
+                };
+                if let Some(Expr::Var(a, _)) = args.get(2) {
+                    let arr = self.get_array(a);
+                    let mut m = arr.borrow_mut();
+                    *m = OrdMap::default();
+                    if let Some(c) = re.captures(&st) {
+                        for (i, g) in c.iter().enumerate() {
+                            if let Some(g) = g {
+                                m.set(i.to_string(), strnum(g.as_str()));
+                            }
+                        }
+                    }
+                }
+                self.set_var("RSTART", Val::Num(start));
+                self.set_var("RLENGTH", Val::Num(len));
+                Val::Num(start)
+            }
+            "sprintf" => {
+                if args.is_empty() {
+                    return Ok(Val::Str(Rc::from("")));
+                }
+                let f = s!(0);
+                let mut vals = vec![];
+                for e in &args[1..] {
+                    vals.push(self.eval(e)?);
+                }
+                Val::Str(Rc::from(sprintf(&f, &vals)))
+            }
+            "tolower" => Val::Str(Rc::from(s!(0).to_lowercase())),
+            "toupper" => Val::Str(Rc::from(s!(0).to_uppercase())),
+            "int" => Val::Num(n!(0).trunc()),
+            "sqrt" => Val::Num(n!(0).sqrt()),
+            "exp" => Val::Num(n!(0).exp()),
+            "log" => Val::Num(n!(0).ln()),
+            "sin" => Val::Num(n!(0).sin()),
+            "cos" => Val::Num(n!(0).cos()),
+            "atan2" => {
+                let y = n!(0);
+                let x = n!(1);
+                Val::Num(y.atan2(x))
+            }
+            "rand" => {
+                // xorshift; deterministic for a given srand seed
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                Val::Num((self.rng >> 11) as f64 / (1u64 << 53) as f64)
+            }
+            "srand" => {
+                let old = self.rand_seed;
+                let seed = if args.is_empty() {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as f64).unwrap_or(0.0)
+                } else {
+                    n!(0)
+                };
+                self.rand_seed = seed;
+                self.rng = (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
+                Val::Num(old)
+            }
+            "system" => {
+                let cmd = s!(0);
+                let _ = self.out.flush();
+                for o in self.outs.values_mut() {
+                    if let OutStream::File(f) = o {
+                        let _ = f.flush();
+                    }
+                }
+                let st = match self.shell_cmd(&cmd, true) {
+                    Ok(mut c) => c.wait().map(crate::proc::status_code).unwrap_or(127),
+                    Err(_) => 127,
+                };
+                Val::Num(st as f64)
+            }
+            "close" => {
+                let k = s!(0);
+                let mut r = -1.0;
+                if let Some(o) = self.outs.remove(&k) {
+                    r = match o {
+                        OutStream::File(mut f) => {
+                            let _ = f.flush();
+                            0.0
+                        }
+                        OutStream::Cmd(mut c) => {
+                            drop(c.stdin.take());
+                            c.wait().map(crate::proc::status_code).unwrap_or(1) as f64
+                        }
+                    };
+                }
+                if let Some(i) = self.ins.remove(&k) {
+                    r = match i {
+                        InStream::File(_) => 0.0,
+                        InStream::Cmd(mut c, rd) => {
+                            drop(rd);
+                            c.wait().map(crate::proc::status_code).unwrap_or(1) as f64
+                        }
+                    };
+                }
+                Val::Num(r)
+            }
+            "fflush" => {
+                let _ = self.out.flush();
+                for o in self.outs.values_mut() {
+                    if let OutStream::File(f) = o {
+                        let _ = f.flush();
+                    }
+                }
+                Val::Num(0.0)
+            }
+            _ => return Err(Ctl::Err(format!("unknown function {}", name))),
+        })
+    }
+
+    fn shell_cmd(&mut self, cmd: &str, inherit: bool) -> std::io::Result<std::process::Child> {
+        let exe = std::env::current_exe()?;
+        let mut c = std::process::Command::new(exe);
+        c.arg("-c").arg(cmd).current_dir(&self.cwd);
+        c.env_remove("FLASH_SH_APPLET");
+        let mut io2 = self.io.clone();
+        if !inherit {
+            io2.fds[1] = None;
+        }
+        let mut ch = if inherit {
+            crate::shell::spawn_with_io(&mut c, &io2)?
+        } else {
+            use std::process::Stdio;
+            crate::builtins::hand_off(&self.io);
+            c.stdin(match &self.io.fds[0] {
+                Some(f) => Stdio::from(f.try_clone()?),
+                None => Stdio::null(),
+            });
+            c.stdout(Stdio::piped());
+            c.stderr(match &self.io.fds[2] {
+                Some(f) => Stdio::from(f.try_clone()?),
+                None => Stdio::null(),
+            });
+            crate::proc::ensure_job();
+            c.spawn()?
+        };
+        let _ = &mut ch;
+        Ok(ch)
+    }
+
+    fn getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, is_cmd: bool) -> EResult<Val> {
+        let cf = self.convfmt();
+        match src {
+            None => {
+                // from the main input
+                match self.read_main_record() {
+                    Some(rec) => {
+                        self.bump_nr();
+                        match var {
+                            Some(v) => {
+                                self.assign(v, strnum(&rec))?;
+                            }
+                            None => self.set_record(rec),
+                        }
+                        Ok(Val::Num(1.0))
+                    }
+                    None => Ok(Val::Num(0.0)),
+                }
+            }
+            Some(e) => {
+                let v = self.eval(e)?;
+                let key = str_of(&v, &cf);
+                if !self.ins.contains_key(&key) {
+                    if is_cmd {
+                        let _ = self.out.flush();
+                        match self.shell_cmd(&key, false) {
+                            Ok(mut c) => {
+                                let out = c.stdout.take().unwrap();
+                                self.ins.insert(key.clone(), InStream::Cmd(c, Box::new(std::io::BufReader::new(out))));
+                            }
+                            Err(_) => return Ok(Val::Num(-1.0)),
+                        }
+                    } else if key == "-" || key == "/dev/stdin" {
+                        match &self.io.fds[0] {
+                            Some(f) => {
+                                let f = f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?;
+                                self.ins.insert(key.clone(), InStream::File(Box::new(std::io::BufReader::new(f))));
+                            }
+                            None => return Ok(Val::Num(-1.0)),
+                        }
+                    } else {
+                        match std::fs::File::open(crate::path::resolve(&self.cwd, &key)) {
+                            Ok(f) => {
+                                self.ins.insert(key.clone(), InStream::File(Box::new(std::io::BufReader::new(f))));
+                            }
+                            Err(_) => return Ok(Val::Num(-1.0)),
+                        }
+                    }
+                }
+                let rs = self.sget("RS");
+                let rd: &mut dyn BufRead = match self.ins.get_mut(&key).unwrap() {
+                    InStream::File(r) => r.as_mut(),
+                    InStream::Cmd(_, r) => r.as_mut(),
+                };
+                match read_record(rd, &rs) {
+                    Some(rec) => {
+                        match var {
+                            Some(v) => {
+                                self.assign(v, strnum(&rec))?;
+                            }
+                            None => {
+                                self.set_record(rec);
+                                self.bump_nr_only();
+                            }
+                        }
+                        Ok(Val::Num(1.0))
+                    }
+                    None => Ok(Val::Num(0.0)),
+                }
+            }
+        }
+    }
+
+    fn bump_nr(&mut self) {
+        self.bump_slot(self.sp.nr);
+        self.bump_slot(self.sp.fnr);
+    }
+
+    fn bump_nr_only(&mut self) {
+        self.bump_slot(self.sp.nr);
+    }
+
+    fn bump_slot(&mut self, i: usize) {
+        let c = &mut self.globals.vals[i];
+        let n = match c {
+            Cell::Scalar(v) => num_of(v),
+            Cell::Array(_) => 0.0,
+        };
+        *c = Cell::Scalar(Val::Num(n + 1.0));
+    }
+
+    #[allow(dead_code)]
+    fn set_global_num(&mut self, name: &str, n: f64) {
+        match self.globals.get_mut(name) {
+            Some(c) => *c = Cell::Scalar(Val::Num(n)),
+            None => {
+                self.globals.insert(name.to_string(), Cell::Scalar(Val::Num(n)));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- statements
+
+    fn exec(&mut self, s: &Stmt) -> EResult<()> {
+        match s {
+            Stmt::Expr(e) => {
+                self.eval(e)?;
+            }
+            Stmt::Print(args, dest) => {
+                let ofmt = self.ofmt();
+                let line = if args.is_empty() {
+                    self.fields[0].clone()
+                } else {
+                    let ofs = self.sget_slot(self.sp.ofs);
+                    let mut parts = Vec::with_capacity(args.len());
+                    for a in args {
+                        let v = self.eval(a)?;
+                        parts.push(match v {
+                            Val::Num(n) => fmt_num(n, &ofmt),
+                            other => str_of(&other, &ofmt),
+                        });
+                    }
+                    parts.join(&*ofs)
+                };
+                let ors = self.sget_slot(self.sp.ors);
+                self.emit(dest.as_ref(), &line, &ors)?;
+            }
+            Stmt::Printf(args, dest) => {
+                if args.is_empty() {
+                    return Err(Ctl::Err("printf: no format".into()));
+                }
+                let cf = self.convfmt();
+                let fv = self.eval(&args[0])?;
+                let f = str_of(&fv, &cf);
+                let mut vals = vec![];
+                for a in &args[1..] {
+                    vals.push(self.eval(a)?);
+                }
+                let s = sprintf(&f, &vals);
+                self.emit(dest.as_ref(), &s, "")?;
+            }
+            Stmt::If(c, a, b) => {
+                let v = self.eval(c)?;
+                if truthy(&v) {
+                    self.exec(a)?;
+                } else if let Some(b) = b {
+                    self.exec(b)?;
+                }
+            }
+            Stmt::While(c, b) => loop {
+                let v = self.eval(c)?;
+                if !truthy(&v) {
+                    break;
+                }
+                match self.exec(b) {
+                    Err(Ctl::Break) => break,
+                    Err(Ctl::Continue) => continue,
+                    r => r?,
+                }
+            },
+            Stmt::Do(b, c) => loop {
+                match self.exec(b) {
+                    Err(Ctl::Break) => break,
+                    Err(Ctl::Continue) => {}
+                    r => r?,
+                }
+                let v = self.eval(c)?;
+                if !truthy(&v) {
+                    break;
+                }
+            },
+            Stmt::For(init, cond, step, body) => {
+                if let Some(i) = init {
+                    self.exec(i)?;
+                }
+                loop {
+                    if let Some(c) = cond {
+                        let v = self.eval(c)?;
+                        if !truthy(&v) {
+                            break;
+                        }
+                    }
+                    match self.exec(body) {
+                        Err(Ctl::Break) => break,
+                        Err(Ctl::Continue) => {}
+                        r => r?,
+                    }
+                    if let Some(s) = step {
+                        self.exec(s)?;
+                    }
+                }
+            }
+            Stmt::ForIn(var, arr, body) => {
+                let a = self.get_array(arr);
+                let keys = a.borrow().keys();
+                for k in keys {
+                    if !a.borrow().map.contains_key(&k) {
+                        continue;
+                    }
+                    self.set_var(var, strnum(&k));
+                    match self.exec(body) {
+                        Err(Ctl::Break) => break,
+                        Err(Ctl::Continue) => {}
+                        r => r?,
+                    }
+                }
+            }
+            Stmt::Block(v) => {
+                for s in v {
+                    self.exec(s)?;
+                }
+            }
+            Stmt::Next => return Err(Ctl::Next),
+            Stmt::NextFile => return Err(Ctl::NextFile),
+            Stmt::Exit(e) => {
+                let code = match e {
+                    Some(e) => num_of(&self.eval(e)?) as i32,
+                    None => self.exiting.unwrap_or(0),
+                };
+                return Err(Ctl::Exit(code));
+            }
+            Stmt::Return(e) => {
+                let v = match e {
+                    Some(e) => self.eval(e)?,
+                    None => Val::Uninit,
+                };
+                return Err(Ctl::Return(v));
+            }
+            Stmt::Break => return Err(Ctl::Break),
+            Stmt::Continue => return Err(Ctl::Continue),
+            Stmt::Delete(n, idx) => {
+                let a = self.get_array(n);
+                match idx {
+                    None => *a.borrow_mut() = OrdMap::default(),
+                    Some(idx) => {
+                        let k = self.subscript(idx)?;
+                        a.borrow_mut().map.remove(&k);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, dest: Option<&(&'static str, Expr)>, s: &str, ors: &str) -> EResult<()> {
+        match dest {
+            None => {
+                let r = write_awk_str(&mut self.out, s).and_then(|_| write_awk_str(&mut self.out, ors));
+                if r.is_err() {
+                    self.broken = true;
+                    return Err(Ctl::Exit(141));
+                }
+            }
+            Some((op, e)) => {
+                let cf = self.convfmt();
+                let v = self.eval(e)?;
+                let key = str_of(&v, &cf);
+                if !self.outs.contains_key(&key) {
+                    let stream = if *op == "|" {
+                        let _ = self.out.flush();
+                        let exe = std::env::current_exe().map_err(|e| Ctl::Err(e.to_string()))?;
+                        let mut c = std::process::Command::new(exe);
+                        c.arg("-c").arg(&key).current_dir(&self.cwd).env_remove("FLASH_SH_APPLET");
+                        c.stdin(std::process::Stdio::piped());
+                        let mut io2 = self.io.clone();
+                        io2.fds[0] = None;
+                        let ch = {
+                            use std::process::Stdio;
+                            c.stdout(match &io2.fds[1] {
+                                Some(f) => Stdio::from(f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?),
+                                None => Stdio::null(),
+                            });
+                            c.stderr(match &io2.fds[2] {
+                                Some(f) => Stdio::from(f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?),
+                                None => Stdio::null(),
+                            });
+                            crate::proc::ensure_job();
+                            c.spawn().map_err(|e| Ctl::Err(e.to_string()))?
+                        };
+                        OutStream::Cmd(ch)
+                    } else if key == "/dev/stdout" || key == "-" {
+                        let r = write_awk_str(&mut self.out, s).and_then(|_| write_awk_str(&mut self.out, ors));
+                        if r.is_err() {
+                            return Err(Ctl::Exit(141));
+                        }
+                        return Ok(());
+                    } else if key == "/dev/stderr" {
+                        let _ = self.out.flush();
+                        if let Some(ref f) = self.io.fds[2] {
+                            let mut w = &**f;
+                            let _ = write_awk_str(&mut w, s);
+                            let _ = write_awk_str(&mut w, ors);
+                        }
+                        return Ok(());
+                    } else {
+                        let p = crate::path::resolve(&self.cwd, &key);
+                        let f = if *op == ">>" {
+                            std::fs::OpenOptions::new().create(true).append(true).open(&p)
+                        } else {
+                            std::fs::File::create(&p)
+                        };
+                        match f {
+                            Ok(f) => OutStream::File(std::io::BufWriter::new(f)),
+                            Err(e) => return Err(Ctl::Err(format!("can't redirect to `{}' ({})", key, crate::shell::io_err_text(&e)))),
+                        }
+                    };
+                    self.outs.insert(key.clone(), stream);
+                }
+                match self.outs.get_mut(&key).unwrap() {
+                    OutStream::File(f) => {
+                        let _ = write_awk_str(f, s);
+                        let _ = write_awk_str(f, ors);
+                    }
+                    OutStream::Cmd(c) => {
+                        if let Some(i) = c.stdin.as_mut() {
+                            let _ = write_awk_str(i, s);
+                            let _ = write_awk_str(i, ors);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- main input
+
+    fn read_main_record(&mut self) -> Option<String> {
+        loop {
+            if self.cur.is_none() {
+                if !self.open_next_file() {
+                    return None;
+                }
+            }
+            let rs = self.sget_slot(self.sp.rs);
+            let rd = self.cur.as_mut().unwrap();
+            match read_record(rd.as_mut(), &rs) {
+                Some(r) => return Some(r),
+                None => {
+                    self.cur = None;
+                }
+            }
+        }
+    }
+
+    /// Open the next input operand (handling `var=value` operands). false = no more input.
+    fn open_next_file(&mut self) -> bool {
+        loop {
+            if self.file_idx >= self.files.len() {
+                if self.file_idx == self.files.len() && !self.files.iter().any(|f| !is_assign_operand(f)) {
+                    // no file operands at all: read stdin once
+                    self.file_idx += 1;
+                    let f = match &self.io.fds[0] {
+                        Some(f) => f.clone(),
+                        None => return false,
+                    };
+                    self.globals.insert("FNR".into(), Cell::Scalar(Val::Num(0.0)));
+                    self.cur = Some(Box::new(std::io::BufReader::with_capacity(64 * 1024, ArcReader(f))));
+                    return true;
+                }
+                return false;
+            }
+            let f = self.files[self.file_idx].clone();
+            self.file_idx += 1;
+            if is_assign_operand(&f) {
+                let (k, v) = f.split_once('=').unwrap();
+                let v = unescape(v);
+                self.set_var(k, strnum(&v));
+                continue;
+            }
+            self.globals.insert("FNR".into(), Cell::Scalar(Val::Num(0.0)));
+            self.globals.insert("FILENAME".into(), Cell::Scalar(Val::Str(Rc::from(f.as_str()))));
+            if f == "-" || f == "/dev/stdin" {
+                let fd = match &self.io.fds[0] {
+                    Some(fd) => fd.clone(),
+                    None => continue,
+                };
+                self.cur = Some(Box::new(std::io::BufReader::with_capacity(64 * 1024, ArcReader(fd))));
+                return true;
+            }
+            match std::fs::File::open(crate::path::resolve(&self.cwd, &f)) {
+                Ok(h) => {
+                    self.cur = Some(Box::new(std::io::BufReader::with_capacity(64 * 1024, h)));
+                    return true;
+                }
+                Err(e) => {
+                    self.err(&format!("fatal: cannot open file `{}' for reading: {}", f, crate::shell::io_err_text(&e)));
+                    self.exiting = Some(2);
+                    continue;
+                }
+            }
+        }
+    }
+
+    fn run(&mut self) -> i32 {
+        let prog = self.prog;
+        let mut code = 0;
+        let mut exited = false;
+        for b in &prog.begin {
+            match self.exec(b) {
+                Ok(()) => {}
+                Err(Ctl::Exit(c)) => {
+                    code = c;
+                    exited = true;
+                    break;
+                }
+                Err(Ctl::Err(e)) => {
+                    self.err(&e);
+                    return 2;
+                }
+                Err(_) => {}
+            }
+        }
+        if !exited && (!prog.rules.is_empty() || !prog.end.is_empty()) {
+            'records: while let Some(rec) = self.read_main_record() {
+                self.bump_nr();
+                self.set_record(rec);
+                for (ri, (pat, act)) in prog.rules.iter().enumerate() {
+                    let fire = match pat {
+                        Pattern::All => Ok(true),
+                        Pattern::Expr(e) => self.eval(e).map(|v| truthy(&v)),
+                        Pattern::Range(a, b) => {
+                            if self.range_on[ri] {
+                                match self.eval(b) {
+                                    Ok(v) => {
+                                        if truthy(&v) {
+                                            self.range_on[ri] = false;
+                                        }
+                                        Ok(true)
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                match self.eval(a) {
+                                    Ok(v) if truthy(&v) => match self.eval(b) {
+                                        Ok(w) => {
+                                            self.range_on[ri] = !truthy(&w);
+                                            Ok(true)
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                    Ok(_) => Ok(false),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    };
+                    let r = match fire {
+                        Ok(true) => match act {
+                            Some(a) => self.exec(a),
+                            None => {
+                                let rec = self.fields[0].clone();
+                                let ors = self.sget("ORS");
+                                self.emit(None, &rec, &ors)
+                            }
+                        },
+                        Ok(false) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    match r {
+                        Ok(()) => {}
+                        Err(Ctl::Next) => continue 'records,
+                        Err(Ctl::NextFile) => {
+                            self.cur = None;
+                            continue 'records;
+                        }
+                        Err(Ctl::Exit(c)) => {
+                            code = c;
+                            exited = true;
+                            break 'records;
+                        }
+                        Err(Ctl::Err(e)) => {
+                            self.err(&e);
+                            let _ = self.out.flush();
+                            return 2;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if !(exited && self.broken) {
+            self.exiting = Some(code);
+            for b in &prog.end {
+                match self.exec(b) {
+                    Ok(()) => {}
+                    Err(Ctl::Exit(c)) => {
+                        code = c;
+                        break;
+                    }
+                    Err(Ctl::Err(e)) => {
+                        self.err(&e);
+                        code = 2;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if self.out.flush().is_err() && code == 0 {
+            code = 141;
+        }
+        for (_, o) in self.outs.drain() {
+            match o {
+                OutStream::File(mut f) => {
+                    let _ = f.flush();
+                }
+                OutStream::Cmd(mut c) => {
+                    drop(c.stdin.take());
+                    let _ = c.wait();
+                }
+            }
+        }
+        for (_, i) in self.ins.drain() {
+            if let InStream::Cmd(mut c, rd) = i {
+                drop(rd);
+                let _ = c.wait();
+            }
+        }
+        if code == 0 {
+            if let Some(e) = self.exiting {
+                if e == 2 {
+                    return 2;
+                }
+            }
+        }
+        code
+    }
+}
+
+fn is_assign_operand(f: &str) -> bool {
+    match f.split_once('=') {
+        Some((k, _)) => !k.is_empty() && k.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && k.chars().all(|c| c.is_alphanumeric() || c == '_'),
+        None => false,
+    }
+}
+
+struct ArcReader(crate::shell::Fd);
+
+impl Read for ArcReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+/// Supplementary Private Use Area-B range (U+10FF80..=U+10FFFF) used to losslessly tunnel
+/// invalid UTF-8 bytes (e.g. GBK/Shift-JIS/arbitrary binary bytes) through awk String values
+/// and restore the exact raw bytes on output (`print`, `printf`, `>`, `>>`, `|`).
+const RAW_BYTE_BASE: u32 = 0x10FF00;
+
+fn bytes_to_awk_str(mut bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let n = e.valid_up_to();
+                if n > 0 {
+                    out.push_str(std::str::from_utf8(&bytes[..n]).unwrap());
+                }
+                let bad_len = e.error_len().unwrap_or(bytes.len() - n);
+                for &b in &bytes[n..n + bad_len] {
+                    if b >= 0x80 {
+                        out.push(char::from_u32(RAW_BYTE_BASE + b as u32).unwrap());
+                    } else {
+                        out.push(b as char);
+                    }
+                }
+                bytes = &bytes[n + bad_len..];
+                if bytes.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write an awk String back to raw bytes, restoring any tunneled invalid UTF-8 bytes verbatim.
+/// Fast path: strings without 0xF4 (all ASCII and normal BMP/CJK UTF-8) bypass decoding completely.
+fn write_awk_str<W: Write + ?Sized>(w: &mut W, s: &str) -> std::io::Result<()> {
+    let b = s.as_bytes();
+    if !b.contains(&0xF4) {
+        return w.write_all(b);
+    }
+    let mut buf = Vec::with_capacity(b.len());
+    let mut cbuf = [0u8; 4];
+    for c in s.chars() {
+        let u = c as u32;
+        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&u) {
+            buf.push((u - RAW_BYTE_BASE) as u8);
+        } else {
+            buf.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
+        }
+    }
+    w.write_all(&buf)
+}
+
+/// Valid UTF-8 (the usual case) becomes the String without a second copy; invalid UTF-8 bytes
+/// (such as GBK) are losslessly tunneled via U+10FF80..=U+10FFFF instead of U+FFFD replacement.
+fn bytes_to_string(buf: Vec<u8>) -> String {
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => bytes_to_awk_str(e.as_bytes()),
+    }
+}
+
+fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
+    let mut buf = Vec::new();
+    if rs == "\n" || rs.is_empty() && false {
+        match rd.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        return Some(bytes_to_string(buf));
+    }
+    if rs.is_empty() {
+        // paragraph mode: skip leading newlines, record ends at a blank line
+        loop {
+            let b = rd.fill_buf().ok()?;
+            if b.is_empty() {
+                return None;
+            }
+            if b[0] == b'\n' {
+                rd.consume(1);
+            } else {
+                break;
+            }
+        }
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match rd.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if line == b"\n" {
+                // eat further blank lines
+                loop {
+                    match rd.fill_buf() {
+                        Ok(b) if !b.is_empty() && b[0] == b'\n' => rd.consume(1),
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            buf.extend_from_slice(&line);
+        }
+        if buf.is_empty() {
+            return None;
+        }
+        while buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        return Some(bytes_to_string(buf));
+    }
+    if rs.chars().count() == 1 && rs.len() == 1 {
+        let d = rs.as_bytes()[0];
+        match rd.read_until(d, &mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&d) {
+            buf.pop();
+        }
+        return Some(bytes_to_string(buf));
+    }
+    // regex RS (gawk): read everything that is left and split lazily
+    let re = compile_re(rs).ok()?;
+    let mut all = Vec::new();
+    let _ = rd.read_to_end(&mut all);
+    let mut text = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    text.push_str(&bytes_to_string(all));
+    if text.is_empty() {
+        return None;
+    }
+    // put back the remainder through a small trick: we cannot unread, so handle by returning
+    // the first record and keeping the rest in a thread-local
+    let (first, rest) = match re.find(&text) {
+        Some(m) => (text[..m.start()].to_string(), text[m.end()..].to_string()),
+        None => (text.trim_end_matches('\n').to_string(), String::new()),
+    };
+    PENDING.with(|p| *p.borrow_mut() = rest);
+    Some(first)
+}
+
+thread_local! {
+    static PENDING: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn compile_re(src: &str) -> Result<Regex, String> {
+    let conv = crate::applets::grep::ere_to_rust(src);
+    Regex::new(&conv).map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))
+}
+
+fn substitute(re: &Regex, src: &str, repl: &str, global: bool) -> (String, usize) {
+    let mut out = String::new();
+    let mut last = 0;
+    let mut n = 0;
+    let rc: Vec<char> = repl.chars().collect();
+    let mut pos = 0;
+    while pos <= src.len() {
+        let m = match re.find_at(src, pos) {
+            Some(m) => m,
+            None => break,
+        };
+        // an empty match right after the previous match is skipped (gawk behaviour)
+        if m.start() == m.end() && n > 0 && m.start() == last && last != 0 {
+            let next = next_char_boundary(src, m.start());
+            if next > src.len() {
+                break;
+            }
+            pos = next;
+            if pos > src.len() {
+                break;
+            }
+            continue;
+        }
+        out.push_str(&src[last..m.start()]);
+        let mut i = 0;
+        while i < rc.len() {
+            if rc[i] == '\\' && i + 1 < rc.len() && (rc[i + 1] == '&' || rc[i + 1] == '\\') {
+                out.push(rc[i + 1]);
+                i += 2;
+                continue;
+            }
+            if rc[i] == '&' {
+                out.push_str(m.as_str());
+            } else {
+                out.push(rc[i]);
+            }
+            i += 1;
+        }
+        n += 1;
+        last = m.end();
+        if m.start() == m.end() {
+            // empty match: copy one character and move on
+            let next = next_char_boundary(src, m.end());
+            if m.end() < src.len() {
+                out.push_str(&src[m.end()..next]);
+            }
+            last = next.min(src.len());
+            pos = next;
+        } else {
+            pos = m.end();
+        }
+        if !global {
+            break;
+        }
+    }
+    if last <= src.len() {
+        out.push_str(&src[last.min(src.len())..]);
+    }
+    (out, n)
+}
+
+fn next_char_boundary(s: &str, i: usize) -> usize {
+    let mut j = i + 1;
+    while j < s.len() && !s.is_char_boundary(j) {
+        j += 1;
+    }
+    j
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('/') => out.push('/'),
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn arith(op: &str, x: f64, y: f64) -> Result<f64, Ctl> {
+    Ok(match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => {
+            if y == 0.0 {
+                return Err(Ctl::Err("division by zero attempted".into()));
+            }
+            x / y
+        }
+        "%" => {
+            if y == 0.0 {
+                return Err(Ctl::Err("division by zero attempted in `%'".into()));
+            }
+            x % y
+        }
+        "^" => {
+            if y == y.trunc() && y.abs() < 1024.0 {
+                x.powi(y as i32)
+            } else {
+                x.powf(y)
+            }
+        }
+        _ => 0.0,
+    })
+}
+
+// ===================================================================== entry points
+
+pub fn main(args: Vec<String>) -> i32 {
+    let io = Io::from_std();
+    run(args, &io, std::env::current_dir().unwrap_or_default())
+}
+
+/// `awk [-F fs] [-v var=val]... [-f progfile | 'prog'] [file|var=val]...`
+pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf) -> i32 {
+    let mut fs: Option<String> = None;
+    let mut assigns: Vec<(String, String)> = vec![];
+    let mut progfiles: Vec<String> = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "--version" || a == "-V" {
+            io.out("flash-sh awk (POSIX awk subset + common gawk extensions)\n");
+            return 0;
+        }
+        if let Some(rest) = a.strip_prefix("-F") {
+            if rest.is_empty() {
+                i += 1;
+                fs = args.get(i).cloned();
+            } else {
+                fs = Some(rest.to_string());
+            }
+        } else if let Some(rest) = a.strip_prefix("-v") {
+            let kv = if rest.is_empty() {
+                i += 1;
+                args.get(i).cloned().unwrap_or_default()
+            } else {
+                rest.to_string()
+            };
+            match kv.split_once('=') {
+                Some((k, v)) => assigns.push((k.to_string(), unescape(v))),
+                None => {
+                    io.err(&format!("awk: `{}' argument to `-v' not in `var=value' form\n", kv));
+                    return 2;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("-f") {
+            if rest.is_empty() {
+                i += 1;
+                progfiles.push(args.get(i).cloned().unwrap_or_default());
+            } else {
+                progfiles.push(rest.to_string());
+            }
+        } else if a.starts_with('-') && a.len() > 1 && a != "-" {
+            if a == "--posix" || a == "--traditional" || a == "-e" {
+                if a == "-e" {
+                    i += 1;
+                    if let Some(p) = args.get(i) {
+                        progfiles.push(format!("\u{0}{}", p));
+                    }
+                }
+            } else {
+                io.err(&format!("awk: unknown option {}\n", a));
+                return 2;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let src = if progfiles.is_empty() {
+        match args.get(i) {
+            Some(p) => {
+                i += 1;
+                p.clone()
+            }
+            None => {
+                io.err("usage: awk [-F fs][-v var=value][prog | -f progfile][file ...]\n");
+                return 2;
+            }
+        }
+    } else {
+        let mut s = String::new();
+        for p in &progfiles {
+            if let Some(inline) = p.strip_prefix('\u{0}') {
+                s.push_str(inline);
+            } else {
+                match std::fs::read(crate::path::resolve(&cwd, p)) {
+                    Ok(b) => s.push_str(&bytes_to_string(b)),
+                    Err(e) => {
+                        io.err(&format!("awk: fatal: can't open source file `{}' for reading: {}\n", p, crate::shell::io_err_text(&e)));
+                        return 2;
+                    }
+                }
+            }
+            s.push('\n');
+        }
+        s
+    };
+    let files: Vec<String> = args[i.min(args.len())..].to_vec();
+    let toks = match lex(&src) {
+        Ok(t) => t,
+        Err(e) => {
+            io.err(&format!("awk: {}\n", e));
+            return 2;
+        }
+    };
+    let mut p = Parser { t: toks, p: 0, regexes: vec![], no_gt: 0, no_in: 0 };
+    let prog = match p.program() {
+        Ok(pr) => pr,
+        Err(e) => {
+            io.err(&format!("awk: {}\n", e));
+            return 2;
+        }
+    };
+    let mut regs = vec![];
+    for r in &prog.regexes {
+        match compile_re(r) {
+            Ok(x) => regs.push(x),
+            Err(e) => {
+                io.err(&format!("awk: {}\n", e));
+                return 2;
+            }
+        }
+    }
+    let out: Box<dyn Write> = match &io.fds[1] {
+        Some(f) => Box::new(ArcWriter(f.clone())),
+        None => Box::new(std::io::sink()),
+    };
+    let mut it = Interp {
+        prog: &prog,
+        regs,
+        dyn_re: HashMap::default(),
+        globals: Globals::default(),
+        sp: Specials::default(),
+        frames: vec![],
+        fields: vec![String::new()],
+        fields_valid: true,
+        record_valid: false,
+        nf: 0,
+        out: std::io::BufWriter::with_capacity(64 * 1024, out),
+        outs: HashMap::default(),
+        ins: HashMap::default(),
+        io,
+        cwd,
+        files: files.clone(),
+        file_idx: 0,
+        cur: None,
+        range_on: vec![false; prog.rules.len()],
+        rand_seed: 0.0,
+        rng: 0x2545F4914F6CDD1D,
+        exiting: None,
+        broken: false,
+    };
+    let g = &mut it.globals;
+    for (k, v) in [("FS", " "), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", "")] {
+        g.insert(k.into(), Cell::Scalar(Val::Str(Rc::from(v))));
+    }
+    for k in ["NR", "FNR", "RSTART"] {
+        g.insert(k.into(), Cell::Scalar(Val::Num(0.0)));
+    }
+    g.insert("RLENGTH".into(), Cell::Scalar(Val::Num(-1.0)));
+    let env: Arr = Rc::new(RefCell::new(OrdMap::default()));
+    for (k, v) in std::env::vars_os() {
+        env.borrow_mut().set(k.to_string_lossy().into_owned(), strnum(&v.to_string_lossy()));
+    }
+    g.insert("ENVIRON".into(), Cell::Array(env));
+    let argv: Arr = Rc::new(RefCell::new(OrdMap::default()));
+    argv.borrow_mut().set("0".into(), Val::Str(Rc::from("awk")));
+    for (k, f) in files.iter().enumerate() {
+        argv.borrow_mut().set((k + 1).to_string(), strnum(f));
+    }
+    g.insert("ARGV".into(), Cell::Array(argv));
+    g.insert("ARGC".into(), Cell::Scalar(Val::Num((files.len() + 1) as f64)));
+    it.sp = Specials {
+        nr: g.slot_of("NR"),
+        fnr: g.slot_of("FNR"),
+        fs: g.slot_of("FS"),
+        rs: g.slot_of("RS"),
+        ofs: g.slot_of("OFS"),
+        ors: g.slot_of("ORS"),
+        convfmt: g.slot_of("CONVFMT"),
+        ofmt: g.slot_of("OFMT"),
+    };
+    let g = &mut it.globals;
+    if let Some(f) = fs {
+        let f = if f == "t" { "\t".to_string() } else { unescape(&f) };
+        g.insert("FS".into(), Cell::Scalar(Val::Str(Rc::from(f.as_str()))));
+    }
+    for (k, v) in assigns {
+        it.set_var(&k, strnum(&v));
+    }
+    it.run()
+}
+
+struct ArcWriter(crate::shell::Fd);
+
+impl Write for ArcWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

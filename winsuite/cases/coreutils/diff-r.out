@@ -1,0 +1,7 @@
+diff -r d1/f d2/f
+1c1
+< 1
+---
+> 2
+Only in d1: only
+rc=1

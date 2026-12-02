@@ -1,0 +1,6306 @@
+{
+"bash": "5.2.37(1)-release",
+"total": 786,
+"cases": [
+{
+"id": "quoting/single-double",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 40
+},
+{
+"id": "quoting/ansi-c",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 112
+},
+{
+"id": "quoting/ansi-c-quote",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 41
+},
+{
+"id": "quoting/backslash-in-dq",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "quoting/backslash-unquoted",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "quoting/empty-args",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "quoting/dollar-at-quoted",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 35
+},
+{
+"id": "quoting/dollar-star-unquoted",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "quoting/nested-quotes",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "quoting/quote-removal-cmdsub",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "quoting/tilde",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "quoting/tilde-assign-colon",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "quoting/brace-quoted",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "quoting/brace-seq",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 54
+},
+{
+"id": "quoting/brace-nested",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "quoting/brace-no-expand",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "quoting/word-split-literal",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "quoting/dq-special-chars",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "quoting/comment",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "quoting/locale-dollar",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "quoting/printf-q-roundtrip",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "quoting/at-q-roundtrip",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "quoting/assign-no-split",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "quoting/unicode-escape",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "quoting/cmd-subst-quotes",
+"category": "quoting",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "ifs/default",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "ifs/comma",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "ifs/comma-space",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "ifs/empty-ifs",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "ifs/unset-ifs",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "ifs/newline-only",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "ifs/read-ifs",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "ifs/read-ifs-rest",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "ifs/star-join",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "ifs/ifs-local",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "ifs/ifs-trailing",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "ifs/ifs-whitespace-mix",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "ifs/ifs-array",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "ifs/ifs-in-for",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "ifs/ifs-cmdsub-lines",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "ifs/ifs-dollar-at",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "ifs/ifs-digits",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "ifs/ifs-backslash-read",
+"category": "ifs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "param/default",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "param/alt",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "param/length",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "param/substr",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "param/substr-oob",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "param/prefix-suffix",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 85
+},
+{
+"id": "param/prefix-glob",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 33
+},
+{
+"id": "param/replace",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 73
+},
+{
+"id": "param/replace-glob",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "param/replace-amp",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "param/replace-empty-pattern",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "param/case-mod",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 44
+},
+{
+"id": "param/indirect",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "param/indirect-prefix",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "param/error-unset",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "param/op-Q",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "param/op-Q-newline",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "param/op-E",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "param/op-U-L-u",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "param/op-A",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 58
+},
+{
+"id": "param/op-a",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "param/op-P",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "param/op-K",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "param/op-Q-array",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "param/array-slice",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "param/positional-slice",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "param/array-replace",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 76
+},
+{
+"id": "param/array-case",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "param/length-utf8",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "param/special-vars",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "param/dollar-dollar",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "param/dollar-question",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "param/dollar-underscore",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "param/assign-default-positional",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "param/nested-default",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "param/default-quoted-word",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "param/random-seed",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "param/lineno",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "param/seconds-type",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "param/funcname",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "param/bash-version",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "param/pipestatus",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "param/pipestatus-single",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "param/string-repeat",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "param/trim-idiom",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "param/unset-vs-empty",
+"category": "param",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "array/basic",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "array/append",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "array/negative-index",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "array/sparse",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "array/unset-elem",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "array/quoted-elems",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 29
+},
+{
+"id": "array/star-vs-at",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "array/from-cmdsub",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "array/mapfile",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "array/mapfile-options",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "array/readarray-delim",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "array/loop-index",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "array/arith-index",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "array/copy",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "array/declare-a",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "array/declare-p-quoted",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "array/sort-idiom",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "array/join-idiom",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "array/contains-idiom",
+"category": "array",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "array/func-args-array",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "array/nameref-array",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "array/length-each",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "array/empty-array",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "array/array-assign-index-expr",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "array/array-in-arith-loop",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "array/array-pattern-ops",
+"category": "array",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "assoc/basic",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "assoc/init",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "assoc/keys-sorted",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "assoc/unset-key",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "assoc/exists",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "assoc/count-words",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "assoc/append-value",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "assoc/key-with-spaces",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "assoc/declare-p",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "assoc/local-assoc",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "assoc/nameref-assoc",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "assoc/values-sorted",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "assoc/numeric-keys",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "assoc/special-chars-key",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "assoc/copy-assoc",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "assoc/arith-on-values",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "assoc/iterate-sorted-keys",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "assoc/assoc-length-value",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "assoc/assoc-compound-append",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "assoc/assoc-unset-all",
+"category": "assoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "printf/s-basic",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "printf/d-forms",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 44
+},
+{
+"id": "printf/neg-width",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "printf/precision",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 43
+},
+{
+"id": "printf/float-g",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "printf/str-precision",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "printf/percent",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "printf/escapes",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 56
+},
+{
+"id": "printf/b-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "printf/b-stop",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "printf/q-format",
+"category": "printf",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "printf/reuse-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "printf/missing-args",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "printf/char-arg",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "printf/hex-octal-input",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "printf/v-option",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "printf/invalid-number",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "printf/big-int",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 41
+},
+{
+"id": "printf/u-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "printf/c-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "printf/utf8-s",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "printf/no-newline",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "printf/dash-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "printf/star-precision",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "printf/zero-pad-neg",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "printf/time-format",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "printf/loop-table",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "printf/printf-to-var-loop",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "printf/float-rounding",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "printf/printf-exit",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "printf/octal-escape-arg",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "printf/width-utf8-bytes",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "printf/hash-flag-float",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "printf/space-flag",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "printf/many-args",
+"category": "printf",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 52
+},
+{
+"id": "read/basic",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "read/raw",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "read/continuation",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "read/no-trailing-newline",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "read/while-loop",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "read/while-last-no-nl",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "read/leading-space",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "read/array",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "read/delim",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "read/n-chars",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "read/n-stops-at-nl",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "read/N-includes-nl",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "read/reply",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "read/eof-status",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "read/timeout-zero",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "read/t-timeout",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "read/p-prompt",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "read/s-silent",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "read/here-string",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "read/pipe-subshell",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "read/process-sub",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "read/fd-u",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "read/read-csv",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 37
+},
+{
+"id": "read/read-backslash-ifs",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "read/read-many-vars-few-words",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "read/read-from-file",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "read/read-crlf-linux",
+"category": "read",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "heredoc/basic",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "heredoc/quoted",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "heredoc/dq-delim",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "heredoc/tab-strip",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "heredoc/backslash",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "heredoc/two-heredocs",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "heredoc/into-while",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "heredoc/to-file",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "heredoc/in-function",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "heredoc/pipe",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "heredoc/empty",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "heredoc/here-string",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "heredoc/heredoc-in-cmdsub",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "heredoc/heredoc-fd",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "heredoc/heredoc-loop",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "heredoc/delim-with-suffix",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "heredoc/heredoc-json",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 46
+},
+{
+"id": "heredoc/heredoc-utf8",
+"category": "heredoc",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "trap-errexit/trap-exit",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "trap-errexit/trap-exit-code",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 5,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "trap-errexit/trap-exit-subshell",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "trap-errexit/trap-err",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "trap-errexit/trap-reset",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "trap-errexit/trap-print",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "trap-errexit/trap-return",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "trap-errexit/trap-debug-count",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "trap-errexit/kill-self-term",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 9,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "trap-errexit/trap-int-ignore",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "trap-errexit/set-e-basic",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "trap-errexit/set-e-if",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "trap-errexit/set-e-and-list",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "trap-errexit/set-e-func",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "trap-errexit/set-e-subshell",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "trap-errexit/set-e-cmdsub",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "trap-errexit/set-e-local",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "trap-errexit/set-e-pipeline",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "trap-errexit/set-e-while-cond",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "trap-errexit/set-e-arith",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "trap-errexit/set-e-trap-err",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "trap-errexit/set-u",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "trap-errexit/set-u-default-ok",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "trap-errexit/set-o-list",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "trap-errexit/set-x",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "trap-errexit/errexit-exit-code",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 7,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "trap-errexit/set-e-negation",
+"category": "trap-errexit",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "pipefail/off",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "pipefail/on",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "pipefail/rightmost-fail",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "pipefail/all-ok",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "pipefail/with-e",
+"category": "pipefail",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "pipefail/with-e-handled",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "pipefail/negate",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "pipefail/pipestatus-with",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "pipefail/head-sigpipe",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "pipefail/yes-head",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "pipefail/toggle",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "pipefail/subshell-inherit",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "pipefail/time-keyword",
+"category": "pipefail",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "scope/subshell-isolation",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "scope/brace-group",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "scope/cmdsub-isolation",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "scope/pipe-isolation",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "scope/local",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "scope/local-dynamic",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "scope/export-child",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "scope/prefix-assign",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "scope/prefix-assign-env",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "scope/declare-g",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "scope/readonly",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "scope/cd-subshell",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "scope/exit-in-subshell",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "scope/nested-subshell",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "scope/unset-function-var",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "scope/set-positional-in-func",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "scope/shift",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "scope/subshell-trap",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "scope/bashpid-subshell",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "scope/coproc-basic",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "scope/local-array-scope",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "scope/typeset-i",
+"category": "scope",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "glob/basic",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "glob/quoted",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "glob/subdir",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "glob/hidden",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "glob/nullglob",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "glob/failglob",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "glob/nocaseglob",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "glob/globstar",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "glob/globstar-dirs",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "glob/extglob-not",
+"category": "glob",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "glob/extglob-alt",
+"category": "glob",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "glob/extglob-case",
+"category": "glob",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "glob/extglob-param",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "glob/char-classes",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "glob/range-negate",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "glob/glob-in-var",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "glob/glob-sorted",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "glob/noglob",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "glob/glob-spaces",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "glob/glob-pattern-match",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "glob/shopt-print",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "glob/glob-dir-slash",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "glob/glob-no-match-literal",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "glob/globignore",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "glob/glob-escape-bracket",
+"category": "glob",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "arith/expr-00",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-01",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-02",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-03",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-04",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-05",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-06",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "arith/expr-07",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-08",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-09",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-10",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-11",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-12",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-13",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "arith/expr-14",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-15",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-16",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-17",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-18",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-19",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-20",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-21",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-22",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-23",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-24",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-25",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-26",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-27",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-28",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-29",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-30",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-31",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "arith/expr-32",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-33",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "arith/expr-34",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-35",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-36",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/expr-37",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "arith/expr-38",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-39",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/expr-40",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/vars",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "arith/incdec",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "arith/assign-ops",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "arith/cmd-status",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "arith/div-zero",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "arith/unset-var-zero",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "arith/string-var-recursive",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/nested-expr-var",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "arith/arith-for",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "arith/arith-for-empty",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "arith/array-elems",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "arith/comparisons-loop",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "arith/negative-modulo",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "arith/base-out",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "arith/leading-zero-var",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "arith/expr-cmd",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "arith/arith-whitespace",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "arith/arith-in-index-string",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "arith/arith-sum-loop",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "arith/fib",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "arith/bc-like-float",
+"category": "arith",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "cond/string-ops",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "cond/empty-tests",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "cond/numeric",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "cond/logic",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "cond/files",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 29
+},
+{
+"id": "cond/file-compare",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "cond/regex-basic",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "cond/regex-var",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "cond/regex-quoted-literal",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "cond/regex-nomatch-clears",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "cond/regex-classes",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 35
+},
+{
+"id": "cond/regex-alternation",
+"category": "cond",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "cond/regex-special",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "cond/regex-utf8",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "cond/test-builtin",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "cond/test-string-not-number",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "cond/test-single-arg",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "cond/pattern-rhs",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "cond/v-test",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "cond/o-test",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "cond/r-w-x",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "cond/cond-in-if-elif",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "cond/cond-newlines",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "cond/cond-quoted-var-glob",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "cond/cond-numeric-compare-strings",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "cond/cond-ere-backref-like",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "cond/cond-regex-multiple-groups",
+"category": "cond",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "case/basic",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 37
+},
+{
+"id": "case/alternatives",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "case/fallthrough",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "case/quoted-pattern",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "case/no-match-status",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "case/paren-pattern",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "case/char-class",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "case/option-parse",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 32
+},
+{
+"id": "case/extglob-case",
+"category": "case",
+"platform": "any",
+"exit": 2,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "case/case-in-func-return",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "case/case-newlines",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "case/case-escape",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "case/case-var-pattern",
+"category": "case",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "function/basic",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "function/return-code",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "function/output-capture",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "function/recursion-factorial",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "function/recursion-fib-local",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "function/recursion-depth",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "function/hanoi",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "function/args-quoted",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "function/redefine",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "function/nested-def",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "function/func-redirect",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "function/func-pipe",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "function/declare-f",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "function/type-builtin",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 39
+},
+{
+"id": "function/command-skip-func",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "function/func-local-shadow",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "function/func-with-dash-name",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "function/func-exit",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "function/func-funcname-stack",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "function/func-return-string",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "function/func-default-args",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "function/mutual-recursion",
+"category": "function",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "eval-source/eval-basic",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "eval-source/eval-indirect-assign",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "eval-source/eval-quote",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "eval-source/eval-status",
+"category": "eval-source",
+"platform": "any",
+"exit": 3,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "eval-source/eval-loop-gen",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "eval-source/source-file",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "eval-source/source-args",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "eval-source/source-return",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "eval-source/source-missing",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "eval-source/source-local-scope",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "eval-source/eval-array",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "eval-source/eval-nested",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "eval-source/bash-c-args",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "eval-source/sh-script-file",
+"category": "eval-source",
+"platform": "any",
+"exit": 6,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "eval-source/declare-from-string",
+"category": "eval-source",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/exit-n",
+"category": "exitcode",
+"platform": "any",
+"exit": 42,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/exit-256",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "exitcode/last-status",
+"category": "exitcode",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/not-found",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/not-executable",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/exit-in-func",
+"category": "exitcode",
+"platform": "any",
+"exit": 9,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/exit-trap-preserve",
+"category": "exitcode",
+"platform": "any",
+"exit": 5,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/exit-trap-override",
+"category": "exitcode",
+"platform": "any",
+"exit": 7,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/negation-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/pipeline-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/if-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/while-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/for-empty",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/case-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/subshell-exit-propagate",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/cmdsub-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/assign-only-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/local-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "exitcode/signal-exit-code",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "exitcode/exit-no-arg",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "exitcode/command-not-found-127",
+"category": "exitcode",
+"platform": "any",
+"exit": 127,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/exit-big",
+"category": "exitcode",
+"platform": "any",
+"exit": 44,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/set-e-exit-code",
+"category": "exitcode",
+"platform": "any",
+"exit": 6,
+"refdiff": [],
+"bytes": 0
+},
+{
+"id": "exitcode/break-continue",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "exitcode/return-outside-func",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "exitcode/wait-exit",
+"category": "exitcode",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "jobs/bg-pid-real",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "jobs/wait-n",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "jobs/wait-specific",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "jobs/kill-bg",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "jobs/kill-s",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "jobs/kill-n",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "jobs/kill-l",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "jobs/kill-percent",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "jobs/jobs-list",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "jobs/jobs-p",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "jobs/bg-output-order",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "jobs/parallel-collect",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "jobs/bg-subshell-var",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "jobs/wait-unknown",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "jobs/disown",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "jobs/bang-after-pipeline",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "jobs/wait-n-loop",
+"category": "jobs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/print-fields",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 43
+},
+{
+"id": "awk/nf-nr",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 42
+},
+{
+"id": "awk/sum",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "awk/filter",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 29
+},
+{
+"id": "awk/regex-match",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "awk/fs-option",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/fs-var",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 52
+},
+{
+"id": "awk/v-option",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "awk/assoc-count",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "awk/printf",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 70
+},
+{
+"id": "awk/begin-only",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "awk/string-funcs",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "awk/split",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/sub-gsub",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 63
+},
+{
+"id": "awk/match-rstart",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "awk/nr-fnr-two-files",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "awk/uniq-idiom",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 41
+},
+{
+"id": "awk/last-line",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "awk/range-pattern",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "awk/ofs-rebuild",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "awk/if-else-loop",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 69
+},
+{
+"id": "awk/while-do",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "awk/next-exit",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "awk/exit-code",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "awk/getline-var",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "awk/print-redirect",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "awk/ternary-concat",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/number-formats",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "awk/string-num-compare",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/field-assign-nf",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "awk/multi-char-fs",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "awk/regex-fs",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "awk/rs-paragraph",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "awk/printf-formats",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "awk/functions",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "awk/int-sqrt-math",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "awk/delete-in",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/csv-header-map",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "awk/tail-sum-pipe",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "awk/toupper-pipe",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "awk/sprintf-substr-loop",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "awk/uninit-vars",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "awk/dollar-zero-modify",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "awk/utf8-length",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "awk/awk-file-program",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "awk/environ",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "awk/regex-dynamic",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "awk/not-match",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "awk/compound-pattern",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "awk/print-no-args",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "awk/getline-file",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "awk/ofmt-convfmt",
+"category": "awk",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "sed/subst",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/subst-global",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/subst-nth",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "sed/delete-line",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 43
+},
+{
+"id": "sed/delete-regex",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "sed/print-n",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "sed/ere",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/bre-group",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/ampersand",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 63
+},
+{
+"id": "sed/multiple-e",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/semicolon-cmds",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/in-place",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "sed/in-place-backup",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "sed/append-insert",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 76
+},
+{
+"id": "sed/change",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 50
+},
+{
+"id": "sed/last-line",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "sed/quit",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "sed/y-command",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "sed/regex-range",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "sed/custom-delim",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "sed/case-insensitive",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "sed/hold-space-reverse",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "sed/line-numbers",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "sed/print-and-delete",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 29
+},
+{
+"id": "sed/n-next",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "sed/step-address",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "sed/trailing-ws",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 32
+},
+{
+"id": "sed/escape-newline-replace",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "sed/delete-empty",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "sed/comment-strip",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "sed/sed-script-file",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 43
+},
+{
+"id": "sed/sed-utf8",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "sed/sed-crlf-strip",
+"category": "sed",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "grep/basic",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 60
+},
+{
+"id": "grep/count",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "grep/invert",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 85
+},
+{
+"id": "grep/ignore-case",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "grep/line-numbers",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 64
+},
+{
+"id": "grep/only-matching",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "grep/ere",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 85
+},
+{
+"id": "grep/fixed",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/word",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "grep/line-x",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/quiet-status",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "grep/no-match-rc",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "grep/max-count",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 44
+},
+{
+"id": "grep/context",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "grep/context-B-C",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 56
+},
+{
+"id": "grep/context-C-separator",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "grep/recursive",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 46
+},
+{
+"id": "grep/recursive-l",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "grep/include",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "grep/multiple-files",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "grep/files-without",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "grep/e-multiple",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 47
+},
+{
+"id": "grep/pcre-like-classes",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "grep/bre-interval",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/anchors",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "grep/count-multiple",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "grep/stdin-dash",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/utf8",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "grep/binary-nul",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/early-exit-q",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "grep/early-exit-m",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "grep/pipe-grep-wc",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "grep/o-multiple-per-line",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "grep/grep-exclude-dir",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "grep/grep-count-zero-rc",
+"category": "grep",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "find/name",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "find/type-d",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "find/type-f-count",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "find/maxdepth",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "find/mindepth",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "find/iname",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 37
+},
+{
+"id": "find/path",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "find/not",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "find/or",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "find/exec",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 17
+},
+{
+"id": "find/exec-plus",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "find/delete",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "find/empty",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "find/size",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "find/prune",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "find/print0-xargs",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "find/newer",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "find/dot",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "find/printf-fmt",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "find/spaces-names",
+"category": "find",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "xargs/basic",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "xargs/n1",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "xargs/n2",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "xargs/I-replace",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "xargs/null",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "xargs/quotes",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "xargs/empty-input",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "xargs/exit-code",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "xargs/d-delim",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "xargs/with-rm",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "xargs/L-lines",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "xargs/P-parallel",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "xargs/grep-pipe",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "xargs/s-max-chars",
+"category": "xargs",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 42
+},
+{
+"id": "bigout/seq-100k",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 588895
+},
+{
+"id": "bigout/seq-md5",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 36
+},
+{
+"id": "bigout/echo-loop-20k",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 38
+},
+{
+"id": "bigout/printf-loop-big",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 68
+},
+{
+"id": "bigout/cat-1mb",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "bigout/long-line",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "bigout/many-lines-sort",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "bigout/var-big",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "bigout/pipeline-chain",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "bigout/stderr-big",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "bigout/yes-head-big",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "bigout/output-100k-lines-direct",
+"category": "bigout",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "coreutils/diff-u",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 39
+},
+{
+"id": "coreutils/diff-same",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "coreutils/diff-q",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "coreutils/diff-u-labels",
+"category": "coreutils",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 49
+},
+{
+"id": "coreutils/diff-u-context-large",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 94
+},
+{
+"id": "coreutils/diff-u-add-only",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "coreutils/diff-u-delete-all",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "coreutils/diff-no-newline",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 53
+},
+{
+"id": "coreutils/diff-normal",
+"category": "coreutils",
+"platform": "any",
+"exit": 1,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "coreutils/diff-stdin",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "coreutils/diff-r",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 56
+},
+{
+"id": "coreutils/sort-uniq-c",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 30
+},
+{
+"id": "coreutils/sort-k",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 55
+},
+{
+"id": "coreutils/sort-t",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "coreutils/cut-fields",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 43
+},
+{
+"id": "coreutils/cut-chars",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "coreutils/tr-ops",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "coreutils/head-tail",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "coreutils/wc-forms",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 28
+},
+{
+"id": "coreutils/tee",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "coreutils/basename-dirname",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "coreutils/mktemp-rm",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "coreutils/cp-mv-rm",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "coreutils/seq-forms",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 52
+},
+{
+"id": "coreutils/date-utc",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "coreutils/sha-md5",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 148
+},
+{
+"id": "coreutils/base64",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "coreutils/od-x",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "coreutils/paste-comm-join",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "coreutils/nl-fold-rev",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 27
+},
+{
+"id": "coreutils/realpath-ln",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "coreutils/du-sh-type",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "coreutils/timeout-cmd",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "coreutils/env-u",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "coreutils/stat-size",
+"category": "coreutils",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "agent/mkdir-cd-write",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 37
+},
+{
+"id": "agent/check-file-exists",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "agent/count-lines-by-ext",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "agent/grep-rn-todo",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 42
+},
+{
+"id": "agent/sed-i-version-bump",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "agent/json-extract-grep",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "agent/loop-files-rename",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "agent/head-of-each",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "agent/env-default-config",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "agent/command-v-check",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "agent/retry-loop",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 33
+},
+{
+"id": "agent/trap-cleanup-tmp",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "agent/set-euo-script",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "agent/summary-table",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 51
+},
+{
+"id": "agent/diff-before-after",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "agent/git-init-commit",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 39
+},
+{
+"id": "agent/git-branch-list",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "agent/tail-log-errors",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "agent/count-unique-words",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "agent/heredoc-script-run",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "agent/pushd-popd",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "agent/check-exit-and-message",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "agent/parse-key-value",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "agent/compare-numbers-from-cmd",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "agent/file-size-check",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "agent/timestamp-stable",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 22
+},
+{
+"id": "agent/ls-sorted",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 13
+},
+{
+"id": "agent/touch-and-test-multiple",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 23
+},
+{
+"id": "agent/cat-n",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "agent/python-style-check",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "agent/replace-in-many-files",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 18
+},
+{
+"id": "agent/subshell-cd-build",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "agent/exit-code-capture",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "agent/redirections",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 24
+},
+{
+"id": "agent/noclobber",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "agent/fd-redirection",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "agent/process-sub-diff",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 21
+},
+{
+"id": "agent/dev-null-and-stdin",
+"category": "agent",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "utf8/touch-ls",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 38
+},
+{
+"id": "utf8/mkdir-cd",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "utf8/write-read",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "utf8/length",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "utf8/substr",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "utf8/replace",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 42
+},
+{
+"id": "utf8/case-pattern",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 38
+},
+{
+"id": "utf8/glob-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 35
+},
+{
+"id": "utf8/sort-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "utf8/grep-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "utf8/find-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 39
+},
+{
+"id": "utf8/sed-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 35
+},
+{
+"id": "utf8/awk-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "utf8/awk-length-utf8",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "utf8/read-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "utf8/array-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "utf8/printf-q-utf8",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "utf8/upper-lower-utf8",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "utf8/spaces-and-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "utf8/emoji-bytes",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "utf8/regex-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 15
+},
+{
+"id": "utf8/xargs-chinese",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 16
+},
+{
+"id": "utf8/heredoc-chinese-var",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "utf8/cut-tr-bytes-safe",
+"category": "utf8",
+"platform": "any",
+"exit": 0,
+"refdiff": [],
+"bytes": 8
+},
+{
+"id": "crlf/read-strip-cr",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "crlf/read-keeps-cr",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "crlf/cmd-output-cr",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS 把 //c 改写成 /c 再交给 cmd，与 flash-sh 一致；若 Git Bash 设置了 MSYS_NO_PATHCONV=1 会不同"
+],
+"bytes": 11
+},
+{
+"id": "crlf/cmdsub-keeps-cr",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS 把 //c 改写成 /c 再交给 cmd，与 flash-sh 一致；若 Git Bash 设置了 MSYS_NO_PATHCONV=1 会不同"
+],
+"bytes": 2
+},
+{
+"id": "crlf/tr-strip",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS 把 //c 改写成 /c 再交给 cmd，与 flash-sh 一致；若 Git Bash 设置了 MSYS_NO_PATHCONV=1 会不同"
+],
+"bytes": 3
+},
+{
+"id": "crlf/sed-strip",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "crlf/wc-l",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "crlf/kv-config",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 25
+},
+{
+"id": "crlf/cat-preserves",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 9
+},
+{
+"id": "crlf/echo-no-cr",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 14
+},
+{
+"id": "crlf/grep-c-crlf-file",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "crlf/bat-output-loop",
+"category": "crlf",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 10
+},
+{
+"id": "winpath/cd-posix-drive",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "winpath/cd-native-backslash",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "winpath/cd-native-forward",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "winpath/test-posix-file",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "winpath/test-native-dir",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "winpath/pwd-no-backslash",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "winpath/ls-posix-dir",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "winpath/tmp-roundtrip",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "winpath/string-convert",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 31
+},
+{
+"id": "winpath/relative-backslash",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 6
+},
+{
+"id": "winpath/run-exe-posix-path",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+},
+{
+"id": "winpath/run-exe-native-path",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 4
+},
+{
+"id": "winpath/cygpath-u",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "winpath/cygpath-w",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 20
+},
+{
+"id": "winpath/cygpath-m",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "winpath/os-env",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 26
+},
+{
+"id": "winpath/dev-null",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 5
+},
+{
+"id": "winpath/drive-letter-upper",
+"category": "winpath",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "pathext/run-cmd-direct",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 11
+},
+{
+"id": "pathext/run-bat-exitcode",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 12
+},
+{
+"id": "pathext/pathext-lookup-cmd",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS bash 不按 PATHEXT 查找 .cmd/.bat，只认 .exe"
+],
+"bytes": 8
+},
+{
+"id": "pathext/pathext-lookup-bat",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS bash 不按 PATHEXT 查找 .cmd/.bat，只认 .exe"
+],
+"bytes": 5
+},
+{
+"id": "pathext/command-v-cmd",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [
+"gitbash: MSYS bash 不按 PATHEXT 查找 .cmd/.bat，只认 .exe"
+],
+"bytes": 7
+},
+{
+"id": "pathext/exe-without-suffix",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 7
+},
+{
+"id": "pathext/pathext-env",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 19
+},
+{
+"id": "pathext/cmd-in-pipeline",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 2
+},
+{
+"id": "pathext/cmd-in-cmdsub",
+"category": "pathext",
+"platform": "windows",
+"exit": 0,
+"refdiff": [],
+"bytes": 3
+}
+]
+}

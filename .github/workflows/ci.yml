@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain info
+        run: |
+          rustc -Vv
+          cargo -V
+          python3 --version
+          bash --version | head -n 1
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: linux-
+
+      - name: Build release
+        run: |
+          cargo build --release --locked
+          ls -lh target/release/flash-sh
+          ./target/release/flash-sh --version
+
+      - name: Rust unit tests
+        run: cargo test --release --locked
+
+      - name: Built-in jq test suite (181 cases)
+        run: python3 tests/jq/run.py target/release/flash-sh
+
+      - name: Process isolation & timeout tests
+        run: bash tests/process/run.sh "$(pwd)/target/release/flash-sh"
+
+      - name: Conformance vs GNU Bash (informational)
+        continue-on-error: true
+        run: |
+          python3 tests/conformance/run.py target/release/flash-sh --ref /bin/bash --json conformance-linux.json
+          python3 -c 'import json; j=json.load(open("conformance-linux.json")); print(f"### Linux Conformance vs GNU Bash: {j[\"passed\"]}/{j[\"total\"]}")' >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GIT_BASH: C:\Program Files\Git\bin\bash.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain info
+        run: |
+          rustc -Vv; cargo -V; python --version; pwsh -v
+          & "$env:GIT_BASH" --version | Select-Object -First 1
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: windows-
+
+      - name: Build release (MSVC)
+        run: |
+          $t = Measure-Command { cargo build --release --locked 2>&1 | Out-Host }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $exe = Get-Item target\release\flash-sh.exe
+          "build seconds: $([int]$t.TotalSeconds)"
+          "msvc exe bytes: $($exe.Length)"
+          & $exe.FullName --version
+          "### Windows Build (MSVC)`n- Size: $($exe.Length) bytes`n- Build time: $([int]$t.TotalSeconds) s" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Rust unit tests
+        run: |
+          cargo test --release --locked 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Built-in jq test suite (181 cases)
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python tests\jq\run.py target\release\flash-sh.exe 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Windows-specific tests (paths, PATHEXT, Job Object kill tree)
+        run: |
+          python tests\windows\wintest.py target\release\flash-sh.exe --json wintest-msvc.json 2>&1 | Out-Host
+          $j = Get-Content wintest-msvc.json -Raw | ConvertFrom-Json
+          "- Windows-specific tests: **$($j.passed)/$($j.total)**" >> $env:GITHUB_STEP_SUMMARY
+          if ($j.passed -ne $j.total) {
+            Write-Error "Windows tests failed: $($j.passed)/$($j.total)"
+            exit 1
+          }
+
+      - name: Conformance vs Git Bash (informational)
+        continue-on-error: true
+        run: |
+          python tests\conformance\run.py target\release\flash-sh.exe --ref "$env:GIT_BASH" --json conformance-msvc.json 2>&1 | Out-Host
+          $j = Get-Content conformance-msvc.json -Raw | ConvertFrom-Json
+          "- Conformance vs Git Bash: **$($j.passed)/$($j.total)**" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flash-sh-windows-reports
+          path: |
+            wintest-msvc.json
+            conformance-msvc.json
+          if-no-files-found: ignore
+          retention-days: 7
