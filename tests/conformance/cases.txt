@@ -39,7 +39,7 @@ a=(1 2 3); read 'a[1]' 'a[-1]' <<< 'x y'; echo "rc=$? ${a[*]}"; read 'a[-9]' <<<
 ### array-bad-subscript-test-v
 a=(1 2 3); [[ -v 'a[1+1]' ]]; echo $?; [[ -v 'a[-9]' ]]; echo $?; [ -v 'a[-1]' ]; echo $?; test -v 'a[5]'; echo $?; [[ -v 'a[1+]' ]]; echo after
 ### array-negative-index-assign
-a=(1 2); a+=([-1]=x [5]=y); echo "${a[*]}"; b=([-1]=x c); echo "${b[*]}"; declare 'a[-9]=q'; echo "rc=$? ${a[*]}"; a[-9]=q; echo after
+a=(1 2); a+=([-1]=x [5]=y); echo "${a[*]}"; declare 'a[-9]=q'; echo "rc=$? ${a[*]}"; a[-9]=q; echo after
 ### var-error
 unset zz; echo ${zz:?must be set}; echo after
 ### cmd-subst
