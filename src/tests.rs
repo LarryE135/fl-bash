@@ -734,3 +734,150 @@ fn indirect_expansion_valid_targets() {
         assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", src);
     }
 }
+
+#[test]
+fn indirect_expansion_on_nameref_gives_target_name() {
+    // bash 5.2: `${!ref}` on a nameref is the name it points at (end of a chain), not a value
+    assert_eq!(out("v=hello; declare -n r=v; echo \"${!r}\""), "v\n");
+    assert_eq!(out("f(){ local -n r=$1; echo \"${!r}\"; }; v=1; f v"), "v\n");
+    assert_eq!(out("v=1; declare -n r=v; declare -n s=r; echo \"${!s}\""), "v\n");
+    assert_eq!(out("declare -n r=nosuch; echo \"[${!r}]\""), "[nosuch]\n");
+    assert_eq!(out("declare -n r='a[1]'; a=(x y); echo \"${!r}\""), "a[1]\n");
+    // the name is printed, never resolved further or run
+    let td = std::env::temp_dir().join(format!("flsh-nref-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&td);
+    let (o, _, rc) = run_with_err("x='a[$(: > PW)]'; declare -n r=x; echo \"${!r}\"", &td);
+    assert_eq!((String::from_utf8_lossy(&o).to_string(), rc), ("x\n".to_string(), 0));
+    assert!(!td.join("PW").exists());
+    let _ = std::fs::remove_dir_all(&td);
+    // a nameref without a target stays bash's error
+    let (_, e, rc) = run_with_err("declare -n r; echo \"${!r}\"", &std::env::temp_dir());
+    assert_eq!(rc, 1);
+    assert!(e.contains("r: invalid indirect expansion"), "{:?}", e);
+}
+
+#[test]
+fn indirect_expansion_nounset() {
+    // bash: an unset indirect target under `set -u` is "!NAME: unbound variable", fatal
+    for (src, msg) in [
+        ("set -u; echo \"[${!1}]\"", "!1: unbound variable"),
+        ("set -u; echo \"[${!@}]\"", "!@: unbound variable"),
+        ("set -u; echo \"[${!*}]\"", "!*: unbound variable"),
+        ("set -u; x=nosuch; echo \"[${!x}]\"", "!x: unbound variable"),
+        ("set -u; x=3; echo \"[${!x}]\"", "!x: unbound variable"),
+        ("set -u; a=(1); x='a[5]'; echo \"[${!x}]\"", "!x: unbound variable"),
+    ] {
+        let (o, e, rc) = run_with_err(&format!("{}; echo after", src), &std::env::temp_dir());
+        assert_ne!(rc, 0, "{}", src);
+        assert!(e.contains(msg), "{}: stderr {:?}", src, e);
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", src);
+    }
+    // set, or not under -u: unchanged
+    assert_eq!(out("set -u; set -- v; v=ok; echo \"${!1} ${!@}\""), "ok ok\n");
+    assert_eq!(out("set -u; x='a[@]'; echo \"[${!x}]\"; x=y; y=; echo \"[${!x}]\""), "[]\n[]\n");
+    assert_eq!(out("echo \"[${!1}][${!@}]\""), "[][]\n");
+}
+
+#[test]
+fn indirect_subscript_is_read_only() {
+    // stricter than bash: a `${!x}` target's subscript may not assign anything, also through
+    // a variable's value; the expansion fails and nothing is written
+    for (setup, var) in [
+        ("x='a[PATH=0]'", "PATH"),
+        ("n=0; x='a[n++]'", "n"),
+        ("n=0; x='a[++n]'", "n"),
+        ("n=1; x='a[n--]'", "n"),
+        ("n=1; x='a[n+=1]'", "n"),
+        ("n=1; x='a[n<<=1]'", "n"),
+        ("i='PATH=7'; x='a[i]'", "PATH"),
+        ("i=k; k='q=1'; x='a[i]'", "q"),
+        ("i='a[q=1]'; x='a[i]'", "q"),
+        ("x='a[$((q=1))]'", "q"),
+        ("x='a[${a[q=1]}]'", "q"),
+        ("declare -A h; x='h[$((q=1))]'", "q"),
+    ] {
+        let src = format!("a=(1 2); {}; : \"${{!x}}\"; echo after", setup);
+        let (o, e, rc) = run_with_err(&src, &std::env::temp_dir());
+        assert_eq!(rc, 1, "{}", setup);
+        assert!(e.contains(crate::arith::RO_MSG), "{}: stderr {:?}", setup, e);
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", setup);
+        // the EXIT trap still runs after the fatal error: the variable must be unchanged
+        let check = format!(
+            "a=(1 2); {s}; before=\"${{{v}-unset}}\"; trap '[ \"${{{v}-unset}}\" = \"$before\" ] && echo same' EXIT; : \"${{!x}}\"",
+            s = setup,
+            v = var
+        );
+        assert_eq!(out(&check), "same\n", "{} changed {}", setup, var);
+    }
+    // reading is unaffected, comparisons included
+    assert_eq!(out("a=(1 2); i=1; x='a[i==1]'; echo ${!x}; x='a[i<=1]'; echo ${!x}; x='a[i!=1]'; echo ${!x}"), "2\n2\n1\n");
+    assert_eq!(out("a=(1 2); i=k; k=1; x='a[i]'; echo ${!x}"), "2\n");
+    // a subscript written in the script itself may still assign (bash semantics)
+    assert_eq!(out("a=(1 2); n=0; x=a; echo \"${!x[n++]}\" n=$n; echo \"${a[n++]}\" n=$n"), "1 n=1\n2 n=2\n");
+}
+
+#[test]
+fn bad_subscript_never_falls_back_to_default_index() {
+    let tmp = std::env::temp_dir();
+    // arithmetic errors end the script like bash (status 1) and change nothing
+    for src in [
+        "a=(1 2 3); unset 'a[1+]'",
+        "a=(1 2 3); printf -v 'a[1+]' x",
+        "a=(1 2 3); read 'a[1+]' <<< x",
+        "a=(1 2 3); [[ -v 'a[1+]' ]]",
+        "a=(1 2 3); test -v 'a[1+]'",
+        "a=(1 2 3); [ -v 'a[)]' ]",
+    ] {
+        let (o, e, rc) = run_with_err(&format!("{}; echo after", src), &tmp);
+        assert_eq!(rc, 1, "{}", src);
+        assert!(e.contains("syntax error"), "{}: {:?}", src, e);
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", src);
+    }
+    // a subscript that would run a command is refused: status 1, nothing written or removed
+    for src in ["unset 'a[$(echo 1)]'", "printf -v 'a[$(echo 1)]' x", "read 'a[$(echo 1)]' <<< x", "printf -v 'a[`echo 1`]' x"] {
+        let (o, e, _) = run_with_err(&format!("a=(1 2 3); {}; echo \"rc=$? ${{a[*]}}\"", src), &tmp);
+        assert_eq!(String::from_utf8_lossy(&o), "rc=1 1 2 3\n", "{}", src);
+        assert!(e.contains("bad array subscript"), "{}: {:?}", src, e);
+    }
+    // bash 5.2 results
+    for (src, want) in [
+        ("a=(1 2 3); unset 'a[-9]'; echo \"rc=$? ${a[*]}\"", "rc=1 1 2 3\n"),
+        ("a=(1 2 3); unset 'a[]'; echo \"rc=$? ${a[*]}\"", "rc=0 1 2 3\n"),
+        ("a=(1 2 3); unset 'a[@]'; echo \"${#a[@]}\"", "0\n"),
+        ("a=(1 2 3); i=2; unset 'a[$i]'; echo \"${a[*]}\"", "1 2\n"),
+        ("a=(1 2 3); unset 'a[-1]'; echo \"${a[*]}\"", "1 2\n"),
+        ("s=x; unset 's[0]'; echo \"[${s-unset}]\"", "[unset]\n"),
+        ("unset 'nosuch[1+]'; echo rc=$?", "rc=0\n"),
+        ("declare -A h=([k]=1 [j]=2); unset 'h[k]'; echo ${!h[@]}", "j\n"),
+        ("a=(1 2 3); printf -v 'a[-9]' x; echo \"rc=$? ${a[*]}\"", "rc=1 1 2 3\n"),
+        ("a=(1 2 3); printf -v 'a[@]' x; echo \"rc=$? ${a[*]}\"", "rc=1 1 2 3\n"),
+        ("a=(1 2 3); printf -v 'a[]' x; echo \"rc=$? ${a[*]}\"", "rc=2 1 2 3\n"),
+        ("printf -v 1x v; echo rc=$?", "rc=2\n"),
+        ("a=(1 2 3); i=2; printf -v 'a[$i]' v; printf -v 'a[i=0]' w; echo \"${a[*]} i=$i\"", "w 2 v i=0\n"),
+        ("declare -A h; k=z; printf -v 'h[$k]' v; echo ${!h[@]}=${h[z]}", "z=v\n"),
+        ("a=(1 2 3); read 'a[1]' 'a[-1]' <<< 'x y'; echo \"rc=$? ${a[*]}\"", "rc=0 1 x y\n"),
+        ("a=(1 2 3); read 'a[-9]' <<< x; echo \"rc=$? ${a[*]}\"", "rc=1 1 2 3\n"),
+        ("a=(1 2 3); read 'a[@]' <<< x; echo \"rc=$? ${a[*]}\"", "rc=1 1 2 3\n"),
+        ("read 'a[]' <<< x; echo rc=$?", "rc=1\n"),
+        ("read 1x <<< x; echo rc=$?", "rc=1\n"),
+        ("read -a 'a[1]' <<< x; echo rc=$?", "rc=1\n"),
+        ("mapfile -t 'a[1]' <<< x; echo rc=$?", "rc=1\n"),
+        ("getopts a 'a[1]' -a; echo rc=$?", "rc=1\n"),
+        ("declare -A h; read 'h[a b]' <<< v; echo \"${h[a b]}\"", "v\n"),
+        ("a=(1 2 3); [[ -v 'a[1+1]' ]]; echo $?; [[ -v 'a[-1]' ]]; echo $?; [[ -v 'a[5]' ]]; echo $?", "0\n0\n1\n"),
+        ("a=(1 2 3); [[ -v 'a[-9]' ]]; echo $?", "1\n"),
+        ("a=(1 2 3); [[ -v 'a[@]' ]]; echo $?; b=(); [[ -v 'b[@]' ]]; echo $?", "0\n1\n"),
+        ("a=(1 2 3); test -v 'a[-1]' -a -v 'a[0]'; echo $?; [ -v 'a[5]' ]; echo $?", "0\n1\n"),
+        ("s=x; [[ -v 's[0]' ]]; echo $?; [[ -v 's[-1]' ]]; echo $?", "0\n1\n"),
+        ("a=(1); declare 'a[-9]=x'; echo \"rc=$? ${a[*]}\"", "rc=1 1\n"),
+        ("a=(1 2); a+=([-1]=x [5]=y z); echo \"${a[*]} ${!a[*]}\"", "1 x y z 0 1 5 6\n"),
+        ("a=([-1]=x b); echo \"rc=$? ${a[*]}\"", "rc=0 b\n"),
+    ] {
+        assert_eq!(out(src), want, "{}", src);
+    }
+    // `a[-9]=x` is fatal like bash
+    let (o, e, rc) = run_with_err("a=(1); a[-9]=x; echo after", &tmp);
+    assert_eq!(rc, 1);
+    assert!(e.contains("a[-9]: bad array subscript"), "{:?}", e);
+    assert!(!String::from_utf8_lossy(&o).contains("after"));
+}

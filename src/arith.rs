@@ -20,7 +20,17 @@ pub trait ArithEnv {
     fn set_key(&mut self, _name: &str, _key: &str, _v: i64) -> Result<(), String> {
         Ok(())
     }
+    /// Read-only evaluation: every assignment operator (`=`, `+=` and the other compound
+    /// assignments, `++`, `--`) is an error and nothing is written. It holds for the whole
+    /// evaluation, including expressions reached through a variable's value (`i='PATH=7'`).
+    fn read_only(&self) -> bool {
+        false
+    }
 }
+
+/// The message of a refused assignment in read-only evaluation (`${!x}` subscripts).
+pub const RO_MSG: &str = "assignment not allowed in an indirect expansion subscript";
+
 
 fn key_text(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<String, EvE> {
     Ok(match e {
@@ -587,6 +597,9 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             val_of(v, n, env, d)?
         }
         E::Assign(op, name, Some(x), rhs, at) if env.is_assoc(name) => {
+            if env.read_only() {
+                return Err(EvE::At(RO_MSG, 0));
+            }
             let k = key_text(x, env, d)?;
             let r = ev(rhs, env, d)?;
             let v = if *op == "=" {
@@ -600,6 +613,9 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             v
         }
         E::IncDec(pre, inc, name, Some(x)) if env.is_assoc(name) => {
+            if env.read_only() {
+                return Err(EvE::At(RO_MSG, 0));
+            }
             let k = key_text(x, env, d)?;
             let cur = env.get_key(name, &k)?;
             let cur = val_of(cur, name, env, d)?;
@@ -641,6 +657,9 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             binop(op, l, r).map_err(|m| EvE::At(m, *at))?
         }
         E::Assign(op, name, idx, rhs, at) => {
+            if env.read_only() {
+                return Err(EvE::At(RO_MSG, 0));
+            }
             let i = match idx {
                 Some(x) => Some(ev(x, env, d)?),
                 None => None,
@@ -656,6 +675,9 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             v
         }
         E::IncDec(pre, inc, name, idx) => {
+            if env.read_only() {
+                return Err(EvE::At(RO_MSG, 0));
+            }
             let i = match idx {
                 Some(x) => Some(ev(x, env, d)?),
                 None => None,
@@ -749,5 +771,40 @@ mod tests {
         assert_eq!(eval("-7 / 2", &mut m).unwrap(), -3);
         assert_eq!(eval("-7 % 2", &mut m).unwrap(), -1);
         assert!(eval("1/0", &mut m).is_err());
+    }
+
+    /// read-only evaluation: assignments, compound assignments, ++ and -- are refused and
+    /// write nothing, also when reached through a variable's value
+    struct Ro(HashMap<String, String>);
+    impl ArithEnv for Ro {
+        fn get_var(&mut self, n: &str, _i: Option<i64>) -> Result<Option<String>, String> {
+            Ok(self.0.get(n).cloned())
+        }
+        fn set_var(&mut self, n: &str, _i: Option<i64>, v: i64) -> Result<(), String> {
+            self.0.insert(n.into(), v.to_string());
+            Ok(())
+        }
+        fn read_only(&self) -> bool {
+            true
+        }
+    }
+    #[test]
+    fn read_only_refuses_assignment() {
+        let mut m = Ro(HashMap::new());
+        m.0.insert("n".into(), "3".into());
+        m.0.insert("i".into(), "PATH=7".into());
+        m.0.insert("j".into(), "k++".into());
+        for src in ["PATH=0", "n+=1", "n-=1", "n*=2", "n<<=1", "n|=1", "n++", "++n", "n--", "--n", "i", "j", "1+(q=2)", "0 || (q=1)"] {
+            let e = eval(src, &mut m).unwrap_err();
+            assert!(e.contains(RO_MSG), "{}: {}", src, e);
+        }
+        assert_eq!(m.0.get("n").map(|s| s.as_str()), Some("3"));
+        assert!(m.0.get("PATH").is_none() && m.0.get("q").is_none() && m.0.get("k").is_none());
+        // reading still works, including through values
+        m.0.insert("e".into(), "n*2".into());
+        assert_eq!(eval("n+1", &mut m).unwrap(), 4);
+        assert_eq!(eval("e+1", &mut m).unwrap(), 7);
+        assert_eq!(eval("n==3 ? n<=3 : n>=3", &mut m).unwrap(), 1);
+        assert_eq!(eval("0 && (q=1)", &mut m).unwrap(), 0);
     }
 }

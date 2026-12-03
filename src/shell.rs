@@ -379,6 +379,14 @@ pub struct Shell {
     pub getopts_sub: usize,
     pub source_depth: usize,
     pub source_stack: Vec<String>,
+    /// > 0 while a `${!x}` target's subscript is evaluated: arithmetic may only read
+    /// (no `=`, compound assignment, `++` or `--`), even through variable values
+    pub arith_ro: u32,
+    /// a fatal error inside a builtin that reports by status (`read 'a[1+]'`): the status
+    /// the shell exits with once the builtin returns, like bash's expansion errors
+    pub pending_exit: Option<i32>,
+    /// `test -v 'a[SUB]'` results, evaluated before the (read-only) test runs
+    pub test_v: Vec<(String, bool)>,
 }
 
 
@@ -437,6 +445,9 @@ impl Shell {
             getopts_sub: 1,
             source_depth: 0,
             source_stack: vec![],
+            arith_ro: 0,
+            pending_exit: None,
+            test_v: Vec::new(),
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
@@ -698,15 +709,23 @@ impl Shell {
                 m.insert(key.to_string(), val);
             }
             Value::Arr(m) => {
-                let i = if idx < 0 { (m.keys().last().map_or(0, |k| *k as i64 + 1) + idx).max(0) } else { idx };
+                // a negative index counts from the end; before the first element it is an
+                // error (bash: "a[-9]: bad array subscript"), never a write to element 0
+                let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
+                if i < 0 {
+                    return Err(format!("{}[{}]: bad array subscript", name, idx));
+                }
                 m.insert(i as usize, val);
             }
             Value::Str(s) => {
-                let mut m = BTreeMap::new();
-                if !s.is_empty() || true {
-                    m.insert(0usize, std::mem::take(s));
+                // a scalar is element 0 of a one-element array
+                let i = if idx < 0 { 1 + idx } else { idx };
+                if i < 0 {
+                    return Err(format!("{}[{}]: bad array subscript", name, idx));
                 }
-                m.insert(idx.max(0) as usize, val);
+                let mut m = BTreeMap::new();
+                m.insert(0usize, std::mem::take(s));
+                m.insert(i as usize, val);
                 v.val = Value::Arr(m);
             }
         }
@@ -1595,7 +1614,7 @@ impl Shell {
             CondExpr::Unary(op, w) => {
                 let v = self.expand_nosplit(w, io)?;
                 if op == "-v" {
-                    return Ok(Some(self.var_test_set(&v)));
+                    return Ok(Some(self.var_test_set(&v, io)?));
                 }
                 builtins::test_unary(self, op, &v)
             }
@@ -1662,18 +1681,62 @@ impl Shell {
         }))
     }
 
-    fn var_test_set(&mut self, v: &str) -> bool {
-        if let Some(open) = v.find('[') {
-            let name = &v[..open];
-            let key = v[open + 1..].trim_end_matches(']');
-            return match self.lookup(name).map(|x| x.val.clone()) {
-                Some(Value::Arr(m)) => key.parse::<usize>().map_or(false, |i| m.contains_key(&i)),
-                Some(Value::Assoc(m)) => m.contains_key(key),
-                Some(Value::Str(_)) => key == "0",
-                None => false,
-            };
+    /// `[[ -v NAME ]]` / `test -v NAME`. Like bash, an element's subscript is arithmetic on
+    /// its text (no `$` expansion; an associative array's key is the text): an arithmetic error
+    /// is printed and ends the script with status 1, an index before the first element prints
+    /// "NAME: bad array subscript" and is false. No default index is ever substituted.
+    pub fn var_test_set(&mut self, v: &str, io: &Io) -> R<bool> {
+        if !v.contains('[') {
+            return Ok(self.is_set(v));
         }
-        self.is_set(v)
+        let (name, key) = match crate::expand::split_subscripted(v) {
+            Some(x) => x,
+            None => return Ok(false),
+        };
+        let val = match self.lookup(name) {
+            Some(x) if !x.unset => x.val.clone(),
+            _ => return Ok(false),
+        };
+        if let Value::Assoc(m) = &val {
+            return Ok(match key {
+                "@" | "*" => !m.is_empty(),
+                _ => m.contains_key(key),
+            });
+        }
+        // a scalar is element 0 only; bash rejects a negative index on it
+        let len = match &val {
+            Value::Arr(m) => m.keys().last().map_or(0, |k| *k as i64 + 1),
+            _ => 0,
+        };
+        match key {
+            "" => return Ok(false),
+            "@" | "*" => {
+                return Ok(match &val {
+                    Value::Arr(m) => !m.is_empty(),
+                    _ => true,
+                })
+            }
+            _ => {}
+        }
+        let idx = match crate::arith::eval(key, self) {
+            Ok(i) => i,
+            Err(e) => {
+                self.errmsg(io, &e);
+                if crate::arith::is_unbound(&e) {
+                    return Err(Flow::Exit(self.fatal_status()));
+                }
+                return Err(Flow::Exit(1));
+            }
+        };
+        let i = if idx < 0 { len + idx } else { idx };
+        if i < 0 {
+            self.errmsg(io, &format!("{}: bad array subscript", name));
+            return Ok(false);
+        }
+        Ok(match &val {
+            Value::Arr(m) => m.contains_key(&(i as usize)),
+            _ => i == 0,
+        })
     }
 
     // ------------------------------------------------------- simple commands
@@ -1757,7 +1820,8 @@ impl Shell {
                     if crate::arith::is_unbound(&e) {
                         return Err(Flow::Exit(self.fatal_status()));
                     }
-                    if e.contains("readonly") || crate::arith::is_expr_err(&e) {
+                    // bash ends the script for these (`a[-9]=x`: "bad array subscript" too)
+                    if e.contains("readonly") || crate::arith::is_expr_err(&e) || e.ends_with(": bad array subscript") {
                         return Err(Flow::Exit(1));
                     }
                     st = 1;
@@ -2372,7 +2436,20 @@ impl Shell {
                 };
                 let mut next = m.keys().last().map_or(0, |k| k + 1);
                 for (i, v) in vals {
-                    let idx = i.map(|x| x.max(0) as usize).unwrap_or(next);
+                    let idx = match i {
+                        // `[-1]=v` counts from the end; before the first element bash reports
+                        // "[-9]=v: bad array subscript" and skips it (no write to element 0)
+                        Some(x) if x < 0 => {
+                            let r = m.keys().last().map_or(0, |k| *k as i64 + 1) + x;
+                            if r < 0 {
+                                self.errmsg(io, &format!("[{}]={}: bad array subscript", x, v));
+                                continue;
+                            }
+                            r as usize
+                        }
+                        Some(x) => x as usize,
+                        None => next,
+                    };
                     m.insert(idx, v);
                     next = idx + 1;
                 }
@@ -2794,6 +2871,9 @@ impl crate::arith::ArithEnv for Shell {
         })
     }
     fn set_var(&mut self, name: &str, idx: Option<i64>, v: i64) -> Result<(), String> {
+        if self.arith_ro > 0 {
+            return Err(crate::arith::RO_MSG.to_string());
+        }
         match idx {
             None => self.set_var_int(name, v),
             Some(i) => self.set_elem(name, &i.to_string(), i, v.to_string()),
@@ -2809,7 +2889,13 @@ impl crate::arith::ArithEnv for Shell {
         Ok(self.get_elem(name, key, 0))
     }
     fn set_key(&mut self, name: &str, key: &str, v: i64) -> Result<(), String> {
+        if self.arith_ro > 0 {
+            return Err(crate::arith::RO_MSG.to_string());
+        }
         self.set_elem(name, key, 0, v.to_string())
+    }
+    fn read_only(&self) -> bool {
+        self.arith_ro > 0
     }
 }
 

@@ -65,24 +65,77 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                     _ => {
                         if funcs {
                             sh.funcs.remove(a);
-                        } else if let Some(open) = a.find('[') {
-                            let n = &a[..open];
-                            let key = a[open + 1..].trim_end_matches(']').to_string();
-                            let idx = crate::arith::eval(&key, sh).unwrap_or(-1);
-                            if let Some(v) = sh.lookup(n).cloned() {
-                                let mut v = v;
-                                match &mut v.val {
-                                    Value::Arr(m) => {
-                                        let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
-                                        m.remove(&(i.max(0) as usize));
-                                    }
-                                    Value::Assoc(m) => {
-                                        m.remove(&key);
-                                    }
-                                    _ => {}
-                                }
-                                set_whole(sh, n, v);
+                        } else if let Some((n, _)) = crate::expand::split_subscripted(a) {
+                            // `unset 'a[SUB]'`: nothing to do for an unset array (bash does not
+                            // evaluate SUB then); otherwise SUB is evaluated and an error fails
+                            // the command, never falling back to the last or first element
+                            if sh.lookup(n).is_none() {
+                                continue;
                             }
+                            let t = match sh.elem_target(a, io)? {
+                                Ok(t) => t,
+                                Err(crate::expand::TargetErr::BadSub) => {
+                                    st = 1;
+                                    continue;
+                                }
+                                // `a[]`: bash ignores it
+                                Err(crate::expand::TargetErr::Invalid) => continue,
+                            };
+                            let mut v = match sh.lookup(n).cloned() {
+                                Some(v) => v,
+                                None => continue,
+                            };
+                            if v.readonly {
+                                sh.errmsg(io, &format!("unset: {}: cannot unset: readonly variable", n));
+                                st = 1;
+                                continue;
+                            }
+                            match (t, &mut v.val) {
+                                // `unset 'a[@]'` empties an indexed array; it stays declared
+                                // (bash: `declare -a a`)
+                                (crate::expand::ElemTarget::All, Value::Arr(m)) => {
+                                    m.clear();
+                                    v.unset = true;
+                                }
+                                (crate::expand::ElemTarget::All, Value::Str(_)) => {
+                                    if let Err(e) = sh.unset_var(n) {
+                                        sh.errmsg(io, &format!("unset: {}", e));
+                                        st = 1;
+                                    }
+                                    continue;
+                                }
+                                // associative: `@` / `*` are ordinary keys (bash 5.2)
+                                (crate::expand::ElemTarget::All, Value::Assoc(m)) => {
+                                    m.remove(&a[n.len() + 1..a.len() - 1]);
+                                }
+                                (crate::expand::ElemTarget::Elem(_, key, _), Value::Assoc(m)) => {
+                                    m.remove(&key);
+                                }
+                                (crate::expand::ElemTarget::Elem(_, _, idx), Value::Arr(m)) => {
+                                    let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
+                                    if i < 0 {
+                                        sh.errmsg(io, &format!("unset: [{}]: bad array subscript", idx));
+                                        st = 1;
+                                        continue;
+                                    }
+                                    m.remove(&(i as usize));
+                                }
+                                // a scalar is element 0
+                                (crate::expand::ElemTarget::Elem(_, _, idx), Value::Str(_)) => {
+                                    if idx == 0 || idx == -1 {
+                                        if let Err(e) = sh.unset_var(n) {
+                                            sh.errmsg(io, &format!("unset: {}", e));
+                                            st = 1;
+                                        }
+                                    } else if idx < -1 {
+                                        sh.errmsg(io, &format!("unset: [{}]: bad array subscript", idx));
+                                        st = 1;
+                                    }
+                                    continue;
+                                }
+                                (crate::expand::ElemTarget::Var(_), _) => continue,
+                            }
+                            set_whole(sh, n, v);
                         } else if let Err(e) = sh.unset_var(a) {
                             sh.errmsg(io, &format!("unset: {}", e));
                             st = 1;
@@ -163,18 +216,26 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             };
         }
         "source" | "." => return source(sh, args, io),
-        "test" => test_builtin(sh, args, io),
+        "test" => {
+            test_v_elems(sh, args, io)?;
+            test_builtin(sh, args, io)
+        }
         "[" => {
             if args.last().map(|s| s.as_str()) != Some("]") {
                 sh.errmsg(io, "[: missing `]'");
                 2
             } else {
+                test_v_elems(sh, &args[..args.len() - 1], io)?;
                 test_builtin(sh, &args[..args.len() - 1], io)
             }
         }
         "read" => {
             crate::shell::flush_out();
-            read_builtin(sh, args, io)
+            let st = read_builtin(sh, args, io);
+            if let Some(c) = sh.pending_exit.take() {
+                return Err(Flow::Exit(c));
+            }
+            st
         }
         "jobs" => jobs_builtin(sh, args, io),
         "type" | "which" => type_builtin(sh, name, args, io),
@@ -491,12 +552,19 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     }
     match var {
         Some(v) => {
-            if let Some(open) = v.find('[') {
-                let n = &v[..open];
-                let k = v[open + 1..].trim_end_matches(']');
-                let i = crate::arith::eval(k, sh).unwrap_or(0);
-                let _ = sh.set_elem(n, k, i, out);
-            } else if let Err(e) = sh.set_var(&v, out) {
+            // `printf -v 'a[SUB]'`: SUB is evaluated like an assignment's; an error fails the
+            // command instead of writing to element 0 or using the raw text as a key
+            let r = match sh.elem_target(&v, io)? {
+                Ok(crate::expand::ElemTarget::Var(n)) => sh.set_var(&n, out),
+                Ok(crate::expand::ElemTarget::Elem(n, k, i)) => sh.set_elem(&n, &k, i, out),
+                Ok(crate::expand::ElemTarget::All) => Err(format!("{}: bad array subscript", v)),
+                Err(crate::expand::TargetErr::BadSub) => return Ok(1),
+                Err(crate::expand::TargetErr::Invalid) => {
+                    sh.errmsg(io, &format!("printf: `{}': not a valid identifier", v));
+                    return Ok(2);
+                }
+            };
+            if let Err(e) = r {
                 sh.errmsg(io, &e);
                 return Ok(1);
             }
@@ -1666,9 +1734,24 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
             "xtrace" => sh.opts.xtrace,
             _ => false,
         },
+        // `-v 'a[SUB]'` was evaluated before the test ran (test_v_elems)
+        "-v" if a.contains('[') => sh.test_v.iter().find(|(n, _)| n == a).map_or(false, |(_, b)| *b),
         "-v" => sh.is_set(a),
         _ => false,
     }
+}
+
+/// `test -v 'a[SUB]'`: evaluate each array-element operand up front with the shell writable
+/// (arithmetic errors end the script like bash's), so the read-only test can look it up.
+fn test_v_elems(sh: &mut Shell, args: &[String], io: &Io) -> R<()> {
+    sh.test_v.clear();
+    for w in args.windows(2) {
+        if w[0] == "-v" && w[1].contains('[') && !sh.test_v.iter().any(|(n, _)| *n == w[1]) {
+            let b = sh.var_test_set(&w[1], io)?;
+            sh.test_v.push((w[1].clone(), b));
+        }
+    }
+    Ok(())
 }
 
 pub fn test_binary(sh: &Shell, op: &str, l: &str, r: &str) -> Option<bool> {
@@ -2828,6 +2911,21 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         i += 1;
     }
+    // bash checks the names before reading: `-a` takes a plain name, the others may also be
+    // `name[SUB]` (SUB is evaluated when the value is assigned)
+    if let Some(a) = arr {
+        if !crate::parser::is_name(a) {
+            sh.errmsg(io, &format!("read: `{}': not a valid identifier", a));
+            return 1;
+        }
+    }
+    for n in first_name.iter().chain(extra_names.iter()) {
+        let ok = crate::parser::is_name(n) || crate::expand::split_subscripted(n).is_some_and(|(_, sub)| !sub.is_empty());
+        if !ok {
+            sh.errmsg(io, &format!("read: `{}': not a valid identifier", n));
+            return 1;
+        }
+    }
     if let Some(p) = prompt {
         // bash shows the prompt (on stderr) only when the input is a terminal
         use std::io::IsTerminal;
@@ -2963,12 +3061,18 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 }
             }
         };
-        let r = sh.set_var_str(target, val_s);
+        let r = if target.contains('[') {
+            read_assign_elem(sh, target, val_s.to_string(), io)
+        } else {
+            sh.set_var_str(target, val_s)
+        };
         if buf.capacity() <= 64 * 1024 {
             READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
         }
         if let Err(e) = r {
-            sh.errmsg(io, &format!("read: {}", e));
+            if !e.is_empty() {
+                sh.errmsg(io, &format!("read: {}", e));
+            }
             return 1;
         }
         return status;
@@ -2985,13 +3089,17 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let ifs = sh.ifs();
     if exact && arr.is_none() && first_name.is_some() {
         let first = first_name.unwrap();
-        if let Err(e) = sh.set_var(first, line) {
-            sh.errmsg(io, &format!("read: {}", e));
+        if let Err(e) = read_assign(sh, first, line, io) {
+            if !e.is_empty() {
+                sh.errmsg(io, &format!("read: {}", e));
+            }
             return 1;
         }
         for n in extra_names {
-            if let Err(e) = sh.set_var_str(n, "") {
+            if let Err(e) = read_assign(sh, n, String::new(), io) {
+                if !e.is_empty() {
                 sh.errmsg(io, &format!("read: {}", e));
+            }
                 return 1;
             }
         }
@@ -3017,12 +3125,49 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if k == names.len() - 1 && escaped_positions.is_empty() {
             v = v.trim_end_matches(is_ws).to_string();
         }
-        if let Err(e) = sh.set_var(n, v) {
-            sh.errmsg(io, &format!("read: {}", e));
+        if let Err(e) = read_assign(sh, n, v, io) {
+            if !e.is_empty() {
+                sh.errmsg(io, &format!("read: {}", e));
+            }
             return 1;
         }
     }
     status
+}
+
+/// Assign one `read` variable: a name, or `name[SUB]` through `read_assign_elem`.
+fn read_assign(sh: &mut Shell, n: &str, v: String, io: &Io) -> Result<(), String> {
+    if n.contains('[') {
+        read_assign_elem(sh, n, v, io)
+    } else {
+        sh.set_var(n, v)
+    }
+}
+
+/// `read 'a[SUB]'`: SUB is evaluated like an assignment's. A fatal arithmetic error is left in
+/// `pending_exit` for the dispatcher (bash ends the script); no default index is used.
+fn read_assign_elem(sh: &mut Shell, n: &str, v: String, io: &Io) -> Result<(), String> {
+    match sh.elem_target(n, io) {
+        Ok(Ok(crate::expand::ElemTarget::Var(name))) => sh.set_var(&name, v),
+        Ok(Ok(crate::expand::ElemTarget::Elem(name, k, i))) => sh.set_elem(&name, &k, i, v).map_err(|e| {
+            // shown without the "read: " prefix, like bash
+            sh.errmsg(io, &e);
+            String::new()
+        }),
+        Ok(Ok(crate::expand::ElemTarget::All)) => {
+            sh.errmsg(io, &format!("{}: bad array subscript", n));
+            Err(String::new())
+        }
+        Ok(Err(crate::expand::TargetErr::Invalid)) => Err(format!("`{}': not a valid identifier", n)),
+        Ok(Err(crate::expand::TargetErr::BadSub)) => Err(String::new()),
+        Err(f) => {
+            sh.pending_exit = Some(match f {
+                Flow::Exit(c) => c,
+                _ => 1,
+            });
+            Err(String::new())
+        }
+    }
 }
 
 /// Split for `read`: at most `max` fields, the last one takes the rest of the line.
@@ -3117,6 +3262,10 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             a => name = a.to_string(),
         }
         i += 1;
+    }
+    if !crate::parser::is_name(&name) {
+        sh.errmsg(io, &format!("mapfile: `{}': not a valid identifier", name));
+        return 1;
     }
     let mut items: Vec<String> = vec![];
     let push = |items: &mut Vec<String>, mut cur: Vec<u8>, ended: bool| {
@@ -3478,6 +3627,10 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     let optstring = &args[0];
     let var = &args[1];
+    if !crate::parser::is_name(var) {
+        sh.errmsg(io, &format!("getopts: `{}': not a valid identifier", var));
+        return 1;
+    }
     let params: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { sh.pos.clone() };
     let silent = optstring.starts_with(':');
     let mut optind: usize = sh.get_str("OPTIND").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
