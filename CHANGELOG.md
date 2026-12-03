@@ -2,6 +2,11 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **`${!x}` indirect expansion no longer runs code (`src/expand.rs`, `src/parser.rs`)**: the value of `x` was spliced into `"${...}"` and parsed as a script, so `x='a}$(cmd)${b'` ran `cmd`. The target is now checked like bash's valid-name test: a variable name, `name[@]` / `name[*]`, `name[SUB]`, a positional number, or a special parameter (`@ * # ? - $ !`); anything else fails with `<value>: invalid variable name` (exit 1) and nothing runs. `unset x; ${!x}` now reports `x: invalid indirect expansion` like bash 5. A subscript is read as one word and may use `$name`, `${name}`, `${#name}`, `$((...))` and quotes; `$(...)`, backquotes and expansion operators inside it are refused (bash would run them). `${!prefix*}`, `${!prefix@}`, `${!arr[@]}`, `${!arr[*]}` are unchanged.
+
 ## [1.0.1] - 2026-12-02
 
 ### Security & Undefined-Behavior Fixes (P0)

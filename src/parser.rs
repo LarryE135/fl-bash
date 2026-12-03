@@ -67,6 +67,17 @@ pub fn parse_script(src: &str) -> PResult<Program> {
     Ok(prog)
 }
 
+/// The subscript text of an indirect target (`${!x}` with `x='arr[SUB]'`), read as one word
+/// the way `${arr[SUB]}` reads it - never as a script. The caller decides which parts it allows.
+pub fn parse_subscript(src: &str) -> PResult<Word> {
+    let mut p = Parser::new(src);
+    let parts = p.parse_parts(Mode::Param, &|_| false)?;
+    if p.pos < p.s.len() {
+        return p.err("bad array subscript");
+    }
+    Ok(Word { parts })
+}
+
 impl Parser {
     pub fn new(src: &str) -> Parser {
         Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), in_cond: false, depth: 0 }

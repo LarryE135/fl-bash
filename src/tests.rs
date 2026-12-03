@@ -661,3 +661,76 @@ fn audit7_regressions() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn indirect_expansion_never_runs_code() {
+    // `${!x}`: the value of x must name a parameter; it is never parsed or run as shell code.
+    // bash 5.2 answers each of these with "invalid variable name" and runs nothing.
+    let td = std::env::temp_dir().join(format!("flash-sh-indirect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let marker = td.join("PWNED");
+    let m = marker.to_string_lossy().replace('\\', "/");
+    let payloads = [
+        format!("a}}$(: > '{m}')${{b"),
+        format!("$(: > '{m}')"),
+        format!("`: > '{m}'`"),
+        format!("foo:-$(: > '{m}')"),
+        format!("foo/a/$(: > '{m}')"),
+        format!("foo:=$(: > '{m}')"),
+        format!("arr[$(: > '{m}')0]"),
+        format!("arr[`: > '{m}'`0]"),
+        format!("arr[${{z:-$(: > '{m}')}}]"),
+        format!("arr[<(: > '{m}')]"),
+    ];
+    for p in payloads.iter() {
+        let src = format!("arr=(a b); foo=bar; x='{}'; echo \"[${{!x}}]\"; echo after", p.replace('\'', "'\\''"));
+        let (o, e, rc) = run_with_err(&src, &td);
+        assert!(!marker.exists(), "indirect expansion ran code for payload {:?}", p);
+        assert_ne!(rc, 0, "payload {:?} must fail", p);
+        // `<(...)` is not process substitution inside a subscript: it fails as arithmetic
+        if !p.contains("<(") {
+            assert!(e.contains("invalid variable name"), "payload {:?}: stderr {:?}", p, e);
+        }
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "payload {:?} must stop the shell", p);
+    }
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn indirect_expansion_valid_targets() {
+    assert_eq!(out("foo=bar; x=foo; echo \"[${!x}]\""), "[bar]\n");
+    assert_eq!(out("a=b; b=c; y=a; echo ${!a} ${!y}"), "c b\n");
+    assert_eq!(out("arr=(a b c); x='arr[1]'; echo ${!x}"), "b\n");
+    assert_eq!(out("arr=(a b c); i=0; x='arr[i+1]'; echo ${!x}"), "b\n");
+    assert_eq!(out("arr=(a b c); i=2; x='arr[$i]'; echo ${!x}; x='arr[${i}]'; echo ${!x}"), "c\nc\n");
+    assert_eq!(out("arr=(a b c); x='arr[-1]'; echo ${!x}; x='arr[$((0))]'; echo ${!x}"), "c\na\n");
+    assert_eq!(out("arr=(a b c); x='arr[@]'; printf '<%s>' \"${!x}\"; echo"), "<a><b><c>\n");
+    assert_eq!(out("arr=(a b c); x='arr[*]'; printf '<%s>' \"${!x}\"; echo"), "<a b c>\n");
+    assert_eq!(out("declare -A m; m[k]=v; m['a b']=w; k=k; x='m[k]'; echo ${!x}; x='m[a b]'; echo ${!x}; x='m[$k]'; echo ${!x}"), "v\nw\nv\n");
+    assert_eq!(out("set -- p1 p2; x=2; echo ${!x}; x='#'; echo ${!x}; x=02; echo ${!x}"), "p2\n2\np2\n");
+    assert_eq!(out("set -- p1 p2; x='@'; printf '<%s>' \"${!x}\"; echo"), "<p1><p2>\n");
+    assert_eq!(out("x='?'; echo ${!x}"), "0\n");
+    assert_eq!(out("echo \"[${!1}]\""), "[]\n");
+    assert_eq!(out("set -- foo; foo=bar; echo ${!@}"), "bar\n");
+    // the other `${!...}` forms keep their meaning
+    assert_eq!(out("foo=1; fob=2; echo ${!fo*}; echo ${!fo@}"), "fob foo\nfob foo\n");
+    assert_eq!(out("arr=(a b c); echo ${!arr[@]} ${!arr[*]}"), "0 1 2 0 1 2\n");
+    // bash 5.2 errors
+    for (src, msg) in [
+        ("unset x; echo ${!x}", "x: invalid indirect expansion"),
+        ("x=; echo ${!x}", ": invalid variable name"),
+        ("x='a b'; echo ${!x}", "a b: invalid variable name"),
+        ("x=9abc; echo ${!x}", "9abc: invalid variable name"),
+        ("x=foo-bar; echo ${!x}", "foo-bar: invalid variable name"),
+        ("x='#foo'; echo ${!x}", "#foo: invalid variable name"),
+        ("x='arr[1]x'; echo ${!x}", "arr[1]x: invalid variable name"),
+        ("x='arr['; echo ${!x}", "arr[: invalid variable name"),
+        ("x='arr[]'; echo ${!x}", "arr[]: invalid variable name"),
+    ] {
+        let (o, e, rc) = run_with_err(&format!("{}; echo after", src), &std::env::temp_dir());
+        assert_eq!(rc, 1, "{}", src);
+        assert!(e.contains(msg), "{}: stderr {:?}", src, e);
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", src);
+    }
+}

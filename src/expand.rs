@@ -655,28 +655,32 @@ impl Shell {
                 return Ok(());
             }
             ParamOp::Indirect => {
+                // `${!x}`: the value of x names the parameter to expand. Only a real parameter
+                // name is accepted (bash's valid-name check); the value is never parsed or run
+                // as shell code, so `x='a}$(cmd)${b'` is an error, not a command.
                 let target = match self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)? {
                     PVal::Str(s) => s,
-                    _ => String::new(),
+                    // `${!@}` / `${!*}`: the positional parameters joined, then checked as a name
+                    PVal::List(l, _) => l.join(" "),
+                    // bash 5: `unset x; echo ${!x}` -> "x: invalid indirect expansion";
+                    // an unset positional (`${!1}` with no arguments) expands to nothing
+                    PVal::Unset if crate::parser::is_name(&pe.name) => {
+                        self.errmsg(io, &format!("{}: invalid indirect expansion", pe.name));
+                        return Err(Flow::Exit(1));
+                    }
+                    PVal::Unset => return Ok(()),
                 };
-                if target.is_empty() {
+                if target.is_empty() && matches!(pe.name.as_str(), "@" | "*") {
                     return Ok(());
                 }
-                let parsed = crate::parser::parse_script(&format!("\"${{{}}}\"", target));
-                if let Ok(prog) = parsed {
-                    if let Some(item) = prog.items.first() {
-                        if let Command::Simple(sc) = &item.cmd.first.cmds[0] {
-                            if let Some(w) = sc.words.first() {
-                                let w = w.clone();
-                                if let Some(WordPart::DQ(inner)) = w.parts.first() {
-                                    return self.expand_parts(inner, dq, acc, io);
-                                }
-                            }
-                        }
+                let target_pe = match indirect_target(&target) {
+                    Some(t) => t,
+                    None => {
+                        self.errmsg(io, &format!("{}: invalid variable name", target));
+                        return Err(Flow::Exit(1));
                     }
-                }
-                self.errmsg(io, &format!("{}: invalid indirect expansion", target));
-                return Err(Flow::Exit(1));
+                };
+                return self.expand_param(&target_pe, dq, acc, io);
             }
             _ => {}
         }
@@ -1421,4 +1425,82 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
         }
     }
     o
+}
+
+/// Resolve the text an indirect expansion points at into a plain parameter expansion, or None
+/// when it is not a valid parameter reference (bash: "invalid variable name"). Accepted:
+/// a variable name, `name[@]` / `name[*]`, `name[SUB]` whose subscript expands without running
+/// anything (no `$(...)`, backquotes or process substitution, no nested operators), a
+/// positional parameter number, or one special parameter (`@ * # ? - $ !`).
+fn indirect_target(t: &str) -> Option<ParamExp> {
+    let plain = |name: String, sub: Subscript| Some(ParamExp { name, sub, op: ParamOp::Plain });
+    if t.is_empty() {
+        return None;
+    }
+    if crate::parser::is_name(t) {
+        return plain(t.to_string(), Subscript::None);
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        // `00` / `007`: the number, like bash's legal_number (`0` is $0)
+        let n: u64 = t.parse().ok()?;
+        return plain(n.to_string(), Subscript::None);
+    }
+    if matches!(t, "@" | "*" | "#" | "?" | "-" | "$" | "!") {
+        return plain(t.to_string(), Subscript::None);
+    }
+    // name[subscript]: the `[` after the name must close exactly at the end of the text
+    let open = t.find('[')?;
+    let name = &t[..open];
+    if !crate::parser::is_name(name) || !t.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in t[open..].char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 && open + i != t.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let inner = &t[open + 1..t.len() - 1];
+    let sub = match inner {
+        "" => return None,
+        "@" => Subscript::At,
+        "*" => Subscript::Star,
+        _ => {
+            let w = crate::parser::parse_subscript(inner).ok()?;
+            if !inert_parts(&w.parts) {
+                return None;
+            }
+            Subscript::Index(w)
+        }
+    };
+    plain(name.to_string(), sub)
+}
+
+/// True when expanding these word parts can only read values: no command or process
+/// substitution, and parameter expansions limited to `$name`, `${name}`, `${name[i]}`, `${#name}`
+/// (no assignment, no pattern operators, no further indirection).
+fn inert_parts(parts: &[WordPart]) -> bool {
+    parts.iter().all(|p| match p {
+        WordPart::Lit(_) | WordPart::SQ(_) | WordPart::Tilde(_) => true,
+        WordPart::DQ(v) => inert_parts(v),
+        WordPart::Arith(w) => inert_parts(&w.parts),
+        WordPart::Param(pe) => {
+            matches!(pe.op, ParamOp::Plain | ParamOp::Length)
+                && match &pe.sub {
+                    Subscript::Index(w) => inert_parts(&w.parts),
+                    _ => true,
+                }
+        }
+        WordPart::CmdSub(_) | WordPart::ProcSub(..) => false,
+    })
 }
