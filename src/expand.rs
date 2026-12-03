@@ -658,20 +658,32 @@ impl Shell {
                 // `${!x}`: the value of x names the parameter to expand. Only a real parameter
                 // name is accepted (bash's valid-name check); the value is never parsed or run
                 // as shell code, so `x='a}$(cmd)${b'` is an error, not a command.
+                if self.has_nref && pe.sub == Subscript::None {
+                    // bash: on a nameref, `${!ref}` is the name it points at (followed to the
+                    // end of a chain), not that variable's value
+                    if let Some(v) = self.lookup_raw(&pe.name) {
+                        if v.nref && !v.unset {
+                            let target = self.resolve_ref(&pe.name).into_owned();
+                            acc.push_str(&target, dq, !dq);
+                            return Ok(());
+                        }
+                    }
+                }
                 let target = match self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)? {
                     PVal::Str(s) => s,
                     // `${!@}` / `${!*}`: the positional parameters joined, then checked as a name
                     PVal::List(l, _) => l.join(" "),
                     // bash 5: `unset x; echo ${!x}` -> "x: invalid indirect expansion";
-                    // an unset positional (`${!1}` with no arguments) expands to nothing
+                    // an unset positional (`${!1}` with no arguments) expands to nothing, or
+                    // under `set -u` is "!1: unbound variable"
                     PVal::Unset if crate::parser::is_name(&pe.name) => {
                         self.errmsg(io, &format!("{}: invalid indirect expansion", pe.name));
                         return Err(Flow::Exit(1));
                     }
-                    PVal::Unset => return Ok(()),
+                    PVal::Unset => return self.indirect_unbound(pe, io),
                 };
                 if target.is_empty() && matches!(pe.name.as_str(), "@" | "*") {
-                    return Ok(());
+                    return self.indirect_unbound(pe, io);
                 }
                 let target_pe = match indirect_target(&target) {
                     Some(t) => t,
@@ -680,7 +692,18 @@ impl Shell {
                         return Err(Flow::Exit(1));
                     }
                 };
-                return self.expand_param(&target_pe, dq, acc, io);
+                // The target's subscript is evaluated read-only: an assignment, `++` or `--`
+                // there (`x='a[PATH=0]'`, `x='a[n++]'`, or `x='a[i]'` with `i='PATH=7'`) is an
+                // error and changes nothing. bash would perform the assignment.
+                self.arith_ro += 1;
+                let val = self.param_value(&target_pe, io);
+                self.arith_ro -= 1;
+                let val = val?;
+                if matches!(val, PVal::Unset) {
+                    return self.indirect_unbound(pe, io);
+                }
+                self.emit_val(val, dq, acc);
+                return Ok(());
             }
             _ => {}
         }
@@ -803,6 +826,55 @@ impl Shell {
             }
         };
         self.emit_val(val, dq, acc);
+        Ok(())
+    }
+
+    /// Resolve a name argument the way bash's `read`, `printf -v` and `unset` do: a variable, or
+    /// `name[subscript]`, whose subscript is expanded (`$i`, `${i}`, `$((...))`) and then, for an
+    /// indexed array, evaluated arithmetically. Never falls back to a default index: an
+    /// arithmetic error is printed and ends the script with status 1 (bash: `1+: syntax error`),
+    /// and a subscript that would run a command is refused (bash would run it).
+    pub fn elem_target(&mut self, t: &str, io: &Io) -> R<Result<ElemTarget, TargetErr>> {
+        if crate::parser::is_name(t) {
+            return Ok(Ok(ElemTarget::Var(t.to_string())));
+        }
+        let (name, inner) = match split_subscripted(t) {
+            Some(x) => x,
+            None => return Ok(Err(TargetErr::Invalid)),
+        };
+        match inner {
+            "" => return Ok(Err(TargetErr::Invalid)),
+            "@" | "*" => return Ok(Ok(ElemTarget::All)),
+            _ => {}
+        }
+        let w = match crate::parser::parse_subscript(inner) {
+            Ok(w) if inert_parts(&w.parts) => w,
+            _ => {
+                self.errmsg(io, &format!("{}: bad array subscript", t));
+                return Ok(Err(TargetErr::BadSub));
+            }
+        };
+        if matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) {
+            let k = self.expand_nosplit(&w, io)?;
+            return Ok(Ok(ElemTarget::Elem(name.to_string(), k, 0)));
+        }
+        let i = self.arith_word(&w, io)?;
+        Ok(Ok(ElemTarget::Elem(name.to_string(), i.to_string(), i)))
+    }
+
+    /// `${!x}` whose target is not set: nothing, or under `set -u` bash's "!x: unbound variable"
+    /// (named by the indirect expansion itself, not by its target) and the fatal status.
+    fn indirect_unbound(&mut self, pe: &ParamExp, io: &Io) -> R<()> {
+        if self.opts.nounset {
+            let shown = match &pe.sub {
+                Subscript::None => format!("!{}", pe.name),
+                Subscript::At => format!("!{}[@]", pe.name),
+                Subscript::Star => format!("!{}[*]", pe.name),
+                Subscript::Index(_) => format!("!{}[...]", pe.name),
+            };
+            self.errmsg(io, &format!("{}: unbound variable", shown));
+            return Err(Flow::Exit(self.fatal_status()));
+        }
         Ok(())
     }
 
@@ -1448,7 +1520,25 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
     if matches!(t, "@" | "*" | "#" | "?" | "-" | "$" | "!") {
         return plain(t.to_string(), Subscript::None);
     }
-    // name[subscript]: the `[` after the name must close exactly at the end of the text
+    let (name, inner) = split_subscripted(t)?;
+    let sub = match inner {
+        "" => return None,
+        "@" => Subscript::At,
+        "*" => Subscript::Star,
+        _ => {
+            let w = crate::parser::parse_subscript(inner).ok()?;
+            if !inert_parts(&w.parts) {
+                return None;
+            }
+            Subscript::Index(w)
+        }
+    };
+    plain(name.to_string(), sub)
+}
+
+/// `name[subscript]` split into the name and the subscript text, or None when it is not that
+/// shape: the name must be valid and the `[` after it must close exactly at the end of the text.
+pub fn split_subscripted(t: &str) -> Option<(&str, &str)> {
     let open = t.find('[')?;
     let name = &t[..open];
     if !crate::parser::is_name(name) || !t.ends_with(']') {
@@ -1470,20 +1560,27 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
     if depth != 0 {
         return None;
     }
-    let inner = &t[open + 1..t.len() - 1];
-    let sub = match inner {
-        "" => return None,
-        "@" => Subscript::At,
-        "*" => Subscript::Star,
-        _ => {
-            let w = crate::parser::parse_subscript(inner).ok()?;
-            if !inert_parts(&w.parts) {
-                return None;
-            }
-            Subscript::Index(w)
-        }
-    };
-    plain(name.to_string(), sub)
+    Some((name, &t[open + 1..t.len() - 1]))
+}
+
+/// What a variable-name argument of `read`, `printf -v` or `unset` names.
+pub enum ElemTarget {
+    /// a plain variable name
+    Var(String),
+    /// `name[@]` / `name[*]`
+    All,
+    /// one element: the array's name, the key (an associative array's key text, or the index
+    /// as text) and the evaluated index (0 for an associative array)
+    Elem(String, String, i64),
+}
+
+/// Why a name argument was refused (the message is printed by the caller or already was).
+pub enum TargetErr {
+    /// not a name and not `name[subscript]`: the caller prints "not a valid identifier"
+    Invalid,
+    /// a subscript that would run code (`$(...)`, backquotes, `<(...)`) or does not parse:
+    /// "NAME[SUB]: bad array subscript" was printed; the builtin fails with status 1
+    BadSub,
 }
 
 /// True when expanding these word parts can only read values: no command or process
