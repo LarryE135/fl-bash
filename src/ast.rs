@@ -67,6 +67,9 @@ pub enum ParamOp {
     Length,
     /// `${!name}` indirect
     Indirect,
+    /// `${!name:-w}`, `${!name#p}`, `${!name@Q}` …: indirect expansion, then the operator applied
+    /// to the parameter it names (the operator is never `Plain`, `Length`, `Indirect` or `Keys`)
+    IndirectOp(Box<ParamOp>),
     /// `${!arr[@]}` keys
     Keys,
     /// colon flag, word: `-` `=` `?` `+`

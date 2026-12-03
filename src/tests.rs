@@ -736,6 +736,90 @@ fn indirect_expansion_valid_targets() {
 }
 
 #[test]
+fn indirect_expansion_with_operators() {
+    // bash 5.2: `${!x OP}` resolves the indirection first, then applies OP to the parameter it
+    // names. Values checked against bash 5.2.37.
+    assert_eq!(out("y=hello; x=y; e=; xe=e; xu=zz; echo \"${!x:-d}\" \"${!xe:-d}\" \"[${!xe-d}]\" \"${!xu:-d}\" \"${!xu-d}\""), "hello d [] d d\n");
+    assert_eq!(out("y=hello; x=y; xu=zz; echo \"${!x:+alt}\" \"[${!xu:+alt}]\" \"${!x:?no}\""), "alt [] hello\n");
+    assert_eq!(out("xu=zz; echo ${!xu:=new}; echo $zz; e=; xe=e; echo ${!xe:=v2}; echo $e; xu=z3; echo ${!xu=v3} $z3"), "new\nnew\nv2\nv2\nv3 v3\n");
+    assert_eq!(out("y=hello; x=y; echo ${!x#h} ${!x##*l} ${!x%o} ${!x%%l*}"), "ello o hell he\n");
+    assert_eq!(out("y=hello; x=y; echo ${!x/l/L} ${!x//l/L} ${!x/#h/H} ${!x/%o/O} ${!x/l}"), "heLlo heLLo Hello hellO helo\n");
+    assert_eq!(out("y=hello; x=y; echo ${!x^} ${!x^^} ${!x~}; y=HELLO; echo ${!x,} ${!x,,}"), "Hello HELLO Hello\nhELLO hello\n");
+    assert_eq!(out("y=hello; x=y; echo ${!x@Q} ${!x@U} ${!x@u} ${!x@L} ${!x@A}"), "'hello' HELLO Hello hello y='hello'\n");
+    assert_eq!(out("y=hello; x=y; echo ${!x:1} ${!x:1:2} ${!x: -2}"), "ello el lo\n");
+    assert_eq!(out("arr=(a1 b2 c3); xa='arr[1]'; xs='arr[@]'; echo ${!xa:-d} ${!xa^} ${!xs/1/X} ${!xs:1}; printf '<%s>' \"${!xs:-d}\"; echo"), "b2 B2 aX b2 c3 b2 c3\n<a1><b2><c3>\n");
+    assert_eq!(out("declare -A m=([k]=v); x='m[k]'; echo ${!x^} ${!x:-d}; x='m[q]'; echo ${!x:-dq}"), "V v\ndq\n");
+    assert_eq!(out("set -- y; y=hello; echo ${!1:-d} ${!1^^}; set --; echo ${!1:-d} \"[${!1:+d}]\""), "hello HELLO\nd []\n");
+    assert_eq!(out("set -- a b; x=@; echo ${!x^}; x='#'; echo ${!x:-d}"), "A B\n2\n");
+    // OP's own words are expanded normally (not read-only) and only when needed
+    assert_eq!(out("xu=zz; n=0; echo ${!xu:-$((n++))}; echo n=$n; y=1; x=y; echo ${!x:-$((n++))}; echo n=$n"), "0\nn=1\n1\nn=1\n");
+    assert_eq!(out("y=hello; x=y; echo \"${!x:+\"q w\"}\"; u=zz; echo ${!u:-$(echo dflt)}"), "q w\ndflt\n");
+    // a nameref: OP applies to the name it points at
+    assert_eq!(out("declare -n r=y; y=hello; echo ${!r^^} ${!r:+a} ${!r@Q} ${!r:-d}"), "Y a 'y' y\n");
+    // set -u: the default family is exempt; the rest report the indirect expansion itself
+    assert_eq!(out("set -u; xu=zz; echo ${!xu:-ok} \"[${!xu:+a}]\""), "ok []\n");
+    for (src, msg) in [
+        ("set -u; x=zz; echo ${!x^}", "!x: unbound variable"),
+        ("set -u; x=zz; echo ${!x@Q}", "!x: unbound variable"),
+        ("set -u; x=zz; echo ${!x#a}", "!x: unbound variable"),
+        ("set -u; x=zz; echo ${!x:1}", "!x: unbound variable"),
+        ("xu=zz; echo ${!xu:?msg}", "!xu: msg"),
+        ("x=zz; zz=; echo ${!x:?}", "!x: parameter null or not set"),
+        ("unset q; echo ${!q:-d}", "q: invalid indirect expansion"),
+        ("p=; echo ${!p:-d}", ": invalid variable name"),
+        ("arr=(a b); xa='arr[5]'; echo ${!xa:=v}", "arr[5]: invalid variable name"),
+        ("arr=(a b); echo ${!arr[@]:-d}", "a b: invalid variable name"),
+    ] {
+        let (o, e, rc) = run_with_err(&format!("{}; echo after", src), &std::env::temp_dir());
+        assert_ne!(rc, 0, "{}", src);
+        assert!(e.contains(msg), "{}: stderr {:?}", src, e);
+        assert!(!String::from_utf8_lossy(&o).contains("after"), "{}", src);
+    }
+    // still a bad substitution, as in bash
+    let (_, e, rc) = run_with_err("y=1; x=y; echo ${#!x}", &std::env::temp_dir());
+    assert_ne!(rc, 0);
+    assert!(e.contains("bad substitution"), "{:?}", e);
+}
+
+#[test]
+fn indirect_expansion_with_operators_never_runs_code() {
+    // the name check of `${!x}` applies before any operator; a bad target is an error for every
+    // operator and nothing in it runs; the target's subscript stays read-only
+    let td = std::env::temp_dir().join(format!("flash-sh-indirect-op-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let marker = td.join("PWNED");
+    let m = marker.to_string_lossy().replace('\\', "/");
+    let payloads = [
+        format!("a}}$(: > '{m}')${{b"),
+        format!("$(: > '{m}')"),
+        format!("`: > '{m}'`"),
+        format!("foo:-$(: > '{m}')"),
+        format!("arr[$(: > '{m}')0]"),
+        format!("arr[${{z:-$(: > '{m}')}}]"),
+    ];
+    let ops = [":-d", "-d", ":=d", "=d", ":+d", "+d", ":?m", "?m", "#a", "##a", "%a", "%%a", "/a/b", "//a/b", "^", "^^", ",", ",,", "~", "@Q", "@U", "@A", "@P", "@E", ":1", ":0:1"];
+    for p in payloads.iter() {
+        for op in ops.iter() {
+            let src = format!("arr=(a b); foo=bar; x='{}'; echo \"[${{!x{}}}]\"; echo after", p.replace('\'', "'\\''"), op);
+            let (o, _e, rc) = run_with_err(&src, &td);
+            assert!(!marker.exists(), "indirect expansion ran code for payload {:?} op {:?}", p, op);
+            assert_ne!(rc, 0, "payload {:?} op {:?} must fail", p, op);
+            assert!(!String::from_utf8_lossy(&o).contains("after"), "payload {:?} op {:?} must stop the shell", p, op);
+        }
+    }
+    for (setup, var) in [("n=0; x='a[n++]'", "n"), ("x='a[PATH=0]'", "PATH"), ("i='q=1'; x='a[i]'", "q")] {
+        for op in [":-d", "^", "#x", "@Q", ":0"] {
+            let src = format!("a=(1 2); {}; : \"${{!x{}}}\"; echo \"after ${}\"", setup, op, var);
+            let (o, _e, rc) = run_with_err(&src, &td);
+            assert_ne!(rc, 0, "{} {}", setup, op);
+            assert!(!String::from_utf8_lossy(&o).contains("after"), "{} {}", setup, op);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
 fn indirect_expansion_on_nameref_gives_target_name() {
     // bash 5.2: `${!ref}` on a nameref is the name it points at (end of a chain), not a value
     assert_eq!(out("v=hello; declare -n r=v; echo \"${!r}\""), "v\n");

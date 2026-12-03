@@ -1531,22 +1531,30 @@ impl Parser {
                 sub = Subscript::Index(Word { parts: ps });
             }
         }
+        let mut indirect_op = false;
         if let Some(op) = prefix_op {
             if matches!(op, ParamOp::Indirect) && sub == Subscript::None && matches!(self.peek(), Some('*') | Some('@')) && self.peek_at(1) == Some('}') {
                 let star = self.peek() == Some('*');
                 self.pos += 2;
                 return Ok(ParamExp { name, sub, op: ParamOp::PrefixNames(star) });
             }
-            if self.peek() != Some('}') {
+            // `${!x:-d}`, `${!x#p}`, `${!x/a/b}`, `${!x^}`, `${!x@Q}`, `${!x:1:2}` …: bash expands the
+            // indirection first and applies the operator to the parameter it names. Parse the
+            // operator below and wrap it. (`${#!x}` stays a bad substitution, as in bash.)
+            if matches!(op, ParamOp::Indirect) && self.peek() != Some('}') {
+                indirect_op = true;
+            } else if self.peek() != Some('}') {
                 return self.err("bad substitution");
             }
-            self.pos += 1;
-            let op = if matches!(op, ParamOp::Indirect) && matches!(sub, Subscript::At | Subscript::Star) {
-                ParamOp::Keys
-            } else {
-                op
-            };
-            return Ok(ParamExp { name, sub, op });
+            if !indirect_op {
+                self.pos += 1;
+                let op = if matches!(op, ParamOp::Indirect) && matches!(sub, Subscript::At | Subscript::Star) {
+                    ParamOp::Keys
+                } else {
+                    op
+                };
+                return Ok(ParamExp { name, sub, op });
+            }
         }
         let close = |p: &Parser| p.peek() == Some('}');
         let op = if self.peek() == Some('}') {
@@ -1648,6 +1656,7 @@ impl Parser {
             return self.err("bad substitution");
         }
         self.pos += 1;
+        let op = if indirect_op { ParamOp::IndirectOp(Box::new(op)) } else { op };
         Ok(ParamExp { name, sub, op })
     }
 }

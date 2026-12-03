@@ -30,6 +30,24 @@ v=hello; declare -n r=v; echo "${!r}"; f(){ local -n q=$1; echo "${!q}"; }; f v;
 set -u; echo "[${!1}]"; echo after
 ### var-indirect-nounset-target
 set -u; set -- v; v=ok; echo "${!1}"; x=nosuch; echo "[${!x}]"; echo after
+### var-indirect-op-default
+y=hello; x=y; e=; xe=e; xu=zz; echo "${!x:-d}" "${!xe:-d}" "[${!xe-d}]" "${!xu:-d}" "${!xu-d}" "${!x:+alt}" "[${!xu:+alt}]" "${!x:?no}"; echo "${!xu:=new}" "$zz"; n=0; echo "${!xe:-$((n+=1))}" "$n"
+### var-indirect-op-error
+xu=zz; echo "${!xu:?msg}"; echo after
+### var-indirect-op-pattern
+y=hello; x=y; echo ${!x#h} ${!x##*l} ${!x%o} ${!x%%l*} ${!x/l/L} ${!x//l/L} ${!x/#h/H} ${!x/%o/O}
+### var-indirect-op-case-transform-substr
+y=hello; x=y; echo ${!x^} ${!x^^} ${!x@Q} ${!x@U} ${!x@u} ${!x:1} ${!x:1:2} ${!x: -2}; y=HELLO; echo ${!x,} ${!x,,}
+### var-indirect-op-arrays
+arr=(a1 b2 c3); xa='arr[1]'; xs='arr[@]'; echo ${!xa:-d} ${!xa^} ${!xs/1/X} ${!xs:1}; declare -A m=([k]=v); x='m[k]'; echo ${!x^}; set -- y; y=hi; echo ${!1:-d} ${!1^^}
+### var-indirect-op-invalid
+x='a}$(echo RAN)${b'; echo "[${!x:-d}]"; echo after
+### var-indirect-op-invalid-2
+x='a}$(echo RAN)${b'; echo "[${!x#a}]"; echo after
+### var-indirect-op-nounset
+set -u; x=zz; echo "${!x:-ok}"; echo "${!x^}"; echo after
+### var-indirect-op-nameref
+y=hello; declare -n r=y; echo ${!r^^} ${!r:+a} ${!r#y}
 ### array-bad-subscript-unset
 a=(1 2 3); unset 'a[-9]'; echo "rc=$? ${a[*]}"; i=2; unset 'a[$i]'; echo "${a[*]}"; unset 'a[]'; echo "${a[*]}"; unset 'a[@]'; echo "${#a[@]}"; unset 'a[1+]'; echo after
 ### array-bad-subscript-printf-v
