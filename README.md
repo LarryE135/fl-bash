@@ -74,7 +74,7 @@ Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` e
 
 ### Download Prebuilt Binary (Windows x64)
 
-Download `flash-sh.exe` or `flash-sh-1.0.1-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.0.2-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
