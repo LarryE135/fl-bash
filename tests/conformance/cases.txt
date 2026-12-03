@@ -24,6 +24,40 @@ arr=(a b c); i=1; x='arr[i+1]'; echo ${!x}; x='arr[$i]'; echo ${!x}; x='arr[@]';
 x='a}$(echo RAN)${b'; echo "[${!x}]"; echo after
 ### var-indirect-invalid-name-2
 x='foo:-$(echo RAN)'; echo "[${!x}]"; echo after
+### var-indirect-nameref
+v=hello; declare -n r=v; echo "${!r}"; f(){ local -n q=$1; echo "${!q}"; }; f v; declare -n s=r; echo "${!s}"; declare -n t=nosuch; echo "[${!t}]"
+### var-indirect-nounset-positional
+set -u; echo "[${!1}]"; echo after
+### var-indirect-nounset-target
+set -u; set -- v; v=ok; echo "${!1}"; x=nosuch; echo "[${!x}]"; echo after
+### var-indirect-op-default
+y=hello; x=y; e=; xe=e; xu=zz; echo "${!x:-d}" "${!xe:-d}" "[${!xe-d}]" "${!xu:-d}" "${!xu-d}" "${!x:+alt}" "[${!xu:+alt}]" "${!x:?no}"; echo "${!xu:=new}" "$zz"; n=0; echo "${!xe:-$((n+=1))}" "$n"
+### var-indirect-op-error
+xu=zz; echo "${!xu:?msg}"; echo after
+### var-indirect-op-pattern
+y=hello; x=y; echo ${!x#h} ${!x##*l} ${!x%o} ${!x%%l*} ${!x/l/L} ${!x//l/L} ${!x/#h/H} ${!x/%o/O}
+### var-indirect-op-case-transform-substr
+y=hello; x=y; echo ${!x^} ${!x^^} ${!x@Q} ${!x@U} ${!x@u} ${!x:1} ${!x:1:2} ${!x: -2}; y=HELLO; echo ${!x,} ${!x,,}
+### var-indirect-op-arrays
+arr=(a1 b2 c3); xa='arr[1]'; xs='arr[@]'; echo ${!xa:-d} ${!xa^} ${!xs/1/X} ${!xs:1}; declare -A m=([k]=v); x='m[k]'; echo ${!x^}; set -- y; y=hi; echo ${!1:-d} ${!1^^}
+### var-indirect-op-invalid
+x='a}$(echo RAN)${b'; echo "[${!x:-d}]"; echo after
+### var-indirect-op-invalid-2
+x='a}$(echo RAN)${b'; echo "[${!x#a}]"; echo after
+### var-indirect-op-nounset
+set -u; x=zz; echo "${!x:-ok}"; echo "${!x^}"; echo after
+### var-indirect-op-nameref
+y=hello; declare -n r=y; echo ${!r^^} ${!r:+a} ${!r#y}
+### array-bad-subscript-unset
+a=(1 2 3); unset 'a[-9]'; echo "rc=$? ${a[*]}"; i=2; unset 'a[$i]'; echo "${a[*]}"; unset 'a[]'; echo "${a[*]}"; unset 'a[@]'; echo "${#a[@]}"; unset 'a[1+]'; echo after
+### array-bad-subscript-printf-v
+a=(1 2 3); printf -v 'a[-9]' x; echo "rc=$? ${a[*]}"; printf -v 'a[@]' x; echo "rc=$? ${a[*]}"; i=2; printf -v 'a[$i]' v; echo "${a[*]}"; printf -v 'a[1+]' x; echo after
+### array-bad-subscript-read
+a=(1 2 3); read 'a[1]' 'a[-1]' <<< 'x y'; echo "rc=$? ${a[*]}"; read 'a[-9]' <<< z; echo "rc=$? ${a[*]}"; read -a 'a[1]' <<< z; echo "rc=$?"; read 'a[1+]' <<< z; echo after
+### array-bad-subscript-test-v
+a=(1 2 3); [[ -v 'a[1+1]' ]]; echo $?; [[ -v 'a[-9]' ]]; echo $?; [ -v 'a[-1]' ]; echo $?; test -v 'a[5]'; echo $?; [[ -v 'a[1+]' ]]; echo after
+### array-negative-index-assign
+a=(1 2); a+=([-1]=x [5]=y); echo "${a[*]}"; declare 'a[-9]=q'; echo "rc=$? ${a[*]}"; a[-9]=q; echo after
 ### var-error
 unset zz; echo ${zz:?must be set}; echo after
 ### cmd-subst

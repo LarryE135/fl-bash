@@ -78,7 +78,7 @@ fn fast_ok(parts: &[WordPart], dq: bool) -> bool {
                 && pe.name != "*"
                 && matches!(pe.sub, Subscript::None | Subscript::Index(_))
                 && match &pe.op {
-                    ParamOp::Keys | ParamOp::Indirect | ParamOp::PrefixNames(_) => false,
+                    ParamOp::Keys | ParamOp::Indirect | ParamOp::IndirectOp(_) | ParamOp::PrefixNames(_) => false,
                     ParamOp::Transform(t) if matches!(t, 'A' | 'a' | 'K' | 'k') => false,
                     ParamOp::Default(_, w) | ParamOp::Alt(_, w) | ParamOp::Assign(_, w) | ParamOp::Error(_, w) => fast_ok(&w.parts, true),
                     _ => true,
@@ -658,29 +658,29 @@ impl Shell {
                 // `${!x}`: the value of x names the parameter to expand. Only a real parameter
                 // name is accepted (bash's valid-name check); the value is never parsed or run
                 // as shell code, so `x='a}$(cmd)${b'` is an error, not a command.
-                let target = match self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)? {
-                    PVal::Str(s) => s,
-                    // `${!@}` / `${!*}`: the positional parameters joined, then checked as a name
-                    PVal::List(l, _) => l.join(" "),
-                    // bash 5: `unset x; echo ${!x}` -> "x: invalid indirect expansion";
-                    // an unset positional (`${!1}` with no arguments) expands to nothing
-                    PVal::Unset if crate::parser::is_name(&pe.name) => {
-                        self.errmsg(io, &format!("{}: invalid indirect expansion", pe.name));
-                        return Err(Flow::Exit(1));
+                let target_pe = match self.indirect_resolve(pe, io)? {
+                    Ind::Name(t) => {
+                        acc.push_str(&t, dq, !dq);
+                        return Ok(());
                     }
-                    PVal::Unset => return Ok(()),
+                    Ind::Unbound => return self.indirect_unbound(pe, io),
+                    Ind::Param(t) => t,
                 };
-                if target.is_empty() && matches!(pe.name.as_str(), "@" | "*") {
-                    return Ok(());
+                // The target's subscript is evaluated read-only: an assignment, `++` or `--`
+                // there (`x='a[PATH=0]'`, `x='a[n++]'`, or `x='a[i]'` with `i='PATH=7'`) is an
+                // error and changes nothing. bash would perform the assignment.
+                self.arith_ro += 1;
+                let val = self.param_value(&target_pe, io);
+                self.arith_ro -= 1;
+                let val = val?;
+                if matches!(val, PVal::Unset) {
+                    return self.indirect_unbound(pe, io);
                 }
-                let target_pe = match indirect_target(&target) {
-                    Some(t) => t,
-                    None => {
-                        self.errmsg(io, &format!("{}: invalid variable name", target));
-                        return Err(Flow::Exit(1));
-                    }
-                };
-                return self.expand_param(&target_pe, dq, acc, io);
+                self.emit_val(val, dq, acc);
+                return Ok(());
+            }
+            ParamOp::IndirectOp(inner) => {
+                return self.expand_indirect_op(pe, inner, dq, acc, io);
             }
             _ => {}
         }
@@ -803,6 +803,214 @@ impl Shell {
             }
         };
         self.emit_val(val, dq, acc);
+        Ok(())
+    }
+
+    /// Resolve a name argument the way bash's `read`, `printf -v` and `unset` do: a variable, or
+    /// `name[subscript]`, whose subscript is expanded (`$i`, `${i}`, `$((...))`) and then, for an
+    /// indexed array, evaluated arithmetically. Never falls back to a default index: an
+    /// arithmetic error is printed and ends the script with status 1 (bash: `1+: syntax error`),
+    /// and a subscript that would run a command is refused (bash would run it).
+    pub fn elem_target(&mut self, t: &str, io: &Io) -> R<Result<ElemTarget, TargetErr>> {
+        if crate::parser::is_name(t) {
+            return Ok(Ok(ElemTarget::Var(t.to_string())));
+        }
+        let (name, inner) = match split_subscripted(t) {
+            Some(x) => x,
+            None => return Ok(Err(TargetErr::Invalid)),
+        };
+        match inner {
+            "" => return Ok(Err(TargetErr::Invalid)),
+            "@" | "*" => return Ok(Ok(ElemTarget::All)),
+            _ => {}
+        }
+        let w = match crate::parser::parse_subscript(inner) {
+            Ok(w) if inert_parts(&w.parts) => w,
+            _ => {
+                self.errmsg(io, &format!("{}: bad array subscript", t));
+                return Ok(Err(TargetErr::BadSub));
+            }
+        };
+        if matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) {
+            let k = self.expand_nosplit(&w, io)?;
+            return Ok(Ok(ElemTarget::Elem(name.to_string(), k, 0)));
+        }
+        let i = self.arith_word(&w, io)?;
+        Ok(Ok(ElemTarget::Elem(name.to_string(), i.to_string(), i)))
+    }
+
+    /// What `${!x…}` points at. The value of x (or of `x[i]`, `$1`, `$@` …) must be a parameter
+    /// reference (`indirect_target`); it is never parsed as shell code. A nameref gives the name
+    /// it points at (bash), and an unset positional / empty `$@` gives `Unbound`.
+    fn indirect_resolve(&mut self, pe: &ParamExp, io: &Io) -> R<Ind> {
+        if self.has_nref && pe.sub == Subscript::None {
+            // bash: on a nameref, `${!ref}` is the name it points at (followed to the end of a
+            // chain), not that variable's value
+            if let Some(v) = self.lookup_raw(&pe.name) {
+                if v.nref && !v.unset {
+                    return Ok(Ind::Name(self.resolve_ref(&pe.name).into_owned()));
+                }
+            }
+        }
+        let target = match self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)? {
+            PVal::Str(s) => s,
+            // `${!@}` / `${!*}` / `${!arr[@]:-d}`: the values joined, then checked as a name
+            PVal::List(l, _) => l.join(" "),
+            // bash 5: `unset x; echo ${!x}` -> "x: invalid indirect expansion";
+            // an unset positional (`${!1}` with no arguments) expands to nothing, or
+            // under `set -u` is "!1: unbound variable"
+            PVal::Unset if crate::parser::is_name(&pe.name) => {
+                self.errmsg(io, &format!("{}: invalid indirect expansion", pe.name));
+                return Err(Flow::Exit(1));
+            }
+            PVal::Unset => return Ok(Ind::Unbound),
+        };
+        if target.is_empty() && matches!(pe.name.as_str(), "@" | "*") {
+            return Ok(Ind::Unbound);
+        }
+        match indirect_target(&target) {
+            Some(t) => Ok(Ind::Param(t)),
+            None => {
+                self.errmsg(io, &format!("{}: invalid variable name", target));
+                Err(Flow::Exit(1))
+            }
+        }
+    }
+
+    /// `${!x OP}`: resolve the indirection exactly like `${!x}` (same name check, subscript
+    /// evaluated read-only), then apply OP to the parameter it names, as bash does:
+    /// `${!x:-d}` `${!x:=d}` `${!x:+d}` `${!x:?m}` `${!x#p}` `${!x%p}` `${!x/a/b}` `${!x^}`
+    /// `${!x,}` `${!x~}` `${!x@Q}` `${!x:1:2}` … Words inside OP (the default, the pattern)
+    /// are expanded normally, only when OP needs them.
+    fn expand_indirect_op(&mut self, pe: &ParamExp, inner: &ParamOp, dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
+        let defaultish = matches!(inner, ParamOp::Default(..) | ParamOp::Alt(..) | ParamOp::Assign(..) | ParamOp::Error(..));
+        let shown = match &pe.sub {
+            Subscript::None => format!("!{}", pe.name),
+            Subscript::At => format!("!{}[@]", pe.name),
+            Subscript::Star => format!("!{}[*]", pe.name),
+            Subscript::Index(_) => format!("!{}[...]", pe.name),
+        };
+        let target_pe = match self.indirect_resolve(pe, io)? {
+            Ind::Param(t) => t,
+            other => {
+                // a nameref (the value is the name it points at) or an unset positional
+                let val = match other {
+                    Ind::Name(n) => PVal::Str(n),
+                    _ => PVal::Unset,
+                };
+                if matches!(val, PVal::Unset) && !defaultish {
+                    self.indirect_unbound(pe, io)?;
+                }
+                return self.indirect_op_on_value(&shown, inner, val, dq, acc, io);
+            }
+        };
+        // Evaluate the target's subscript once, read-only (as for `${!x}`), and hand the rest
+        // a literal index / key, so OP's own words (`${!x:-$((n++))}`) are not read-only.
+        let sub = match &target_pe.sub {
+            Subscript::Index(w) => {
+                if matches!(inner, ParamOp::Assign(..)) {
+                    // bash: `x='a[5]'; ${!x:=v}` -> "a[5]: invalid variable name"
+                    let shown_t = match self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)? {
+                        PVal::Str(s) => s,
+                        PVal::List(l, _) => l.join(" "),
+                        PVal::Unset => String::new(),
+                    };
+                    self.errmsg(io, &format!("{}: invalid variable name", shown_t));
+                    return Err(Flow::Exit(1));
+                }
+                let assoc = matches!(self.lookup(&target_pe.name).map(|v| &v.val), Some(Value::Assoc(_)));
+                self.arith_ro += 1;
+                let r = if assoc {
+                    self.expand_nosplit(w, io).map(|k| Word { parts: vec![WordPart::SQ(k)] })
+                } else {
+                    self.arith_word(w, io).map(|i| Word { parts: vec![WordPart::Lit(i.to_string())] })
+                };
+                self.arith_ro -= 1;
+                Subscript::Index(r?)
+            }
+            other => other.clone(),
+        };
+        let tpe = ParamExp { name: target_pe.name.clone(), sub, op: ParamOp::Plain };
+        if !defaultish || matches!(inner, ParamOp::Error(..)) {
+            let val = self.param_value(&tpe, io)?;
+            if matches!(inner, ParamOp::Error(..)) {
+                return self.indirect_op_on_value(&shown, inner, val, dq, acc, io);
+            }
+            if matches!(val, PVal::Unset) {
+                // bash names the indirect expansion itself: "!x: unbound variable"
+                self.indirect_unbound(pe, io)?;
+            }
+        }
+        let tpe = ParamExp { op: inner.clone(), ..tpe };
+        self.expand_param(&tpe, dq, acc, io)
+    }
+
+    /// Apply an operator to a value that is not a variable (a nameref's target name, an unset
+    /// positional), or `${!x:?m}` on any target (bash's message names `!x`).
+    fn indirect_op_on_value(&mut self, shown: &str, op: &ParamOp, val: PVal, dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
+        let is_unset = matches!(val, PVal::Unset);
+        let is_null = match &val {
+            PVal::Unset => true,
+            PVal::Str(s) => s.is_empty(),
+            PVal::List(l, _) => l.is_empty() || (l.len() == 1 && l[0].is_empty()),
+        };
+        match op {
+            ParamOp::Default(colon, w) | ParamOp::Alt(colon, w) | ParamOp::Assign(colon, w) | ParamOp::Error(colon, w) => {
+                let missing = if *colon { is_null } else { is_unset };
+                match op {
+                    ParamOp::Default(..) if missing => return self.expand_parts(&w.parts, dq, acc, io),
+                    ParamOp::Alt(..) => {
+                        if !missing {
+                            return self.expand_parts(&w.parts, dq, acc, io);
+                        }
+                        return Ok(());
+                    }
+                    ParamOp::Assign(..) if missing => {
+                        self.errmsg(io, &format!("{}: cannot assign in this way", shown));
+                        return Err(Flow::Exit(1));
+                    }
+                    ParamOp::Error(..) if missing => {
+                        let msg = self.expand_nosplit(w, io)?;
+                        let msg = if msg.is_empty() { "parameter null or not set".to_string() } else { msg };
+                        self.errmsg(io, &format!("{}: {}", shown, msg));
+                        return Err(Flow::Exit(self.fatal_status()));
+                    }
+                    _ => {}
+                }
+                self.emit_val(val, dq, acc);
+                Ok(())
+            }
+            _ => {
+                let val = match val {
+                    PVal::Unset => PVal::Str(self.apply_op(op, String::new(), io)?),
+                    PVal::Str(s) => PVal::Str(self.apply_op(op, s, io)?),
+                    PVal::List(l, star) => {
+                        let mut out = vec![];
+                        for s in l {
+                            out.push(self.apply_op(op, s, io)?);
+                        }
+                        PVal::List(out, star)
+                    }
+                };
+                self.emit_val(val, dq, acc);
+                Ok(())
+            }
+        }
+    }
+
+    /// `${!x}` whose target is not set: nothing, or under `set -u` bash's "!x: unbound variable"
+    /// (named by the indirect expansion itself, not by its target) and the fatal status.
+    fn indirect_unbound(&mut self, pe: &ParamExp, io: &Io) -> R<()> {
+        if self.opts.nounset {
+            let shown = match &pe.sub {
+                Subscript::None => format!("!{}", pe.name),
+                Subscript::At => format!("!{}[@]", pe.name),
+                Subscript::Star => format!("!{}[*]", pe.name),
+                Subscript::Index(_) => format!("!{}[...]", pe.name),
+            };
+            self.errmsg(io, &format!("{}: unbound variable", shown));
+            return Err(Flow::Exit(self.fatal_status()));
+        }
         Ok(())
     }
 
@@ -1427,6 +1635,16 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
     o
 }
 
+/// What an indirect expansion names (see `Shell::indirect_resolve`).
+enum Ind {
+    /// a parameter reference, validated by `indirect_target`
+    Param(ParamExp),
+    /// `${!ref}` on a nameref: the name it points at
+    Name(String),
+    /// the indirection itself is unset (`${!1}` with no arguments, `${!@}` with none)
+    Unbound,
+}
+
 /// Resolve the text an indirect expansion points at into a plain parameter expansion, or None
 /// when it is not a valid parameter reference (bash: "invalid variable name"). Accepted:
 /// a variable name, `name[@]` / `name[*]`, `name[SUB]` whose subscript expands without running
@@ -1448,7 +1666,25 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
     if matches!(t, "@" | "*" | "#" | "?" | "-" | "$" | "!") {
         return plain(t.to_string(), Subscript::None);
     }
-    // name[subscript]: the `[` after the name must close exactly at the end of the text
+    let (name, inner) = split_subscripted(t)?;
+    let sub = match inner {
+        "" => return None,
+        "@" => Subscript::At,
+        "*" => Subscript::Star,
+        _ => {
+            let w = crate::parser::parse_subscript(inner).ok()?;
+            if !inert_parts(&w.parts) {
+                return None;
+            }
+            Subscript::Index(w)
+        }
+    };
+    plain(name.to_string(), sub)
+}
+
+/// `name[subscript]` split into the name and the subscript text, or None when it is not that
+/// shape: the name must be valid and the `[` after it must close exactly at the end of the text.
+pub fn split_subscripted(t: &str) -> Option<(&str, &str)> {
     let open = t.find('[')?;
     let name = &t[..open];
     if !crate::parser::is_name(name) || !t.ends_with(']') {
@@ -1470,20 +1706,27 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
     if depth != 0 {
         return None;
     }
-    let inner = &t[open + 1..t.len() - 1];
-    let sub = match inner {
-        "" => return None,
-        "@" => Subscript::At,
-        "*" => Subscript::Star,
-        _ => {
-            let w = crate::parser::parse_subscript(inner).ok()?;
-            if !inert_parts(&w.parts) {
-                return None;
-            }
-            Subscript::Index(w)
-        }
-    };
-    plain(name.to_string(), sub)
+    Some((name, &t[open + 1..t.len() - 1]))
+}
+
+/// What a variable-name argument of `read`, `printf -v` or `unset` names.
+pub enum ElemTarget {
+    /// a plain variable name
+    Var(String),
+    /// `name[@]` / `name[*]`
+    All,
+    /// one element: the array's name, the key (an associative array's key text, or the index
+    /// as text) and the evaluated index (0 for an associative array)
+    Elem(String, String, i64),
+}
+
+/// Why a name argument was refused (the message is printed by the caller or already was).
+pub enum TargetErr {
+    /// not a name and not `name[subscript]`: the caller prints "not a valid identifier"
+    Invalid,
+    /// a subscript that would run code (`$(...)`, backquotes, `<(...)`) or does not parse:
+    /// "NAME[SUB]: bad array subscript" was printed; the builtin fails with status 1
+    BadSub,
 }
 
 /// True when expanding these word parts can only read values: no command or process
