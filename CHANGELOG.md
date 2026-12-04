@@ -2,7 +2,7 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
-## [1.0.2] - 2026-12-03
+## [1.0.2] - 2026-12-05
 
 ### Security
 - **Fixed: `${!x}` indirect expansion executed code in every released version up to and including v1.0.1.** In flash-sh 0.1.9 (the version in this repository's first commit and the one bundled in dsh-flash-presets 0.3.4 on npm; verified), v1.0.0 and v1.0.1 the *value* of `x` was parsed and run as shell code, so e.g. `x='a}$(touch /tmp/PWNED)${b'; echo "${!x}"` ran `touch`. Builds older than 0.1.9 are not in this repository and were not tested, but most likely carry the same code and are affected too. A `flash-sh --version` of 0.1.9 does **not** mean you are safe. Anyone who lets untrusted text reach a variable used with `${!x}` should upgrade to 1.0.2. Details of the fix follow.
