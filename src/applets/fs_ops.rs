@@ -220,9 +220,11 @@ fn remove_tree(p: &Path, force: bool) -> std::io::Result<()> {
     }
     if ft.is_dir() {
         clear_readonly(p);
-        for ent in fs::read_dir(p)? {
-            let ent = ent?;
-            remove_tree(&ent.path(), force)?;
+        // read the whole directory first and close it before going down: holding one open
+        // directory per level ran out of descriptors ("Too many open files") on deep trees
+        let names: Vec<PathBuf> = fs::read_dir(p)?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>()?;
+        for child in names {
+            remove_tree(&child, force)?;
         }
         fs::remove_dir(p)
     } else {
@@ -233,6 +235,7 @@ fn remove_tree(p: &Path, force: bool) -> std::io::Result<()> {
 
 pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut recursive, mut force, mut dir_ok, mut verbose) = (false, false, false, false);
+    let mut no_preserve_root = false;
     let mut files = Vec::new();
     let mut done = false;
     for a in args {
@@ -244,7 +247,9 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 "--force" => force = true,
                 "--dir" => dir_ok = true,
                 "--verbose" => verbose = true,
-                "--interactive" | "--no-preserve-root" | "--preserve-root" | "--one-file-system" => {}
+                "--no-preserve-root" => no_preserve_root = true,
+                "--preserve-root" => no_preserve_root = false,
+                "--interactive" | "--one-file-system" => {}
                 s if s.starts_with("--interactive=") => {}
                 s if !s.starts_with("--") => {
                     for c in s[1..].chars() {
@@ -279,7 +284,23 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     let mut st = 0;
     for f in files {
+        // GNU rm: never `.` or `..` (also `dir/.`, `../..`), and with -r never the root
+        if is_dot_or_dotdot(&f) {
+            io.err(&format!("rm: refusing to remove '.' or '..' directory: skipping '{}'\n", f));
+            st = 1;
+            continue;
+        }
         let p = path::resolve(cwd, &f);
+        if recursive && !no_preserve_root && is_root_dir(&p) {
+            if f == "/" {
+                io.err("rm: it is dangerous to operate recursively on '/'\n");
+            } else {
+                io.err(&format!("rm: it is dangerous to operate recursively on '{}' (same as '/')\n", f));
+            }
+            io.err("rm: use --no-preserve-root to override this failsafe\n");
+            st = 1;
+            continue;
+        }
         let meta = match fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -388,13 +409,36 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
                 io.out(&format!("'{}' -> '{}'\n", src_disp, dst_disp));
             }
         }
-        for ent in fs::read_dir(src).map_err(|e| io_err(&e))? {
-            let ent = ent.map_err(|e| io_err(&e))?;
-            let fname = ent.file_name();
-            let fstr = fname.to_string_lossy();
-            copy_one(&ent.path(), &dst.join(&fname), &join_disp(src_disp, &fstr), &join_disp(dst_disp, &fstr), opts, io)?;
+        // following symlinks (-L, and cp's default here): a link back to an ancestor would copy
+        // for ever (GNU: "cannot copy cyclic symbolic link")
+        let canon = fs::canonicalize(src).ok();
+        if let Some(c) = &canon {
+            if CP_ANCESTORS.with(|a| a.borrow().contains(c)) {
+                return Err(format!("cannot copy cyclic symbolic link '{}'", src_disp));
+            }
         }
-        return Ok(());
+        // read the whole directory and close it before going down (one open directory per
+        // level ran out of descriptors on deep trees)
+        let names: Vec<std::ffi::OsString> = fs::read_dir(src)
+            .map_err(|e| io_err(&e))?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| io_err(&e))?;
+        if let Some(c) = &canon {
+            CP_ANCESTORS.with(|a| a.borrow_mut().push(c.clone()));
+        }
+        let mut r = Ok(());
+        for fname in names {
+            let fstr = fname.to_string_lossy();
+            r = copy_one(&src.join(&fname), &dst.join(&fname), &join_disp(src_disp, &fstr), &join_disp(dst_disp, &fstr), opts, io);
+            if r.is_err() {
+                break;
+            }
+        }
+        if canon.is_some() {
+            CP_ANCESTORS.with(|a| a.borrow_mut().pop());
+        }
+        return r;
     }
 
     if dst.exists() {
@@ -444,6 +488,8 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
     let mut target_dir: Option<String> = None;
     let mut no_target_dir = false;
+    // -L / -H / --dereference given: follow symlinks even when copying recursively
+    let mut follow = false;
     let mut ops = Vec::new();
     let mut done = false;
     let mut i = 0;
@@ -459,8 +505,8 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             else if a == "--preserve" || a.starts_with("--preserve=") { opts.preserve = true; }
             else if a == "--update" || a.starts_with("--update=") { opts.update = true; }
             else if a == "--verbose" { opts.verbose = true; }
-            else if a == "--dereference" { opts.deref = true; }
-            else if a == "--no-dereference" { opts.deref = false; }
+            else if a == "--dereference" { opts.deref = true; follow = true; }
+            else if a == "--no-dereference" { opts.deref = false; follow = false; }
             else if a == "--no-target-directory" { no_target_dir = true; }
             else if a == "--target-directory" {
                 i += 1;
@@ -474,8 +520,8 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     match bs[k] {
                         b'r' | b'R' => opts.recursive = true,
                         b'a' => { opts.recursive = true; opts.preserve = true; opts.deref = false; }
-                        b'd' | b'P' => opts.deref = false,
-                        b'L' | b'H' => opts.deref = true,
+                        b'd' | b'P' => { opts.deref = false; follow = false; }
+                        b'L' | b'H' => { opts.deref = true; follow = true; }
                         b'f' => opts.force = true,
                         b'n' => opts.no_clobber = true,
                         b'p' => opts.preserve = true,
@@ -509,6 +555,11 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         i += 1;
     }
 
+    // GNU cp: copying recursively copies symbolic links as links unless -L / -H is given
+    // (following them copied whatever they point at, `..` or `/` included)
+    if opts.recursive && !follow {
+        opts.deref = false;
+    }
     let (sources, dst_str, into_dir) = if let Some(td) = target_dir {
         if ops.is_empty() {
             io.err("cp: missing file operand\n");
@@ -542,12 +593,59 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         } else {
             (dst_base.clone(), dst_str.clone())
         };
+        if opts.recursive && (if opts.deref { fs::metadata(&sp) } else { fs::symlink_metadata(&sp) }).map_or(false, |m| m.is_dir()) && is_inside(&dp, &sp) {
+            io.err(&format!("cp: cannot copy a directory, '{}', into itself, '{}'\n", s, dst_disp));
+            st = 1;
+            continue;
+        }
         if let Err(e) = copy_one(&sp, &dp, &s, &dst_disp, opts, io) {
             io.err(&format!("cp: {}\n", e));
             st = 1;
         }
     }
     st
+}
+
+thread_local! {
+    /// canonical paths of the directories `copy_one` is inside (cycle check)
+    static CP_ANCESTORS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `dst` is `src` itself or somewhere below it (both resolved through symlinks; `dst` may not
+/// exist yet, so its nearest existing ancestor is resolved and the rest appended).
+fn is_inside(dst: &Path, src: &Path) -> bool {
+    let Ok(s) = fs::canonicalize(src) else { return false };
+    let mut rest: Vec<std::ffi::OsString> = vec![];
+    let mut cur = path::normalize(dst);
+    loop {
+        if let Ok(c) = fs::canonicalize(&cur) {
+            let mut full = c;
+            for r in rest.iter().rev() {
+                full.push(r);
+            }
+            return full.starts_with(&s);
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent().map(|p| p.to_path_buf())) {
+            (Some(n), Some(p)) => {
+                rest.push(n);
+                cur = if p.as_os_str().is_empty() { PathBuf::from(".") } else { p };
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The last component is `.` or `..` (`.`, `./`, `a/..`, `../..`), which GNU rm refuses.
+fn is_dot_or_dotdot(f: &str) -> bool {
+    let t = f.trim_end_matches(|c| c == '/' || (path::IS_WIN && c == '\\'));
+    let last = t.rsplit(|c| c == '/' || (path::IS_WIN && c == '\\')).next().unwrap_or(t);
+    !t.is_empty() && (last == "." || last == "..")
+}
+
+/// `/` (or a Windows drive / share root such as `C:\`), after resolving `..` and symlinks.
+fn is_root_dir(p: &Path) -> bool {
+    let c = fs::canonicalize(p).unwrap_or_else(|_| path::normalize(p));
+    c.parent().is_none()
 }
 
 // ========================================================================= mv
@@ -651,6 +749,15 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 continue;
             }
         };
+        // GNU: a directory cannot go below itself. Without this check the rename failed and
+        // the copy fallback copied the directory into itself until paths grew too long.
+        if sp_meta.is_dir() && is_inside(&dp, &sp) {
+            if fs::canonicalize(&dp).ok() != fs::canonicalize(&sp).ok() || !into_dir {
+                io.err(&format!("mv: cannot move '{}' to a subdirectory of itself, '{}'\n", s, dst_disp));
+                st = 1;
+                continue;
+            }
+        }
         if let Ok(dp_meta) = fs::symlink_metadata(&dp) {
             if no_clobber {
                 continue;
@@ -1793,3 +1900,38 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
 // Keep File import used cleanly if needed
 #[allow(dead_code)]
 fn _touch_file_type_check(_: File) {}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn dot_and_dotdot_are_refused() {
+        for f in [".", "./", "..", "../", "a/.", "a/..", "../..", "a/./", "/tmp/.."] {
+            assert!(is_dot_or_dotdot(f), "{}", f);
+        }
+        for f in ["a", ".a", "..a", "a.", "a/b", "./a", "../a", "..."] {
+            assert!(!is_dot_or_dotdot(f), "{}", f);
+        }
+    }
+
+    #[test]
+    fn root_is_detected() {
+        assert!(is_root_dir(Path::new("/")));
+        assert!(is_root_dir(Path::new("/tmp/..")));
+        assert!(!is_root_dir(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn inside_check() {
+        let base = std::env::temp_dir().join(format!("fsh-inside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a/b")).unwrap();
+        assert!(is_inside(&base.join("a/b/z"), &base.join("a")));
+        assert!(is_inside(&base.join("a/new/deeper"), &base.join("a")));
+        assert!(is_inside(&base.join("a"), &base.join("a")));
+        assert!(!is_inside(&base.join("ab"), &base.join("a")));
+        assert!(!is_inside(&base.join("x/a"), &base.join("a")));
+        let _ = fs::remove_dir_all(&base);
+    }
+}

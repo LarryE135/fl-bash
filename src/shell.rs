@@ -398,6 +398,28 @@ pub enum Resolved {
     NotFound,
 }
 
+/// `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/0`…`/dev/fd/9`: the descriptor they name.
+fn dev_std_fd(target: &str) -> Option<usize> {
+    match target {
+        "/dev/stdin" => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        _ => {
+            let n = target.strip_prefix("/dev/fd/")?;
+            if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() {
+                Some((n.as_bytes()[0] - b'0') as usize)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `exec` with only redirections (`exec >(tee log)`, `exec 3> >(cat)`): they stay in force.
+fn is_bare_exec(sc: &SimpleCmd) -> bool {
+    sc.words.len() == 1 && matches!(sc.words[0].parts.as_slice(), [WordPart::Lit(t)] if t == "exec")
+}
+
 /// `sh` and `bash` run this flash-sh. Always on Windows (there is no sh there, and `bash` on
 /// PATH is usually System32\bash.exe, the WSL launcher); elsewhere only when PATH has neither
 /// (FLASH_SH_SELF_SH=1 forces it, for tests). FLASH_SH_SELF_SH=0 turns it off.
@@ -926,6 +948,8 @@ impl Shell {
             };
             sub.status = st;
             let st = sub.run_exit_trap(&io2).unwrap_or(st);
+            // the job is a subshell: `>(cmd)` it still holds (an `exec >(…)`) end with it
+            crate::shell::run_outsubs_since(0, true);
             crate::builtins::settle_read_window();
             crate::shell::flush_out();
             st
@@ -1287,6 +1311,8 @@ impl Shell {
                 // the stage is a subshell: an EXIT trap set inside it runs when it ends
                 sub.status = st;
                 let st = sub.run_exit_trap(&io2).unwrap_or(st);
+                // and so do the `>(cmd)` it still has (an `exec >(…)` in it)
+                crate::shell::run_outsubs_since(0, true);
                 crate::builtins::settle_read_window();
                 crate::shell::flush_out();
                 drop(io2);
@@ -1319,7 +1345,9 @@ impl Shell {
         if PIPE_BROKEN.with(|b| b.get()) {
             return Err(Flow::Exit(141));
         }
-        match cmd {
+        // `>(cmd)` expanded while this command runs: cmd reads the file once the command is done
+        let mark = outsub_mark();
+        let r = match cmd {
             Command::Simple(sc) => self.run_simple(sc, io),
             Command::FuncDef(name, body) => {
                 self.funcs.insert(name.clone(), body.clone());
@@ -1334,9 +1362,20 @@ impl Shell {
                     }
                 };
                 let r = self.run_compound(c, &io2);
+                drop(io2);
+                // a subshell's own `exec >(…)` ends with it
+                run_outsubs_since(mark, matches!(c, Compound::Subshell(_)));
                 r
             }
+        };
+        if let Command::Simple(sc) = cmd {
+            if is_bare_exec(sc) {
+                persist_outsubs_since(mark);
+            } else {
+                run_outsubs_since(mark, false);
+            }
         }
+        r
     }
 
     fn run_compound(&mut self, c: &Compound, io: &Io) -> R<i32> {
@@ -1925,18 +1964,7 @@ impl Shell {
                 return Ok(st);
             }
         }
-        let r = self.run_external(&argv, &temps, &io2);
-        if self.subshell == 0 && !OUTSUBS.lock().unwrap().is_empty() {
-            let subs: Vec<OutSub> = std::mem::take(&mut *OUTSUBS.lock().unwrap());
-            for (p, prog, mut sh, sio) in subs {
-                if let Ok(f) = File::open(&p) {
-                    let mut io3 = sio.clone();
-                    io3.fds[0] = Some(Arc::new(f));
-                    let _ = sh.run_program(&prog, &io3);
-                }
-            }
-        }
-        r
+        self.run_external(&argv, &temps, &io2)
     }
 
     fn exec_builtin(&mut self, argv: &[String], temps: &[(String, String)], io2: &Io, _redirs: &[Redir]) -> R<i32> {
@@ -2263,8 +2291,7 @@ impl Shell {
                         }
                     } else if r.op == RedirOp::DupOut && r.fd.is_none() {
                         // >&file  == &>file
-                        let f = self.open_out(&target, false)?;
-                        let f = Arc::new(f);
+                        let f = self.open_out(&target, false, &out)?;
                         out.fds[1] = Some(f.clone());
                         out.fds[2] = Some(f);
                     } else {
@@ -2274,6 +2301,15 @@ impl Shell {
                 RedirOp::In if dev_special_enabled() && dev_kind(&target).is_some() => {
                     let f = dev_pipe(dev_kind(&target).unwrap()).ok_or_else(|| format!("{}: cannot open", target))?;
                     out.fds[fd] = Some(f);
+                }
+                RedirOp::In if dev_std_fd(&target).is_some() => {
+                    // `< /dev/stdin`, `< /dev/fd/3`: the shell's current descriptor (bash on
+                    // Linux opens /proc/self/fd/N, Git Bash emulates it)
+                    let n = dev_std_fd(&target).unwrap();
+                    match out.fds[n].clone() {
+                        Some(f) => out.fds[fd] = Some(f),
+                        None => return Err(format!("{}: Bad file descriptor", target)),
+                    }
                 }
                 RedirOp::In => {
                     let p = path::resolve(&self.cwd, &target);
@@ -2301,11 +2337,11 @@ impl Shell {
                             return Err(format!("{}: cannot overwrite existing file", target));
                         }
                     }
-                    let f = self.open_out(&target, r.op == RedirOp::Append)?;
-                    out.fds[fd] = Some(Arc::new(f));
+                    let f = self.open_out(&target, r.op == RedirOp::Append, &out)?;
+                    out.fds[fd] = Some(f);
                 }
                 RedirOp::AndOut | RedirOp::AndAppend => {
-                    let f = Arc::new(self.open_out(&target, r.op == RedirOp::AndAppend)?);
+                    let f = self.open_out(&target, r.op == RedirOp::AndAppend, &out)?;
                     out.fds[1] = Some(f.clone());
                     out.fds[2] = Some(f);
                 }
@@ -2315,11 +2351,14 @@ impl Shell {
         Ok(out)
     }
 
-    fn open_out(&self, target: &str, append: bool) -> Result<File, String> {
+    /// Open an output redirection target. `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` are the
+    /// shell's *current* descriptors (`cur`), as with bash: `{ echo x >/dev/stdout; } >f` writes
+    /// to f, and `x=$(echo y >/dev/stdout)` captures y. (Before 1.0.3 they were the descriptors
+    /// flash-sh was started with, so such output escaped redirections and `$(…)`.)
+    fn open_out(&self, target: &str, append: bool, cur: &Io) -> Result<Fd, String> {
         builtins::note_write_open();
-        if target == "/dev/stdout" || target == "/dev/stderr" {
-            let n = if target == "/dev/stdout" { 1 } else { 2 };
-            return dup_std(n).ok_or_else(|| "bad fd".to_string());
+        if let Some(n) = dev_std_fd(target) {
+            return cur.fds[n].clone().ok_or_else(|| format!("{}: Bad file descriptor", target));
         }
         let p = path::resolve(&self.cwd, target);
         let mut oo = std::fs::OpenOptions::new();
@@ -2329,7 +2368,7 @@ impl Shell {
         } else {
             oo.truncate(true);
         }
-        oo.open(&p).map_err(|e| format!("{}: {}", target, io_err_text(&e)))
+        oo.open(&p).map(Arc::new).map_err(|e| format!("{}: {}", target, io_err_text(&e)))
     }
 
     // ------------------------------------------------------------ assignments
@@ -2584,25 +2623,109 @@ thread_local! {
 }
 
 static TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-type OutSub = (PathBuf, Arc<Program>, Shell, Io);
+
+/// A pending `>(cmd)`: cmd runs with the file as its stdin once the command that wrote the file
+/// is done. `seq` orders the entries, `thread` is the thread (pipeline stage, command
+/// substitution reader side…) that expanded it, and `persistent` marks one opened by a bare
+/// `exec >(…)`, whose file stays the shell's output until the shell (or subshell) ends.
+struct OutSub {
+    seq: u64,
+    thread: std::thread::ThreadId,
+    persistent: bool,
+    path: PathBuf,
+    prog: Arc<Program>,
+    sh: Shell,
+    io: Io,
+}
 static OUTSUBS: Mutex<Vec<OutSub>> = Mutex::new(Vec::new());
+static OUTSUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// entries in OUTSUBS: lets every command skip the lock when there are none (the usual case)
+static OUTSUB_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn register_temp(p: PathBuf) {
     TEMPS.lock().unwrap().push(p);
 }
 
 pub fn register_outsub(p: PathBuf, prog: Arc<Program>, sh: Shell, io: Io) {
-    OUTSUBS.lock().unwrap().push((p, prog, sh, io));
+    let seq = OUTSUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let thread = std::thread::current().id();
+    let mut v = OUTSUBS.lock().unwrap();
+    v.push(OutSub { seq, thread, persistent: false, path: p, prog, sh, io });
+    OUTSUB_PENDING.store(v.len(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The sequence number the next `>(cmd)` will get: a command notes it before it runs, and
+/// afterwards hands it to `run_outsubs_since` / `persist_outsubs_since`.
+pub fn outsub_mark() -> u64 {
+    OUTSUB_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn run_outsub(o: OutSub) {
+    let OutSub { path, prog, mut sh, io, .. } = o;
+    if let Ok(f) = File::open(&path) {
+        let mut io2 = io.clone();
+        io2.fds[0] = Some(Arc::new(f));
+        let _ = sh.run_program(&prog, &io2);
+        flush_out();
+    }
+    // `io` (and with it any pipe write end the consumer writes to) is dropped here, so a reader
+    // downstream (`| wc`, `$(…)`) sees end of file
+}
+
+/// Run the `>(cmd)` consumers this thread registered since `mark` (the writer is done with
+/// their files). `with_persistent` also runs those kept by a bare `exec`: used when a subshell,
+/// a pipeline stage or a command substitution ends, as its `exec` redirections end with it.
+/// Before 1.0.3 they all ran only when flash-sh exited, while still holding the Io they were
+/// expanded in: `x=$(echo hi > >(cat))` and `echo x | tee >(cat) | cat` waited for ever.
+pub fn run_outsubs_since(mark: u64, with_persistent: bool) {
+    if OUTSUB_PENDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    let me = std::thread::current().id();
+    let mine: Vec<OutSub> = {
+        let mut v = OUTSUBS.lock().unwrap();
+        let mut keep = Vec::with_capacity(v.len());
+        let mut mine = vec![];
+        for o in v.drain(..) {
+            if o.thread == me && o.seq >= mark && (with_persistent || !o.persistent) {
+                mine.push(o);
+            } else {
+                keep.push(o);
+            }
+        }
+        *v = keep;
+        OUTSUB_PENDING.store(v.len(), std::sync::atomic::Ordering::SeqCst);
+        mine
+    };
+    for o in mine {
+        run_outsub(o);
+    }
+}
+
+/// `exec >(cmd)` (no command): the file stays open as the shell's output, so its consumer waits
+/// until the shell or subshell ends.
+pub fn persist_outsubs_since(mark: u64) {
+    if OUTSUB_PENDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    let me = std::thread::current().id();
+    for o in OUTSUBS.lock().unwrap().iter_mut() {
+        if o.thread == me && o.seq >= mark {
+            o.persistent = true;
+        }
+    }
 }
 
 /// Run pending `>(cmd)` consumers (with their file as stdin) and delete temp files.
 pub fn flush_procsubs() {
-    let subs: Vec<OutSub> = std::mem::take(&mut *OUTSUBS.lock().unwrap());
-    for (p, prog, mut sh, io) in subs {
-        if let Ok(f) = File::open(&p) {
-            let mut io2 = io.clone();
-            io2.fds[0] = Some(Arc::new(f));
-            let _ = sh.run_program(&prog, &io2);
+    loop {
+        let subs: Vec<OutSub> = std::mem::take(&mut *OUTSUBS.lock().unwrap());
+        OUTSUB_PENDING.store(0, std::sync::atomic::Ordering::SeqCst);
+        if subs.is_empty() {
+            break;
+        }
+        for o in subs {
+            run_outsub(o);
         }
     }
     for p in std::mem::take(&mut *TEMPS.lock().unwrap()) {

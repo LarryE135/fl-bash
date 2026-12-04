@@ -1161,3 +1161,15 @@ for i in 1 2 3; do echo "fg$i"; { echo "bg$i"; } & wait; done
 printf 'ab\n' > a; printf 'ab\nc' > b; printf 'xb\n' > c; printf 'ab' > f; : > e
 cmp a a; echo "rc=$?"; cmp a c; echo "rc=$?"; cmp -s a c; echo "rc=$?"; cmp -l a c; cmp -b a c
 cmp a b 2>&1; cmp f a 2>&1; cmp e a 2>&1; cmp a nosuch 2>/dev/null; echo "rc=$?"
+### procsub-out-in-cmdsubst
+x=$(echo hi > >(cat)); echo "[$x]"; y=$( { echo a; echo b; } > >(sort -r) ); echo "[$y]"
+### procsub-out-in-pipeline
+echo x | tee >(cat >/dev/null) | cat; echo hi > >(cat) | wc -l
+### dev-stdout-stderr-current-fd
+{ echo hi >/dev/stdout; } > f; echo "[$(cat f)]"; x=$(echo cap >/dev/stdout); echo "[$x]"; g(){ echo e >/dev/stderr; }; y=$(g 2>&1); echo "[$y]"; echo end
+### rm-refuses-dot-dotdot
+mkdir -p d/sub; touch d/f d/sub/g; cd d/sub; rm -rf .. 2>/dev/null; echo rc=$?; rm -rf . 2>/dev/null; echo rc=$?; rm -rf ../. 2>/dev/null; echo rc=$?; cd ../..; ls d d/sub
+### cp-mv-dir-into-itself
+mkdir -p a/b; cp -r a a/b/z 2>/dev/null; echo rc=$?; mv a a/b/z 2>/dev/null; echo rc=$?; test -d a/b/z/b/z && echo deep || echo bounded; test -d a/b && echo kept
+### seq-step-below-precision
+seq 1e18 1e18; seq 3 | tail -1

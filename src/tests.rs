@@ -965,3 +965,33 @@ fn bad_subscript_never_falls_back_to_default_index() {
     assert!(e.contains("a[-9]: bad array subscript"), "{:?}", e);
     assert!(!String::from_utf8_lossy(&o).contains("after"));
 }
+
+#[test]
+fn output_process_substitution_runs_when_its_writer_is_done() {
+    // 1.0.2 ran every `>(cmd)` only when flash-sh exited, still holding the Io it was expanded
+    // in: a command substitution or a pipeline reading that output waited for ever
+    for (src, want) in [
+        ("x=$(echo hi > >(cat)); echo \"[$x]\"", "[hi]\n"),
+        ("echo x | { echo y > >(cat); } | { read a; echo \"got $a\"; }", "got y\n"),
+        ("f() { echo abc > >(while read l; do echo \"in:$l\"; done); }; f; echo after", "in:abc\nafter\n"),
+        ("x=$(exec > >(while read l; do echo \"<$l>\"; done); echo inner); echo \"[$x]\"", "[<inner>]\n"),
+        ("x=$( (exec > >(while read l; do echo \"<$l>\"; done); echo sub) ); echo \"[$x]\"", "[<sub>]\n"),
+    ] {
+        assert_eq!(out(src), want, "{}", src);
+    }
+}
+
+#[test]
+fn dev_std_redirections_follow_current_descriptors() {
+    for (src, want) in [
+        ("x=$(echo cap >/dev/stdout); echo \"[$x]\"", "[cap]\n"),
+        ("f() { echo e >/dev/stderr; }; x=$(f 2>&1); echo \"[$x]\"", "[e]\n"),
+        ("x=$(echo gone >/dev/stderr 2>/dev/null); echo \"[$x]\"", "[]\n"),
+        ("x=$(echo both >&/dev/stdout); echo \"[$x]\"", "[both]\n"),
+        ("x=$(echo in | { read l < /dev/stdin; echo \"got $l\"; }); echo \"$x\"", "got in\n"),
+        ("x=$(exec 3>&1; echo three >/dev/fd/3); echo \"[$x]\"", "[three]\n"),
+        ("echo x >/dev/fd/7; echo rc=$?", "rc=1\n"),
+    ] {
+        assert_eq!(out(src), want, "{}", src);
+    }
+}
