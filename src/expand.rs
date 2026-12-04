@@ -423,6 +423,7 @@ impl Shell {
         let mut io2 = io.clone();
         io2.fds[1] = Some(std::sync::Arc::new(w));
         let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
+        let mark = crate::shell::outsub_mark();
         let st = match sub.run_program(prog, &io2) {
             Ok(s) => s,
             Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
@@ -430,6 +431,9 @@ impl Shell {
         };
         sub.status = st;
         let st = sub.run_exit_trap(&io2).unwrap_or(st);
+        // `>(cmd)` consumers still waiting (an `exec >(…)` inside, or one the program left when
+        // it exited early) write into this substitution: run them before reading its end
+        crate::shell::run_outsubs_since(mark, true);
         crate::shell::flush_out();
         crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
         drop(io2);

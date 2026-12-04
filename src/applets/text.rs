@@ -3034,6 +3034,9 @@ pub fn seq(args: &[String], io: &Io) -> i32 {
             }
             k += 1;
             if k > 100_000_000 { break; }
+            // the step is below the precision of the numbers (`seq 1e18 1e18`, `seq 1e17 1 2e17`):
+            // the next value would print the same again, for ever
+            if first + (k as f64) * step == v { break; }
         }
         if !first_out { out.write_all(b"\n")?; }
         out.flush()
