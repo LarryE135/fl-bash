@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # PR 上新提交取消旧 run；main 上的 push 与手动触发各占一组、都跑完，
+  # 避免被取消或排队挤掉的 run 在提交和徽章上留下假红
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
