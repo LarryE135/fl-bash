@@ -39,11 +39,25 @@ fn parse_signal(s: &str) -> Option<i32> {
     })
 }
 
+fn signal_name(sig: i32) -> String {
+    match sig {
+        1 => "HUP".into(),
+        2 => "INT".into(),
+        3 => "QUIT".into(),
+        9 => "KILL".into(),
+        10 => "USR1".into(),
+        12 => "USR2".into(),
+        15 => "TERM".into(),
+        n => n.to_string(),
+    }
+}
+
 pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io) -> i32 {
     let err = |m: &str| io.err(&format!("timeout: {}\n", m));
     let mut sig = 15;
     let mut kill_after: Option<f64> = None;
     let mut preserve = false;
+    let mut verbose = false;
     let mut i = 1;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -70,7 +84,8 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         };
         match k {
             "--preserve-status" => preserve = true,
-            "--foreground" | "-v" | "--verbose" => {}
+            "-v" | "--verbose" => verbose = true,
+            "--foreground" => {}
             "-s" | "--signal" => match value(&mut i, "").as_deref().and_then(parse_signal) {
                 Some(s) => sig = s,
                 None => {
@@ -118,6 +133,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         err("missing operand");
         return 125;
     }
+    let cmd_name = cmd_argv[0].clone();
     // GNU timeout runs programs only; `timeout 5 echo ok` works there because echo is also
     // /usr/bin/echo. Windows has no such files: a builtin (echo, printf, test, read ...) that is
     // not on PATH runs in a fresh flash-sh instead (functions are not visible, as in bash)
@@ -154,6 +170,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
     let start = Instant::now();
     let deadline = crate::proc::safe_duration(dur).and_then(|d| start.checked_add(d));
     let mut timed_out = false;
+    let mut killed_with_sig9 = false;
     let mut kill_deadline: Option<Instant> = None;
     let mut nap = Duration::from_millis(1);
     let status = loop {
@@ -165,11 +182,21 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         let now = Instant::now();
         if dur > 0.0 && !timed_out && deadline.map_or(false, |dl| now >= dl) {
             timed_out = true;
+            if verbose {
+                io.err(&format!("timeout: sending signal {} to command '{}'\n", signal_name(sig), cmd_name));
+            }
+            if sig == 9 {
+                killed_with_sig9 = true;
+            }
             tree.signal(sig, child.id());
             kill_deadline = kill_after.and_then(|k| crate::proc::safe_duration(k).and_then(|d| now.checked_add(d)));
         }
         if let Some(kd) = kill_deadline {
             if now >= kd {
+                if verbose {
+                    io.err(&format!("timeout: sending signal KILL to command '{}'\n", cmd_name));
+                }
+                killed_with_sig9 = true;
                 tree.signal(9, child.id());
                 kill_deadline = None;
             }
@@ -179,7 +206,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
     };
     crate::proc::unregister(child.id());
     if timed_out && !preserve {
-        124
+        if killed_with_sig9 { 137 } else { 124 }
     } else {
         status
     }

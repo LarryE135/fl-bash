@@ -967,6 +967,318 @@ fn bad_subscript_never_falls_back_to_default_index() {
 }
 
 #[test]
+fn upstream_and_downstream_compat_regressions() {
+    let td = std::env::temp_dir().join(format!("flash-sh-compat-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // FB-01: CRLF scripts, line continuations, conditionals, heredocs
+    assert_eq!(out("if true\r\nthen\r\necho ok\r\nfi\r\n"), "ok\n");
+    assert_eq!(out("x=1\r\ny=2\r\necho \"$x:$y\"\r\n"), "1:2\n");
+    assert_eq!(out("echo a \\\r\nb\r\n"), "a b\n");
+    assert_eq!(out("[[ a == a ]] && echo yes\r\n"), "yes\n");
+    assert_eq!(out("cat <<EOF\r\nhello\r\nworld\r\nEOF\r\n"), "hello\nworld\n");
+    // LF heredoc preserves intentional \r on body lines
+    let (o, _, rc) = run_with_err("cat <<EOF\nhello\r\nEOF\n", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(o, b"hello\r\n");
+
+    // FB-02 & FB-16: raw byte escapes (\xHH, \NNN, $'...', %b, \c, %c, \uXXXX)
+    let (o, _, rc) = run_with_err(r"printf '\xff\x00\xfe'", &td);
+    assert_eq!((rc, o), (0, vec![0xff, 0x00, 0xfe]));
+    let (o, _, rc) = run_with_err(r"printf '\377'", &td);
+    assert_eq!((rc, o), (0, vec![0xff]));
+    let (o, _, rc) = run_with_err(r"echo -en '\xff\xfe'", &td);
+    assert_eq!((rc, o), (0, vec![0xff, 0xfe]));
+    let (o, _, rc) = run_with_err(r"printf '%s' $'\xff\xfe'", &td);
+    assert_eq!((rc, o), (0, vec![0xff, 0xfe]));
+    let (o, _, rc) = run_with_err(r"printf '\u4e2d'", &td);
+    assert_eq!((rc, o), (0, "中".as_bytes().to_vec()));
+    assert_eq!(out(r"printf 'a\cb'"), "a\\cb");
+    assert_eq!(out(r"printf '%b' 'a\cb'"), "a");
+
+    // FB-10: printf %q quotes control chars with $'...'
+    let q = out(r"printf '%q' $'a\tb'");
+    assert!(q.contains("$'"), "expected $'...' quoting, got {:?}", q);
+    assert_eq!(out(&format!("eval \"v={}\"; printf '%s' \"$v\"", q)), "a\tb");
+
+    // FB-08: umask & ulimit (including subshell isolation)
+    assert_eq!(out("umask 077; umask; umask -S; umask -p"), "0077\nu=rwx,g=,o=\numask 0077\n");
+    assert_eq!(out("umask 022; ( umask 077; umask ); umask"), "0077\n0022\n");
+    assert_eq!(out("ulimit -n"), "unlimited\n");
+    let (_, _, rc) = run_with_err("ulimit -n 1024", &td);
+    assert_ne!(rc, 0);
+
+    // FB-11: export -f stays silent on success and errors on missing function
+    let (o, _, rc) = run_with_err("myfn() { echo hi; }; export -f myfn", &td);
+    assert_eq!((rc, o), (0, Vec::new()));
+    let (_, _, rc) = run_with_err("export -f no_such_fn", &td);
+    assert_ne!(rc, 0);
+
+    // FB-14: set -o, shopt -p, set -E (errtrace)
+    let so = out("set -o");
+    assert!(so.contains("errtrace") && so.contains("pipefail") && so.contains("errexit"), "{}", so);
+    let sp = out("shopt -p");
+    assert!(sp.contains("shopt -u globstar") && sp.contains("shopt -u nullglob"), "{}", sp);
+    assert_eq!(out("trap 'echo ERR' ERR; f() { false; echo inside; }; f"), "inside\n");
+    assert_eq!(out("set -E; trap 'echo ERR' ERR; f() { false; echo inside; }; f"), "ERR\ninside\n");
+
+    // FB-18: globstar **/ does not emit "/"
+    std::fs::create_dir_all(td.join("gs/sub")).unwrap();
+    let (o, _, rc) = run_with_err("shopt -s globstar; printf '%s\\n' **/", &td);
+    assert_eq!(rc, 0);
+    let gs_lines: Vec<&str> = std::str::from_utf8(&o).unwrap().lines().collect();
+    assert!(!gs_lines.contains(&"/"), "globstar **/ must not emit '/': {:?}", gs_lines);
+    assert!(gs_lines.contains(&"gs/") && gs_lines.contains(&"gs/sub/"), "{:?}", gs_lines);
+
+    // P2: select parse error & exec <builtin>
+    let (_, e, rc) = run_with_err("select x in a b; do echo $x; done", &td);
+    assert_ne!(rc, 0);
+    assert!(e.contains("select"), "{:?}", e);
+    assert_eq!(out("exec echo from_exec; echo never"), "from_exec\n");
+
+    // FB-04: grep non-UTF-8 fallback + Unicode preservation
+    assert_eq!(out("printf 'Café\\n' | grep -i 'café'"), "Café\n");
+    let (o, _, rc) = run_with_err(r"printf '\xfffoo\n\xfe\n' | grep '.*foo'", &td);
+    assert_eq!((rc, o), (0, b"\xfffoo\n".to_vec()));
+
+    // FB-19: wc -m honors LC_ALL=C and compact width on wc < file
+    assert_eq!(out("printf 'héllo' | LC_ALL=C wc -m"), "6\n");
+    assert_eq!(out("printf 'héllo' | LC_ALL=C.UTF-8 wc -m"), "5\n");
+    assert_eq!(out("export LC_ALL=C; printf '中' | wc -m"), "3\n");
+    std::fs::write(td.join("wc_in.txt"), "a b\nc\n").unwrap();
+    let (o, _, rc) = run_with_err("wc < wc_in.txt", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "2 3 6\n".to_string()));
+
+    // FB-03 & downstream find: unsupported predicates must fail (never True), -ok respects stdin EOF, -printf validates
+    std::fs::create_dir_all(td.join("fdir/sub")).unwrap();
+    std::fs::write(td.join("fdir/keep.txt"), "hi").unwrap();
+    std::fs::write(td.join("fdir/sub/inner.txt"), "yo").unwrap();
+    for pred in [
+        "-perm 644", "-user root", "-group root", "-uid 0", "-gid 0",
+        "-links 1", "-inum 1", "-fstype ext4", "-readable", "-writable",
+        "-executable", "-ls", "-fprint out.txt",
+    ] {
+        let (_, _, rc) = run_with_err(&format!("find fdir {} -delete", pred), &td);
+        assert_ne!(rc, 0, "find {} must fail instead of acting as True", pred);
+        assert!(td.join("fdir/keep.txt").exists(), "find {} -delete must not delete files!", pred);
+    }
+    // find -xdev / -mount works cleanly on single filesystem
+    let (o, _, rc) = run_with_err("find fdir -xdev -type f", &td);
+    assert_eq!(rc, 0);
+    let xdev_out = String::from_utf8_lossy(&o);
+    assert!(xdev_out.contains("fdir/keep.txt") && xdev_out.contains("fdir/sub/inner.txt"), "{}", xdev_out);
+    // Test find -ok with EOF stdin directly via run_inproc (in cargo test current_exe is the test harness,
+    // so subprocess-spawning applets like find -exec/-ok and xargs are verified against flash-sh.exe).
+    {
+        let devnull = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).unwrap();
+        let out_path = td.join("find_ok_out.txt");
+        let err_path = td.join("find_ok_err.txt");
+        let out_f = std::fs::File::create(&out_path).unwrap();
+        let err_f = std::fs::File::create(&err_path).unwrap();
+        let mut io = crate::shell::Io::default();
+        io.fds[0] = Some(std::sync::Arc::new(devnull));
+        io.fds[1] = Some(std::sync::Arc::new(out_f));
+        io.fds[2] = Some(std::sync::Arc::new(err_f));
+        let rc = crate::applets::find::run_inproc(
+            vec!["fdir".into(), "-name".into(), "keep.txt".into(), "-ok".into(), "echo".into(), "RAN".into(), "{}".into(), ";".into()],
+            &io,
+            td.clone(),
+        );
+        drop(io);
+        assert_eq!(rc, 0);
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "");
+    }
+    let (_, _, rc) = run_with_err("find fdir -printf '%m\\n'", &td);
+    assert_ne!(rc, 0, "unsupported find -printf %m must fail");
+    std::fs::write(td.join("fdir/fivek.bin"), vec![b'x'; 5000]).unwrap();
+    let (o, _, rc) = run_with_err("find fdir -name fivek.bin -printf '%k|%f\\n'", &td);
+    assert_eq!(rc, 0);
+    let fivek_s = String::from_utf8_lossy(&o);
+    let kb_val: u64 = fivek_s.split('|').next().unwrap_or("0").parse().unwrap_or(0);
+    assert!(kb_val >= 8 && fivek_s.ends_with("|fivek.bin\n"), "expected >= 8 allocated KiB for 5000B file, got {:?}", fivek_s);
+
+    // Downstream unknown-option rejection for all 10 applets + printenv
+    for cmd in [
+        "od -Y < /dev/null", "od --zzz-bogus < /dev/null",
+        "mktemp -Y", "mktemp --zzz-bogus",
+        "cygpath -Y foo", "cygpath --zzz-bogus foo",
+        "yes -Y", "yes --zzz-bogus",
+        "comm --zzz-bogus wc_in.txt wc_in.txt",
+        "nl --zzz-bogus wc_in.txt",
+        "fold --zzz-bogus wc_in.txt",
+        "basename --zzz-bogus a/b",
+        "realpath --zzz-bogus wc_in.txt",
+        "du --zzz-bogus fdir",
+        "du --max-depth=bad fdir",
+    ] {
+        let (_, _, rc) = run_with_err(cmd, &td);
+        assert_ne!(rc, 0, "{} must fail on invalid option", cmd);
+    }
+    // realpath -L and --relative-base work cleanly
+    let (o, _, rc) = run_with_err("realpath -L wc_in.txt", &td);
+    assert_eq!(rc, 0);
+    assert!(String::from_utf8_lossy(&o).trim().ends_with("/wc_in.txt"));
+    let (o, _, rc) = run_with_err("realpath --relative-base=. wc_in.txt", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "wc_in.txt\n".to_string()));
+    // du --inodes counts files + directories (fdir, sub, keep.txt, inner.txt, fivek.bin = 5)
+    let (o, _, rc) = run_with_err("du -s --inodes fdir", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "5\tfdir\n".to_string()));
+    let (_, _, rc) = run_with_err("printenv -Y", &td);
+    assert_eq!(rc, 2);
+    let (_, _, rc) = run_with_err("printenv --zzz-bogus", &td);
+    assert_eq!(rc, 2);
+
+    // Downstream rm/cp/mv interactive (POSIX/GNU 9.7 rc=1 on declined cp/mv/ln -i) & --update=none/none-fail,
+    // rm --one-file-system, touch -h, mkdir -pv, ln -v, ls strict
+    std::fs::write(td.join("rm_me.txt"), "stay").unwrap();
+    let (_, _, rc) = run_with_err("rm -i rm_me.txt < /dev/null", &td);
+    assert_eq!(rc, 0);
+    assert!(td.join("rm_me.txt").exists(), "rm -i with EOF stdin must keep file");
+    let (_, _, rc) = run_with_err("rm -i rm_me.txt <<< y", &td);
+    assert_eq!(rc, 0);
+    assert!(!td.join("rm_me.txt").exists(), "rm -i with y must delete file");
+    std::fs::create_dir_all(td.join("onefs/a")).unwrap();
+    std::fs::write(td.join("onefs/a/f"), "x").unwrap();
+    let (_, _, rc) = run_with_err("rm -r --one-file-system onefs", &td);
+    assert_eq!(rc, 0);
+    assert!(!td.join("onefs").exists());
+    std::fs::write(td.join("old.txt"), "OLD").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(td.join("new.txt"), "NEW").unwrap();
+    let (_, _, rc) = run_with_err("cp --update=none new.txt old.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("cp --update=none-fail new.txt old.txt", &td);
+    assert_eq!(rc, 1);
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("cp -i new.txt old.txt < /dev/null", &td);
+    assert_eq!(rc, 1, "cp -i declined must exit 1 per POSIX / GNU coreutils 9.7");
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("mv --update=none new.txt old.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("mv --update=none-fail new.txt old.txt", &td);
+    assert_eq!(rc, 1);
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("mv -i new.txt old.txt < /dev/null", &td);
+    assert_eq!(rc, 1, "mv -i declined must exit 1 per POSIX / GNU coreutils 9.7");
+    assert_eq!(std::fs::read_to_string(td.join("old.txt")).unwrap(), "OLD");
+    let (_, _, rc) = run_with_err("ln -i new.txt old.txt < /dev/null", &td);
+    assert_eq!(rc, 1, "ln -i declined must exit 1 per GNU coreutils 9.7");
+    let (_, _, rc) = run_with_err("touch -h old.txt", &td);
+    assert_ne!(rc, 0);
+    let (o, _, rc) = run_with_err("mkdir -pv mpv/a/b", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&o),
+        "mkdir: created directory 'mpv'\nmkdir: created directory 'mpv/a'\nmkdir: created directory 'mpv/a/b'\n"
+    );
+    let (o, _, rc) = run_with_err("ln -v old.txt old_hard.txt", &td);
+    assert_eq!(rc, 0);
+    assert_eq!(String::from_utf8_lossy(&o), "'old_hard.txt' => 'old.txt'\n");
+    let (_, _, rc) = run_with_err("ls --time-style=iso fdir", &td);
+    assert_eq!(rc, 2);
+    let (_, _, rc) = run_with_err("ls -i fdir", &td);
+    assert_eq!(rc, 2);
+
+    // v1.0.2 (87cf3e6) protections must remain intact alongside compat fixes
+    std::fs::create_dir_all(td.join("keepdir/sub")).unwrap();
+    std::fs::write(td.join("keepdir/sub/x"), "safe").unwrap();
+    let (_, _, rc) = run_with_err("cd keepdir && rm -rf .", &td);
+    assert_ne!(rc, 0);
+    assert!(td.join("keepdir/sub/x").exists(), "rm -rf . must refuse and preserve files");
+    std::fs::create_dir_all(td.join("selfcp")).unwrap();
+    let (_, e, rc) = run_with_err("cp -r selfcp selfcp/sub", &td);
+    assert_ne!(rc, 0);
+    assert!(e.contains("into itself"), "{:?}", e);
+    assert_eq!(out("x=$(echo hi > >(cat)); echo \"[$x]\""), "[hi]\n");
+    assert_eq!(out("x=$(echo y >/dev/stdout); echo \"[$x]\""), "[y]\n");
+
+    // Downstream grep (-I, -b, -u, -U, --color=always, numeric validation), diff (--strip-trailing-cr, -N, -B, binary)
+    std::fs::write(td.join("bin1.dat"), b"abc\x00\x01binary\n").unwrap();
+    std::fs::write(td.join("bin2.dat"), b"abd\x00\x01binary\n").unwrap();
+    let (_, _, rc) = run_with_err("grep -I binary bin1.dat", &td);
+    assert_eq!(rc, 1);
+    let (_, _, rc) = run_with_err("grep --binary-files=without-match binary bin1.dat", &td);
+    assert_eq!(rc, 1);
+    let (o, _, rc) = run_with_err("printf 'a\\n' | grep -u a", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "a\n".to_string()));
+    let (_, _, rc) = run_with_err("printf 'a\\r\\n' | grep -U '^a$'", &td);
+    assert_eq!(rc, 1, "grep -U must not strip trailing CR");
+    let (_, _, rc) = run_with_err("grep -A bad a wc_in.txt", &td);
+    assert_eq!(rc, 2);
+    let (_, _, rc) = run_with_err("grep -m bad a wc_in.txt", &td);
+    assert_eq!(rc, 2);
+    assert_eq!(out("printf 'aa\\nbb\\n' | grep -b bb"), "3:bb\n");
+    let (o, _, rc) = run_with_err("printf 'hello\\n' | grep --color=always ell", &td);
+    assert_eq!(rc, 0);
+    assert!(String::from_utf8_lossy(&o).contains("\x1b[01;31m"));
+
+    std::fs::write(td.join("crlf.txt"), b"a\r\nb\r\n").unwrap();
+    std::fs::write(td.join("lf.txt"), b"a\nb\n").unwrap();
+    let (_, _, rc) = run_with_err("diff --strip-trailing-cr crlf.txt lf.txt", &td);
+    assert_eq!(rc, 0);
+    let (o, _, rc) = run_with_err("diff -uN lf.txt missing_file.txt", &td);
+    assert_eq!(rc, 1);
+    assert!(String::from_utf8_lossy(&o).contains("-a\n-b\n"));
+    std::fs::write(td.join("b1.txt"), b"a\nb\n").unwrap();
+    std::fs::write(td.join("b2.txt"), b"a\n\n\nb\n").unwrap();
+    let (o, _, rc) = run_with_err("diff -B b1.txt b2.txt", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, String::new()));
+    let (o, _, rc) = run_with_err("diff bin1.dat bin2.dat", &td);
+    assert_eq!(rc, 1);
+    assert_eq!(String::from_utf8_lossy(&o), "Binary files bin1.dat and bin2.dat differ\n");
+    let (_, _, rc) = run_with_err("diff -U bad lf.txt crlf.txt", &td);
+    assert_eq!(rc, 2);
+
+    // Downstream sort (-i, -m, -g hex), xargs (-E, -n bad), sums (--strict, --ignore-missing, -w),
+    // date (-Iseconds, -Ibad), comm (--check-order), join (-o auto, -o bad, -1 bad), fold/nl/od numeric validation
+    assert_eq!(out("printf -- '-1\\n0x10\\n2.5\\n1e3\\n' | sort -g"), "-1\n2.5\n0x10\n1e3\n");
+    let (o, _, rc) = run_with_err("printf 'a\\n\\001z\\n' | sort -i", &td);
+    assert_eq!((rc, o), (0, b"a\n\x01z\n".to_vec()));
+    assert_eq!(out("printf '3\\n1\\n2\\n' | sort -m"), "3\n1\n2\n");
+    assert_eq!(out("date -u -d @0 -Iseconds"), "1970-01-01T00:00:00+00:00\n");
+    let (_, _, rc) = run_with_err("date -Ibogus", &td);
+    assert_ne!(rc, 0);
+
+    std::fs::write(td.join("s1.txt"), "hello\n").unwrap();
+    let (h, _, rc) = run_with_err("sha256sum s1.txt", &td);
+    assert_eq!(rc, 0);
+    let h_str = String::from_utf8_lossy(&h).to_string();
+    std::fs::write(td.join("chk.sha"), format!("{}bad line here\n", h_str)).unwrap();
+    let (_, e, rc) = run_with_err("sha256sum -c --strict -w chk.sha", &td);
+    assert_eq!(rc, 1);
+    assert!(e.contains("chk.sha: 2: improperly formatted"), "{:?}", e);
+    std::fs::write(td.join("chk2.sha"), format!("{}{}  absent.txt\n", h_str, "0".repeat(64))).unwrap();
+    let (_, _, rc) = run_with_err("sha256sum -c --ignore-missing chk2.sha", &td);
+    assert_eq!(rc, 0);
+
+    std::fs::write(td.join("u1.txt"), "b\na\n").unwrap();
+    std::fs::write(td.join("u2.txt"), "a\nb\n").unwrap();
+    let (_, e, rc) = run_with_err("comm --check-order u1.txt u2.txt", &td);
+    assert_eq!(rc, 1);
+    assert!(e.contains("not in sorted order"), "{:?}", e);
+
+    std::fs::write(td.join("j1.txt"), "1,x\n2,y\n3,z\n").unwrap();
+    std::fs::write(td.join("j2.txt"), "1,X\n3,Z\n").unwrap();
+    let (o, _, rc) = run_with_err("join -t, -a1 -e NA -o auto j1.txt j2.txt", &td);
+    assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "1,x,X\n2,y,NA\n3,z,Z\n".to_string()));
+    let (_, _, rc) = run_with_err("join -o bogus j1.txt j2.txt", &td);
+    assert_ne!(rc, 0);
+    let (_, _, rc) = run_with_err("join -1 bad j1.txt j2.txt", &td);
+    assert_ne!(rc, 0);
+    let (_, _, rc) = run_with_err("fold -w bad wc_in.txt", &td);
+    assert_ne!(rc, 0);
+    let (_, _, rc) = run_with_err("nl -w bad wc_in.txt", &td);
+    assert_ne!(rc, 0);
+    let (_, _, rc) = run_with_err("od -N bad wc_in.txt", &td);
+    assert_ne!(rc, 0);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
 fn output_process_substitution_runs_when_its_writer_is_done() {
     // 1.0.2 ran every `>(cmd)` only when flash-sh exited, still holding the Io it was expanded
     // in: a command substitution or a pipeline reading that output waited for ever

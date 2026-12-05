@@ -188,6 +188,7 @@ fn main() {
         let flag = if on { "-o" } else { "+o" };
         let long = match o.as_str() {
             "e" => "errexit",
+            "E" => "errtrace",
             "u" => "nounset",
             "x" => "xtrace",
             "f" => "noglob",

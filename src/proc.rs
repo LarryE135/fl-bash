@@ -126,7 +126,7 @@ pub fn init() {
             SIG_PIPE_R.store(fds[0], std::sync::atomic::Ordering::SeqCst);
             for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = on_signal as usize;
+                sa.sa_sigaction = on_signal as *const () as usize;
                 sa.sa_flags = libc::SA_RESTART;
                 libc::sigemptyset(&mut sa.sa_mask);
                 libc::sigaction(s, &sa, std::ptr::null_mut());

@@ -1186,10 +1186,10 @@ impl Shell {
         for (ci, comp) in comps.iter().enumerate().skip(start) {
             let last = ci == ncomp - 1;
             if comp.is_empty() {
-                // trailing slash or '//' : keep directories only
+                // trailing slash or '//' : keep directories only (skip empty zero-segment from `**/`)
                 results = results
                     .into_iter()
-                    .filter(|r| r.is_empty() || path::resolve(&self.cwd, r).is_dir())
+                    .filter(|r| !r.is_empty() && path::resolve(&self.cwd, r).is_dir())
                     .map(|r| if r.ends_with('/') { r } else { format!("{}/", r) })
                     .collect();
                 continue;

@@ -521,7 +521,26 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= wc
 
+pub fn is_c_locale_val(v: Option<&str>) -> bool {
+    matches!(v, Some("C" | "POSIX"))
+}
+
+pub fn is_c_locale_env() -> bool {
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            if !v.is_empty() {
+                return is_c_locale_val(Some(v.as_str()));
+            }
+        }
+    }
+    false
+}
+
 pub fn wc(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    wc_with_locale(args, io, cwd, is_c_locale_env())
+}
+
+pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
     let (mut fl, mut fw, mut fc, mut fm, mut f_l) = (false, false, false, false, false);
     let mut files = Vec::new();
     let mut done = false;
@@ -598,8 +617,12 @@ pub fn wc(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             }
             if fm {
-                // Count UTF-8 code points (non-continuation bytes)
-                m += chunk.iter().filter(|&&b| (b & 0xc0) != 0x80).count() as u64;
+                if c_locale {
+                    m += n as u64;
+                } else {
+                    // Count UTF-8 code points (non-continuation bytes)
+                    m += chunk.iter().filter(|&&b| (b & 0xc0) != 0x80).count() as u64;
+                }
             }
         }
         if cur_l > max_l { max_l = cur_l; }
@@ -611,11 +634,12 @@ pub fn wc(args: &[String], io: &Io, cwd: &Path) -> i32 {
     if files.len() > 1 {
         rows.push(tot);
     }
-    // GNU wc column width: 1 if single col & single file/stdin; 7 if stdin with multiple cols;
-    // otherwise max digit width of total byte count and displayed counts.
+    // GNU wc column width: 1 if single col & single file/stdin; 7 if stdin is non-regular (pipe)
+    // with multiple cols; otherwise max digit width of total byte count and displayed counts.
+    let stdin_is_file = no_args && io.fds[0].as_deref().and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file());
     let width = if num_cols == 1 && files.len() == 1 {
         1usize
-    } else if no_args {
+    } else if no_args && !stdin_is_file {
         7usize
     } else {
         let mut max_v = tot_c;
@@ -661,6 +685,7 @@ struct SortFlags {
     ignore_case: bool,
     ignore_blanks: bool,
     dict_order: bool,
+    ignore_nonprinting: bool,
 }
 
 #[derive(Clone)]
@@ -705,7 +730,7 @@ fn parse_key_part(s: &str) -> Option<(usize, usize, SortFlags, bool)> {
             b'f' => fl.ignore_case = true,
             b'b' => fl.ignore_blanks = true,
             b'd' => fl.dict_order = true,
-            b'i' => {}
+            b'i' => fl.ignore_nonprinting = true,
             _ => return None,
         }
         i += 1;
@@ -732,6 +757,7 @@ fn parse_key(s: &str) -> Option<KeySpec> {
             fl.version |= fl2.version;
             fl.ignore_case |= fl2.ignore_case;
             fl.dict_order |= fl2.dict_order;
+            fl.ignore_nonprinting |= fl2.ignore_nonprinting;
         }
         (Some(ef), ec)
     } else {
@@ -830,13 +856,63 @@ fn parse_leading_num(b: &[u8]) -> f64 {
 
 #[inline]
 fn parse_general_num(b: &[u8]) -> f64 {
-    std::str::from_utf8(b)
-        .unwrap_or("")
-        .trim_start()
-        .split_whitespace()
-        .next()
-        .and_then(|x| x.parse::<f64>().ok())
-        .unwrap_or(0.0)
+    let s = std::str::from_utf8(b).unwrap_or("").trim_start();
+    let tok = s.split_whitespace().next().unwrap_or("");
+    let (neg, rest) = if let Some(r) = tok.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = tok.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, tok)
+    };
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if !digits.is_empty() {
+            if let Ok(v) = u128::from_str_radix(&digits, 16) {
+                let f = v as f64;
+                return if neg { -f } else { f };
+            }
+        }
+    }
+    if let Ok(v) = tok.parse::<f64>() {
+        return v;
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_dig = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_dig = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_dig = true;
+            i += 1;
+        }
+    }
+    if has_dig && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    if has_dig {
+        tok[..i].parse::<f64>().unwrap_or(0.0)
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -941,9 +1017,10 @@ impl<'a> PreKey<'a> {
             PreKey::Rand(hash_random_key(slice, rand_seed), slice)
         } else if fl.version {
             PreKey::Version(slice)
-        } else if fl.ignore_case || fl.dict_order {
+        } else if fl.ignore_case || fl.dict_order || fl.ignore_nonprinting {
             let v: Vec<u8> = slice.iter().copied()
-                .filter(|c| !fl.dict_order || c.is_ascii_alphanumeric() || *c == b' ' || *c == b'\t')
+                .filter(|c| (!fl.dict_order || c.is_ascii_alphanumeric() || *c == b' ' || *c == b'\t')
+                    && (!fl.ignore_nonprinting || (*c >= 0x20 && *c <= 0x7e)))
                 .map(|c| if fl.ignore_case { c.to_ascii_uppercase() } else { c })
                 .collect();
             PreKey::Folded(v)
@@ -975,6 +1052,7 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut stable = false;
     let mut check = false;
     let mut check_quiet = false;
+    let mut merge = false;
     let mut zero = false;
     let mut out_file: Option<String> = None;
     let mut files = Vec::new();
@@ -994,11 +1072,12 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
             else if a == "--ignore-case" { gflags.ignore_case = true; }
             else if a == "--ignore-leading-blanks" { gflags.ignore_blanks = true; }
             else if a == "--dictionary-order" { gflags.dict_order = true; }
+            else if a == "--ignore-nonprinting" { gflags.ignore_nonprinting = true; }
             else if a == "--unique" { unique = true; }
             else if a == "--stable" { stable = true; }
             else if a == "--check" { check = true; }
             else if a == "--zero-terminated" { zero = true; }
-            else if a == "--merge" {}
+            else if a == "--merge" { merge = true; }
             else if a == "--output" { i += 1; out_file = args.get(i).cloned(); }
             else if let Some(v) = a.strip_prefix("--output=") { out_file = Some(v.to_string()); }
             else if a == "--key" {
@@ -1035,7 +1114,8 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b'c' => check = true,
                         b'C' => { check = true; check_quiet = true; }
                         b'z' => zero = true,
-                        b'm' | b'i' => {}
+                        b'm' => merge = true,
+                        b'i' => gflags.ignore_nonprinting = true,
                         b'k' => {
                             let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
                             match parse_key(v) {
@@ -1123,9 +1203,67 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let plain_bytes = keys.is_empty()
         && !gflags.numeric && !gflags.general_num && !gflags.human_num
         && !gflags.month && !gflags.random && !gflags.version
-        && !gflags.ignore_case && !gflags.dict_order && !gflags.ignore_blanks;
+        && !gflags.ignore_case && !gflags.dict_order && !gflags.ignore_blanks
+        && !gflags.ignore_nonprinting;
 
-    if plain_bytes {
+    if merge {
+        // GNU sort -m: k-way merge of already-sorted input files (preserving intra-file order)
+        let runs: Vec<Vec<&[u8]>> = bufs.iter().map(|b| split_records(b, sep)).collect();
+        let mut pos = vec![0usize; runs.len()];
+        let last_rev = gflags.reverse && keys.is_empty();
+        let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
+            if keys.is_empty() {
+                PreKey::build(a, &gflags, rand_seed).cmp_with(&PreKey::build(b, &gflags, rand_seed), gflags.reverse)
+            } else {
+                for ks in &keys {
+                    let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
+                    let ka = extract_key(a, ks, delim, fl.ignore_blanks);
+                    let kb = extract_key(b, ks, delim, fl.ignore_blanks);
+                    let ord = PreKey::build(ka, fl, rand_seed).cmp_with(&PreKey::build(kb, fl, rand_seed), fl.reverse);
+                    if ord != Ordering::Equal { return ord; }
+                }
+                Ordering::Equal
+            }
+        };
+        let cmp_full = |a: &[u8], b: &[u8]| -> Ordering {
+            let ord = cmp_keys(a, b);
+            if ord != Ordering::Equal || stable {
+                ord
+            } else {
+                let lr = a.cmp(b);
+                if last_rev { lr.reverse() } else { lr }
+            }
+        };
+        let mut merged: Vec<&[u8]> = Vec::with_capacity(lines.len());
+        loop {
+            let mut best: Option<usize> = None;
+            for r in 0..runs.len() {
+                if pos[r] >= runs[r].len() { continue; }
+                best = match best {
+                    None => Some(r),
+                    Some(b) => {
+                        if cmp_full(runs[r][pos[r]], runs[b][pos[b]]) == Ordering::Less {
+                            Some(r)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                };
+            }
+            let Some(b) = best else { break };
+            let line = runs[b][pos[b]];
+            pos[b] += 1;
+            if unique {
+                if let Some(&prev) = merged.last() {
+                    if cmp_keys(prev, line) == Ordering::Equal {
+                        continue;
+                    }
+                }
+            }
+            merged.push(line);
+        }
+        lines = merged;
+    } else if plain_bytes {
         if gflags.reverse {
             lines.sort_unstable_by(|a, b| b.cmp(a));
         } else {
@@ -2016,6 +2154,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut s1, mut s2, mut s3, mut icase, mut zero, mut total) = (false, false, false, false, false, false);
+    let mut check_order = false;
     let mut odel = "\t".to_string();
     let mut files = Vec::new();
     let mut done = false;
@@ -2024,7 +2163,8 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
         else if !done && a.starts_with('-') && a != "-" {
             if a == "--total" { total = true; }
             else if a == "--zero-terminated" { zero = true; }
-            else if a == "--check-order" || a == "--nocheck-order" {}
+            else if a == "--check-order" { check_order = true; }
+            else if a == "--nocheck-order" { check_order = false; }
             else if let Some(v) = a.strip_prefix("--output-delimiter=") { odel = v.to_string(); }
             else if !a.starts_with("--") {
                 for c in a[1..].chars() {
@@ -2037,6 +2177,9 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         _ => { io.err(&format!("comm: invalid option -- '{}'\n", c)); return 1; }
                     }
                 }
+            } else {
+                io.err(&format!("comm: unrecognized option '{}'\n", a));
+                return 1;
             }
         } else {
             files.push(a.clone());
@@ -2057,6 +2200,8 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let (mut i, mut j) = (0usize, 0usize);
     let (mut c1, mut c2, mut c3) = (0u64, 0u64, 0u64);
+    let mut prev1: Option<&[u8]> = None;
+    let mut prev2: Option<&[u8]> = None;
     let cmp_l = |a: &[u8], b: &[u8]| -> Ordering {
         if icase {
             a.iter().map(|x| x.to_ascii_lowercase()).cmp(b.iter().map(|x| x.to_ascii_lowercase()))
@@ -2065,23 +2210,35 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     };
     while i < l1.len() || j < l2.len() {
+        if check_order {
+            if i < l1.len() && prev1.is_some_and(|p| cmp_l(l1[i], p) == Ordering::Less) {
+                let _ = out.flush();
+                io.err("comm: file 1 is not in sorted order\n");
+                return 1;
+            }
+            if j < l2.len() && prev2.is_some_and(|p| cmp_l(l2[j], p) == Ordering::Less) {
+                let _ = out.flush();
+                io.err("comm: file 2 is not in sorted order\n");
+                return 1;
+            }
+        }
         let ord = if i >= l1.len() { Ordering::Greater }
             else if j >= l2.len() { Ordering::Less }
             else { cmp_l(l1[i], l2[j]) };
         let r = match ord {
             Ordering::Less => {
                 c1 += 1;
-                let line = l1[i]; i += 1;
+                let line = l1[i]; prev1 = Some(line); i += 1;
                 if !s1 { out.write_all(line).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
             }
             Ordering::Greater => {
                 c2 += 1;
-                let line = l2[j]; j += 1;
+                let line = l2[j]; prev2 = Some(line); j += 1;
                 if !s2 { out.write_all(p2.as_bytes()).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
             }
             Ordering::Equal => {
                 c3 += 1;
-                let line = l1[i]; i += 1; j += 1;
+                let line = l1[i]; prev1 = Some(l1[i]); prev2 = Some(l2[j]); i += 1; j += 1;
                 if !s3 { out.write_all(p3.as_bytes()).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
             }
         };
@@ -2110,31 +2267,94 @@ pub fn nl(args: &[String], io: &Io, cwd: &Path) -> i32 {
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
             if let Some(v) = a.strip_prefix("--body-numbering=") { style = v.to_string(); }
-            else if a == "--body-numbering" { i += 1; if let Some(v) = args.get(i) { style = v.clone(); } }
+            else if a == "--body-numbering" { i += 1; match args.get(i) { Some(v) => style = v.clone(), None => { io.err("nl: option '--body-numbering' requires an argument\n"); return 1; } } }
             else if let Some(v) = a.strip_prefix("--number-format=") { num_fmt = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--number-width=") { width = v.parse::<usize>().unwrap_or(6).min(65536); }
-            else if let Some(v) = a.strip_prefix("--number-separator=") { sep_s = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--starting-line-number=") { start = v.parse().unwrap_or(1); }
-            else if let Some(v) = a.strip_prefix("--line-increment=") { incr = v.parse().unwrap_or(1); }
+            else if a == "--number-format" { i += 1; match args.get(i) { Some(v) => num_fmt = v.clone(), None => { io.err("nl: option '--number-format' requires an argument\n"); return 1; } } }
+            else if let Some(v) = a.strip_prefix("--number-width=") {
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => width = n.min(65536),
+                    _ => { io.err(&format!("nl: invalid line number field width: '{}'\n", v)); return 1; }
+                }
+            } else if a == "--number-width" {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => width = n.min(65536),
+                    _ => { io.err("nl: invalid line number field width\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--number-separator=") { sep_s = v.to_string(); }
+            else if a == "--number-separator" { i += 1; match args.get(i) { Some(v) => sep_s = v.clone(), None => { io.err("nl: option '--number-separator' requires an argument\n"); return 1; } } }
+            else if let Some(v) = a.strip_prefix("--starting-line-number=") {
+                match v.parse::<i64>() {
+                    Ok(n) => start = n,
+                    Err(_) => { io.err(&format!("nl: invalid starting line number: '{}'\n", v)); return 1; }
+                }
+            } else if a == "--starting-line-number" {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<i64>().ok()) {
+                    Some(n) => start = n,
+                    None => { io.err("nl: invalid starting line number\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--line-increment=") {
+                match v.parse::<i64>() {
+                    Ok(n) => incr = n,
+                    Err(_) => { io.err(&format!("nl: invalid line number increment: '{}'\n", v)); return 1; }
+                }
+            } else if a == "--line-increment" {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<i64>().ok()) {
+                    Some(n) => incr = n,
+                    None => { io.err("nl: invalid line number increment\n"); return 1; }
+                }
+            } else if a == "--no-renumber" {}
             else if !a.starts_with("--") {
                 let bs = a.as_bytes();
                 let mut k = 1;
                 while k < bs.len() {
-                    let take = |k: usize, i: &mut usize| -> String {
-                        if k + 1 < bs.len() { a[k + 1..].to_string() } else { *i += 1; args.get(*i).cloned().unwrap_or_default() }
+                    let take = |k: usize, i: &mut usize| -> Option<String> {
+                        if k + 1 < bs.len() { Some(a[k + 1..].to_string()) } else { *i += 1; args.get(*i).cloned() }
                     };
                     match bs[k] {
-                        b'b' => { style = take(k, &mut i); break; }
-                        b'n' => { num_fmt = take(k, &mut i); break; }
-                        b'w' => { width = take(k, &mut i).parse::<usize>().unwrap_or(6).min(65536); break; }
-                        b's' => { sep_s = take(k, &mut i); break; }
-                        b'v' => { start = take(k, &mut i).parse().unwrap_or(1); break; }
-                        b'i' => { incr = take(k, &mut i).parse().unwrap_or(1); break; }
+                        b'b' => match take(k, &mut i) {
+                            Some(v) => { style = v; break; }
+                            None => { io.err("nl: option requires an argument -- 'b'\n"); return 1; }
+                        },
+                        b'n' => match take(k, &mut i) {
+                            Some(v) => { num_fmt = v; break; }
+                            None => { io.err("nl: option requires an argument -- 'n'\n"); return 1; }
+                        },
+                        b'w' => match take(k, &mut i) {
+                            Some(v) => match v.parse::<usize>() {
+                                Ok(n) if n > 0 => { width = n.min(65536); break; }
+                                _ => { io.err(&format!("nl: invalid line number field width: '{}'\n", v)); return 1; }
+                            },
+                            None => { io.err("nl: option requires an argument -- 'w'\n"); return 1; }
+                        },
+                        b's' => match take(k, &mut i) {
+                            Some(v) => { sep_s = v; break; }
+                            None => { io.err("nl: option requires an argument -- 's'\n"); return 1; }
+                        },
+                        b'v' => match take(k, &mut i) {
+                            Some(v) => match v.parse::<i64>() {
+                                Ok(n) => { start = n; break; }
+                                Err(_) => { io.err(&format!("nl: invalid starting line number: '{}'\n", v)); return 1; }
+                            },
+                            None => { io.err("nl: option requires an argument -- 'v'\n"); return 1; }
+                        },
+                        b'i' => match take(k, &mut i) {
+                            Some(v) => match v.parse::<i64>() {
+                                Ok(n) => { incr = n; break; }
+                                Err(_) => { io.err(&format!("nl: invalid line number increment: '{}'\n", v)); return 1; }
+                            },
+                            None => { io.err("nl: option requires an argument -- 'i'\n"); return 1; }
+                        },
                         b'p' => {}
                         c => { io.err(&format!("nl: invalid option -- '{}'\n", c as char)); return 1; }
                     }
                     k += 1;
                 }
+            } else {
+                io.err(&format!("nl: unrecognized option '{}'\n", a));
+                return 1;
             }
         } else {
             files.push(a.to_string());
@@ -2197,9 +2417,18 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
         else if !done && a.starts_with('-') && a != "-" {
             if a == "--spaces" { spaces = true; }
             else if a == "--bytes" { by_bytes = true; }
-            else if let Some(v) = a.strip_prefix("--width=") { width = v.parse().unwrap_or(80).max(1); }
-            else if a == "--width" { i += 1; width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(80).max(1); }
-            else if !a.starts_with("--") {
+            else if let Some(v) = a.strip_prefix("--width=") {
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => width = n,
+                    _ => { io.err(&format!("fold: invalid number of columns: '{}'\n", v)); return 1; }
+                }
+            } else if a == "--width" {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => width = n,
+                    _ => { io.err("fold: invalid number of columns\n"); return 1; }
+                }
+            } else if !a.starts_with("--") {
                 let bs = a.as_bytes();
                 let mut k = 1;
                 while k < bs.len() {
@@ -2207,14 +2436,28 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b's' => spaces = true,
                         b'b' => by_bytes = true,
                         b'w' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("80") };
-                            width = v.parse().unwrap_or(80).max(1);
+                            let v = if k + 1 < bs.len() {
+                                Some(&a[k + 1..])
+                            } else {
+                                i += 1;
+                                args.get(i).map(|s| s.as_str())
+                            };
+                            match v.and_then(|s| s.parse::<usize>().ok()) {
+                                Some(n) if n > 0 => width = n,
+                                _ => {
+                                    io.err(&format!("fold: invalid number of columns: '{}'\n", v.unwrap_or("")));
+                                    return 1;
+                                }
+                            }
                             break;
                         }
                         c => { io.err(&format!("fold: invalid option -- '{}'\n", c as char)); return 1; }
                     }
                     k += 1;
                 }
+            } else {
+                io.err(&format!("fold: unrecognized option '{}'\n", a));
+                return 1;
             }
         } else {
             files.push(a.to_string());
@@ -2279,24 +2522,59 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut empty_str = String::new();
     let mut icase = false;
     let mut header = false;
+    let mut check_order = false;
     let mut fmt_spec: Option<String> = None;
     let mut files = Vec::new();
     let mut done = false;
     let mut i = 0;
+    let parse_field_num = |v: &str| -> Result<usize, ()> {
+        match v.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(()),
+        }
+    };
     while i < args.len() {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
             if a == "--header" { header = true; }
             else if a == "--ignore-case" || a == "-i" { icase = true; }
-            else if a == "--check-order" || a == "--nocheck-order" {}
-            else if a == "-1" { i += 1; f1 = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1); }
-            else if let Some(v) = a.strip_prefix("-1") { f1 = v.parse().unwrap_or(1); }
-            else if a == "-2" { i += 1; f2 = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1); }
-            else if let Some(v) = a.strip_prefix("-2") { f2 = v.parse().unwrap_or(1); }
-            else if a == "-j" { i += 1; let j = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1); f1 = j; f2 = j; }
-            else if let Some(v) = a.strip_prefix("-j") { let j = v.parse().unwrap_or(1); f1 = j; f2 = j; }
-            else if a == "-t" { i += 1; delim = args.get(i).and_then(|v| v.as_bytes().first().copied()); }
+            else if a == "--check-order" { check_order = true; }
+            else if a == "--nocheck-order" { check_order = false; }
+            else if a == "-1" {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()).map(parse_field_num) {
+                    Some(Ok(n)) => f1 = n,
+                    _ => { io.err(&format!("join: invalid field number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("-1") {
+                match parse_field_num(v) {
+                    Ok(n) => f1 = n,
+                    Err(()) => { io.err(&format!("join: invalid field number: '{}'\n", v)); return 1; }
+                }
+            } else if a == "-2" {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()).map(parse_field_num) {
+                    Some(Ok(n)) => f2 = n,
+                    _ => { io.err(&format!("join: invalid field number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("-2") {
+                match parse_field_num(v) {
+                    Ok(n) => f2 = n,
+                    Err(()) => { io.err(&format!("join: invalid field number: '{}'\n", v)); return 1; }
+                }
+            } else if a == "-j" {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()).map(parse_field_num) {
+                    Some(Ok(j)) => { f1 = j; f2 = j; }
+                    _ => { io.err(&format!("join: invalid field number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("-j") {
+                match parse_field_num(v) {
+                    Ok(j) => { f1 = j; f2 = j; }
+                    Err(()) => { io.err(&format!("join: invalid field number: '{}'\n", v)); return 1; }
+                }
+            } else if a == "-t" { i += 1; delim = args.get(i).and_then(|v| v.as_bytes().first().copied()); }
             else if let Some(v) = a.strip_prefix("-t") { delim = v.as_bytes().first().copied(); }
             else if a == "-a" {
                 i += 1;
@@ -2328,8 +2606,13 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             } else if a == "-e" { i += 1; if let Some(v) = args.get(i) { empty_str = v.clone(); } }
             else if let Some(v) = a.strip_prefix("-e") { empty_str = v.to_string(); }
-            else if a == "-o" { i += 1; fmt_spec = args.get(i).cloned(); }
-            else if let Some(v) = a.strip_prefix("-o") { fmt_spec = Some(v.to_string()); }
+            else if a == "-o" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => fmt_spec = Some(v.clone()),
+                    None => { io.err("join: option requires an argument -- 'o'\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("-o") { fmt_spec = Some(v.to_string()); }
             else { io.err(&format!("join: invalid option '{}'\n", a)); return 1; }
         } else {
             files.push(a.to_string());
@@ -2337,6 +2620,42 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         i += 1;
     }
     if files.len() != 2 { io.err("join: requires two files\n"); return 1; }
+    enum JoinFmt {
+        Default,
+        Auto,
+        Cols(Vec<(u8, usize)>), // (0=key, 1=file1, 2=file2; 0-based col idx)
+    }
+    let parsed_fmt = match fmt_spec.as_deref() {
+        None => JoinFmt::Default,
+        Some("auto") => JoinFmt::Auto,
+        Some(fs) => {
+            let mut items = Vec::new();
+            for item in fs.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|x| !x.is_empty()) {
+                if item == "0" {
+                    items.push((0u8, 0usize));
+                } else if let Some((fn_s, col_s)) = item.split_once('.') {
+                    let fno = match fn_s {
+                        "1" => 1u8,
+                        "2" => 2u8,
+                        _ => { io.err(&format!("join: invalid field spec: '{}'\n", item)); return 1; }
+                    };
+                    let ci = match col_s.parse::<usize>() {
+                        Ok(n) if n > 0 => n - 1,
+                        _ => { io.err(&format!("join: invalid field spec: '{}'\n", item)); return 1; }
+                    };
+                    items.push((fno, ci));
+                } else {
+                    io.err(&format!("join: invalid field spec: '{}'\n", item));
+                    return 1;
+                }
+            }
+            if items.is_empty() {
+                io.err("join: invalid field spec: ''\n");
+                return 1;
+            }
+            JoinFmt::Cols(items)
+        }
+    };
     let d1 = match read_all_input(&files[0], io, cwd, "join") { Ok(d) => d, Err(()) => return 1 };
     let d2 = match read_all_input(&files[1], io, cwd, "join") { Ok(d) => d, Err(()) => return 1 };
     let split_fields = |l: &[u8]| -> Vec<String> {
@@ -2353,21 +2672,35 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         r.get(f.saturating_sub(1)).map(|s| s.as_str()).unwrap_or("")
     }
     let cmp_k = |a: &str, b: &str| if icase { a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) } else { a.cmp(b) };
+    let auto_cols: Option<Vec<(u8, usize)>> = if matches!(parsed_fmt, JoinFmt::Auto) {
+        let nf1 = rows1.first().map_or(0, |r| r.len());
+        let nf2 = rows2.first().map_or(0, |r| r.len());
+        let mut cols = vec![(0u8, 0usize)];
+        for idx in 0..nf1 {
+            if idx + 1 != f1 { cols.push((1, idx)); }
+        }
+        for idx in 0..nf2 {
+            if idx + 1 != f2 { cols.push((2, idx)); }
+        }
+        Some(cols)
+    } else {
+        None
+    };
 
     let format_pair = |r1: Option<&[String]>, r2: Option<&[String]>, key: &str| -> String {
-        if let Some(ref fs) = fmt_spec {
-            let mut cols = Vec::new();
-            for item in fs.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|x| !x.is_empty()) {
-                if item == "0" {
-                    cols.push(key.to_string());
-                } else if let Some((fn_s, col_s)) = item.split_once('.') {
-                    let ci = col_s.parse::<usize>().unwrap_or(1).saturating_sub(1);
-                    let val = match fn_s {
-                        "1" => r1.and_then(|r| r.get(ci)),
-                        "2" => r2.and_then(|r| r.get(ci)),
-                        _ => None,
-                    };
-                    cols.push(val.cloned().unwrap_or_else(|| empty_str.clone()));
+        let spec_cols = match &parsed_fmt {
+            JoinFmt::Cols(c) => Some(c.as_slice()),
+            JoinFmt::Auto => auto_cols.as_deref(),
+            JoinFmt::Default => None,
+        };
+        if let Some(sc) = spec_cols {
+            let mut cols = Vec::with_capacity(sc.len());
+            for &(fno, ci) in sc {
+                match fno {
+                    0 => cols.push(key.to_string()),
+                    1 => cols.push(r1.and_then(|r| r.get(ci)).cloned().unwrap_or_else(|| empty_str.clone())),
+                    2 => cols.push(r2.and_then(|r| r.get(ci)).cloned().unwrap_or_else(|| empty_str.clone())),
+                    _ => {}
                 }
             }
             return cols.join(&osep);
@@ -2394,16 +2727,32 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let _ = writeln!(out, "{}", line);
         i = 1; j = 1;
     }
+    let mut prev1: Option<&str> = None;
+    let mut prev2: Option<&str> = None;
     while i < rows1.len() && j < rows2.len() {
         let a = join_key(&rows1[i], f1);
         let b = join_key(&rows2[j], f2);
+        if check_order {
+            if prev1.is_some_and(|p| cmp_k(a, p) == Ordering::Less) {
+                let _ = out.flush();
+                io.err(&format!("join: {}:{} is not sorted\n", files[0], i + 1));
+                return 1;
+            }
+            if prev2.is_some_and(|p| cmp_k(b, p) == Ordering::Less) {
+                let _ = out.flush();
+                io.err(&format!("join: {}:{} is not sorted\n", files[1], j + 1));
+                return 1;
+            }
+        }
         match cmp_k(a, b) {
             Ordering::Less => {
                 if unpair1 { let _ = writeln!(out, "{}", format_pair(Some(&rows1[i]), None, a)); }
+                prev1 = Some(a);
                 i += 1;
             }
             Ordering::Greater => {
                 if unpair2 { let _ = writeln!(out, "{}", format_pair(None, Some(&rows2[j]), b)); }
+                prev2 = Some(b);
                 j += 1;
             }
             Ordering::Equal => {
@@ -2418,16 +2767,32 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         }
                     }
                 }
+                prev1 = Some(a);
+                prev2 = Some(b);
                 i = i2; j = j2;
             }
         }
     }
     while i < rows1.len() {
-        if unpair1 { let _ = writeln!(out, "{}", format_pair(Some(&rows1[i]), None, join_key(&rows1[i], f1))); }
+        let a = join_key(&rows1[i], f1);
+        if check_order && prev1.is_some_and(|p| cmp_k(a, p) == Ordering::Less) {
+            let _ = out.flush();
+            io.err(&format!("join: {}:{} is not sorted\n", files[0], i + 1));
+            return 1;
+        }
+        if unpair1 { let _ = writeln!(out, "{}", format_pair(Some(&rows1[i]), None, a)); }
+        prev1 = Some(a);
         i += 1;
     }
     while j < rows2.len() {
-        if unpair2 { let _ = writeln!(out, "{}", format_pair(None, Some(&rows2[j]), join_key(&rows2[j], f2))); }
+        let b = join_key(&rows2[j], f2);
+        if check_order && prev2.is_some_and(|p| cmp_k(b, p) == Ordering::Less) {
+            let _ = out.flush();
+            io.err(&format!("join: {}:{} is not sorted\n", files[1], j + 1));
+            return 1;
+        }
+        if unpair2 { let _ = writeln!(out, "{}", format_pair(None, Some(&rows2[j]), b)); }
+        prev2 = Some(b);
         j += 1;
     }
     finish_w(out.flush(), 0)
@@ -2754,29 +3119,56 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             else if a == "-o" { fmts.push(('o', 2)); }
             else if a == "-d" { fmts.push(('u', 2)); }
             else if a == "-s" { fmts.push(('d', 2)); }
+            else if a == "-i" { fmts.push(('d', 4)); }
             else if a == "-a" { fmts.push(('a', 1)); }
             else if a == "-A" || a == "--address-radix" {
                 i += 1;
-                if let Some(c) = args.get(i).and_then(|v| v.chars().next()) { addr_radix = c; }
+                match args.get(i).and_then(|v| if v.len() == 1 { v.chars().next() } else { None }) {
+                    Some(c @ ('d' | 'o' | 'x' | 'n')) => addr_radix = c,
+                    _ => { io.err(&format!("od: invalid output address radix '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
             } else if let Some(v) = a.strip_prefix("--address-radix=").or_else(|| a.strip_prefix("-A")) {
-                if let Some(c) = v.chars().next() { addr_radix = c; }
+                match if v.len() == 1 { v.chars().next() } else { None } {
+                    Some(c @ ('d' | 'o' | 'x' | 'n')) => addr_radix = c,
+                    _ => { io.err(&format!("od: invalid output address radix '{}'\n", v)); return 1; }
+                }
             } else if a == "-t" || a == "--format" {
                 i += 1;
-                if let Some(v) = args.get(i) { parse_type(v, &mut fmts); }
+                match args.get(i) {
+                    Some(v) => parse_type(v, &mut fmts),
+                    None => { io.err("od: option requires an argument -- 't'\n"); return 1; }
+                }
             } else if let Some(v) = a.strip_prefix("--format=").or_else(|| a.strip_prefix("-t")) {
                 parse_type(v, &mut fmts);
             } else if a == "-N" || a == "--read-bytes" {
                 i += 1;
-                limit = args.get(i).and_then(|v| parse_size_u64(v)).map(|x| x as usize);
+                match args.get(i).and_then(|v| parse_size_u64(v)) {
+                    Some(x) => limit = Some(x as usize),
+                    None => { io.err(&format!("od: invalid -N argument '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
             } else if let Some(v) = a.strip_prefix("--read-bytes=").or_else(|| a.strip_prefix("-N")) {
-                limit = parse_size_u64(v).map(|x| x as usize);
+                match parse_size_u64(v) {
+                    Some(x) => limit = Some(x as usize),
+                    None => { io.err(&format!("od: invalid -N argument '{}'\n", v)); return 1; }
+                }
             } else if a == "-j" || a == "--skip-bytes" {
                 i += 1;
-                skip = args.get(i).and_then(|v| parse_size_u64(v)).unwrap_or(0) as usize;
+                match args.get(i).and_then(|v| parse_size_u64(v)) {
+                    Some(x) => skip = x as usize,
+                    None => { io.err(&format!("od: invalid -j argument '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or(""))); return 1; }
+                }
             } else if let Some(v) = a.strip_prefix("--skip-bytes=").or_else(|| a.strip_prefix("-j")) {
-                skip = parse_size_u64(v).unwrap_or(0) as usize;
+                match parse_size_u64(v) {
+                    Some(x) => skip = x as usize,
+                    None => { io.err(&format!("od: invalid -j argument '{}'\n", v)); return 1; }
+                }
+            } else if a == "--width" || a == "-w" {
+                width = 32;
             } else if let Some(v) = a.strip_prefix("--width=").or_else(|| a.strip_prefix("-w")) {
-                width = if v.is_empty() { 32 } else { v.parse().unwrap_or(16).max(1) };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => width = n,
+                    _ => { io.err(&format!("od: invalid width '{}'\n", v)); return 1; }
+                }
             } else if !a.starts_with("--") {
                 for c in a[1..].chars() {
                     match c {
@@ -2785,10 +3177,16 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         'x' => fmts.push(('x', 2)),
                         'o' => fmts.push(('o', 2)),
                         'd' => fmts.push(('u', 2)),
+                        's' => fmts.push(('d', 2)),
+                        'i' => fmts.push(('d', 4)),
+                        'a' => fmts.push(('a', 1)),
                         'v' => verbose = true,
-                        _ => {}
+                        _ => { io.err(&format!("od: invalid option -- '{}'\n", c)); return 1; }
                     }
                 }
+            } else {
+                io.err(&format!("od: unrecognized option '{}'\n", a));
+                return 1;
             }
         } else {
             files.push(a.to_string());
@@ -3306,6 +3704,9 @@ pub fn basename(args: &[String], io: &Io) -> i32 {
                         _ => { io.err(&format!("basename: invalid option -- '{}'\n", c)); return 1; }
                     }
                 }
+            } else {
+                io.err(&format!("basename: unrecognized option '{}'\n", a));
+                return 1;
             }
         } else {
             ops.push(a.to_string());
@@ -3369,7 +3770,17 @@ pub fn dirname(args: &[String], io: &Io) -> i32 {
 }
 
 pub fn yes(args: &[String], io: &Io) -> i32 {
-    let line = if args.is_empty() { "y".to_string() } else { args.join(" ") };
+    let mut start = 0;
+    if let Some(first) = args.first() {
+        if first == "--" {
+            start = 1;
+        } else if first.starts_with('-') && first.len() > 1 {
+            io.err(&format!("yes: invalid option '{}'\n", first));
+            return 1;
+        }
+    }
+    let rest = &args[start..];
+    let line = if rest.is_empty() { "y".to_string() } else { rest.join(" ") };
     let mut chunk = Vec::with_capacity(16 * 1024);
     while chunk.len() < 8 * 1024 {
         chunk.extend_from_slice(line.as_bytes());

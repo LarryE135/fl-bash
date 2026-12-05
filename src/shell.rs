@@ -50,6 +50,56 @@ pub struct Io {
     pub fds: [Option<Fd>; 10],
 }
 
+/// Encode arbitrary raw bytes into a Rust String without losing non-UTF-8 bytes:
+/// valid UTF-8 chunks pass through untouched; lone/invalid bytes 0x80..=0xFF are mapped
+/// to Supplementary Private Use Area code points U+10FF80..=U+10FFFF (zero `unsafe`).
+pub fn encode_raw_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&rest[..valid]).unwrap());
+                }
+                let bad_len = e.error_len().unwrap_or(rest.len() - valid);
+                for &b in &rest[valid..valid + bad_len] {
+                    out.push(char::from_u32(0x10FF00 + b as u32).unwrap_or('\u{FFFD}'));
+                }
+                rest = &rest[valid + bad_len..];
+            }
+        }
+    }
+    out
+}
+
+/// Restore any U+10FF80..=U+10FFFF raw-byte sentinels back to their original 0x80..=0xFF bytes.
+/// Zero-copy fast path when no 0xF4 lead byte is present.
+pub fn decode_raw_bytes(s: &str) -> std::borrow::Cow<'_, [u8]> {
+    if !s.as_bytes().contains(&0xF4) {
+        return std::borrow::Cow::Borrowed(s.as_bytes());
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut tmp = [0u8; 4];
+    for c in s.chars() {
+        let u = c as u32;
+        if (0x10FF80..=0x10FFFF).contains(&u) {
+            out.push((u - 0x10FF00) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 impl Io {
     pub fn from_std() -> Io {
         let mut io = Io::default();
@@ -65,10 +115,10 @@ impl Io {
         }
     }
     pub fn out(&self, s: &str) -> bool {
-        self.write(1, s.as_bytes())
+        self.write(1, &decode_raw_bytes(s))
     }
     pub fn err(&self, s: &str) {
-        self.write(2, s.as_bytes());
+        self.write(2, &decode_raw_bytes(s));
     }
 }
 
@@ -324,6 +374,7 @@ impl Var {
 #[derive(Clone, Default, Debug)]
 pub struct Opts {
     pub errexit: bool,
+    pub errtrace: bool,
     pub nounset: bool,
     pub pipefail: bool,
     pub xtrace: bool,
@@ -387,6 +438,8 @@ pub struct Shell {
     pub pending_exit: Option<i32>,
     /// `test -v 'a[SUB]'` results, evaluated before the (read-only) test runs
     pub test_v: Vec<(String, bool)>,
+    /// Current file creation mask (`umask`), defaults to 0o022.
+    pub umask: u32,
 }
 
 
@@ -470,6 +523,21 @@ impl Shell {
             arith_ro: 0,
             pending_exit: None,
             test_v: Vec::new(),
+            umask: {
+                #[cfg(unix)]
+                {
+                    static INIT_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                    *INIT_UMASK.get_or_init(|| unsafe {
+                        let m = libc::umask(0o022);
+                        libc::umask(m);
+                        m as u32
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    0o022
+                }
+            },
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
@@ -795,6 +863,28 @@ impl Shell {
         if let Some(f) = self.locals.last_mut() {
             f.entry(name.to_string()).or_insert(Var { unset: true, ..Var::new(String::new()) });
         }
+    }
+
+    pub fn is_c_locale(&self, temps: &[(String, String)]) -> bool {
+        let lookup = |k: &str| -> Option<String> {
+            if let Some((_, v)) = temps.iter().rev().find(|(tk, _)| tk == k) {
+                return Some(v.clone());
+            }
+            for f in self.locals.iter().rev() {
+                if let Some(v) = f.get(k) {
+                    return if v.exported { v.scalar() } else { None };
+                }
+            }
+            self.globals.get(k).filter(|v| v.exported).and_then(|v| v.scalar())
+        };
+        for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let Some(v) = lookup(k) {
+                if !v.is_empty() {
+                    return crate::applets::text::is_c_locale_val(Some(v.as_str()));
+                }
+            }
+        }
+        false
     }
 
     pub fn export_env(&self) -> Vec<(String, String)> {
@@ -1134,7 +1224,7 @@ impl Shell {
         let st = if pl.negate { (st == 0) as i32 } else { st };
         self.status = st;
         if !pl.negate {
-            if st != 0 && self.cond_depth == 0 && !self.in_trap && self.traps.contains_key("ERR") {
+            if st != 0 && self.cond_depth == 0 && !self.in_trap && self.traps.contains_key("ERR") && (self.func_names.is_empty() || self.opts.errtrace) {
                 self.run_trap("ERR", io)?;
             }
             self.check_errexit(st)?;
@@ -1216,7 +1306,13 @@ impl Shell {
         if !crate::fast::is_stateless_applet(name, &argv[1..]) {
             return Ok(None);
         }
-        let tz = if name == "date" { self.get_str("TZ") } else { None };
+        let tz = if name == "date" {
+            self.get_str("TZ")
+        } else if name == "wc" && self.is_c_locale(&[]) {
+            Some("C".to_string())
+        } else {
+            None
+        };
         Ok(Some((argv, tz)))
     }
 
@@ -1967,12 +2063,16 @@ impl Shell {
         self.run_external(&argv, &temps, &io2)
     }
 
-    fn exec_builtin(&mut self, argv: &[String], temps: &[(String, String)], io2: &Io, _redirs: &[Redir]) -> R<i32> {
+    pub fn exec_builtin(&mut self, argv: &[String], temps: &[(String, String)], io2: &Io, _redirs: &[Redir]) -> R<i32> {
         if argv.len() == 1 {
             // `exec >file` : redirections become permanent. We cannot change the caller's Io
             // from here, so the top level handles this through self.exec_io.
             EXEC_IO.with(|e| *e.borrow_mut() = Some(io2.clone()));
             return Ok(0);
+        }
+        if builtins::is_builtin(&argv[1]) && matches!(self.resolve_command(&argv[1]), Resolved::NotFound) {
+            let st = self.with_temps(temps, |s| builtins::run(s, &argv[1..], io2))?;
+            return Err(Flow::Exit(st));
         }
         let st = self.run_external(&argv[1..], temps, io2)?;
         Err(Flow::Exit(st))
@@ -2264,10 +2364,11 @@ impl Shell {
                         s.push('\n');
                         s
                     };
+                    let bytes = decode_raw_bytes(&text).into_owned();
                     let (rd, wr) = make_pipe().map_err(|e| e.to_string())?;
                     std::thread::spawn(move || {
                         let mut wr = wr;
-                        let _ = wr.write_all(text.as_bytes());
+                        let _ = wr.write_all(&bytes);
                     });
                     let rd = Arc::new(rd);
                     builtins::register_owned(&rd);
