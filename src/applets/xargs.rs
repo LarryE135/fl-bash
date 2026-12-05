@@ -1,7 +1,7 @@
 //! Self-written `xargs` subset: -0 -d -n -L -I -r -t (commands run through flash-sh).
 use std::io::Read;
 
-fn split_default(s: &str) -> Vec<String> {
+fn split_default(s: &str, eof: Option<&str>) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
     let mut has = false;
@@ -29,6 +29,9 @@ fn split_default(s: &str) -> Vec<String> {
                 }
                 c if c.is_whitespace() => {
                     if has || !cur.is_empty() {
+                        if !has && eof == Some(cur.as_str()) {
+                            return out;
+                        }
                         out.push(std::mem::take(&mut cur));
                         has = false;
                     }
@@ -38,6 +41,9 @@ fn split_default(s: &str) -> Vec<String> {
         }
     }
     if has || !cur.is_empty() {
+        if !has && eof == Some(cur.as_str()) {
+            return out;
+        }
         out.push(cur);
     }
     out
@@ -50,6 +56,7 @@ pub fn main(args: Vec<String>) -> i32 {
     let mut maxl: Option<usize> = None;
     let mut maxs: Option<usize> = None;
     let mut repl: Option<String> = None;
+    let mut eof_str: Option<String> = None;
     let mut noempty = false;
     let mut trace = false;
     while i < args.len() && args[i].starts_with('-') && args[i].len() > 1 {
@@ -65,7 +72,10 @@ pub fn main(args: Vec<String>) -> i32 {
         if a == "-0" || a == "--null" {
             delim = Some('\0');
         } else if a.starts_with("-d") {
-            let v = val(&mut i, "-d").unwrap_or_default();
+            let Some(v) = val(&mut i, "-d") else {
+                eprintln!("xargs: option requires an argument -- 'd'");
+                return 1;
+            };
             delim = Some(match v.as_str() {
                 "\\n" => '\n',
                 "\\t" => '\t',
@@ -73,11 +83,41 @@ pub fn main(args: Vec<String>) -> i32 {
                 _ => v.chars().next().unwrap_or('\n'),
             });
         } else if a.starts_with("-n") {
-            maxn = val(&mut i, "-n").and_then(|v| v.parse().ok());
+            match val(&mut i, "-n") {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => maxn = Some(n),
+                    _ => {
+                        eprintln!("xargs: invalid number '{}' for -n option", v);
+                        return 1;
+                    }
+                },
+                None => {
+                    eprintln!("xargs: option requires an argument -- 'n'");
+                    return 1;
+                }
+            }
         } else if a.starts_with("-L") {
-            maxl = val(&mut i, "-L").and_then(|v| v.parse().ok());
+            match val(&mut i, "-L") {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => maxl = Some(n),
+                    _ => {
+                        eprintln!("xargs: invalid number '{}' for -L option", v);
+                        return 1;
+                    }
+                },
+                None => {
+                    eprintln!("xargs: option requires an argument -- 'L'");
+                    return 1;
+                }
+            }
         } else if a.starts_with("-I") {
-            repl = val(&mut i, "-I");
+            match val(&mut i, "-I") {
+                Some(v) => repl = Some(v),
+                None => {
+                    eprintln!("xargs: option requires an argument -- 'I'");
+                    return 1;
+                }
+            }
         } else if a == "-i" {
             repl = Some("{}".into());
         } else if a == "-r" || a == "--no-run-if-empty" {
@@ -85,9 +125,44 @@ pub fn main(args: Vec<String>) -> i32 {
         } else if a == "-t" || a == "--verbose" {
             trace = true;
         } else if a.starts_with("-s") {
-            maxs = val(&mut i, "-s").and_then(|v| v.parse().ok());
-        } else if a.starts_with("-P") || a.starts_with("-E") {
-            let _ = val(&mut i, &a[..2]);
+            match val(&mut i, "-s") {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => maxs = Some(n),
+                    _ => {
+                        eprintln!("xargs: invalid number '{}' for -s option", v);
+                        return 1;
+                    }
+                },
+                None => {
+                    eprintln!("xargs: option requires an argument -- 's'");
+                    return 1;
+                }
+            }
+        } else if a.starts_with("-P") {
+            match val(&mut i, "-P") {
+                Some(v) => {
+                    if v.parse::<usize>().is_err() {
+                        eprintln!("xargs: invalid number '{}' for -P option", v);
+                        return 1;
+                    }
+                }
+                None => {
+                    eprintln!("xargs: option requires an argument -- 'P'");
+                    return 1;
+                }
+            }
+        } else if a.starts_with("-E") {
+            match val(&mut i, "-E") {
+                Some(v) => eof_str = if v.is_empty() { None } else { Some(v) },
+                None => {
+                    eprintln!("xargs: option requires an argument -- 'E'");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--eof=") {
+            eof_str = if v.is_empty() { None } else { Some(v.to_string()) };
+        } else if a == "--eof" {
+            eof_str = Some("_".into());
         } else if a == "--" {
             i += 1;
             break;
@@ -124,6 +199,9 @@ pub fn main(args: Vec<String>) -> i32 {
             if line.is_empty() {
                 continue;
             }
+            if delim.is_none() && eof_str.as_deref() == Some(line) {
+                break;
+            }
             let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, line)).collect();
             run(argv, &mut st);
         }
@@ -139,21 +217,30 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         None => {
             if let Some(l) = maxl {
-                // group by lines
-                let lines: Vec<&str> = input.lines().filter(|l| !l.trim().is_empty()).collect();
+                // group by lines, honoring -E
+                let mut lines: Vec<&str> = Vec::new();
+                for ln in input.lines() {
+                    if ln.trim().is_empty() {
+                        continue;
+                    }
+                    if eof_str.as_deref() == Some(ln.trim()) {
+                        break;
+                    }
+                    lines.push(ln);
+                }
                 if lines.is_empty() && !noempty {
                     run(cmd.clone(), &mut st);
                 }
                 for chunk in lines.chunks(l.max(1)) {
                     let mut argv = cmd.clone();
                     for ln in chunk {
-                        argv.extend(split_default(ln));
+                        argv.extend(split_default(ln, eof_str.as_deref()));
                     }
                     run(argv, &mut st);
                 }
                 return st;
             }
-            split_default(&input)
+            split_default(&input, eof_str.as_deref())
         }
     };
     if items.is_empty() {

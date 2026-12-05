@@ -60,7 +60,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "cat" => Some(text::cat(args, io, cwd)),
         "head" => Some(text::head(args, io, cwd)),
         "tail" => Some(text::tail(args, io, cwd)),
-        "wc" => Some(text::wc(args, io, cwd)),
+        "wc" => Some(text::wc_with_locale(args, io, cwd, tz == Some("C"))),
         "sort" => Some(text::sort(args, io, cwd)),
         "uniq" => Some(text::uniq(args, io, cwd)),
         "cut" => Some(text::cut(args, io, cwd)),
@@ -148,6 +148,7 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
             Some(sys_ops::date(args, io, &sh.cwd, tz.as_deref()))
         }
+        "wc" => Some(text::wc_with_locale(args, io, &sh.cwd, sh.is_c_locale(temps))),
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
                 Some(merged_env(sh, temps))

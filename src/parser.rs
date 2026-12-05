@@ -41,7 +41,7 @@ const MAX_PARSE_DEPTH: usize = 256;
 pub static EXTGLOB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn is_meta(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')')
+    matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')')
 }
 
 pub fn is_name(s: &str) -> bool {
@@ -136,7 +136,7 @@ impl Parser {
         }
         let mut tok = String::new();
         let mut i = self.pos;
-        while i < self.s.len() && !matches!(self.s[i], ' ' | '\t' | '\n') {
+        while i < self.s.len() && !matches!(self.s[i], ' ' | '\t' | '\r' | '\n') {
             tok.push(self.s[i]);
             i += 1;
             if tok.len() >= 2 && is_meta(tok.chars().next().unwrap()) {
@@ -172,6 +172,7 @@ impl Parser {
             match self.peek() {
                 Some(' ') | Some('\t') | Some('\r') => self.pos += 1,
                 Some('\\') if self.peek_at(1) == Some('\n') => self.pos += 2,
+                Some('\\') if self.peek_at(1) == Some('\r') && self.peek_at(2) == Some('\n') => self.pos += 3,
                 Some('#') => {
                     while let Some(c) = self.peek() {
                         if c == '\n' {
@@ -188,9 +189,10 @@ impl Parser {
     /// Consume one newline and read any pending here-doc bodies.
     fn eat_newline(&mut self) -> PResult<()> {
         debug_assert_eq!(self.peek(), Some('\n'));
+        let crlf = self.pos > 0 && self.s[self.pos - 1] == '\r';
         self.pos += 1;
         if !self.pending.is_empty() {
-            self.read_heredocs()?;
+            self.read_heredocs(crlf)?;
         }
         Ok(())
     }
@@ -206,7 +208,7 @@ impl Parser {
         }
     }
 
-    fn read_heredocs(&mut self) -> PResult<()> {
+    fn read_heredocs(&mut self, crlf: bool) -> PResult<()> {
         let pend = std::mem::take(&mut self.pending);
         for h in pend {
             let mut body = String::new();
@@ -229,7 +231,7 @@ impl Parser {
                     found = true;
                     break;
                 }
-                body.push_str(&line);
+                body.push_str(if crlf { cmp } else { &line });
                 body.push('\n');
             }
             let _ = found; // bash only warns when the delimiter is missing
@@ -438,10 +440,12 @@ impl Parser {
             let body = self.parse_do_group()?;
             return self.finish_compound(Compound::While(cond, body, until));
         }
-        if self.at_keyword("for") || self.at_keyword("select") {
-            let n = if self.at_keyword("for") { 3 } else { 6 };
-            self.pos += n;
+        if self.at_keyword("for") {
+            self.pos += 3;
             return self.parse_for();
+        }
+        if self.at_keyword("select") {
+            return self.err("select: interactive select loop is not supported");
         }
         if self.at_keyword("case") {
             self.pos += 4;
@@ -794,7 +798,7 @@ impl Parser {
         for op in ops {
             if self.starts_with(op) {
                 let after = self.peek_at(op.chars().count());
-                if matches!(after, Some(' ') | Some('\t')) {
+                if matches!(after, Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
                     self.pos += op.chars().count();
                     self.skip_blanks();
                     let rhs = if op == "=~" {
@@ -818,7 +822,7 @@ impl Parser {
                 None => break,
                 Some(c) => c,
             };
-            if (c == ' ' || c == '\t' || c == '\n') && depth == 0 {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') && depth == 0 {
                 break;
             }
             if c == ')' && depth == 0 {
@@ -839,7 +843,7 @@ impl Parser {
                 continue;
             }
             let mut sub = self.parse_parts(Mode::Normal, &|p: &Parser| {
-                matches!(p.peek(), Some('(') | Some(')') | Some('|') | Some('<') | Some('>') | Some('&') | Some(';') | Some(' ') | Some('\t') | Some('\n'))
+                matches!(p.peek(), Some('(') | Some(')') | Some('|') | Some('<') | Some('>') | Some('&') | Some(';') | Some(' ') | Some('\t') | Some('\r') | Some('\n'))
             })?;
             if sub.is_empty() {
                 break;
@@ -1051,7 +1055,7 @@ impl Parser {
     fn read_word_inner(&mut self, in_cond: bool) -> PResult<Option<Word>> {
         let parts = if in_cond {
             self.parse_parts(Mode::Normal, &|p: &Parser| {
-                p.peek().map_or(true, |c| matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')'))
+                p.peek().map_or(true, |c| matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')'))
                     || p.starts_with("]]") && p.peek_at(2).map_or(true, |c| is_meta(c))
             })?
         } else {
@@ -1131,6 +1135,9 @@ impl Parser {
                         (_, None) => push_lit(&mut parts, '\\'),
                         (_, Some('\n')) => {
                             self.pos += 1;
+                        }
+                        (_, Some('\r')) if self.peek_at(1) == Some('\n') => {
+                            self.pos += 2;
                         }
                         (Mode::Normal | Mode::Assign | Mode::Param, Some(n)) => {
                             self.pos += 1;
@@ -1374,7 +1381,11 @@ impl Parser {
     }
 
     fn read_ansi_c(&mut self) -> PResult<String> {
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
+        let push_ch = |buf: &mut Vec<u8>, ch: char| {
+            let mut tmp = [0u8; 4];
+            buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        };
         loop {
             let c = match self.peek() {
                 None => return self.err("unexpected EOF while looking for matching `''"),
@@ -1382,39 +1393,55 @@ impl Parser {
             };
             self.pos += 1;
             if c == '\'' {
-                return Ok(out);
+                return Ok(crate::shell::encode_raw_bytes(&out));
             }
             if c != '\\' {
-                out.push(c);
+                push_ch(&mut out, c);
                 continue;
             }
             let e = match self.peek() {
                 None => {
-                    out.push('\\');
+                    out.push(b'\\');
                     continue;
                 }
                 Some(e) => e,
             };
             self.pos += 1;
             match e {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'a' => out.push('\x07'),
-                'b' => out.push('\x08'),
-                'e' | 'E' => out.push('\x1b'),
-                'f' => out.push('\x0c'),
-                'v' => out.push('\x0b'),
-                '\\' => out.push('\\'),
-                '\'' => out.push('\''),
-                '"' => out.push('"'),
-                '?' => out.push('?'),
-                'x' | 'u' | 'U' => {
-                    let max = match e {
-                        'x' => 2,
-                        'u' => 4,
-                        _ => 8,
-                    };
+                'n' => out.push(b'\n'),
+                't' => out.push(b'\t'),
+                'r' => out.push(b'\r'),
+                'a' => out.push(0x07),
+                'b' => out.push(0x08),
+                'e' | 'E' => out.push(0x1b),
+                'f' => out.push(0x0c),
+                'v' => out.push(0x0b),
+                '\\' => out.push(b'\\'),
+                '\'' => out.push(b'\''),
+                '"' => out.push(b'"'),
+                '?' => out.push(b'?'),
+                'x' => {
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 2 {
+                        match self.peek().and_then(|c| c.to_digit(16)) {
+                            Some(d) => {
+                                v = v * 16 + d;
+                                self.pos += 1;
+                                k += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if k == 0 {
+                        out.push(b'\\');
+                        out.push(b'x');
+                    } else {
+                        out.push((v & 0xff) as u8);
+                    }
+                }
+                'u' | 'U' => {
+                    let max = if e == 'u' { 4 } else { 8 };
                     let mut v = 0u32;
                     let mut k = 0;
                     while k < max {
@@ -1428,10 +1455,10 @@ impl Parser {
                         }
                     }
                     if k == 0 {
-                        out.push('\\');
-                        out.push(e);
+                        out.push(b'\\');
+                        push_ch(&mut out, e);
                     } else if let Some(ch) = char::from_u32(v) {
-                        out.push(ch);
+                        push_ch(&mut out, ch);
                     }
                 }
                 '0'..='7' => {
@@ -1447,19 +1474,17 @@ impl Parser {
                             None => break,
                         }
                     }
-                    if let Some(ch) = char::from_u32(v) {
-                        out.push(ch);
-                    }
+                    out.push((v & 0xff) as u8);
                 }
                 'c' => {
                     if let Some(ch) = self.peek() {
                         self.pos += 1;
-                        out.push(char::from_u32((ch as u32) & 0x1f).unwrap_or(ch));
+                        out.push(((ch as u32) & 0x1f) as u8);
                     }
                 }
                 other => {
-                    out.push('\\');
-                    out.push(other);
+                    out.push(b'\\');
+                    push_ch(&mut out, other);
                 }
             }
         }

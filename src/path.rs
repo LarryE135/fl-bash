@@ -196,12 +196,20 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
             "-m" | "--mixed" => mode = 'm',
             "-a" | "--absolute" => abs = true,
             "-p" | "--path" | "-l" | "--long-name" => {}
+            s if s.starts_with("--") => {
+                io.err(&format!("cygpath: unrecognized option '{}'\n", s));
+                return 1;
+            }
             s if s.starts_with('-') && s.len() > 1 => {
                 for c in s[1..].chars() {
                     match c {
                         'u' | 'w' | 'm' => mode = c,
                         'a' => abs = true,
-                        _ => {}
+                        'p' | 'l' => {}
+                        _ => {
+                            io.err(&format!("cygpath: invalid option -- '{}'\n", c));
+                            return 1;
+                        }
                     }
                 }
             }

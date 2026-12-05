@@ -329,7 +329,7 @@ fn parse_posix_tz(t: &str, unix_secs: i64) -> Option<(i64, String)> {
 
 /// Resolve TZ offset in seconds east of UTC, plus zone name, at `unix_secs`.
 /// Returns `(offset_secs, zone_name, unknown_tz_warning)`.
-fn resolve_tz_at(tz: Option<&str>, utc: bool, unix_secs: i64) -> (i64, String, Option<String>) {
+pub(crate) fn resolve_tz_at(tz: Option<&str>, utc: bool, unix_secs: i64) -> (i64, String, Option<String>) {
     if utc {
         return (0, "UTC".into(), None);
     }
@@ -794,7 +794,7 @@ pub fn parse_date_string(spec: &str, tz_off: i64) -> Result<(i64, u32), String> 
     Ok((epoch, ns))
 }
 
-fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_name: &str) -> String {
+pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_name: &str) -> String {
     const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const DAYS_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MON_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -877,6 +877,12 @@ fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_name: &str) -
                 let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
                 out.push_str(&format!("{:02}:{:02}:{:02} {}", h12, min, sec, if hour < 12 { "AM" } else { "PM" }));
             }
+            ':' if i + 1 < cs.len() && cs[i + 1] == 'z' => {
+                let sign = if off >= 0 { '+' } else { '-' };
+                let a = off.unsigned_abs();
+                out.push_str(&format!("{}{:02}:{:02}", sign, a / 3600, (a % 3600) / 60));
+                i += 1;
+            }
             'z' => {
                 let sign = if off >= 0 { '+' } else { '-' };
                 let a = off.unsigned_abs();
@@ -943,11 +949,15 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
             fmt = Some("%Y-%m-%d".into());
         } else if let Some(v) = a.strip_prefix("--iso-8601=").or_else(|| a.strip_prefix("-I")) {
             fmt = Some(match v {
-                "hours" => "%Y-%m-%dT%H%z",
-                "minutes" => "%Y-%m-%dT%H:%M%z",
-                "seconds" => "%Y-%m-%dT%H:%M:%S%z",
-                "ns" => "%Y-%m-%dT%H:%M:%S,%N%z",
-                _ => "%Y-%m-%d",
+                "date" => "%Y-%m-%d",
+                "hours" => "%Y-%m-%dT%H%:z",
+                "minutes" => "%Y-%m-%dT%H:%M%:z",
+                "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
+                "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z",
+                _ => {
+                    io.err(&format!("date: invalid argument '{}' for '--iso-8601'\n", v));
+                    return 1;
+                }
             }.into());
         } else if a == "--help" {
             io.out("Usage: date [-u] [-d STRING] [-r FILE] [+FORMAT]\n");
@@ -1059,6 +1069,9 @@ pub fn printenv_inproc(sh: &Shell, args: &[String], io: &Io) -> i32 {
             done = true;
         } else if !done && (a == "-0" || a == "--null") {
             nul = true;
+        } else if !done && a.starts_with('-') && a.len() > 1 {
+            io.err(&format!("printenv: invalid option '{}'\n", a));
+            return 2;
         } else {
             names.push(a.as_str());
         }
@@ -1101,6 +1114,9 @@ pub fn printenv_main(args: &[String], io: &Io) -> i32 {
             done = true;
         } else if !done && (a == "-0" || a == "--null") {
             nul = true;
+        } else if !done && a.starts_with('-') && a.len() > 1 {
+            io.err(&format!("printenv: invalid option '{}'\n", a));
+            return 2;
         } else {
             names.push(a.as_str());
         }

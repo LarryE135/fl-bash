@@ -75,28 +75,33 @@ impl Ctx<'_> {
     fn err(&self, s: String) {
         self.io.write(2, format!("{}: {}\n", self.algo.name(), s).as_bytes());
     }
-    fn hash_operand(&self, name: &str) -> Result<String, String> {
+    fn hash_operand_kind(&self, name: &str) -> Result<String, (bool, String)> {
         if name == "-" {
             return match self.io.fds[0].as_deref() {
                 Some(f) => {
                     let mut f = f;
-                    digest(self.algo, &mut f).map_err(|e| crate::shell::io_err_text(&e))
+                    digest(self.algo, &mut f).map_err(|e| (false, crate::shell::io_err_text(&e)))
                 }
-                None => Err("Bad file descriptor".into()),
+                None => Err((false, "Bad file descriptor".into())),
             };
         }
         let p = crate::path::resolve(&self.cwd, name);
         if Path::new(&p).is_dir() {
-            return Err("Is a directory".into());
+            return Err((false, "Is a directory".into()));
         }
-        let mut f = std::fs::File::open(&p).map_err(|e| crate::shell::io_err_text(&e))?;
-        digest(self.algo, &mut f).map_err(|e| crate::shell::io_err_text(&e))
+        let mut f = std::fs::File::open(&p)
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, crate::shell::io_err_text(&e)))?;
+        digest(self.algo, &mut f).map_err(|e| (false, crate::shell::io_err_text(&e)))
+    }
+    fn hash_operand(&self, name: &str) -> Result<String, String> {
+        self.hash_operand_kind(name).map_err(|(_, e)| e)
     }
 }
 
 pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let ctx = Ctx { io, cwd, algo };
     let (mut check, mut quiet, mut status, mut binary, mut tag, mut zero) = (false, false, false, false, false, false);
+    let (mut warn, mut strict, mut ignore_missing) = (false, false, false);
     let mut files = vec![];
     let mut opts_done = false;
     for a in &args {
@@ -113,14 +118,16 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             "-t" | "--text" => binary = false,
             "--tag" => tag = true,
             "-z" | "--zero" => zero = true,
-            "-w" | "--warn" | "--strict" | "--ignore-missing" => {}
+            "-w" | "--warn" => warn = true,
+            "--strict" => strict = true,
+            "--ignore-missing" => ignore_missing = true,
             s if !s.starts_with("--") => {
                 for c in s[1..].chars() {
                     match c {
                         'c' => check = true,
                         'b' => binary = true,
                         't' => binary = false,
-                        'w' => {}
+                        'w' => warn = true,
                         'z' => zero = true,
                         _ => {
                             ctx.err(format!("invalid option -- '{}'", c));
@@ -173,7 +180,11 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         };
     }
     // --check
-    let (mut bad, mut unreadable, mut improper, mut any_ok) = (0, 0, 0, false);
+    let (mut bad, mut unreadable, mut improper, mut verified, mut valid_lines) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let algo_upper = match algo {
+        Algo::Md5 => "MD5",
+        Algo::Sha256 => "SHA256",
+    };
     for list in &files {
         let mut text = String::new();
         let r = if list == "-" {
@@ -192,7 +203,8 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             st = 1;
             continue;
         }
-        for line in text.lines() {
+        let disp_list = if list == "-" { "standard input" } else { list.as_str() };
+        for (idx, line) in text.lines().enumerate() {
             let line = line.strip_suffix('\r').unwrap_or(line);
             let n = algo.hex_len();
             let ok_fmt = line.len() > n + 2
@@ -201,24 +213,32 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 && matches!(line.as_bytes()[n + 1], b' ' | b'*');
             if !ok_fmt {
                 improper += 1;
+                if warn && !status {
+                    ctx.err(format!("{}: {}: improperly formatted {} checksum line", disp_list, idx + 1, algo_upper));
+                }
                 continue;
             }
+            valid_lines += 1;
             let want = line[..n].to_ascii_lowercase();
             let name = &line[n + 2..];
-            match ctx.hash_operand(name) {
+            match ctx.hash_operand_kind(name) {
                 Ok(h) if h == want => {
-                    any_ok = true;
+                    verified += 1;
                     if !quiet && !status {
                         let _ = writeln!(out, "{}: OK", name);
                     }
                 }
                 Ok(_) => {
+                    verified += 1;
                     bad += 1;
                     if !status {
                         let _ = writeln!(out, "{}: FAILED", name);
                     }
                 }
-                Err(e) => {
+                Err((not_found, e)) => {
+                    if ignore_missing && not_found {
+                        continue;
+                    }
                     unreadable += 1;
                     let _ = out.flush();
                     if !status {
@@ -231,7 +251,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     }
     let _ = out.flush();
     if !status {
-        if improper > 0 {
+        if improper > 0 && !warn {
             ctx.err(format!("WARNING: {} line{} improperly formatted", improper, if improper == 1 { " is" } else { "s are" }));
         }
         if unreadable > 0 {
@@ -241,11 +261,19 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             ctx.err(format!("WARNING: {} computed checksum{} did NOT match", bad, if bad == 1 { "" } else { "s" }));
         }
     }
-    if improper > 0 && !any_ok && bad == 0 && unreadable == 0 {
-        ctx.err(format!("{}: no properly formatted checksum lines found", files.join(" ")));
+    if improper > 0 && valid_lines == 0 {
+        if !status {
+            ctx.err(format!("{}: no properly formatted checksum lines found", files.join(" ")));
+        }
         return 1;
     }
-    if bad > 0 || unreadable > 0 {
+    if ignore_missing && valid_lines > 0 && verified == 0 && unreadable == 0 {
+        if !status {
+            ctx.err(format!("{}: no file was verified", files.join(" ")));
+        }
+        return 1;
+    }
+    if bad > 0 || unreadable > 0 || (strict && improper > 0) {
         1
     } else {
         st
