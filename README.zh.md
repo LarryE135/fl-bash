@@ -74,7 +74,7 @@
 
 ### 下载预编译二进制（Windows x64）
 
-前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.2-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
+前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.3-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
 
 ```powershell
 .\flash-sh.exe --version
