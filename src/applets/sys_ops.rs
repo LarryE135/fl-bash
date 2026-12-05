@@ -1308,6 +1308,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         c
     };
     cmd.current_dir(&cwd);
+    crate::umask::apply_to_command(&mut cmd);
     cmd.env_clear();
     for (k, v) in &env_list {
         cmd.env(k, v);

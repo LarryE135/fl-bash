@@ -2456,6 +2456,7 @@ impl<'a> Interp<'a> {
         let exe = std::env::current_exe()?;
         let mut c = std::process::Command::new(exe);
         c.arg("-c").arg(cmd).current_dir(&self.cwd);
+        crate::umask::apply_to_command(&mut c);
         if let Some(ref ev) = self.env_override {
             c.env_clear();
             for (k, v) in ev {
@@ -2754,6 +2755,7 @@ impl<'a> Interp<'a> {
                         let exe = std::env::current_exe().map_err(|e| Ctl::Err(e.to_string()))?;
                         let mut c = std::process::Command::new(exe);
                         c.arg("-c").arg(&key).current_dir(&self.cwd);
+                        crate::umask::apply_to_command(&mut c);
                         if let Some(ref ev) = self.env_override {
                             c.env_clear();
                             for (k, v) in ev {
@@ -2798,9 +2800,9 @@ impl<'a> Interp<'a> {
                     } else {
                         let p = crate::path::resolve(&self.cwd, &key);
                         let f = if *op == ">>" {
-                            std::fs::OpenOptions::new().create(true).append(true).open(&p)
+                            crate::umask::open_create(&p, std::fs::OpenOptions::new().create(true).append(true))
                         } else {
-                            std::fs::File::create(&p)
+                            crate::umask::open_create(&p, std::fs::OpenOptions::new().write(true).create(true).truncate(true))
                         };
                         match f {
                             Ok(f) => OutStream::File(std::io::BufWriter::new(f)),

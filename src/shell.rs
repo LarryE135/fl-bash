@@ -523,21 +523,7 @@ impl Shell {
             arith_ro: 0,
             pending_exit: None,
             test_v: Vec::new(),
-            umask: {
-                #[cfg(unix)]
-                {
-                    static INIT_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-                    *INIT_UMASK.get_or_init(|| unsafe {
-                        let m = libc::umask(0o022);
-                        libc::umask(m);
-                        m as u32
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    0o022
-                }
-            },
+            umask: crate::umask::process_umask(),
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
@@ -1031,6 +1017,7 @@ impl Shell {
         builtins::hand_off(io);
         let h = std::thread::spawn(move || {
             crate::jobs::set_current(Some(ctl2));
+            let _um = crate::umask::scope(sub.umask);
             let st = match sub.run_andor(&ao, &io2) {
                 Ok(s) => s,
                 Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
@@ -1371,8 +1358,10 @@ impl Shell {
                     }
                     let cwd = self.cwd.clone();
                     let ctl = crate::jobs::current();
+                    let um = self.umask;
                     handles.push(StageWait::Thread(std::thread::spawn(move || {
                         crate::jobs::set_current(ctl);
+                        let _um = crate::umask::scope(um);
                         let st = crate::fast::try_run_stateless(&argv, &cwd, tz.as_deref(), &io2).unwrap_or(1);
                         crate::shell::flush_out();
                         drop(io2);
@@ -1398,6 +1387,7 @@ impl Shell {
             let ctl = crate::jobs::current();
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
+                let _um = crate::umask::scope(sub.umask);
                 let r = sub.run_command(&cmd, &io2);
                 let st = match r {
                     Ok(s) => s,
@@ -1480,6 +1470,7 @@ impl Shell {
             Compound::Subshell(p) => {
                 let mut sub = self.subshell_clone();
                 sub.paren_sub = true;
+                let _um = crate::umask::scope(sub.umask);
                 let r = sub.run_program(p, io);
                 let st = match r {
                     Ok(s) => s,
@@ -2291,6 +2282,7 @@ impl Shell {
             }
         };
         cmd.current_dir(&self.cwd);
+        crate::umask::apply_to_command(&mut cmd);
         cmd.env_clear();
         for (k, v) in self.export_env() {
             cmd.env(k, v);
@@ -2422,12 +2414,9 @@ impl Shell {
                 RedirOp::InOut => {
                     builtins::note_write_open();
                     let p = path::resolve(&self.cwd, &target);
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(&p)
+                    let mut oo = std::fs::OpenOptions::new();
+                    oo.read(true).write(true).create(true).truncate(false);
+                    let f = crate::umask::open_create(&p, &oo)
                         .map_err(|e| format!("{}: {}", target, io_err_text(&e)))?;
                     out.fds[fd] = Some(Arc::new(f));
                 }
@@ -2469,7 +2458,7 @@ impl Shell {
         } else {
             oo.truncate(true);
         }
-        oo.open(&p).map(Arc::new).map_err(|e| format!("{}: {}", target, io_err_text(&e)))
+        crate::umask::open_create(&p, &oo).map(Arc::new).map_err(|e| format!("{}: {}", target, io_err_text(&e)))
     }
 
     // ------------------------------------------------------------ assignments
@@ -2766,6 +2755,7 @@ fn run_outsub(o: OutSub) {
     if let Ok(f) = File::open(&path) {
         let mut io2 = io.clone();
         io2.fds[0] = Some(Arc::new(f));
+        let _um = crate::umask::scope(sh.umask);
         let _ = sh.run_program(&prog, &io2);
         flush_out();
     }

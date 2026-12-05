@@ -2,6 +2,17 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`umask` in a subshell now applies to what the subshell creates (`src/umask.rs`, `src/builtins.rs`, `src/shell.rs`, `src/expand.rs`, applets)**: flash-sh runs subshells on threads, so a subshell's `umask` was only recorded and never applied: `(umask 077; touch f)` made a `644` file and `(umask 077; sh -c umask)` printed `0022`, while bash gives `600` and `0077`. Each subshell (`( … )`, `$( … )`, pipeline stages, `&` jobs, `>(…)` consumers) now keeps its mask on its own thread and applies it to redirection targets, `touch`, `mkdir` (every directory `-p` creates), `cp`, `tee`, `sort -o`, `sed w`, awk `>` / `>>`, and to the processes it starts. The process mask is still changed only by the main shell, so nothing leaks into the parent or into other subshells.
+- **`cp` file modes (`src/applets/fs_ops.rs`)**: a new file gets the source's mode less the umask, and an existing destination keeps its own mode, as with GNU cp (before, both got the source's mode as is, e.g. `umask 077; cp f g` made a `644` copy).
+- **Applet options (`src/applets/*`)**: unknown or unimplemented options are implemented or rejected instead of silently ignored (`find` permission tests, `rm` / `cp` / `mv -i`, `touch -h`, `ln -r` / `-n`, and others); `find -printf %k` reports allocated blocks; `ls -l` shows real owner and group names (lookups are serialized); `grep -u`, `realpath -L`, `find -xdev` and `rm --one-file-system` work. In a 510-case comparison against GNU coreutils, identical results went from 407 to 414.
+- **`umask` no longer leaks out of a subshell** into the parent shell's process mask.
+
+### Performance
+- **`grep` with literal patterns is about 30% faster** (2 million lines, median of 9: `grep -c 7` 180.3 → 123.6 ms, `seq | grep -c 7` 141.5 → 100.3 ms), with output identical to GNU grep.
+
 ## [1.0.2] - 2026-12-05
 
 ### Security

@@ -593,11 +593,11 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         match u32::from_str_radix(spec, 8) {
             Ok(v) if v <= 0o777 => {
                 sh.umask = v;
-                #[cfg(unix)]
+                // subshells are threads: theirs stays on the thread (see umask.rs)
                 if !cfg!(test) && sh.subshell == 0 {
-                    unsafe {
-                        libc::umask(v as _);
-                    }
+                    crate::umask::set_process_umask(v);
+                } else {
+                    crate::umask::set_thread(v);
                 }
                 0
             }
