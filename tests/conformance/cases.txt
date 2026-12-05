@@ -1173,3 +1173,9 @@ mkdir -p d/sub; touch d/f d/sub/g; cd d/sub; rm -rf .. 2>/dev/null; echo rc=$?; 
 mkdir -p a/b; cp -r a a/b/z 2>/dev/null; echo rc=$?; mv a a/b/z 2>/dev/null; echo rc=$?; test -d a/b/z/b/z && echo deep || echo bounded; test -d a/b && echo kept
 ### seq-step-below-precision
 seq 1e18 1e18; seq 3 | tail -1
+### umask-subshell-applies
+umask 022; touch s; chmod 644 s; (umask 077; touch a; mkdir -p d/e; echo x > r; cp s c; echo y | tee t >/dev/null; /bin/sh -c 'umask; touch ext'; umask); umask; touch b; stat -c '%n %a' a d d/e r c t ext b
+### umask-cmdsubst-pipeline
+umask 022; x=$(umask 007; touch cs; umask); echo "$x"; umask; echo hi | (umask 027; cat > p); touch top; stat -c '%n %a' cs p top
+### umask-cp-new-and-existing
+umask 027; touch s; chmod 755 s; cp s new; touch old; chmod 600 old; cp s old; stat -c '%n %a' new old

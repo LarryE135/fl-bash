@@ -154,6 +154,7 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 match fs::create_dir(&cur_p) {
                     Ok(()) => {
+                        crate::umask::fix_new_path(&cur_p, true);
                         io.out(&format!("mkdir: created directory '{}'\n", cur_disp));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && cur_p.is_dir() => {}
@@ -176,7 +177,7 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             continue;
         }
-        let r = if parents { fs::create_dir_all(&p) } else { fs::create_dir(&p) };
+        let r = if parents { create_dir_all_masked(&p) } else { fs::create_dir(&p).map(|()| crate::umask::fix_new_path(&p, true)) };
         match r {
             Ok(()) => {
                 #[cfg(unix)]
@@ -611,6 +612,27 @@ fn join_disp(base: &str, name: &str) -> String {
     }
 }
 
+/// `mkdir -p`: every directory it creates gets the shell's umask (see umask.rs).
+fn create_dir_all_masked(p: &Path) -> std::io::Result<()> {
+    if crate::umask::override_mask().is_none() {
+        return fs::create_dir_all(p);
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(p);
+    while let Some(c) = cur {
+        if c.as_os_str().is_empty() || c.is_dir() {
+            break;
+        }
+        missing.push(c.to_path_buf());
+        cur = c.parent();
+    }
+    fs::create_dir_all(p)?;
+    for d in missing {
+        crate::umask::fix_new_path(&d, true);
+    }
+    Ok(())
+}
+
 fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts, io: &Io) -> Result<(), CopyErr> {
     let smeta = if opts.deref {
         fs::metadata(src)
@@ -645,7 +667,7 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         }
         let created = !dst.exists();
         if created {
-            fs::create_dir_all(dst).map_err(|e| CopyErr::Msg(format!("cannot create directory '{}': {}", dst_disp, io_err(&e))))?;
+            create_dir_all_masked(dst).map_err(|e| CopyErr::Msg(format!("cannot create directory '{}': {}", dst_disp, io_err(&e))))?;
             if opts.verbose {
                 io.out(&format!("'{}' -> '{}'\n", src_disp, dst_disp));
             }
@@ -708,6 +730,13 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
             clear_readonly(dst);
         }
     }
+    // GNU cp: a new file gets the source's mode less the umask, an existing one keeps its own
+    // (std's copy gives both the source's mode as is)
+    #[cfg(unix)]
+    let keep_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(dst).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o7777)
+    };
     if let Err(e) = fs::copy(src, dst) {
         if opts.force {
             let _ = fs::remove_file(dst);
@@ -715,6 +744,12 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         } else {
             return Err(CopyErr::Msg(format!("cannot create regular file '{}': {}", dst_disp, io_err(&e))));
         }
+    }
+    #[cfg(unix)]
+    if !opts.preserve {
+        use std::os::unix::fs::PermissionsExt;
+        let want = keep_mode.unwrap_or((smeta.permissions().mode() & 0o777) & !crate::umask::effective());
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(want));
     }
     if opts.preserve {
         if let Ok(mtime) = smeta.modified() {
@@ -1260,7 +1295,7 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if no_create {
                 continue;
             }
-            if let Err(e) = OpenOptions::new().create(true).write(true).open(&p) {
+            if let Err(e) = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true)) {
                 io.err(&format!("touch: cannot touch '{}': {}\n", f, io_err(&e)));
                 st = 1;
                 continue;

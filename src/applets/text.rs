@@ -1341,7 +1341,7 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     if let Some(of) = out_file {
         let p = path::resolve(cwd, &of);
-        match File::create(&p) {
+        match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(true)) {
             Ok(f) => {
                 let mut bw = BufWriter::with_capacity(64 * 1024, f);
                 if let Err(e) = write_to(&mut bw) {
@@ -1906,7 +1906,7 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut outs: Vec<BufWriter<File>> = Vec::new();
     for f in &files {
         let p = path::resolve(cwd, f);
-        let res = OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&p);
+        let res = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).append(append).truncate(!append));
         match res {
             Ok(fh) => outs.push(BufWriter::with_capacity(32 * 1024, fh)),
             Err(e) => { io.err(&format!("tee: {}: {}\n", f, io_err(&e))); st = 1; }

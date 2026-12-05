@@ -1933,7 +1933,7 @@ impl<'a, W: Write> ExecState<'a, W> {
         let sep = self.sep;
         if !self.wfiles.contains_key(fname) {
             let p = path::resolve(&self.cwd, fname);
-            let f = OpenOptions::new().create(true).write(true).truncate(true).open(&p)
+            let f = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).truncate(true))
                 .map_err(|e| format!("couldn't open file {}: {}", fname, crate::shell::io_err_text(&e)))?;
             self.wfiles.insert(fname.to_string(), BufWriter::new(f));
         }

@@ -864,6 +864,7 @@ fn run_cmd_in(argv: &[String], dir: Option<&Path>) -> i32 {
     };
     let mut c = std::process::Command::new(exe);
     c.arg("-c").arg("\"$@\"").arg("flash-sh");
+    crate::umask::apply_to_command(&mut c);
     for a in argv {
         c.arg(a);
     }

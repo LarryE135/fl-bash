@@ -365,6 +365,7 @@ impl Shell {
         if input {
             let mut sub = self.subshell_clone();
             sub.paren_sub = true;
+            let _um = crate::umask::scope(sub.umask);
             let mut io2 = io.clone();
             io2.fds[1] = Some(std::sync::Arc::new(f));
             let _ = sub.run_program(prog, &io2);
@@ -420,6 +421,7 @@ impl Shell {
         let mut sub = self.subshell_clone();
         sub.paren_sub = true;
         sub.opts.errexit = false;
+        let _um = crate::umask::scope(sub.umask);
         let mut io2 = io.clone();
         io2.fds[1] = Some(std::sync::Arc::new(w));
         let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));

@@ -12,6 +12,7 @@ mod pattern;
 mod proc;
 mod shell;
 mod timeout;
+mod umask;
 
 #[cfg(test)]
 mod tests;
