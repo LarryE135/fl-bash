@@ -2,7 +2,7 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
-## [Unreleased]
+## [1.0.3] - 2026-12-05
 
 ### Fixed
 - **`umask` in a subshell now applies to what the subshell creates (`src/umask.rs`, `src/builtins.rs`, `src/shell.rs`, `src/expand.rs`, applets)**: flash-sh runs subshells on threads, so a subshell's `umask` was only recorded and never applied: `(umask 077; touch f)` made a `644` file and `(umask 077; sh -c umask)` printed `0022`, while bash gives `600` and `0077`. Each subshell (`( … )`, `$( … )`, pipeline stages, `&` jobs, `>(…)` consumers) now keeps its mask on its own thread and applies it to redirection targets, `touch`, `mkdir` (every directory `-p` creates), `cp`, `tee`, `sort -o`, `sed w`, awk `>` / `>>`, and to the processes it starts. The process mask is still changed only by the main shell, so nothing leaks into the parent or into other subshells.
