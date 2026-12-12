@@ -6,7 +6,7 @@ use crate::path;
 use crate::shell::Io;
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,69 +28,42 @@ fn finish_w(r: std::io::Result<()>, ok: i32) -> i32 {
     }
 }
 
-fn read_all_input(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<Vec<u8>, ()> {
-    let mut buf = Vec::new();
+// On Windows an ordinary File::open cannot return a directory handle. Only
+// inspect the path on access denied; Unix can open directories successfully.
+fn input_file(name: &str, io: &Io, cwd: &Path) -> std::io::Result<File> {
     if name == "-" {
-        match io.fds[0].as_deref() {
-            Some(mut f) => {
-                if let Err(e) = f.read_to_end(&mut buf) {
-                    io.err(&format!("{}: -: {}\n", cmd, io_err(&e)));
-                    return Err(());
-                }
-                Ok(buf)
-            }
-            None => {
-                io.err(&format!("{}: -: Bad file descriptor\n", cmd));
-                Err(())
-            }
-        }
-    } else {
-        let p = path::resolve(cwd, name);
-        match File::open(&p) {
-            Ok(mut f) => {
-                if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                    io.err(&format!("{}: {}: Is a directory\n", cmd, name));
-                    return Err(());
-                }
-                if let Err(e) = f.read_to_end(&mut buf) {
-                    io.err(&format!("{}: {}: {}\n", cmd, name, io_err(&e)));
-                    return Err(());
-                }
-                Ok(buf)
-            }
-            Err(e) => {
-                io.err(&format!("{}: {}: {}\n", cmd, name, io_err(&e)));
-                Err(())
-            }
-        }
+        return io.fds[0].as_deref().ok_or(ErrorKind::NotConnected)?.try_clone();
+    }
+    let p = path::resolve(cwd, name);
+    match File::open(&p) {
+        #[cfg(windows)]
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && p.is_dir() => Err(ErrorKind::IsADirectory.into()),
+        #[cfg(not(windows))]
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_dir()) => Err(ErrorKind::IsADirectory.into()),
+        result => result,
     }
 }
 
-fn open_reader(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<Box<dyn Read>, ()> {
+fn open_reader(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<File, ErrorKind> {
+    input_file(name, io, cwd).map_err(|e| {
+        let why = if name == "-" { "Bad file descriptor".into() } else { io_err(&e) };
+        io.err(&format!("{}: {}: {}\n", cmd, name, why));
+        e.kind()
+    })
+}
+
+fn read_contents(mut f: &File, name: &str, io: &Io, cmd: &str) -> Result<Vec<u8>, ()> {
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).map_err(|e| io.err(&format!("{}: {}: {}\n", cmd, name, io_err(&e))))?;
+    Ok(buf)
+}
+
+fn read_all_input(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<Vec<u8>, ()> {
     if name == "-" {
-        match io.fds[0].as_deref().and_then(|f| f.try_clone().ok()) {
-            Some(f) => Ok(Box::new(f)),
-            None => {
-                io.err(&format!("{}: -: Bad file descriptor\n", cmd));
-                Err(())
-            }
-        }
-    } else {
-        let p = path::resolve(cwd, name);
-        match File::open(&p) {
-            Ok(f) => {
-                if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                    io.err(&format!("{}: {}: Is a directory\n", cmd, name));
-                    return Err(());
-                }
-                Ok(Box::new(f))
-            }
-            Err(e) => {
-                io.err(&format!("{}: {}: {}\n", cmd, name, io_err(&e)));
-                Err(())
-            }
-        }
+        let f = io.fds[0].as_deref().ok_or_else(|| io.err(&format!("{}: -: Bad file descriptor\n", cmd)))?;
+        return read_contents(f, name, io, cmd);
     }
+    read_contents(&open_reader(name, io, cwd, cmd).map_err(|_| ())?, name, io, cmd)
 }
 
 fn parse_size_u64(s: &str) -> Option<u64> {
@@ -162,18 +135,18 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 _ => { io.err(&format!("cat: unrecognized option '{}'\n", a)); return 1; }
             }
         } else {
-            files.push(a.clone());
+            files.push(a.as_str());
         }
     }
-    if files.is_empty() { files.push("-".into()); }
+    if files.is_empty() { files.push("-"); }
     let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
     let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let plain = !(number || nonblank || squeeze || show_ends || show_tabs || show_nonprint);
     let mut st = 0;
     let mut line_no = 1u64;
     let mut prev_blank = false;
-    for f in &files {
-        let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(()) => { st = 1; continue; } };
+    for f in files {
+        let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
         if plain {
             if let Err(e) = std::io::copy(&mut rd, &mut out) {
                 if is_broken(&e) || e.kind() == std::io::ErrorKind::WriteZero { return SIGPIPE; }
@@ -245,6 +218,34 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= head / tail
 
+// A directory counts as an opened operand: it gets a header and fails on
+// read, unlike a missing file. A zero-length head opens but never reads it.
+fn range_input(name: &str, io: &Io, cwd: &Path, cmd: &str, out: &mut dyn Write,
+               header: &mut Option<bool>, empty: bool) -> Result<Option<File>, i32> {
+    let file = match input_file(name, io, cwd) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+        Err(e) => {
+            if name == "-" { io.err(&format!("{}: -: Bad file descriptor\n", cmd)); }
+            else { io.err(&format!("{}: cannot open '{}' for reading: {}\n", cmd, name, io_err(&e))); }
+            return Err(1);
+        }
+    };
+    if let Some(first) = header {
+        let label = if name == "-" { "standard input" } else { name };
+        if let Err(e) = writeln!(out, "{}==> {} <==", if *first { "" } else { "\n" }, label) {
+            return Err(finish_w(Err(e), 1));
+        }
+        *first = false;
+    }
+    if empty { return Ok(None); }
+    if file.is_none() {
+        io.err(&format!("{}: error reading '{}': Is a directory\n", cmd, name));
+        return Err(1);
+    }
+    Ok(file)
+}
+
 pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut by_bytes = false;
     let mut count: u64 = 10;
@@ -298,24 +299,27 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 return 1;
             }
         } else {
-            files.push(a.to_string());
+            files.push(a);
         }
         i += 1;
     }
-    if files.is_empty() { files.push("-".into()); }
+    if files.is_empty() { files.push("-"); }
     let show_hdr = verbose || (!quiet && files.len() > 1);
     let sep = if zero { 0u8 } else { b'\n' };
     let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
     let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let mut st = 0;
-    for (idx, f) in files.iter().enumerate() {
+    let mut header = show_hdr.then_some(true);
+    for f in files {
+        let file = match range_input(f, io, cwd, "head", &mut out, &mut header, !neg && count == 0) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(SIGPIPE) => return SIGPIPE,
+            Err(_) => { st = 1; continue; }
+        };
         let r_res = (|| -> Result<std::io::Result<()>, ()> {
-            if show_hdr {
-                let hdr = format!("{}==> {} <==\n", if idx > 0 { "\n" } else { "" }, if f == "-" { "standard input" } else { f.as_str() });
-                let _ = out.write_all(hdr.as_bytes());
-            }
             if neg {
-                let data = read_all_input(f, io, cwd, "head")?;
+                let data = read_contents(&file, f, io, "head")?;
                 if by_bytes {
                     let keep = data.len().saturating_sub(count as usize);
                     return Ok(out.write_all(&data[..keep]));
@@ -337,30 +341,7 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             }
             // Positive count: stream and seek back if stdin is seekable
-            let stdin_f = if f == "-" { io.fds[0].as_deref() } else { None };
-            let file_f = if f != "-" {
-                let p = path::resolve(cwd, f);
-                match File::open(&p) {
-                    Ok(ff) => {
-                        if ff.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                            io.err(&format!("head: error reading '{}': Is a directory\n", f));
-                            return Err(());
-                        }
-                        Some(ff)
-                    }
-                    Err(e) => {
-                        io.err(&format!("head: cannot open '{}' for reading: {}\n", f, io_err(&e)));
-                        return Err(());
-                    }
-                }
-            } else {
-                None
-            };
-            let fref: &File = match (stdin_f, file_f.as_ref()) {
-                (Some(s), _) => s,
-                (_, Some(ff)) => ff,
-                _ => { io.err("head: -: Bad file descriptor\n"); return Err(()); }
-            };
+            let fref = &file;
             let mut rd = BufReader::with_capacity(64 * 1024, fref);
             let mut left = count;
             let wr = (|| -> std::io::Result<()> {
@@ -461,22 +442,27 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 return 1;
             }
         } else {
-            files.push(a.to_string());
+            files.push(a);
         }
         i += 1;
     }
-    if files.is_empty() { files.push("-".into()); }
+    // Do not consume shared stdin or even open named operands for tail -0.
+    if count == 0 && !plus { return 0; }
+    if files.is_empty() { files.push("-"); }
     let show_hdr = verbose || (!quiet && files.len() > 1);
     let sep = if zero { 0u8 } else { b'\n' };
     let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
     let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let mut st = 0;
-    for (idx, f) in files.iter().enumerate() {
-        let data = match read_all_input(f, io, cwd, "tail") { Ok(d) => d, Err(()) => { st = 1; continue; } };
-        if show_hdr {
-            let hdr = format!("{}==> {} <==\n", if idx > 0 { "\n" } else { "" }, if f == "-" { "standard input" } else { f.as_str() });
-            if let Err(e) = out.write_all(hdr.as_bytes()) { return finish_w(Err(e), st); }
-        }
+    let mut header = show_hdr.then_some(true);
+    for f in files {
+        let file = match range_input(f, io, cwd, "tail", &mut out, &mut header, false) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(SIGPIPE) => return SIGPIPE,
+            Err(_) => { st = 1; continue; }
+        };
+        let data = match read_contents(&file, f, io, "tail") { Ok(d) => d, Err(()) => { st = 1; continue; } };
         let start = if by_bytes {
             if plus { (count.saturating_sub(1) as usize).min(data.len()) }
             else { data.len().saturating_sub(count as usize) }
@@ -492,8 +478,6 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 k += 1;
             }
             pos
-        } else if count == 0 {
-            data.len()
         } else {
             let mut end = data.len();
             if end > 0 && data[end - 1] == sep { end -= 1; }
@@ -568,24 +552,39 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                 _ => { io.err(&format!("wc: unrecognized option '{}'\n", a)); return 1; }
             }
         } else {
-            files.push(a.clone());
+            files.push(a.as_str());
         }
     }
     if !(fl || fw || fc || fm || f_l) {
         fl = true; fw = true; fc = true;
     }
     let no_args = files.is_empty();
-    if no_args { files.push("-".into()); }
+    if no_args { files.push("-"); }
     let num_cols = fl as usize + fw as usize + fc as usize + fm as usize + f_l as usize;
 
-    struct Counts { l: u64, w: u64, c: u64, m: u64, max_l: u64, name: Option<String> }
+    #[derive(Default)]
+    struct Counts<'a> { l: u64, w: u64, c: u64, m: u64, max_l: u64, name: Option<&'a str> }
     let mut rows: Vec<Counts> = Vec::new();
     let mut st = 0;
-    let mut tot = Counts { l: 0, w: 0, c: 0, m: 0, max_l: 0, name: Some("total".into()) };
+    let mut tot = Counts { name: Some("total"), ..Counts::default() };
+    let single = num_cols == 1 && files.len() == 1;
+    let mut nonregular = false;
 
-    for f in &files {
-        let mut rd = match open_reader(f, io, cwd, "wc") { Ok(r) => r, Err(()) => { st = 1; continue; } };
-        let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
+    for &f in &files {
+        let mut rd = match open_reader(f, io, cwd, "wc") {
+            Ok(r) => r,
+            Err(e) => {
+                st = 1;
+                // GNU wc prints zero counts for a read error, not for an open failure.
+                if e == ErrorKind::IsADirectory {
+                    nonregular = true;
+                    rows.push(Counts { name: Some(f), ..Counts::default() });
+                }
+                continue;
+            }
+        };
+        if !single && !nonregular { nonregular = !crate::builtins::is_seekable_file(&rd); }
         let (mut l, mut w, mut c, mut m, mut max_l, mut cur_l) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut in_word = false;
         loop {
@@ -627,20 +626,17 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
         }
         if cur_l > max_l { max_l = cur_l; }
         tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
-        rows.push(Counts { l, w, c, m, max_l, name: if no_args { None } else { Some(f.clone()) } });
+        rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
     }
     let tot_c = tot.c;
     // R12: print `total` whenever >= 2 file arguments were specified (even if one failed to open)
     if files.len() > 1 {
         rows.push(tot);
     }
-    // GNU wc column width: 1 if single col & single file/stdin; 7 if stdin is non-regular (pipe)
-    // with multiple cols; otherwise max digit width of total byte count and displayed counts.
-    let stdin_is_file = no_args && io.fds[0].as_deref().and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file());
-    let width = if num_cols == 1 && files.len() == 1 {
+    // A stream or directory sets a minimum width of seven, except for a
+    // single count on one input. A single-column pipeline needs no stat.
+    let width = if single {
         1usize
-    } else if no_args && !stdin_is_file {
-        7usize
     } else {
         let mut max_v = tot_c;
         for r in &rows {
@@ -650,7 +646,7 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
             if fm { max_v = max_v.max(r.m); }
             if f_l { max_v = max_v.max(r.max_l); }
         }
-        format!("{}", max_v).len().max(1)
+        format!("{}", max_v).len().max(if nonregular { 7 } else { 1 })
     };
     let mut out = String::new();
     for r in &rows {
@@ -838,8 +834,7 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
     if start >= end { b"" } else { &line[start..end] }
 }
 
-#[inline]
-fn parse_leading_num(b: &[u8]) -> f64 {
+fn leading_num(b: &[u8]) -> (f64, usize) {
     let mut i = 0;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
     let start = i;
@@ -850,8 +845,8 @@ fn parse_leading_num(b: &[u8]) -> f64 {
         else if b[i] == b'.' && !dot { dot = true; i += 1; }
         else { break; }
     }
-    if i == start { return 0.0; }
-    std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
+    let n = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    (n, i)
 }
 
 #[inline]
@@ -917,17 +912,7 @@ fn parse_general_num(b: &[u8]) -> f64 {
 
 #[inline]
 fn parse_human_num(b: &[u8]) -> f64 {
-    let mut i = 0;
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
-    let start = i;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') { i += 1; }
-    let mut dot = false;
-    while i < b.len() {
-        if b[i].is_ascii_digit() { i += 1; }
-        else if b[i] == b'.' && !dot { dot = true; i += 1; }
-        else { break; }
-    }
-    let v = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let (v, i) = leading_num(b);
     let mult = match b.get(i).copied() {
         Some(b'K' | b'k') => 1024.0,
         Some(b'M') => 1024.0 * 1024.0,
@@ -968,25 +953,83 @@ fn hash_random_key(b: &[u8], seed: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-fn cmp_version(a: &[u8], b: &[u8]) -> Ordering {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
-            let si = i; while i < a.len() && a[i].is_ascii_digit() { i += 1; }
-            let sj = j; while j < b.len() && b[j].is_ascii_digit() { j += 1; }
-            let na = &a[si..i];
-            let nb = &b[sj..j];
-            let ta = na.iter().position(|&c| c != b'0').map_or(&b""[..], |p| &na[p..]);
-            let tb = nb.iter().position(|&c| c != b'0').map_or(&b""[..], |p| &nb[p..]);
-            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-            if ord != Ordering::Equal { return ord; }
+// File-version order: compare the stem before archive suffixes (.tar.gz),
+// then the whole key. Compute the suffix boundary once, not on each comparison.
+fn version_stem(s: &[u8]) -> usize {
+    // A leading dot belongs to the name. A later dot tentatively starts
+    // a suffix: a digit or a second dot immediately after it cancels it.
+    let mut end = s.len();
+    let mut after_dot = false;
+    for (i, &c) in s.iter().enumerate().skip(1) {
+        if c == b'.' && !after_dot {
+            end = end.min(i);
+            after_dot = true;
         } else {
-            let ord = a[i].cmp(&b[j]);
-            if ord != Ordering::Equal { return ord; }
-            i += 1; j += 1;
+            if !(c.is_ascii_alphabetic() || c == b'~' || (!after_dot && c.is_ascii_digit())) {
+                end = s.len();
+            }
+            after_dot = false;
         }
     }
-    a.len().cmp(&b.len())
+    end
+}
+
+// Cache the first digit run in the stem. Only use unequal values after an
+// exact prefix match; saturation and unusually long prefixes fall back to
+// the lossless comparator. Keep the offset small so PreKey stays compact.
+fn version_number(s: &[u8]) -> (u16, u32) {
+    let Some(i) = s.iter().position(u8::is_ascii_digit) else { return (0, 0) };
+    let Ok(offset) = u16::try_from(i) else { return (0, 0) };
+    let mut n = 0u32;
+    for &b in &s[i..] {
+        if !b.is_ascii_digit() { break; }
+        n = n.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+    }
+    (offset, n)
+}
+
+fn cmp_version(mut a: &[u8], mut b: &[u8]) -> Ordering {
+    fn rank(c: Option<&u8>) -> i16 {
+        match c.copied() {
+            Some(b'~') => -1,
+            None | Some(b'0'..=b'9') => 0,
+            Some(c) if c.is_ascii_alphabetic() => c as i16,
+            Some(c) => 256 + c as i16,
+        }
+    }
+    while !a.is_empty() || !b.is_empty() {
+        while a.first().is_some_and(|c| !c.is_ascii_digit()) || b.first().is_some_and(|c| !c.is_ascii_digit()) {
+            let ord = rank(a.first()).cmp(&rank(b.first()));
+            if ord != Ordering::Equal { return ord; }
+            a = &a[1..];
+            b = &b[1..];
+        }
+        // Compare arbitrarily long digit runs without parsing or allocating.
+        while a.first() == Some(&b'0') { a = &a[1..]; }
+        while b.first() == Some(&b'0') { b = &b[1..]; }
+        let mut diff = Ordering::Equal;
+        while a.first().is_some_and(u8::is_ascii_digit) && b.first().is_some_and(u8::is_ascii_digit) {
+            if diff == Ordering::Equal { diff = a[0].cmp(&b[0]); }
+            a = &a[1..];
+            b = &b[1..];
+        }
+        if a.first().is_some_and(u8::is_ascii_digit) { return Ordering::Greater; }
+        if b.first().is_some_and(u8::is_ascii_digit) { return Ordering::Less; }
+        if diff != Ordering::Equal { return diff; }
+    }
+    Ordering::Equal
+}
+
+fn version_order(a: &[u8], ai: usize, b: &[u8], bi: usize) -> Ordering {
+    fn group(s: &[u8]) -> u8 {
+        match s { b"" => 0, b"." => 1, b".." => 2, [b'.', ..] => 3, _ => 4 }
+    }
+    let ord = group(a).cmp(&group(b));
+    if ord != Ordering::Equal { return ord; }
+    let (x, y) = (&a[..ai], &b[..bi]);
+    let ord = if (ai != a.len() || bi != b.len()) && x == y { cmp_version(a, b) } else { cmp_version(x, y) };
+    // Git for Windows coreutils 8.32 retains different zero spellings even with -u.
+    ord.then_with(|| a.cmp(b))
 }
 
 /// Pre-computed Schwartzian sort key (computed once per line instead of O(N log N) times).
@@ -995,7 +1038,7 @@ enum PreKey<'a> {
     Num(f64),
     Month(u8),
     Rand(u64, &'a [u8]),
-    Version(&'a [u8]),
+    Version(&'a [u8], usize, u16, u32),
     Folded(Vec<u8>),
 }
 
@@ -1006,7 +1049,7 @@ impl<'a> PreKey<'a> {
             while slice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { slice = &slice[1..]; }
         }
         if fl.numeric {
-            PreKey::Num(parse_leading_num(slice))
+            PreKey::Num(leading_num(slice).0)
         } else if fl.general_num {
             PreKey::Num(parse_general_num(slice))
         } else if fl.human_num {
@@ -1016,7 +1059,9 @@ impl<'a> PreKey<'a> {
         } else if fl.random {
             PreKey::Rand(hash_random_key(slice, rand_seed), slice)
         } else if fl.version {
-            PreKey::Version(slice)
+            let end = version_stem(slice);
+            let (prefix, number) = version_number(&slice[..end]);
+            PreKey::Version(slice, end, prefix, number)
         } else if fl.ignore_case || fl.dict_order || fl.ignore_nonprinting {
             let v: Vec<u8> = slice.iter().copied()
                 .filter(|c| (!fl.dict_order || c.is_ascii_alphanumeric() || *c == b' ' || *c == b'\t')
@@ -1036,7 +1081,12 @@ impl<'a> PreKey<'a> {
             (PreKey::Num(a), PreKey::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
             (PreKey::Month(a), PreKey::Month(b)) => a.cmp(b),
             (PreKey::Rand(ha, a), PreKey::Rand(hb, b)) => ha.cmp(hb).then_with(|| a.cmp(b)),
-            (PreKey::Version(a), PreKey::Version(b)) => cmp_version(a, b),
+            (PreKey::Version(a, ai, ap, an), PreKey::Version(b, bi, bp, bn)) => {
+                if an != bn && *an != 0 && *bn != 0 && ap == bp
+                    && (*ap == 0 || a[..*ap as usize] == b[..*bp as usize]) {
+                    an.cmp(bn)
+                } else { version_order(a, *ai, b, *bi) }
+            }
             (PreKey::Folded(a), PreKey::Folded(b)) => a.cmp(b),
             _ => Ordering::Equal,
         };
@@ -1161,33 +1211,48 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Err(()) => return 2,
         }
     }
-    let mut lines: Vec<&[u8]> = Vec::new();
-    for b in &bufs {
-        lines.extend(split_records(b, sep));
+    // Merge builds its own runs. Avoid splitting every file twice.
+    let mut lines = Vec::new();
+    if !merge || check {
+        for b in &bufs {
+            if lines.is_empty() { lines = split_records(b, sep); }
+            else { lines.extend(split_records(b, sep)); }
+        }
     }
+    stable |= unique;
 
     let rand_seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
         ^ ((std::process::id() as u64) << 32)
         ^ (&lines as *const Vec<&[u8]> as u64);
 
-    // Check mode (-c / -C)
-    if check {
-        let cmp_pair = |a: &[u8], b: &[u8]| -> Ordering {
-            if keys.is_empty() {
-                PreKey::build(a, &gflags, rand_seed).cmp_with(&PreKey::build(b, &gflags, rand_seed), gflags.reverse)
-            } else {
-                for ks in &keys {
-                    let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
-                    let ka = extract_key(a, ks, delim, fl.ignore_blanks);
-                    let kb = extract_key(b, ks, delim, fl.ignore_blanks);
-                    let ord = PreKey::build(ka, fl, rand_seed).cmp_with(&PreKey::build(kb, fl, rand_seed), fl.reverse);
-                    if ord != Ordering::Equal { return ord; }
-                }
-                Ordering::Equal
+    let last_rev = gflags.reverse;
+    let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
+        if keys.is_empty() {
+            PreKey::build(a, &gflags, rand_seed).cmp_with(&PreKey::build(b, &gflags, rand_seed), gflags.reverse)
+        } else {
+            for ks in &keys {
+                let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
+                let ka = extract_key(a, ks, delim, fl.ignore_blanks);
+                let kb = extract_key(b, ks, delim, fl.ignore_blanks);
+                let ord = PreKey::build(ka, fl, rand_seed).cmp_with(&PreKey::build(kb, fl, rand_seed), fl.reverse);
+                if ord != Ordering::Equal { return ord; }
             }
-        };
+            Ordering::Equal
+        }
+    };
+    let cmp_full = |a: &[u8], b: &[u8]| -> Ordering {
+        let ord = cmp_keys(a, b);
+        if ord != Ordering::Equal || stable {
+            ord
+        } else {
+            let lr = a.cmp(b);
+            if last_rev { lr.reverse() } else { lr }
+        }
+    };
+    // Check mode (-c / -C) uses the same tie-break as sorting and merging.
+    if check {
         for idx in 1..lines.len() {
-            let ord = cmp_pair(lines[idx - 1], lines[idx]);
+            let ord = cmp_full(lines[idx - 1], lines[idx]);
             let bad = if unique { ord != Ordering::Less } else { ord == Ordering::Greater };
             if bad {
                 if !check_quiet {
@@ -1210,31 +1275,7 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
         // GNU sort -m: k-way merge of already-sorted input files (preserving intra-file order)
         let runs: Vec<Vec<&[u8]>> = bufs.iter().map(|b| split_records(b, sep)).collect();
         let mut pos = vec![0usize; runs.len()];
-        let last_rev = gflags.reverse && keys.is_empty();
-        let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
-            if keys.is_empty() {
-                PreKey::build(a, &gflags, rand_seed).cmp_with(&PreKey::build(b, &gflags, rand_seed), gflags.reverse)
-            } else {
-                for ks in &keys {
-                    let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
-                    let ka = extract_key(a, ks, delim, fl.ignore_blanks);
-                    let kb = extract_key(b, ks, delim, fl.ignore_blanks);
-                    let ord = PreKey::build(ka, fl, rand_seed).cmp_with(&PreKey::build(kb, fl, rand_seed), fl.reverse);
-                    if ord != Ordering::Equal { return ord; }
-                }
-                Ordering::Equal
-            }
-        };
-        let cmp_full = |a: &[u8], b: &[u8]| -> Ordering {
-            let ord = cmp_keys(a, b);
-            if ord != Ordering::Equal || stable {
-                ord
-            } else {
-                let lr = a.cmp(b);
-                if last_rev { lr.reverse() } else { lr }
-            }
-        };
-        let mut merged: Vec<&[u8]> = Vec::with_capacity(lines.len());
+        let mut merged: Vec<&[u8]> = Vec::with_capacity(runs.iter().map(Vec::len).sum());
         loop {
             let mut best: Option<usize> = None;
             for r in 0..runs.len() {
@@ -1264,71 +1305,57 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         lines = merged;
     } else if plain_bytes {
-        if gflags.reverse {
-            lines.sort_unstable_by(|a, b| b.cmp(a));
-        } else {
-            lines.sort_unstable();
-        }
-        if unique {
-            lines.dedup();
-        }
-    } else if keys.len() <= 1 {
-        // Schwartzian single-key fast path (covers whole-line -n/-M/-R/-f and single -k3 / -k3,3n)
-        let fl = if keys.len() == 1 && keys[0].has_own_flags { &keys[0].flags } else { &gflags };
-        let rev = fl.reverse;
-        let last_rev = gflags.reverse && keys.is_empty();
-        let mut keyed: Vec<(PreKey<'_>, &[u8])> = lines
-            .iter()
-            .map(|&l| {
-                let slice = if keys.len() == 1 { extract_key(l, &keys[0], delim, fl.ignore_blanks) } else { l };
-                (PreKey::build(slice, fl, rand_seed), l)
-            })
-            .collect();
-        keyed.sort_by(|(ka, la), (kb, lb)| {
-            let ord = ka.cmp_with(kb, rev);
-            if ord != Ordering::Equal || stable {
-                ord
-            } else {
-                let lr = la.cmp(lb);
-                if last_rev { lr.reverse() } else { lr }
-            }
-        });
-        if unique {
-            keyed.dedup_by(|(kb, _), (ka, _)| ka.cmp_with(kb, rev) == Ordering::Equal);
-        }
-        lines = keyed.into_iter().map(|(_, l)| l).collect();
+        lines.sort_unstable();
+        if gflags.reverse { lines.reverse(); }
+        if unique { lines.dedup(); }
     } else {
-        // Schwartzian multi-key path
-        let mut keyed: Vec<(Vec<PreKey<'_>>, &[u8])> = lines
-            .iter()
-            .map(|&l| {
-                let ks_vec = keys
-                    .iter()
-                    .map(|ks| {
-                        let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
-                        let slice = extract_key(l, ks, delim, fl.ignore_blanks);
-                        PreKey::build(slice, fl, rand_seed)
-                    })
-                    .collect();
-                (ks_vec, l)
-            })
-            .collect();
-        let revs: Vec<bool> = keys.iter().map(|ks| if ks.has_own_flags { ks.flags.reverse } else { gflags.reverse }).collect();
-        let cmp_kvec = |a: &[PreKey<'_>], b: &[PreKey<'_>]| -> Ordering {
-            for idx in 0..revs.len() {
-                let ord = a[idx].cmp_with(&b[idx], revs[idx]);
+        // Store numeric keys densely: one f64 per line instead of a tagged
+        // union per line. Both layouts share the stable index sort below.
+        let width = keys.len().max(1);
+        let single = keys.first().filter(|k| k.has_own_flags).map_or(&gflags, |k| &k.flags);
+        let mut numbers = Vec::new();
+        let mut table = Vec::new();
+        if width == 1 && single.numeric {
+            numbers.reserve_exact(lines.len());
+            for &line in &lines {
+                let value = keys.first().map_or(line, |k| extract_key(line, k, delim, single.ignore_blanks));
+                numbers.push(leading_num(value).0);
+            }
+        } else {
+            table.reserve_exact(lines.len() * width);
+            for &line in &lines {
+                if keys.is_empty() {
+                    table.push(PreKey::build(line, &gflags, rand_seed));
+                } else {
+                    for k in &keys {
+                        let fl = if k.has_own_flags { &k.flags } else { &gflags };
+                        table.push(PreKey::build(extract_key(line, k, delim, fl.ignore_blanks), fl, rand_seed));
+                    }
+                }
+            }
+        }
+        let compare = |i: usize, j: usize| {
+            if !numbers.is_empty() {
+                let ord = numbers[i].partial_cmp(&numbers[j]).unwrap_or(Ordering::Equal);
+                return if single.reverse { ord.reverse() } else { ord };
+            }
+            if width == 1 { return table[i].cmp_with(&table[j], single.reverse); }
+            for (k, spec) in keys.iter().enumerate() {
+                let reverse = if spec.has_own_flags { spec.flags.reverse } else { gflags.reverse };
+                let ord = table[i * width + k].cmp_with(&table[j * width + k], reverse);
                 if ord != Ordering::Equal { return ord; }
             }
             Ordering::Equal
         };
-        keyed.sort_by(|(ka, la), (kb, lb)| {
-            let ord = cmp_kvec(ka, kb);
-            if ord != Ordering::Equal || stable { ord } else { la.cmp(lb) }
+        let mut order: Vec<_> = (0..lines.len()).collect();
+        order.sort_by(|&i, &j| {
+            let ord = compare(i, j);
+            if ord != Ordering::Equal || stable { ord }
+            else if gflags.reverse { lines[j].cmp(lines[i]) }
+            else { lines[i].cmp(lines[j]) }
         });
-        if unique {
-            keyed.dedup_by(|(kb, _), (ka, _)| cmp_kvec(ka, kb) == Ordering::Equal);
-        }
-        lines = keyed.into_iter().map(|(_, l)| l).collect();
+        if unique { order.dedup_by(|a, b| compare(*a, *b) == Ordering::Equal); }
+        lines = order.into_iter().map(|i| lines[i]).collect();
     }
 
     let write_to = |w: &mut dyn Write| -> std::io::Result<()> {
@@ -1553,7 +1580,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut st = 0;
 
     for f in &files {
-        let rd = match open_reader(f, io, cwd, "cut") { Ok(r) => r, Err(()) => { st = 1; continue; } };
+        let rd = match open_reader(f, io, cwd, "cut") { Ok(r) => r, Err(_) => { st = 1; continue; } };
         let mut br = BufReader::with_capacity(64 * 1024, rd);
         let mut buf = Vec::new();
         loop {
@@ -3200,7 +3227,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut data = Vec::new();
     let need = limit.map(|l| skip.saturating_add(l));
     for f in &files {
-        let mut rd = match open_reader(f, io, cwd, "od") { Ok(r) => r, Err(()) => return 1 };
+        let mut rd = match open_reader(f, io, cwd, "od") { Ok(r) => r, Err(_) => return 1 };
         let mut buf = [0u8; 8192];
         loop {
             let want = match need {
