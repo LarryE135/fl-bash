@@ -2,6 +2,21 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.4] - 2026-12-12
+
+### Fixed
+- **Shell invocation and redirection**: `-n` checks syntax without running commands or creating files. Handle combined flags, `--`, `-s`, and invalid options consistently. Reject ambiguous redirections, including `$(<file)` with a multi-field target, before opening a file.
+- **Execution and scope**: correct `errexit` and `ERR` trap propagation, `BASH_SUBSHELL`, trace output descriptors, `local -`, `declare -g`, temporary assignments, and `wait -n -p`. Subshells no longer consume their parent's jobs.
+- **Expansion and input**: preserve empty quoted fields during IFS splitting, handle sparse arrays and name references to array elements, and respect case attributes. `read -n/-N` counts UTF-8 characters. `mapfile` and `readarray` handle callbacks, custom delimiters, offsets and limited reads without consuming later records.
+- **Text tools**: distinguish NUL-delimited records (`grep -z`) from NUL-terminated filenames (`-Z`); fix match limits, context and status. Correct `sed` zero-address ranges, `sort -V` and multi-key ties, and `head`, `tail` and `wc` handling of zero counts, missing files, directories and shared input.
+
+### Performance
+- Avoid copying whole arrays for common queries and updates. Batch unrestricted `mapfile` reads, reuse sort keys and reduce redundant command lookup and file handling. No new dependencies.
+
+### Verification and limits
+- Added 17 black-box Rust tests and a [406-case differential suite](tests/compat-edge/README.md) covering script files, `-c`, standby and CLI options. Against Git for Windows Bash 5.3.15, the number of cases with differing exit status, stdout or final files fell from 179 in v1.0.3 to 9. Another 24 differ only in stderr bytes. These are selected cases, not a general compatibility rate.
+- **Known differences**: avoid `exec {fd}>file` (the target can be truncated before the unsupported command fails). A later syntax error can prevent earlier lines from executing. Alias expansion, shared script stdin, CRLF, read timeouts, POSIX longest matches and non-BMP characters also have differences from the reference.
+
 ## [1.0.3] - 2026-12-05
 
 ### Fixed

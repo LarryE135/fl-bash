@@ -41,7 +41,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
     Ok(match name {
         ":" | "true" => 0,
         "false" => 1,
-        "echo" => echo(args, io),
+        "echo" => echo(sh, args, io),
         "printf" => return printf_builtin(sh, args, io),
         "cd" => cd(sh, args, io),
         "pwd" => {
@@ -56,16 +56,36 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         }
         "unset" => {
             let mut funcs = false;
+            let mut vars_only = false;
+            let mut nrefs = false;
             let mut st = 0;
             for a in args {
                 match a.as_str() {
                     "-f" => funcs = true,
-                    "-v" => funcs = false,
-                    "-n" => {}
+                    "-v" => { funcs = false; vars_only = true; }
+                    "-n" => nrefs = true,
                     _ => {
                         if funcs {
                             sh.funcs.remove(a);
-                        } else if let Some((n, _)) = crate::expand::split_subscripted(a) {
+                            continue;
+                        } else if nrefs {
+                            if sh.lookup_raw(a).is_some_and(|v| v.nref) {
+                                if let Err(e) = sh.unset_raw(a) {
+                                    sh.errmsg(io, &format!("unset: {}", e));
+                                    st = 1;
+                                }
+                            }
+                            continue;
+                        }
+                        // With no explicit -v, fall back to a function only if
+                        // the *original* name did not denote a variable.
+                        if !vars_only && sh.funcs.contains_key(a) && sh.lookup_raw(a).is_none() {
+                            sh.funcs.remove(a);
+                            continue;
+                        }
+                        let target = sh.resolve_ref(a);
+                        let a = target.as_ref();
+                        if let Some((n, sub)) = crate::expand::split_subscripted(a) {
                             // `unset 'a[SUB]'`: nothing to do for an unset array (bash does not
                             // evaluate SUB then); otherwise SUB is evaluated and an error fails
                             // the command, never falling back to the last or first element
@@ -81,7 +101,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 // `a[]`: bash ignores it
                                 Err(crate::expand::TargetErr::Invalid) => continue,
                             };
-                            let mut v = match sh.lookup(n).cloned() {
+                            let v = match sh.binding_mut(n, false) {
                                 Some(v) => v,
                                 None => continue,
                             };
@@ -92,10 +112,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                             }
                             match (t, &mut v.val) {
                                 // `unset 'a[@]'` empties an indexed array; it stays declared
-                                // (bash: `declare -a a`)
+                                // and retains its initialized/unset state.
                                 (crate::expand::ElemTarget::All, Value::Arr(m)) => {
                                     m.clear();
-                                    v.unset = true;
                                 }
                                 (crate::expand::ElemTarget::All, Value::Str(_)) => {
                                     if let Err(e) = sh.unset_var(n) {
@@ -106,7 +125,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 }
                                 // associative: `@` / `*` are ordinary keys (bash 5.2)
                                 (crate::expand::ElemTarget::All, Value::Assoc(m)) => {
-                                    m.remove(&a[n.len() + 1..a.len() - 1]);
+                                    m.remove(sub);
                                 }
                                 (crate::expand::ElemTarget::Elem(_, key, _), Value::Assoc(m)) => {
                                     m.remove(&key);
@@ -135,19 +154,21 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 }
                                 (crate::expand::ElemTarget::Var(_), _) => continue,
                             }
-                            set_whole(sh, n, v);
-                        } else if let Err(e) = sh.unset_var(a) {
+                        } else if let Err(e) = sh.unset_raw(a) {
                             sh.errmsg(io, &format!("unset: {}", e));
                             st = 1;
-                        } else if !sh.globals.contains_key(a.as_str()) && sh.lookup(a).is_none() {
-                            sh.funcs.remove(a.as_str()).map(|_| ());
                         }
                     }
                 }
             }
             st
         }
-        "set" => return set_builtin(sh, args, io),
+        "set" => {
+            let st = set_builtin(sh, args, io)?;
+            // The source is already parsed. Unwind even a loop or an && list immediately.
+            if sh.opts.noexec { return Err(Flow::Exit(st)); }
+            st
+        }
         "shift" => {
             let n: usize = match args.first() {
                 None => 1,
@@ -257,7 +278,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             0
         }
         "disown" => {
-            let mut j = sh.jobs.lock().unwrap();
+            let j = &mut sh.jobs;
             let specs: Vec<&String> = args.iter().filter(|a| !a.starts_with('-') || a.starts_with("%")).collect();
             if specs.is_empty() || args.iter().any(|a| a == "-a") {
                 if args.iter().any(|a| a == "-a") || j.list.len() > 0 && specs.is_empty() {
@@ -364,9 +385,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             }
             0
         }
-        "mapfile" | "readarray" => mapfile(sh, args, io),
+        "mapfile" | "readarray" => return mapfile(sh, args, io),
         "kill" => kill(sh, args, io),
-        "exec" => return sh.exec_builtin(argv, &[], io, &[]),
+        "exec" => return sh.exec_builtin(argv, vec![], io),
         _ => 127,
     })
 }
@@ -379,21 +400,17 @@ fn print_dirs(sh: &Shell, io: &Io) {
     io.out(&format!("{}\n", v.join(" ")));
 }
 
-fn set_whole(sh: &mut Shell, name: &str, v: Var) {
-    let owned = sh.resolve_ref(name).into_owned();
-    let name = owned.as_str();
-    for f in sh.locals.iter_mut().rev() {
-        if f.contains_key(name) {
-            f.insert(name.to_string(), v);
-            return;
-        }
-    }
-    sh.globals.insert(name.to_string(), v);
-}
-
 // ------------------------------------------------------------------ echo
 
-pub fn echo(args: &[String], io: &Io) -> i32 {
+fn write_stdout(sh: &Shell, name: &str, io: &Io, out: &[u8]) -> i32 {
+    if out.is_empty() || io.write(1, out) { return 0; }
+    if io.fds[1].is_none() {
+        sh.errmsg(io, &format!("{}: write error: Bad file descriptor", name));
+    }
+    1
+}
+
+fn echo(sh: &Shell, args: &[String], io: &Io) -> i32 {
     let mut newline = true;
     let mut esc = false;
     let mut i = 0;
@@ -432,10 +449,7 @@ pub fn echo(args: &[String], io: &Io) -> i32 {
     if newline && !stop {
         out.push(b'\n');
     }
-    if !io.write(1, &out) {
-        return 1;
-    }
-    0
+    write_stdout(sh, "echo", io, &out)
 }
 
 fn push_char_raw(out: &mut Vec<u8>, c: char) {
@@ -653,7 +667,7 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
         return Ok(2);
     }
-    let (out, st, errs) = format_printf_bytes(&args[0], &args[1..]);
+    let (out, st, errs) = format_printf_bytes(sh, &args[0], &args[1..]);
     for e in errs {
         sh.errmsg(io, &format!("printf: {}", e));
     }
@@ -677,9 +691,7 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 return Ok(1);
             }
         }
-        None => {
-            io.write(1, &out);
-        }
+        None => return Ok(st | write_stdout(sh, "printf", io, &out)),
     }
     Ok(st)
 }
@@ -905,7 +917,7 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Byte-accurate printf formatter. Returns (raw output bytes, status, error messages).
-pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<String>) {
+fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<String>) {
     let f: Vec<char> = fmt.chars().collect();
     let mut out: Vec<u8> = Vec::new();
     let mut ai = 0usize;
@@ -913,6 +925,7 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
     let mut errs = vec![];
     loop {
         let start_ai = ai;
+        let start_len = out.len();
         let mut i = 0;
         let mut used_arg = false;
         while i < f.len() {
@@ -1059,14 +1072,14 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
                 if let Some(close) = f[j..].iter().position(|&c| c == ')').map(|k| j + k) {
                     if f.get(close + 1) == Some(&'T') {
                         let tf: String = f[j + 1..close].iter().collect();
-                        let arg = args.get(ai).cloned();
+                        let arg = args.get(ai).map(String::as_str);
                         ai += 1;
                         used_arg = true;
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
-                        let t = match arg.as_deref().map(str::trim) {
+                        let t = match arg.map(str::trim) {
                             None | Some("") | Some("-1") | Some("-2") => now,
                             Some(a) => parse_num_arg(a, &mut errs).0,
                         };
@@ -1097,7 +1110,7 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
             }
             let conv = f[j];
             i = j + 1;
-            let arg = args.get(ai).cloned();
+            let arg = args.get(ai).map(String::as_str);
             if !matches!(conv, '%') {
                 ai += 1;
                 used_arg = true;
@@ -1105,9 +1118,22 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
             let left = flags.contains('-');
             let zero = flags.contains('0') && !left;
             let body: Vec<u8> = match conv {
+                'n' => {
+                    if let Some(name) = arg.filter(|n| !n.is_empty()) {
+                        if !crate::parser::is_name(name) {
+                            errs.push(format!("printf: `{}': not a valid identifier", name));
+                            return (out, 1, errs);
+                        }
+                        if let Err(e) = sh.set_var_int(name, (out.len() - start_len) as i64) {
+                            errs.push(format!("printf: {}", e));
+                            return (out, 1, errs);
+                        }
+                    }
+                    continue;
+                }
                 's' => {
                     let a = arg.unwrap_or_default();
-                    let raw = crate::shell::decode_raw_bytes(&a);
+                    let raw = crate::shell::decode_raw_bytes(a);
                     if let Some(p) = prec {
                         raw[..raw.len().min(p)].to_vec()
                     } else {
@@ -1115,21 +1141,21 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
                     }
                 }
                 'b' => {
-                    let (bs, stop) = interpret_escapes_bytes(&arg.unwrap_or_default(), true, true);
+                    let (bs, stop) = interpret_escapes_bytes(arg.unwrap_or_default(), true, true);
                     if stop {
                         out.extend_from_slice(&bs);
                         return (out, st, errs);
                     }
                     bs
                 }
-                'q' => shell_quote(&arg.unwrap_or_default()).into_bytes(),
+                'q' => shell_quote(arg.unwrap_or_default()).into_bytes(),
                 'c' => {
                     let a = arg.unwrap_or_default();
-                    let raw = crate::shell::decode_raw_bytes(&a);
+                    let raw = crate::shell::decode_raw_bytes(a);
                     raw.first().map(|&b| vec![b]).unwrap_or_default()
                 }
                 'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
-                    let (v, ok) = parse_num_arg(arg.as_deref().unwrap_or("0"), &mut errs);
+                    let (v, ok) = parse_num_arg(arg.unwrap_or("0"), &mut errs);
                     if !ok {
                         st = 1;
                     }
@@ -1179,7 +1205,7 @@ pub fn format_printf_bytes(fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<Str
                     format!("{}{}", sign, digits).into_bytes()
                 }
                 'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-                    let (v, ok) = parse_float_arg(arg.as_deref().unwrap_or("0"), &mut errs);
+                    let (v, ok) = parse_float_arg(arg.unwrap_or("0"), &mut errs);
                     if !ok {
                         st = 1;
                     }
@@ -1295,6 +1321,16 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
 // ------------------------------------------------------------- declare
 
+fn sorted_vars(sh: &Shell) -> Vec<(&String, &Var)> {
+    let mut names: Vec<_> = sh.globals.iter().collect();
+    for frame in &sh.locals {
+        names.retain(|(n, _)| !frame.contains_key(*n));
+        names.extend(frame);
+    }
+    names.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    names
+}
+
 pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32> {
     let mut flags_on = String::new();
     let mut flags_off = String::new();
@@ -1342,7 +1378,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         // list functions
         let mut names: Vec<&String> = sh.funcs.keys().collect();
-        names.sort();
+        names.sort_unstable();
         let mut st = 0;
         if items.is_empty() {
             for n in names {
@@ -1367,28 +1403,24 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
     }
     if items.is_empty() {
         // print variables
-        let mut names: Vec<(String, Var)> = sh.globals.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for f in &sh.locals {
-            for (k, v) in f {
-                names.retain(|(n, _)| n != k);
-                names.push((k.clone(), v.clone()));
-            }
-        }
-        names.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, v) in names {
+        for (k, v) in sorted_vars(sh) {
             if (export || cmd == "export") && !v.exported {
                 continue;
             }
             if readonly && !v.readonly {
                 continue;
             }
-            io.out(&format!("{}\n", describe_var(&k, &v)));
+            io.out(&format!("{}\n", describe_var(k, v)));
         }
         return Ok(0);
     }
     let mut st = 0;
     for it in items {
         let (name, assign): (String, Option<Assign>) = match it {
+            DeclArg::Word(w) if cmd == "local" && w == "-" => {
+                sh.local_opts.get_or_insert(sh.opts.set);
+                continue;
+            }
             DeclArg::Assign(a) => (a.name.clone(), Some(a)),
             DeclArg::Word(w) => {
                 if let Some(eq) = w.find('=') {
@@ -1419,7 +1451,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             continue;
         }
         if flags_on.contains('p') {
-            match sh.lookup(&name) {
+            match sh.lookup_raw(&name) {
                 Some(v) => {
                     io.out(&format!("{}\n", describe_var(&name, v)));
                 }
@@ -1428,6 +1460,15 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     st = 1;
                 }
             }
+            continue;
+        }
+        // Bash 5.3 still resolves a subscripted assignment through the visible
+        // array. Whole-array and scalar declarations with -g target globals.
+        let global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset")
+            && !assign.as_ref().is_some_and(|a| a.index.is_some());
+        if is_local && sh.globals.get(&name).is_some_and(|v| v.readonly) {
+            sh.errmsg(io, &format!("{}: {}: readonly variable", cmd, name));
+            st = 1;
             continue;
         }
         if is_local {
@@ -1446,60 +1487,46 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 None => String::new(),
             };
             let v = Var { nref: true, unset: assign.is_none(), ..Var::new(target) };
-            let mut placed = false;
-            for f in sh.locals.iter_mut().rev() {
-                if f.contains_key(&name) {
-                    f.insert(name.clone(), v.clone());
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
+            if let Some(binding) = if global { sh.globals.get_mut(&name) } else { sh.lookup_mut_raw(&name) } {
+                *binding = v;
+            } else {
                 sh.globals.insert(name.clone(), v);
             }
             sh.has_nref = true;
             continue;
         }
-        // container type
-        if flags_on.contains('A') || flags_on.contains('a') {
-            let want_assoc = flags_on.contains('A');
-            let cur = sh.lookup(&name).cloned();
-            let needs = match &cur {
-                None => true,
-                Some(v) => v.unset || matches!((&v.val, want_assoc), (Value::Str(_), _) | (Value::Arr(_), true)),
-            };
-            if needs {
-                let mut v = cur.unwrap_or_else(|| Var::new(String::new()));
-                let keep_str = match &v.val {
-                    Value::Str(s) if !v.unset && !s.is_empty() => Some(s.clone()),
-                    _ => None,
-                };
-                v.val = if want_assoc {
-                    Value::Assoc(crate::shell::AMap::default())
-                } else {
-                    let mut m = BTreeMap::new();
-                    if let Some(s) = keep_str {
-                        m.insert(0, s);
-                    }
-                    Value::Arr(m)
-                };
-                v.unset = assign.is_none() && v.unset;
-                set_whole(sh, &name, v);
-            }
+        if assign.is_some() && sh.binding(&name, global).is_some_and(|v| v.readonly) {
+            sh.errmsg(io, &format!("{}: readonly variable", name));
+            st = 1;
+            continue;
         }
-        if flags_on.contains('i') {
-            if sh.lookup(&name).is_none() {
+        if flags_on.contains(['a', 'A', 'i', 'l', 'u']) || flags_off.contains(['i', 'l', 'u']) {
+            if sh.binding(&name, global).is_none() {
                 sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
             }
-            set_flag(sh, &name, |v| v.integer = true);
+            if let Some(v) = sh.binding_mut(&name, global) {
+                if flags_on.contains('A') && !matches!(v.val, Value::Assoc(_)) {
+                    v.val = Value::Assoc(crate::shell::AMap::default());
+                } else if flags_on.contains('a') {
+                    if let Value::Str(s) = &mut v.val {
+                        let mut m = BTreeMap::new();
+                        if !v.unset { m.insert(0, std::mem::take(s)); }
+                        v.val = Value::Arr(m);
+                    }
+                }
+                if flags_on.contains('i') { v.integer = true; }
+                if flags_off.contains('i') { v.integer = false; }
+                match (flags_on.contains('u'), flags_on.contains('l')) {
+                    (true, false) => v.case = b'u',
+                    (false, true) => v.case = b'l',
+                    (true, true) => v.case = 0,
+                    _ if v.case != 0 && flags_off.contains(v.case as char) => v.case = 0,
+                    _ => {}
+                }
+            }
         }
         if let Some(a) = assign {
-            if sh.lookup(&name).map_or(false, |v| v.readonly) {
-                sh.errmsg(io, &format!("{}: readonly variable", name));
-                st = 1;
-                continue;
-            }
-            match sh.do_assign(&a, io, false)? {
+            match sh.do_assign(&a, io, global)? {
                 Ok(()) => {}
                 Err(e) => {
                     // an integer variable's arithmetic failing ends the script like bash
@@ -1516,56 +1543,21 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     continue;
                 }
             }
-        } else if (export || readonly) && sh.lookup(&name).is_none() {
+        } else if (export || readonly) && sh.binding(&name, global).is_none() {
             sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
         }
-        if export {
-            set_flag(sh, &name, |v| v.exported = true);
-        }
-        if unexport {
-            set_flag(sh, &name, |v| v.exported = false);
-        }
-        if readonly {
-            set_flag(sh, &name, |v| v.readonly = true);
-        }
-        if flags_on.contains('l') || flags_on.contains('u') {
-            if let Some(s) = sh.get_str(&name) {
-                let s = if flags_on.contains('l') { s.to_lowercase() } else { s.to_uppercase() };
-                let _ = sh.set_var(&name, s);
+        if export || unexport || readonly {
+            if let Some(v) = if global { sh.globals.get_mut(&name) } else { sh.lookup_mut_raw(&name) } {
+                if export || unexport { v.exported = !unexport; }
+                v.readonly |= readonly;
             }
         }
     }
     Ok(st)
 }
 
-fn set_flag(sh: &mut Shell, name: &str, f: impl Fn(&mut Var)) {
-    for fr in sh.locals.iter_mut().rev() {
-        if let Some(v) = fr.get_mut(name) {
-            f(v);
-            return;
-        }
-    }
-    if let Some(v) = sh.globals.get_mut(name) {
-        f(v);
-    }
-}
-
 fn describe_var(name: &str, v: &Var) -> String {
-    let mut fl = String::new();
-    match v.val {
-        Value::Arr(_) => fl.push('a'),
-        Value::Assoc(_) => fl.push('A'),
-        _ => {}
-    }
-    if v.integer {
-        fl.push('i');
-    }
-    if v.readonly {
-        fl.push('r');
-    }
-    if v.exported {
-        fl.push('x');
-    }
+    let fl = v.flags();
     let fl = if fl.is_empty() { "--".to_string() } else { format!("-{}", fl) };
     if v.unset {
         return format!("declare {} {}", fl, name);
@@ -1586,7 +1578,7 @@ fn describe_var(name: &str, v: &Var) -> String {
 
 // ------------------------------------------------------------------ set
 
-fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
+pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
     match name {
         "errexit" | "e" => sh.opts.errexit = on,
         "errtrace" | "E" => sh.opts.errtrace = on,
@@ -1596,9 +1588,14 @@ fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "noglob" | "f" => sh.opts.noglob = on,
         "noclobber" | "C" => sh.opts.noclobber = on,
         "allexport" | "a" => sh.opts.allexport = on,
-        "verbose" | "v" | "posix" | "hashall" | "h" | "braceexpand" | "B" | "monitor" | "m" | "notify" | "b" | "vi"
+        "noexec" | "n" => sh.opts.noexec = on,
+        "posix" => {
+            sh.opts.posix = on;
+            if on { sh.opts.inherit_errexit = true; }
+        }
+        "verbose" | "v" | "hashall" | "h" | "braceexpand" | "B" | "monitor" | "m" | "notify" | "b" | "vi"
         | "emacs" | "interactive-comments" | "histexpand" | "H" | "history" | "ignoreeof" | "physical" | "P" | "functrace"
-        | "T" | "noexec" | "n" | "keyword" | "k" | "onecmd" | "t" | "privileged" | "p" => {}
+        | "T" | "keyword" | "k" | "onecmd" | "t" | "privileged" | "p" => {}
         _ => return false,
     }
     true
@@ -1606,9 +1603,7 @@ fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
 
 fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     if args.is_empty() {
-        let mut names: Vec<(String, Var)> = sh.globals.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        names.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, v) in names {
+        for (k, v) in sorted_vars(sh) {
             if let Some(s) = v.scalar() {
                 io.out(&format!("{}={}\n", k, shell_quote(&s)));
             }
@@ -1629,8 +1624,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         }
         if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
             let on = a.starts_with('-');
-            let chars: Vec<char> = a[1..].chars().collect();
-            for c in chars {
+            for c in a[1..].chars() {
                 if c == 'o' {
                     i += 1;
                     match args.get(i) {
@@ -1646,16 +1640,18 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                                 ("errexit", sh.opts.errexit),
                                 ("errtrace", sh.opts.errtrace),
                                 ("noclobber", sh.opts.noclobber),
+                                ("noexec", sh.opts.noexec),
                                 ("noglob", sh.opts.noglob),
                                 ("nounset", sh.opts.nounset),
                                 ("pipefail", sh.opts.pipefail),
+                                ("posix", sh.opts.posix),
                                 ("xtrace", sh.opts.xtrace),
                             ] {
                                 io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
                             }
                         }
                     }
-                } else if !set_opt(sh, &c.to_string(), on) {
+                } else if !set_opt(sh, c.encode_utf8(&mut [0; 4]), on) {
                     sh.errmsg(io, &format!("set: -{}: invalid option", c));
                     return Ok(2);
                 }
@@ -1669,7 +1665,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     Ok(0)
 }
 
-fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut on = None;
     let mut quiet = false;
     let mut print_reusable = false;
@@ -1681,18 +1677,18 @@ fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             "-q" => quiet = true,
             "-p" => print_reusable = true,
             "-o" => {}
-            n => names.push(n.to_string()),
+            n => names.push(n),
         }
     }
     if names.is_empty() {
         let extglob = crate::parser::EXTGLOB.load(std::sync::atomic::Ordering::Relaxed);
-        let lastpipe = sh.opts.misc_shopt.iter().any(|x| x == "lastpipe=on");
         let list = [
             ("dotglob", sh.opts.dotglob),
             ("extglob", extglob),
             ("failglob", sh.opts.failglob),
             ("globstar", sh.opts.globstar),
-            ("lastpipe", lastpipe),
+            ("inherit_errexit", sh.opts.inherit_errexit),
+            ("lastpipe", sh.opts.lastpipe),
             ("nocaseglob", sh.opts.nocaseglob),
             ("nocasematch", sh.opts.nocasematch),
             ("nullglob", sh.opts.nullglob),
@@ -1712,18 +1708,21 @@ fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         return 0;
     }
     let mut st = 0;
-    for n in &names {
-        let slot: Option<&mut bool> = match n.as_str() {
+    for n in names {
+        let slot: Option<&mut bool> = match n {
             "nullglob" => Some(&mut sh.opts.nullglob),
             "dotglob" => Some(&mut sh.opts.dotglob),
             "globstar" => Some(&mut sh.opts.globstar),
             "nocasematch" => Some(&mut sh.opts.nocasematch),
             "failglob" => Some(&mut sh.opts.failglob),
             "nocaseglob" => Some(&mut sh.opts.nocaseglob),
-            "extglob" | "expand_aliases" | "lastpipe" | "inherit_errexit" | "checkwinsize" | "histappend" | "extquote"
+            "inherit_errexit" => Some(&mut sh.opts.inherit_errexit),
+            "lastpipe" => Some(&mut sh.opts.lastpipe),
+            "localvar_unset" => Some(&mut sh.opts.localvar_unset),
+            "extglob" | "expand_aliases" | "checkwinsize" | "histappend" | "extquote"
             | "progcomp" | "promptvars" | "sourcepath" | "globasciiranges" | "cmdhist" | "complete_fullquote"
             | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "shift_verbose"
-            | "xpg_echo" | "assoc_expand_once" | "localvar_inherit" | "localvar_unset" | "extdebug" | "gnu_errfmt"
+            | "xpg_echo" | "assoc_expand_once" | "localvar_inherit" | "extdebug" | "gnu_errfmt"
             | "dirspell" | "cdspell" | "autocd" | "cdable_vars" | "checkhash" | "checkjobs" | "direxpand" 
             | "execfail" | "globskipdots" | "huponexit" | "lithist" | "login_shell" | "mailwarn" | "no_empty_cmd_completion"
             | "noexpand_translation" | "progcomp_alias" | "restricted_shell" | "varredir_close" => None,
@@ -1735,7 +1734,7 @@ fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         };
         // options without their own flag: on/off is remembered in misc_shopt (defaults as in bash)
         let default_on = matches!(
-            n.as_str(),
+            n,
             "extquote" | "progcomp" | "promptvars" | "sourcepath" | "checkwinsize" | "cmdhist" | "complete_fullquote"
                 | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "globskipdots"
                 | "progcomp_alias"
@@ -1750,21 +1749,12 @@ fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 if n == "extglob" {
                     crate::parser::EXTGLOB.store(v, std::sync::atomic::Ordering::Relaxed);
                 }
-                let key_on = format!("{}=on", n);
-                let key_off = format!("{}=off", n);
-                sh.opts.misc_shopt.retain(|x| *x != key_on && *x != key_off);
-                sh.opts.misc_shopt.push(if v { key_on } else { key_off });
+                // Store only deviations from the default, without formatting on queries.
+                sh.opts.misc_shopt.retain(|x| x != n);
+                if v != default_on { sh.opts.misc_shopt.push(n.into()); }
                 continue;
             }
-            (None, None) => {
-                if sh.opts.misc_shopt.iter().any(|x| *x == format!("{}=on", n)) {
-                    true
-                } else if sh.opts.misc_shopt.iter().any(|x| *x == format!("{}=off", n)) {
-                    false
-                } else {
-                    default_on
-                }
-            }
+            (None, None) => default_on ^ sh.opts.misc_shopt.iter().any(|x| x == n),
         };
         if !quiet {
             if print_reusable {
@@ -1923,6 +1913,9 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
         }
         "-o" => match a {
             "errexit" => sh.opts.errexit,
+            "errtrace" => sh.opts.errtrace,
+            "posix" => sh.opts.posix,
+            "noexec" => sh.opts.noexec,
             "nounset" => sh.opts.nounset,
             "pipefail" => sh.opts.pipefail,
             "xtrace" => sh.opts.xtrace,
@@ -2352,7 +2345,7 @@ thread_local! {
 }
 
 /// True only for an on-disk regular file we can seek in.
-fn is_seekable_file(f: &std::fs::File) -> bool {
+pub(crate) fn is_seekable_file(f: &std::fs::File) -> bool {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -3165,12 +3158,11 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             eof = ef;
         }
     } else {
-        loop {
-            if let Some(n) = nchars {
-                if String::from_utf8_lossy(&buf).chars().count() >= n {
-                    break;
-                }
-            }
+        // Only inspect the current UTF-8 sequence. A partial sequence is not a
+        // character yet; retrying a speculative pipe read resets both counters.
+        let mut chars = 0;
+        let mut start = 0;
+        while nchars != Some(chars) {
             if let Some(d) = deadline.filter(|_| !src.buffered()) {
                 src.settle_before_wait();
                 if !wait_readable(io, fd, Some(d.saturating_duration_since(std::time::Instant::now()))) {
@@ -3185,25 +3177,32 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     break;
                 }
             };
-            if !raw && b == b'\\' {
+            let b = if !raw && b == b'\\' {
                 match src.next() {
                     Some(b'\n') => continue,
                     Some(n) => {
                         escaped_positions.push(buf.len());
-                        buf.push(n);
-                        continue;
+                        n
                     }
                     None => {
                         eof = true;
                         break;
                     }
                 }
-            }
-            if !exact && Some(b) == delim {
+            } else if !exact && Some(b) == delim {
                 got_delim = true;
                 break;
-            }
+            } else {
+                b
+            };
             buf.push(b);
+            if nchars.is_some() {
+                if !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
+                    continue;
+                }
+                chars += 1;
+                start = buf.len();
+            }
         }
     }
     if src.finish() {
@@ -3215,9 +3214,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
     let status = if timed_out {
         142
-    } else if eof && !got_delim && nchars.is_none() {
-        1
-    } else if eof && !got_delim && buf.is_empty() {
+    } else if eof && !got_delim {
         1
     } else {
         0
@@ -3226,7 +3223,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     // Zero-allocation fast path for the 99% case: single target variable (or REPLY), no -a, no escapes.
     if arr.is_none() && extra_names.is_empty() && escaped_positions.is_empty() {
         let mut slice_end = buf.len();
-        if delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
+        if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
             slice_end -= 1;
         }
         let lossy_owned;
@@ -3277,7 +3274,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     };
-    if delim == Some(b'\n') && line.ends_with('\r') && path::IS_WIN {
+    if got_delim && delim == Some(b'\n') && line.ends_with('\r') && path::IS_WIN {
         line.pop();
     }
     let ifs = sh.ifs();
@@ -3408,137 +3405,122 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
     out
 }
 
-fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    let mut trim = false;
-    let mut name = "MAPFILE".to_string();
-    let mut delim = b'\n';
-    let mut count = 0usize;
-    let mut skip = 0usize;
-    let mut origin: Option<usize> = None;
-    let mut fd = 0usize;
-    let mut i = 0;
-    let num = |v: Option<&String>| -> Option<usize> { v.and_then(|s| s.parse().ok()) };
-    while i < args.len() {
-        let a = args[i].as_str();
-        // -n2 / -u3 style (value glued to the option) as well as -n 2
-        let (opt, glued) = if a.len() > 2 && a.starts_with('-') && "dnsuOC".contains(&a[1..2]) { (&a[..2], Some(a[2..].to_string())) } else { (a, None) };
-        let val = |i: &mut usize| -> Option<String> {
-            if glued.is_some() {
-                glued.clone()
-            } else {
-                *i += 1;
-                args.get(*i).cloned()
+fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    let (mut trim, mut delim) = (false, b'\n');
+    let (mut count, mut skip, mut origin, mut fd) = (0, 0, None, 0);
+    let (mut callback, mut quantum) = (None, 5000);
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(&arg) = args.peek() {
+        if !arg.starts_with('-') || arg == "-" { break; }
+        args.next();
+        if arg == "--" { break; }
+        let mut opts = arg[1..].chars();
+        while let Some(c) = opts.next() {
+            if c == 't' { trim = true; continue; }
+            if !"dnsuOCc".contains(c) {
+                return Ok(usage(sh, io, &format!("mapfile: -{}: invalid option", c)));
             }
-        };
-        match opt {
-            "-t" => trim = true,
-            "-d" => delim = val(&mut i).and_then(|s| s.bytes().next()).unwrap_or(0),
-            "-n" => match num(val(&mut i).as_ref()) {
-                Some(n) => count = n,
-                None => {
-                    sh.errmsg(io, "mapfile: invalid line count");
-                    return 1;
-                }
-            },
-            "-s" => skip = num(val(&mut i).as_ref()).unwrap_or(0),
-            "-O" => origin = num(val(&mut i).as_ref()),
-            "-u" => match num(val(&mut i).as_ref()) {
-                Some(n) if n <= 9 && io.fds[n].is_some() => fd = n,
-                v => {
-                    sh.errmsg(io, &format!("mapfile: {}: invalid file descriptor specification", v.map(|n| n.to_string()).unwrap_or_default()));
-                    return 1;
-                }
-            },
-            "-C" | "-c" => {
-                let _ = val(&mut i);
-            }
-            "--" => {}
-            a => name = a.to_string(),
-        }
-        i += 1;
-    }
-    if !crate::parser::is_name(&name) {
-        sh.errmsg(io, &format!("mapfile: `{}': not a valid identifier", name));
-        return 1;
-    }
-    let mut items: Vec<String> = vec![];
-    let push = |items: &mut Vec<String>, mut cur: Vec<u8>, ended: bool| {
-        if trim && ended {
-            cur.pop();
-        }
-        items.push(String::from_utf8_lossy(&cur).into_owned());
-    };
-    if count > 0 {
-        // only `skip + count` records may be taken: the rest belongs to whoever reads next
-        // (bash reads them one at a time); read them like `read -r -d DELIM` does
-        let mut seen = 0usize;
-        while seen < skip + count {
-            match read_record(io, fd, delim) {
-                Some((rec, ended)) => {
-                    if seen >= skip {
-                        push(&mut items, rec, ended);
+            let v = if !opts.as_str().is_empty() { opts.as_str() }
+                else if let Some(v) = args.next() { v }
+                else { return Ok(usage(sh, io, &format!("mapfile: -{}: option requires an argument", c))); };
+            match c {
+                'd' => delim = v.bytes().next().unwrap_or(0),
+                'C' => callback = Some(v),
+                _ => match v.parse::<u32>().ok().map(|n| n as usize) {
+                    Some(n) if c == 'n' => count = n,
+                    Some(n) if c == 's' => skip = n,
+                    Some(n) if c == 'O' => origin = Some(n),
+                    Some(n) if c == 'c' && n != 0 => quantum = n,
+                    Some(n) if c == 'u' && n < io.fds.len() && io.fds[n].is_some() => fd = n,
+                    _ => {
+                        sh.errmsg(io, &format!("mapfile: {}: invalid argument for -{}", v, c));
+                        return Ok(1);
                     }
-                    seen += 1;
-                }
-                None => break,
+                },
             }
-        }
-    } else if let Some(f) = &io.fds[fd] {
-        // bytes a `read` took but did not use come first
-        let mut data = take_pushback(f);
-        let _ = (&**f).read_to_end(&mut data);
-        let mut cur = vec![];
-        let mut seen = 0usize;
-        for b in data {
-            cur.push(b);
-            if b == delim {
-                if seen >= skip {
-                    push(&mut items, std::mem::take(&mut cur), true);
-                } else {
-                    cur.clear();
-                }
-                seen += 1;
-            }
-        }
-        if !cur.is_empty() && seen >= skip {
-            push(&mut items, cur, false);
+            break;
         }
     }
-    match origin {
-        None => {
-            let _ = sh.set_array(&name, items);
-        }
-        Some(o) => {
-            // -O: assign from index o on, keeping the elements before it
-            for (k, v) in items.into_iter().enumerate() {
-                let i = (o + k).to_string();
-                let _ = sh.set_elem(&name, &i, (o + k) as i64, v);
-            }
+    let name = args.next().unwrap_or("MAPFILE");
+    if !crate::parser::is_name(name) {
+        sh.errmsg(io, &format!("mapfile: '{}': not a valid identifier", name));
+        return Ok(1);
+    }
+    if let Some(v) = sh.lookup(name) {
+        if v.readonly || matches!(v.val, Value::Assoc(_)) {
+            let why = if v.readonly { "readonly variable" } else { "not an indexed array" };
+            sh.errmsg(io, &format!("mapfile: {}: {}", name, why));
+            return Ok(1);
         }
     }
-    0
+    let value = |rec: &[u8]| {
+        let rec = if trim { rec.strip_suffix(&[delim]).unwrap_or(rec) } else { rec };
+        // Bash stores C strings: a NUL truncates the value, not the input record.
+        crate::shell::encode_raw_bytes(rec.split(|&b| b == 0).next().unwrap_or_default())
+    };
+    let mut items = Vec::new();
+    if count == 0 && callback.is_none() {
+        // No other consumer can run before EOF. Split borrowed slices rather
+        // than growing a temporary byte vector for every record.
+        if let Some(f) = &io.fds[fd] {
+            let mut data = take_pushback(f);
+            let _ = (&**f).read_to_end(&mut data);
+            for rec in data.split_inclusive(|&b| b == delim).skip(skip) {
+                items.push(value(rec));
+            }
+        }
+    } else {
+        // A callback may read from this very descriptor. Commit one record
+        // before evaluating it, and publish previous elements immediately.
+        if callback.is_some() && origin.is_none() { sh.set_array(name, vec![]).ok(); }
+        let mut n = 0;
+        let mut buf = Vec::new();
+        while count == 0 || n < count {
+            if !read_record(io, fd, delim, &mut buf) { break; }
+            if skip > 0 { skip -= 1; continue; }
+            let line = value(&buf);
+            let i = origin.unwrap_or(0) + n;
+            n += 1;
+            if let Some(cb) = callback {
+                if n % quantum == 0 {
+                    let cmd = format!("{} {} {}", cb, i, crate::shell::quote_for_trace(&line));
+                    let saved = (sh.line, sh.status);
+                    let result = sh.run_source(&cmd, io);
+                    (sh.line, sh.status) = saved;
+                    result?;
+                }
+                if let Err(e) = sh.set_elem(name, "", i as i64, line) {
+                    sh.errmsg(io, &e);
+                    return Ok(1);
+                }
+            } else {
+                items.push(line);
+            }
+        }
+        if callback.is_some() { return Ok(0); }
+    }
+    if let Some(start) = origin {
+        for (k, v) in items.into_iter().enumerate() {
+            sh.set_elem(name, "", (start + k) as i64, v).ok();
+        }
+    } else {
+        sh.set_array(name, items).ok();
+    }
+    Ok(0)
 }
 
-/// One record up to `delim` (included in the result, flagged by the bool) from fd, taken the
-/// same way `read` takes a line (exact, pipes peeked, files windowed). None at EOF with no data.
-fn read_record(io: &Io, fd: usize, delim: u8) -> Option<(Vec<u8>, bool)> {
+/// Read exactly one record (including its delimiter) without stealing the
+/// next command's bytes. Reuse the raw read scanner and the caller's buffer.
+fn read_record(io: &Io, fd: usize, delim: u8, buf: &mut Vec<u8>) -> bool {
     let mut attempt = 0;
     loop {
-        let mut buf = vec![];
-        let mut ended = false;
+        buf.clear();
         let mut src = ByteSrc::new(io, fd);
-        if attempt >= 2 {
-            src.force_bytes();
-        }
-        while let Some(b) = src.next() {
-            buf.push(b);
-            if b == delim {
-                ended = true;
-                break;
-            }
-        }
+        if attempt >= 2 { src.force_bytes(); }
+        let (ended, _) = src.read_raw_until(delim, buf);
         if src.finish() {
-            return if buf.is_empty() { None } else { Some((buf, ended)) };
+            if ended { buf.push(delim); }
+            return !buf.is_empty();
         }
         attempt += 1;
     }
@@ -3559,7 +3541,7 @@ fn describe_cmd(sh: &Shell, n: &str) -> Option<(String, String)> {
         return Some(("builtin".into(), n.into()));
     }
     match sh.resolve_command(n) {
-        crate::shell::Resolved::Applet(a) => Some(("applet".into(), a)),
+        crate::shell::Resolved::Applet => Some(("applet".into(), n.into())),
         crate::shell::Resolved::Path(p) => Some(("file".into(), path::to_posix(&p))),
         crate::shell::Resolved::SelfShell => std::env::current_exe().ok().map(|p| ("file".to_string(), path::to_posix(&p))),
         crate::shell::Resolved::NotFound => None,
@@ -3603,7 +3585,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             }
             if !a.contains('/') {
                 match sh.resolve_command(a) {
-                    crate::shell::Resolved::Applet(x) => all.push(("applet".into(), x)),
+                    crate::shell::Resolved::Applet => all.push(("applet".into(), a.clone())),
                     crate::shell::Resolved::SelfShell => {
                         if let Ok(p) = std::env::current_exe() {
                             all.push(("file".into(), path::to_posix(&p)));
@@ -3737,13 +3719,13 @@ fn trap_name(s: &str) -> Option<String> {
     crate::jobs::sig_num(&u).filter(|&n| n > 0).and_then(crate::jobs::sig_name).map(|n| n.to_string())
 }
 
-fn trap_sort_key(n: &str) -> (i32, String) {
+fn trap_sort_key(n: &str) -> (i32, &str) {
     match n {
-        "EXIT" => (0, String::new()),
-        "DEBUG" => (100, String::new()),
-        "ERR" => (101, String::new()),
-        "RETURN" => (102, String::new()),
-        _ => (crate::jobs::sig_num(n).unwrap_or(99), n.to_string()),
+        "EXIT" => (0, ""),
+        "DEBUG" => (100, ""),
+        "ERR" => (101, ""),
+        "RETURN" => (102, ""),
+        _ => (crate::jobs::sig_num(n).unwrap_or(99), n),
     }
 }
 
@@ -3763,7 +3745,7 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if args.is_empty() || args[0] == "-p" || args[0] == "-P" {
         let want: Vec<String> = args.iter().skip(1).filter_map(|a| trap_name(a)).collect();
         let mut v: Vec<(&String, &String)> = sh.traps.iter().filter(|(k, _)| want.is_empty() || want.contains(k)).collect();
-        v.sort_by_key(|(k, _)| trap_sort_key(k));
+        v.sort_unstable_by(|a, b| trap_sort_key(a.0).cmp(&trap_sort_key(b.0)));
         let mut out = String::new();
         for (sig, cmd) in v {
             out.push_str(&format!("trap -- '{}' {}\n", cmd.replace('\'', "'\\''"), trap_display(sig)));
@@ -3825,12 +3807,9 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         sh.errmsg(io, &format!("getopts: `{}': not a valid identifier", var));
         return 1;
     }
-    let params: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { sh.pos.clone() };
+    let params = if args.len() > 2 { &args[2..] } else { &sh.pos };
     let silent = optstring.starts_with(':');
     let mut optind: usize = sh.get_str("OPTIND").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
-    if optind == 1 && sh.getopts_sub == 0 {
-        sh.getopts_sub = 1;
-    }
     let finish = |sh: &mut Shell, optind: usize| {
         let _ = sh.set_var("OPTIND", optind.to_string());
         let _ = sh.set_var(var, "?".into());
@@ -3839,7 +3818,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         1
     };
     let arg = match params.get(optind - 1) {
-        Some(a) => a.clone(),
+        Some(a) => a,
         None => return finish(sh, optind),
     };
     if sh.getopts_sub == 1 {
@@ -3850,13 +3829,15 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             return finish(sh, optind);
         }
     }
-    let cs: Vec<char> = arg.chars().collect();
-    let sub = sh.getopts_sub.min(cs.len().saturating_sub(1)).max(1);
-    let c = cs[sub];
-    let mut next_sub = sub + 1;
+    // Cursor is a byte offset; an explicit OPTIND assignment resets it even
+    // when the numeric value has not changed (e.g. halfway through -ab).
+    let Some(c) = arg.get(sh.getopts_sub..).and_then(|s| s.chars().next()) else {
+        return finish(sh, optind);
+    };
+    let arg_len = arg.len();
+    let mut next_sub = sh.getopts_sub + c.len_utf8();
     let pos = optstring.trim_start_matches(':').find(c);
     let takes = pos.map(|p| optstring.trim_start_matches(':')[p + c.len_utf8()..].starts_with(':')).unwrap_or(false);
-    let mut status = 0;
     if pos.is_none() || c == ':' {
         let _ = sh.set_var(var, "?".into());
         if silent {
@@ -3866,9 +3847,9 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             let _ = sh.unset_var("OPTARG");
         }
     } else if takes {
-        if next_sub < cs.len() {
-            let _ = sh.set_var("OPTARG", cs[next_sub..].iter().collect());
-            next_sub = cs.len();
+        if next_sub < arg.len() {
+            let _ = sh.set_var("OPTARG", arg[next_sub..].to_owned());
+            next_sub = arg_len;
         } else if let Some(nx) = params.get(optind) {
             let _ = sh.set_var("OPTARG", nx.clone());
             optind += 1;
@@ -3883,76 +3864,108 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             optind += 1;
             sh.getopts_sub = 1;
             let _ = sh.set_var("OPTIND", optind.to_string());
-            return status;
+            return 0;
         }
         let _ = sh.set_var(var, c.to_string());
     } else {
         let _ = sh.set_var(var, c.to_string());
         let _ = sh.unset_var("OPTARG");
     }
-    if next_sub >= cs.len() {
+    if next_sub >= arg_len {
         optind += 1;
-        sh.getopts_sub = 1;
-    } else {
-        sh.getopts_sub = next_sub;
+        next_sub = 1;
     }
     let _ = sh.set_var("OPTIND", optind.to_string());
-    status = 0;
-    status
+    sh.getopts_sub = next_sub;
+    0
 }
 
-fn wait_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    let mut any = false;
-    let mut ids = vec![];
-    for a in args {
-        match a.as_str() {
-            "-n" => any = true,
-            "-f" => {}
-            _ => ids.push(a.clone()),
+fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> i32 {
+    let (mut any, mut dest) = (false, None);
+    while let Some((arg, rest)) = args.split_first() {
+        if !arg.starts_with('-') || arg == "-" { break; }
+        args = rest;
+        if arg == "--" { break; }
+        let mut opts = arg[1..].chars();
+        while let Some(c) = opts.next() {
+            match c {
+                'n' => any = true,
+                'f' => {}
+                'p' => {
+                    dest = Some(if !opts.as_str().is_empty() { opts.as_str() }
+                        else if let Some((v, rest)) = args.split_first() { args = rest; v.as_str() }
+                        else { return usage(sh, io, "wait: -p: option requires an argument"); });
+                    break;
+                }
+                _ => return usage(sh, io, &format!("wait: -{}: invalid option", c)),
+            }
         }
     }
-    if any && ids.is_empty() {
-        return sh.wait_any().unwrap_or(127);
+    if let Some(name) = dest {
+        if !crate::parser::is_name(name) {
+            sh.errmsg(io, &format!("wait: '{}': not a valid identifier", name));
+            return 1;
+        }
+        if let Err(e) = sh.unset_var(name) {
+            sh.errmsg(io, &format!("wait: {}", e));
+            return 1;
+        }
     }
-    if ids.is_empty() {
-        return sh.wait_jobs(None);
-    }
+    crate::shell::flush_out();
+    sh.jobs.own_jobs();
+    let mut result = None;
     if any {
-        // wait -n ID...: first of the given jobs to finish
+        // The job table belongs to this shell. Indices stay valid until we
+        // remove the winning job, so resolve filters once, not once per poll.
+        let mut indices = Vec::new();
+        for id in args {
+            if let Some(i) = sh.jobs.find(id) {
+                indices.push(i);
+            } else if sh.jobs.completed(id).is_none() {
+                sh.errmsg(io, &format!("wait: '{}': not a pid or valid job spec", id));
+            }
+        }
+        if sh.jobs.list.is_empty() || (!args.is_empty() && indices.is_empty()) { return 127; }
         loop {
-            {
-                let mut j = sh.jobs.lock().unwrap();
-                let idx: Vec<usize> = ids.iter().filter_map(|x| j.find(x)).collect();
-                if idx.is_empty() {
-                    return 127;
-                }
-                for i in idx {
-                    if j.list[i].poll() {
-                        let e = j.list.remove(i);
-                        return e.status.unwrap_or(0);
-                    }
-                }
+            let ready = if args.is_empty() {
+                sh.jobs.list.iter_mut().position(crate::jobs::Entry::poll)
+            } else {
+                indices.iter().copied().find(|&i| sh.jobs.list[i].poll())
+            };
+            if let Some(i) = ready {
+                result = Some(sh.jobs.reap(i));
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-    }
-    let mut st = 0;
-    for a in &ids {
-        st = match sh.wait_spec(a) {
-            Some(s) => s,
-            None => {
-                if a.starts_with('%') {
-                    sh.errmsg(io, &format!("wait: {}: no such job", a));
-                } else if a.parse::<u32>().is_ok() {
-                    sh.errmsg(io, &format!("wait: pid {} is not a child of this shell", a));
+    } else if args.is_empty() {
+        sh.jobs.wait_all();
+        return 0;
+    } else {
+        for id in args {
+            result = match sh.jobs.find(id) {
+                Some(i) => Some(sh.jobs.reap(i)),
+                None => sh.jobs.completed(id),
+            };
+            if result.is_none() {
+                if id.starts_with('%') {
+                    sh.errmsg(io, &format!("wait: {}: no such job", id));
+                } else if id.parse::<u32>().is_ok() {
+                    sh.errmsg(io, &format!("wait: pid {} is not a child of this shell", id));
                 } else {
-                    sh.errmsg(io, &format!("wait: `{}': not a pid or valid job spec", a));
+                    sh.errmsg(io, &format!("wait: '{}': not a pid or valid job spec", id));
                 }
-                127
             }
-        };
+        }
     }
-    st
+    let Some((pid, status)) = result else { return 127 };
+    if let Some(name) = dest {
+        if let Err(e) = sh.set_var_int(name, pid as i64) {
+            sh.errmsg(io, &e);
+            return 1;
+        }
+    }
+    status
 }
 
 fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
@@ -3978,7 +3991,7 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             specs.push(a.clone());
         }
     }
-    let mut j = sh.jobs.lock().unwrap();
+    let j = &mut sh.jobs;
     let n = j.list.len();
     let mut out = String::new();
     let mut done = vec![];
@@ -4018,11 +4031,10 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             done.push(i);
         }
     }
-    // like bash: a finished job is reported once, then forgotten
+    // Hide reported jobs, but keep their status for an explicit wait PID.
     for i in done.into_iter().rev() {
-        j.list.remove(i);
+        j.reap(i);
     }
-    drop(j);
     io.out(&out);
     0
 }
@@ -4111,11 +4123,10 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     for t in &targets {
         // our own jobs first (pid or %spec)
         {
-            let j = sh.jobs.lock().unwrap();
+            let j = &sh.jobs;
             if let Some(k) = j.find(t) {
                 if !jobs::signal_entry(&j.list[k], sig) {
                     if sig != 0 {
-                        drop(j);
                         sh.errmsg(io, &format!("kill: ({}) - No such process", t));
                     }
                     st = 1;

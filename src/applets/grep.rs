@@ -240,17 +240,17 @@ impl GrepRegex {
     }
 }
 
-/// Fast 8-byte SWAR search for '\n' (stays fast even under `opt-level = "z"`).
+/// Fast 8-byte SWAR record delimiter search (stays fast even under `opt-level = "z"`).
 #[inline]
-fn find_nl(hay: &[u8]) -> Option<usize> {
+fn find_delim(hay: &[u8], delim: u8) -> Option<usize> {
     let mut i = 0usize;
     let len = hay.len();
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
-    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let mask = LO * u64::from(delim);
     while i + 8 <= len {
         let chunk: [u8; 8] = hay[i..i + 8].try_into().unwrap();
-        let w = u64::from_le_bytes(chunk) ^ NL;
+        let w = u64::from_le_bytes(chunk) ^ mask;
         let m = w.wrapping_sub(LO) & !w & HI;
         if m != 0 {
             return Some(i + (m.trailing_zeros() as usize >> 3));
@@ -258,7 +258,7 @@ fn find_nl(hay: &[u8]) -> Option<usize> {
         i += 8;
     }
     while i < len {
-        if hay[i] == b'\n' {
+        if hay[i] == delim {
             return Some(i);
         }
         i += 1;
@@ -292,7 +292,8 @@ struct Opts {
     bin_mode: BinMode,
     binary_raw: bool,
     color: bool,
-    null: bool,
+    null: bool, // -Z: filename terminator
+    zero: bool, // -z: record terminator
 }
 
 pub fn main(args: Vec<String>) -> i32 {
@@ -311,256 +312,148 @@ pub fn run(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf) ->
 
 fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     let mut o = Opts { mode: 'G', ..Default::default() };
-    let mut pats: Vec<String> = vec![];
-    let mut files: Vec<String> = vec![];
-    let mut i = 0;
-    let mut have_e = false;
-    let mut opts_done = false;
-    let need = |i: &mut usize, args: &Vec<String>, name: &str| -> Option<String> {
-        *i += 1;
-        match args.get(*i) {
-            Some(v) => Some(v.clone()),
-            None => {
-                eprintln!("grep: option requires an argument -- '{}'", name);
-                None
-            }
+    let mut patterns = Vec::new();
+    let mut files = Vec::new();
+    let mut explicit = false;
+    let mut context = 0;
+    let (mut before, mut after) = (None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            files.extend(args);
+            break;
         }
-    };
-    while i < args.len() {
-        let a = args[i].clone();
-        if opts_done || !a.starts_with('-') || a == "-" {
-            if !have_e && pats.is_empty() {
-                pats.push(a);
-            } else {
-                files.push(a);
-            }
-            i += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            files.push(arg);
             continue;
         }
-        if a == "--" {
-            opts_done = true;
-            i += 1;
-            continue;
-        }
-        if let Some(long) = a.strip_prefix("--") {
-            let (k, v) = match long.split_once('=') {
-                Some((k, v)) => (k, Some(v.to_string())),
-                None => (long, None),
+        // Translate long names once, then share the short option/argument parser.
+        let mut attached = None;
+        let mut opts = if let Some(long) = arg.strip_prefix("--") {
+            let key = match long.split_once('=') {
+                Some((k, v)) => { attached = Some(v); k }
+                None => long,
             };
-            match k {
-                "invert-match" => o.invert = true,
-                "ignore-case" => o.icase = true,
-                "line-number" => o.number = true,
-                "count" => o.count = true,
-                "files-with-matches" => o.list = true,
-                "files-without-match" => o.list_non = true,
-                "quiet" | "silent" => o.quiet = true,
-                "no-messages" => o.nomsg = true,
-                "recursive" | "dereference-recursive" => o.recursive = true,
-                "only-matching" => o.only = true,
-                "word-regexp" => o.word = true,
-                "line-regexp" => o.line = true,
-                "with-filename" => o.with_name = Some(true),
-                "no-filename" => o.with_name = Some(false),
-                "extended-regexp" => o.mode = 'E',
-                "fixed-strings" => o.mode = 'F',
-                "basic-regexp" => o.mode = 'G',
-                "perl-regexp" => o.mode = 'P',
-                "text" => o.bin_mode = BinMode::Text,
-                "binary" => o.binary_raw = true,
-                "byte-offset" => o.byte_offset = true,
-                "null" => o.null = true,
-                "line-buffered" | "unix-byte-offsets" => {}
-                "color" | "colour" => match v.as_deref() {
-                    None | Some("always" | "yes" | "force") => o.color = true,
-                    Some("never" | "no" | "none" | "auto" | "tty" | "if-tty") => o.color = false,
-                    Some(bad) => {
-                        eprintln!("grep: invalid argument '{}' for '--{}'", bad, k);
-                        return 2;
-                    }
-                },
-                "binary-files" => {
-                    let v = match v {
-                        Some(v) => v,
-                        None => match need(&mut i, &args, k) {
-                            Some(v) => v,
-                            None => return 2,
-                        },
-                    };
-                    match v.as_str() {
-                        "binary" => o.bin_mode = BinMode::Binary,
-                        "text" => o.bin_mode = BinMode::Text,
-                        "without-match" => o.bin_mode = BinMode::WithoutMatch,
-                        _ => {
-                            eprintln!("grep: unknown binary-files type '{}'", v);
+            let opt = match key {
+                "invert-match" => "v", "ignore-case" => "i", "line-number" => "n",
+                "count" => "c", "files-with-matches" => "l", "files-without-match" => "L",
+                "quiet" | "silent" => "q", "no-messages" => "s",
+                "recursive" | "dereference-recursive" => "r", "only-matching" => "o",
+                "word-regexp" => "w", "line-regexp" => "x", "with-filename" => "H",
+                "no-filename" => "h", "extended-regexp" => "E", "fixed-strings" => "F",
+                "basic-regexp" => "G", "perl-regexp" => "P", "text" => "a", "binary" => "U",
+                "byte-offset" => "b", "null" => "Z", "null-data" => "z",
+                "line-buffered" | "unix-byte-offsets" => "u",
+                "regexp" => "e", "file" => "f", "max-count" => "m",
+                "after-context" => "A", "before-context" => "B", "context" => "C",
+                "color" | "colour" => {
+                    o.color = match attached {
+                        None | Some("always" | "yes" | "force") => true,
+                        Some("never" | "no" | "none" | "auto" | "tty" | "if-tty") => false,
+                        Some(bad) => {
+                            eprintln!("grep: invalid argument '{}' for '--{}'", bad, key);
                             return 2;
                         }
-                    }
-                }
-                "include" | "exclude" | "exclude-dir" | "regexp" | "file" | "max-count" | "after-context" | "before-context" | "context" => {
-                    let v = match v {
-                        Some(v) => v,
-                        None => match need(&mut i, &args, k) {
-                            Some(v) => v,
-                            None => return 2,
-                        },
                     };
-                    match k {
+                    continue;
+                }
+                "binary-files" | "include" | "exclude" | "exclude-dir" => {
+                    let Some(v) = attached.map(str::to_owned).or_else(|| args.next()) else {
+                        eprintln!("grep: option requires an argument -- '{}'", key);
+                        return 2;
+                    };
+                    match key {
                         "include" => o.include.push(v),
                         "exclude" => o.exclude.push(v),
                         "exclude-dir" => o.exclude_dir.push(v),
-                        "regexp" => {
-                            pats.push(v);
-                            have_e = true;
-                        }
-                        "file" => match std::fs::read_to_string(rp(&v)) {
-                            Ok(t) => {
-                                pats.extend(t.lines().map(|s| s.to_string()));
-                                have_e = true;
-                            }
-                            Err(e) => {
-                                eprintln!("grep: {}: {}", v, crate::shell::io_err_text(&e));
-                                return 2;
-                            }
-                        },
-                        "max-count" => match v.parse::<usize>() {
-                            Ok(n) => o.max = Some(n),
-                            Err(_) => {
-                                eprintln!("grep: invalid max count '{}'", v);
-                                return 2;
-                            }
-                        },
-                        "after-context" => match v.parse::<usize>() {
-                            Ok(n) => o.after = n,
-                            Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
-                                return 2;
-                            }
-                        },
-                        "before-context" => match v.parse::<usize>() {
-                            Ok(n) => o.before = n,
-                            Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
-                                return 2;
-                            }
-                        },
-                        _ => match v.parse::<usize>() {
-                            Ok(n) => {
-                                o.after = n;
-                                o.before = n;
-                            }
-                            Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
+                        _ => o.bin_mode = match v.as_str() {
+                            "binary" => BinMode::Binary,
+                            "text" => BinMode::Text,
+                            "without-match" => BinMode::WithoutMatch,
+                            _ => {
+                                eprintln!("grep: unknown binary-files type '{}'", v);
                                 return 2;
                             }
                         },
                     }
+                    continue;
                 }
                 _ => {
-                    eprintln!("grep: unrecognized option '{}'", a);
+                    eprintln!("grep: unrecognized option '{}'", arg);
                     return 2;
                 }
-            }
-            i += 1;
-            continue;
-        }
-        let cs: Vec<char> = a[1..].chars().collect();
-        let mut k = 0;
-        while k < cs.len() {
-            let c = cs[k];
-            let rest: String = cs[k + 1..].iter().collect();
-            let take = |i: &mut usize| -> Option<String> {
-                if !rest.is_empty() {
-                    Some(rest.clone())
-                } else {
-                    need(i, &args, &c.to_string())
-                }
             };
+            if attached.is_some() && !"efmABC".contains(opt) {
+                eprintln!("grep: option '--{}' doesn't allow an argument", key);
+                return 2;
+            }
+            opt
+        } else {
+            &arg[1..]
+        };
+        while let Some(c) = opts.chars().next() {
+            if c.is_ascii_digit() {
+                let n = opts.bytes().take_while(u8::is_ascii_digit).count();
+                context = opts[..n].parse().unwrap_or(0);
+                opts = &opts[n..];
+                continue;
+            }
+            opts = &opts[c.len_utf8()..];
             match c {
                 'i' | 'y' => o.icase = true,
                 'v' => o.invert = true,
                 'n' => o.number = true,
                 'c' => o.count = true,
-                'l' => o.list = true,
-                'L' => o.list_non = true,
+                'l' | 'L' => { o.list = c == 'l'; o.list_non = !o.list; }
                 'q' => o.quiet = true,
                 's' => o.nomsg = true,
                 'r' | 'R' => o.recursive = true,
                 'o' => o.only = true,
                 'w' => o.word = true,
                 'x' => o.line = true,
-                'H' => o.with_name = Some(true),
-                'h' => o.with_name = Some(false),
-                'E' => o.mode = 'E',
-                'F' => o.mode = 'F',
-                'G' => o.mode = 'G',
-                'P' => o.mode = 'P',
+                'H' | 'h' => o.with_name = Some(c == 'H'),
+                'E' | 'F' | 'G' | 'P' => o.mode = c,
                 'a' => o.bin_mode = BinMode::Text,
                 'I' => o.bin_mode = BinMode::WithoutMatch,
                 'b' => o.byte_offset = true,
                 'U' => o.binary_raw = true,
-                'u' => {} // GNU grep 3.11 accepts -u (--unix-byte-offsets) as a deprecated no-op on POSIX
+                'u' => {}
                 'Z' => o.null = true,
+                'z' => o.zero = true,
                 'e' | 'f' | 'm' | 'A' | 'B' | 'C' => {
-                    let v = match take(&mut i) {
-                        Some(v) => v,
-                        None => return 2,
+                    let Some(v) = attached.or_else(|| (!opts.is_empty()).then_some(opts))
+                        .map(str::to_owned).or_else(|| args.next()) else {
+                        eprintln!("grep: option requires an argument -- '{}'", c);
+                        return 2;
                     };
                     match c {
-                        'e' => {
-                            pats.push(v);
-                            have_e = true;
+                        'e' => { patterns.push(v); explicit = true; }
+                        'f' => {
+                            explicit = true;
+                            match std::fs::read_to_string(rp(&v)) {
+                                Ok(t) => patterns.extend(t.lines().map(str::to_owned)),
+                                Err(e) => {
+                                    eprintln!("grep: {}: {}", v, crate::shell::io_err_text(&e));
+                                    return 2;
+                                }
+                            }
                         }
-                        'f' => match std::fs::read_to_string(rp(&v)) {
-                            Ok(t) => {
-                                pats.extend(t.lines().map(|s| s.to_string()));
-                                have_e = true;
-                            }
-                            Err(e) => {
-                                eprintln!("grep: {}: {}", v, crate::shell::io_err_text(&e));
-                                return 2;
-                            }
-                        },
-                        'm' => match v.parse::<usize>() {
-                            Ok(n) => o.max = Some(n),
-                            Err(_) => {
-                                eprintln!("grep: invalid max count '{}'", v);
-                                return 2;
-                            }
-                        },
-                        'A' => match v.parse::<usize>() {
-                            Ok(n) => o.after = n,
-                            Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
-                                return 2;
-                            }
-                        },
-                        'B' => match v.parse::<usize>() {
-                            Ok(n) => o.before = n,
-                            Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
-                                return 2;
-                            }
-                        },
+                        'm' if v == "-1" => o.max = None,
                         _ => match v.parse::<usize>() {
-                            Ok(n) => {
-                                o.after = n;
-                                o.before = n;
-                            }
+                            Ok(n) => match c {
+                                'm' => o.max = Some(n),
+                                'A' => after = Some(n),
+                                'B' => before = Some(n),
+                                _ => context = n,
+                            },
                             Err(_) => {
-                                eprintln!("grep: {}: invalid context length argument", v);
+                                if c == 'm' { eprintln!("grep: invalid max count '{}'", v); }
+                                else { eprintln!("grep: {}: invalid context length argument", v); }
                                 return 2;
                             }
                         },
                     }
                     break;
-                }
-                d if d.is_ascii_digit() => {
-                    let num: String = cs[k..].iter().take_while(|c| c.is_ascii_digit()).collect();
-                    o.after = num.parse().unwrap_or(0);
-                    o.before = o.after;
-                    k += num.len();
-                    continue;
                 }
                 _ => {
                     eprintln!("grep: invalid option -- '{}'", c);
@@ -568,43 +461,46 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
                     return 2;
                 }
             }
-            k += 1;
         }
-        i += 1;
     }
-    if pats.is_empty() {
-        eprintln!("Usage: grep [OPTION]... PATTERNS [FILE]...");
-        return 2;
+    if !explicit {
+        if files.is_empty() {
+            eprintln!("Usage: grep [OPTION]... PATTERNS [FILE]...");
+            return 2;
+        }
+        patterns.push(files.remove(0));
     }
-    // a pattern containing newlines is several patterns
-    let pats: Vec<String> = pats.iter().flat_map(|p| p.split('\n').map(|s| s.to_string()).collect::<Vec<_>>()).collect();
-    let parts: Vec<String> = pats
-        .iter()
-        .map(|p| match o.mode {
-            'F' => regex::escape(p),
-            'E' => ere_to_rust(p),
-            'P' => p.clone(),
-            _ => ere_to_rust(&bre_to_ere(p)),
-        })
-        .collect();
-    let mut src = if parts.len() == 1 { parts[0].clone() } else { parts.iter().map(|p| format!("(?:{})", p)).collect::<Vec<_>>().join("|") };
-    if o.word {
-        src = format!(r"\b(?:{})\b", src);
+    if o.max == Some(0) { return 1; }
+    if !o.only {
+        o.before = before.unwrap_or(context);
+        o.after = after.unwrap_or(context);
     }
-    if o.line {
-        src = format!("^(?:{})$", src);
+    // An empty -f file means no patterns, not one empty pattern. A newline in
+    // a command-line pattern separates alternatives, including empty ones.
+    let mut src = String::new();
+    if o.zero { src.push_str("(?s)"); }
+    if o.icase { src.push_str("(?i)"); }
+    if o.line { src.push_str("^(?:"); }
+    if o.word { src.push_str(r"\b(?:"); }
+    let multi = patterns.len() > 1 || patterns.first().is_some_and(|p| p.contains('\n'));
+    let mut first = true;
+    for p in patterns.iter().flat_map(|p| p.split('\n')) {
+        if !first { src.push('|'); }
+        first = false;
+        if multi { src.push_str("(?:"); }
+        match o.mode {
+            'F' => src.push_str(&regex::escape(p)),
+            'E' => src.push_str(&ere_to_rust(p)),
+            'P' => src.push_str(p),
+            _ => src.push_str(&ere_to_rust(&bre_to_ere(p))),
+        }
+        if multi { src.push(')'); }
     }
-    if o.icase {
-        src = format!("(?i){}", src);
-    }
-    let bytes_only = !o.icase
-        && !o.word
-        && (o.mode == 'F'
-            || (pats.iter().all(|p| p.is_ascii())
-                && !src.contains('.')
-                && !src.contains("[^")
-                && !src.contains('\\')
-                && !src.contains("[:")));
+    if first { src.push_str(r"\b\B"); }
+    if o.word { src.push_str(r")\b"); }
+    if o.line { src.push_str(")$"); }
+    let bytes_only = !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
+        && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
     let re = match GrepRegex::new(src, bytes_only) {
         Ok(r) => r,
         Err(e) => {
@@ -627,47 +523,45 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     let mut any = false;
     let mut err = false;
     let mut targets: Vec<String> = vec![];
-    for f in &files {
-        if f != "-" && o.recursive && rp(f).is_dir() {
-            walk(f, &o, &mut targets);
-        } else {
-            targets.push(f.clone());
+    if o.recursive {
+        for f in files {
+            if f != "-" && rp(&f).is_dir() {
+                walk(&f, &o, &mut targets);
+            } else {
+                targets.push(f);
+            }
         }
+    } else {
+        targets = files;
     }
     for f in targets {
         // r4: stream the input line by line instead of reading it all first, so
         // `producer | grep -q x` / `grep -m1` stop (and close the pipe) at the first match.
-        let name = if f == "-" { "(standard input)".to_string() } else { f.clone() };
-        let res = if f == "-" {
-            match io.fds[0].as_deref() {
-                Some(fd) => {
-                    let mut rd = std::io::BufReader::with_capacity(64 * 1024, fd);
-                    grep_stream(&re, &mut rd, &name, show_name, &o, &mut out)
-                }
-                None => Ok(false),
-            }
+        let stdin = f == "-";
+        let name = if stdin { "(standard input)" } else { &f };
+        let file;
+        let fd = if stdin {
+            let Some(fd) = io.fds[0].as_deref() else { continue };
+            fd
         } else {
             let p = rp(&f);
             if p.is_dir() {
-                if !o.nomsg {
-                    eprintln!("grep: {}: Is a directory", f);
-                }
+                if !o.nomsg { eprintln!("grep: {}: Is a directory", f); }
+                err = true;
                 continue;
             }
-            match std::fs::File::open(&p) {
-                Ok(fh) => {
-                    let mut rd = std::io::BufReader::with_capacity(64 * 1024, fh);
-                    grep_stream(&re, &mut rd, &name, show_name, &o, &mut out)
-                }
+            file = match std::fs::File::open(p) {
+                Ok(fh) => fh,
                 Err(e) => {
-                    if !o.nomsg {
-                        eprintln!("grep: {}: {}", f, crate::shell::io_err_text(&e));
-                    }
+                    if !o.nomsg { eprintln!("grep: {}: {}", f, crate::shell::io_err_text(&e)); }
                     err = true;
                     continue;
                 }
-            }
+            };
+            &file
         };
+        let mut rd = std::io::BufReader::with_capacity(64 * 1024, fd);
+        let res = grep_stream(&re, &mut rd, name, stdin, show_name, &o, &mut out);
         let m = match res {
             Ok(m) => m,
             Err(()) => return 141, // reader of our output went away (SIGPIPE in bash)
@@ -741,20 +635,18 @@ enum LineAct {
     Return(bool),
 }
 
-struct StreamState<'a> {
+struct StreamState {
     binary: bool,
-    sep: &'a str,
     count: usize,
     last_printed: Option<usize>,
     pending_after: usize,
-    printed_any_group: bool,
     before: std::collections::VecDeque<(usize, u64, Vec<u8>)>,
     ln: usize,
     offset: u64,
-    stop_after_context: bool,
+    stop_at: Option<u64>,
 }
 
-impl StreamState<'_> {
+impl StreamState {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn feed_line(
@@ -772,28 +664,19 @@ impl StreamState<'_> {
         self.offset += nread as u64;
         let cur = self.ln;
         self.ln += 1;
-        if self.stop_after_context {
-            if self.pending_after > 0 {
-                print_line(out, name, show_name, o.null, o.number, cur + 1, o.byte_offset, line_offset, raw, '-', None).map_err(|_| ())?;
-                self.pending_after -= 1;
-                return Ok(LineAct::Continue);
-            }
-            return Ok(LineAct::Break);
-        }
-        let line = if o.binary_raw { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
+        let line = if o.binary_raw || o.zero { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
         let is_match = re.is_match_ascii(line, ascii_hint) != o.invert;
+        // -m with -A emits only non-selected trailing records, never the next match.
+        if self.stop_at.is_some() && is_match { return Ok(LineAct::Break); }
         if is_match {
             self.count += 1;
             if o.quiet {
                 return Ok(LineAct::Return(true));
             }
-            if o.list || o.list_non || o.count {
-                if o.max.is_some_and(|m| self.count >= m) || o.list {
-                    if o.list || o.list_non || o.max.is_some_and(|m| self.count >= m) {
-                        return Ok(LineAct::Break);
-                    }
-                }
-                return Ok(LineAct::Continue);
+            if o.list || o.list_non { return Ok(LineAct::Break); }
+            if o.max == Some(self.count) { self.stop_at = Some(self.offset); }
+            if o.count {
+                return Ok(if self.stop_at.is_some() { LineAct::Break } else { LineAct::Continue });
             }
             if self.binary {
                 let _ = out.flush();
@@ -804,14 +687,14 @@ impl StreamState<'_> {
                 let start = cur.saturating_sub(o.before);
                 let gap = match self.last_printed {
                     Some(lp) => lp + 1 < start,
-                    None => self.printed_any_group,
+                    None => false,
                 };
                 if gap {
                     writeln!(out, "--").map_err(|_| ())?;
                 }
                 for (c, off, l) in self.before.iter() {
                     if *c >= start && self.last_printed.is_none_or(|lp| *c > lp) {
-                        print_line(out, name, show_name, o.null, o.number, c + 1, o.byte_offset, *off, l, '-', None).map_err(|_| ())?;
+                        print_line(out, name, show_name, o, c + 1, *off, l, '-', None).map_err(|_| ())?;
                     }
                 }
                 self.before.clear();
@@ -821,39 +704,17 @@ impl StreamState<'_> {
                     if m.as_bytes().is_empty() {
                         continue;
                     }
-                    let r: std::io::Result<()> = (|| {
-                        if show_name {
-                            write!(out, "{}{}", name, self.sep)?;
-                        }
-                        if o.number {
-                            write!(out, "{}:", cur + 1)?;
-                        }
-                        if o.byte_offset {
-                            write!(out, "{}:", line_offset + m.start() as u64)?;
-                        }
-                        if o.color {
-                            out.write_all(b"\x1b[01;31m\x1b[K")?;
-                            out.write_all(m.as_bytes())?;
-                            out.write_all(b"\x1b[m\x1b[K")?;
-                        } else {
-                            out.write_all(m.as_bytes())?;
-                        }
-                        out.write_all(b"\n")
-                    })();
+                    let r = print_line(out, name, show_name, o, cur + 1, line_offset + m.start() as u64, m.as_bytes(), ':', None);
                     r.map_err(|_| ())?;
                 }
             } else if !o.only {
                 let hl = if o.color && !o.invert { Some(re) } else { None };
-                print_line(out, name, show_name, o.null, o.number, cur + 1, o.byte_offset, line_offset, raw, ':', hl).map_err(|_| ())?;
+                print_line(out, name, show_name, o, cur + 1, line_offset, raw, ':', hl).map_err(|_| ())?;
             }
             self.last_printed = Some(cur);
-            self.printed_any_group = true;
             self.pending_after = o.after;
-            if o.max.is_some_and(|m| self.count >= m) {
-                self.stop_after_context = true; // trailing context still printed
-            }
         } else if self.pending_after > 0 {
-            print_line(out, name, show_name, o.null, o.number, cur + 1, o.byte_offset, line_offset, raw, '-', None).map_err(|_| ())?;
+            print_line(out, name, show_name, o, cur + 1, line_offset, raw, '-', None).map_err(|_| ())?;
             self.last_printed = Some(cur);
             self.pending_after -= 1;
         } else if o.before > 0 {
@@ -862,27 +723,26 @@ impl StreamState<'_> {
             }
             self.before.push_back((cur, line_offset, raw.to_vec()));
         }
-        Ok(LineAct::Continue)
+        Ok(if self.stop_at.is_some() && self.pending_after == 0 { LineAct::Break } else { LineAct::Continue })
     }
 }
 
 /// Grep one input. Ok(matched) or Err(()) when writing hit a closed pipe.
-fn grep_stream(re: &GrepRegex, rd: &mut dyn BufRead, name: &str, show_name: bool, o: &Opts, out: &mut impl Write) -> Result<bool, ()> {
-    let binary = o.bin_mode != BinMode::Text && rd.fill_buf().map(|b| b[..b.len().min(8192)].contains(&0)).unwrap_or(false);
+fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name: &str, stdin: bool, show_name: bool, o: &Opts, out: &mut impl Write) -> Result<bool, ()> {
+    let delim = if o.zero { 0 } else { b'\n' };
+    let binary = !o.zero && o.bin_mode != BinMode::Text && rd.fill_buf().map(|b| b[..b.len().min(8192)].contains(&0)).unwrap_or(false);
     let sep = if o.null { "\0" } else { ":" };
     let mut state = StreamState {
         binary,
-        sep,
         count: 0,
         last_printed: None,
         pending_after: 0,
-        printed_any_group: false,
         before: std::collections::VecDeque::new(),
         ln: 0,
         offset: 0,
-        stop_after_context: false,
+        stop_at: None,
     };
-    let skip_scan = (binary && o.bin_mode == BinMode::WithoutMatch) || o.max == Some(0);
+    let skip_scan = binary && o.bin_mode == BinMode::WithoutMatch;
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_ascii = true;
     if !skip_scan {
@@ -897,7 +757,7 @@ fn grep_stream(re: &GrepRegex, rd: &mut dyn BufRead, name: &str, show_name: bool
             let mut pos = 0usize;
             let mut stop: Option<Result<bool, ()>> = None;
             while pos < avail.len() {
-                if let Some(rel) = find_nl(&avail[pos..]) {
+                if let Some(rel) = find_delim(&avail[pos..], delim) {
                     let end = pos + rel;
                     let act = if carry.is_empty() {
                         state.feed_line(&avail[pos..end], rel + 1, chunk_ascii, re, name, show_name, o, out)
@@ -954,20 +814,26 @@ fn grep_stream(re: &GrepRegex, rd: &mut dyn BufRead, name: &str, show_name: bool
             _ => {}
         }
     }
+    if stdin {
+        if let Some(end) = state.stop_at {
+            // A regular stdin may be shared with the next command. Rewind both
+            // buffered read-ahead and -A context; a pipe is not seekable.
+            use std::io::{Seek, SeekFrom};
+            let back = (state.offset - end) + rd.buffer().len() as u64;
+            if back != 0 { let _ = rd.get_mut().seek(SeekFrom::Current(-(back as i64))); }
+        }
+    }
     let count = state.count;
     let r: std::io::Result<()> = (|| {
-        if o.count {
-            if show_name {
-                writeln!(out, "{}{}{}", name, sep, count)?;
-            } else {
+        if !o.quiet {
+            if o.list || o.list_non {
+                if o.list == (count > 0) {
+                    write!(out, "{}{}", name, if o.null { "\0" } else { "\n" })?;
+                }
+            } else if o.count {
+                if show_name { write!(out, "{}{}", name, sep)?; }
                 writeln!(out, "{}", count)?;
             }
-        }
-        if o.list && count > 0 {
-            write!(out, "{}{}", name, if o.null { "\0" } else { "\n" })?;
-        }
-        if o.list_non && count == 0 {
-            write!(out, "{}{}", name, if o.null { "\0" } else { "\n" })?;
         }
         Ok(())
     })();
@@ -975,9 +841,6 @@ fn grep_stream(re: &GrepRegex, rd: &mut dyn BufRead, name: &str, show_name: bool
         if is_broken(&e) {
             return Err(());
         }
-    }
-    if o.list_non {
-        return Ok(count == 0);
     }
     Ok(count > 0)
 }
@@ -987,31 +850,21 @@ fn print_line(
     out: &mut impl Write,
     name: &str,
     show_name: bool,
-    null_sep: bool,
-    number: bool,
+    o: &Opts,
     ln: usize,
-    byte_offset: bool,
     off: u64,
     line: &[u8],
     sepc: char,
     color_re: Option<&GrepRegex>,
 ) -> std::io::Result<()> {
     if show_name {
-        if null_sep {
-            write!(out, "{}\0", name)?;
-        } else {
-            write!(out, "{}{}", name, sepc)?;
-        }
+        write!(out, "{}{}", name, if o.null { '\0' } else { sepc })?;
     }
-    if number {
-        write!(out, "{}{}", ln, sepc)?;
-    }
-    if byte_offset {
-        write!(out, "{}{}", off, sepc)?;
-    }
+    if o.number { write!(out, "{}{}", ln, sepc)?; }
+    if o.byte_offset { write!(out, "{}{}", off, sepc)?; }
     if let Some(re) = color_re {
         let mut last = 0usize;
-        let body = line.strip_suffix(b"\r").unwrap_or(line);
+        let body = if o.binary_raw || o.zero { line } else { line.strip_suffix(b"\r").unwrap_or(line) };
         for m in re.find_iter(body) {
             if m.start() == m.end() {
                 continue;
@@ -1023,10 +876,14 @@ fn print_line(
             last = m.end();
         }
         out.write_all(&line[last..])?;
+    } else if o.only && o.color {
+        out.write_all(b"\x1b[01;31m\x1b[K")?;
+        out.write_all(line)?;
+        out.write_all(b"\x1b[m\x1b[K")?;
     } else {
         out.write_all(line)?;
     }
-    out.write_all(b"\n")
+    out.write_all(if o.zero { b"\0" } else { b"\n" })
 }
 
 #[cfg(test)]

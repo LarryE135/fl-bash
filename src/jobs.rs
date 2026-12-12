@@ -16,7 +16,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 /// Shell-side id for thread jobs and subshells ($BASHPID). Starts above the usual PID range.
 pub fn synthetic_id() -> u32 {
     let base = 4_000_000 + (std::process::id() % 1000) * 1000;
-    base + NEXT_ID.fetch_add(1, Ordering::SeqCst) % 1000
+    base + NEXT_ID.fetch_add(1, Ordering::Relaxed) % 1_000_000_000
 }
 
 #[derive(Default)]
@@ -65,6 +65,8 @@ pub fn unnote_child(pid: u32) {
 }
 
 pub enum Kind {
+    // Read-only job metadata visible to `jobs` in a pipeline or $(...).
+    Inherited,
     Thread(Option<std::thread::JoinHandle<i32>>),
     Child(std::process::Child),
 }
@@ -86,6 +88,7 @@ impl Entry {
         }
         let sig = self.ctl.cancel.load(Ordering::SeqCst);
         match &mut self.kind {
+            Kind::Inherited => {}
             Kind::Thread(h) => {
                 if h.as_ref().map_or(true, |h| h.is_finished()) {
                     let st = h.take().map(|h| h.join().unwrap_or(1)).unwrap_or(0);
@@ -108,6 +111,7 @@ impl Entry {
         }
         let sig = self.ctl.cancel.load(Ordering::SeqCst);
         let st = match &mut self.kind {
+            Kind::Inherited => return 127,
             Kind::Thread(h) => {
                 let st = h.take().map(|h| h.join().unwrap_or(1)).unwrap_or(0);
                 let sig = self.ctl.cancel.load(Ordering::SeqCst).max(sig);
@@ -131,10 +135,55 @@ impl Entry {
 #[derive(Default)]
 pub struct Table {
     pub list: Vec<Entry>,
+    // Only PID and status survive a wait, never handles, commands or controls.
+    done: std::collections::VecDeque<(u32, i32)>,
+}
+
+// A cloned shell (substitution, pipeline or background job) has no children
+// of its own yet. It must never join or consume a parent's job.
+impl Clone for Table {
+    fn clone(&self) -> Self { Self::default() }
 }
 
 impl Table {
+    pub fn inherit(&mut self, parent: &Self) {
+        self.list.extend(parent.list.iter().map(|e| Entry {
+            num: e.num, pid: e.pid, kind: Kind::Inherited,
+            ctl: e.ctl.clone(), cmd: e.cmd.clone(), status: e.status,
+        }));
+    }
+
+    // A view never contains live children. Discard it before starting or
+    // waiting for this shell's own jobs, so a parent handle cannot be consumed.
+    pub fn own_jobs(&mut self) {
+        if self.list.first().is_some_and(|e| matches!(e.kind, Kind::Inherited)) {
+            self.list.clear();
+        }
+    }
+
+    pub fn reap(&mut self, i: usize) -> (u32, i32) {
+        let mut entry = self.list.remove(i);
+        let result = (entry.pid, entry.finish());
+        if matches!(entry.kind, Kind::Inherited) { return result; }
+        if self.done.len() == 4096 { self.done.pop_front(); }
+        self.done.push_back(result);
+        result
+    }
+
+    pub fn completed(&self, spec: &str) -> Option<(u32, i32)> {
+        let pid = spec.parse::<u32>().ok()?;
+        self.done.iter().rev().find(|e| e.0 == pid).copied()
+    }
+
+    pub fn wait_all(&mut self) {
+        for mut job in self.list.drain(..) { job.finish(); }
+        self.done.clear();
+    }
+
     pub fn add(&mut self, pid: u32, kind: Kind, ctl: Arc<JobCtl>, cmd: String) -> usize {
+        self.own_jobs();
+        // Process IDs can be reused after the OS child has been reaped.
+        if matches!(kind, Kind::Child(_)) { self.done.retain(|e| e.0 != pid); }
         let num = self.list.iter().map(|e| e.num).max().unwrap_or(0) + 1;
         self.list.push(Entry { num, pid, kind, ctl, cmd, status: None });
         num
@@ -216,6 +265,7 @@ pub fn signal_pgid(pgid: u32, sig: i32) -> bool {
 /// Signal a job: a child process directly, a thread job through its control block.
 pub fn signal_entry(e: &Entry, sig: i32) -> bool {
     match &e.kind {
+        Kind::Inherited => false,
         Kind::Child(c) => {
             if e.status.is_some() {
                 return false;

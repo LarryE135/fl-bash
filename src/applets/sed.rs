@@ -1105,7 +1105,7 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool) -> Result<Option<Addr>
                 *pos += 1;
             }
             let step: usize = chars[s2..*pos].iter().collect::<String>().parse().unwrap_or(0);
-            return Ok(Some(Addr::Step(n, step)));
+            return Ok(Some(if step == 0 { Addr::Line(n) } else { Addr::Step(n, step) }));
         }
         return Ok(Some(Addr::Line(n)));
     }
@@ -1270,6 +1270,12 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
         if *pos >= chars.len() {
             return Err("missing command".into());
         }
+        // GNU's 0,/re/ is already active before line one. Once closed it
+        // cannot reopen: no actual input line has the address zero.
+        let in_range = matches!(start, Some(Addr::Line(0)));
+        if in_range && !matches!(end, Some(AddrEnd::Addr(Addr::Regex(_)))) {
+            return Err("invalid usage of line address 0".into());
+        }
         let cmd_ch = chars[*pos];
         *pos += 1;
         let action = match cmd_ch {
@@ -1364,7 +1370,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
             other => return Err(format!("unknown command: `{}'", other)),
         };
         cmds.push(Cmd {
-            addr: AddrSpec { start, end, negate, in_range: false, start_line: 0 },
+            addr: AddrSpec { start, end, negate, in_range, start_line: 0 },
             action,
         });
     }
@@ -1422,20 +1428,10 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
         (Some(st), None) => addr_matches(st, line_no, is_last, pat, last_re)?,
         (Some(st), Some(end)) => {
             if !spec.in_range {
-                let hit = match st {
-                    Addr::Line(0) => true,
-                    _ => addr_matches(st, line_no, is_last, pat, last_re)?,
-                };
-                if hit {
+                if addr_matches(st, line_no, is_last, pat, last_re)? {
                     spec.in_range = true;
                     spec.start_line = line_no;
-                    if matches!(st, Addr::Line(0)) {
-                        if let AddrEnd::Addr(ea) = end {
-                            if addr_matches(ea, line_no, is_last, pat, last_re)? {
-                                spec.in_range = false;
-                            }
-                        }
-                    } else if let AddrEnd::Addr(Addr::Line(en)) = end {
+                    if let AddrEnd::Addr(Addr::Line(en)) = end {
                         if line_no >= *en {
                             spec.in_range = false;
                         }
