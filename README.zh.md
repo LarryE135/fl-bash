@@ -14,9 +14,9 @@
 
 ## 核心特性
 
-- **单文件静态产物（约 1.66 MB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **18 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
+- **单文件静态产物（约 1.72 MiB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **18 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
   - 标准 stable 构建（`cargo build --release`）：约 2.3 MB
-  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**1.66 MB**（`v1.0.1` 实测 `1,739,776 B`）
+  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**1.72 MiB**（`v1.0.4` 实测 `1,805,824 B`）
 - **高兼容 Bash 语法子集**：管道、重定向、Heredoc 与 Here-string、进程替换 `<(cmd)`、命令替换 `$(...)`、参数展开（`${var:-x}` / `${#v}` / `${v%x}` / `${v//a/b}` / `${v:1:2}`）、算术展开 `$((...))`、索引与关联数组、函数与 `local`、`[[ ]]` 与 `=~` 正则、`trap`、`set -euo pipefail`、`shopt`、`read`（无过读管道/文件）、`mapfile` / `readarray`、`eval`、`source`、`getopts`、`time`。
 - **全内置就地执行 Applet**（常用文本/文件管道不再反复创建子进程）：
   - 文本与流处理：`sed`（`regex::bytes` + 迭代堆栈回溯 VM，原生 GBK/原始字节安全）、`awk` / `gawk`（POSIX + 常用 gawk 扩展，原始字节/GBK 安全）、`grep` / `egrep` / `fgrep`、`jq`（1.7 子集，181/181 用例通过）、`diff`（Myers）、`sort`（Schwartzian 键排序）、`uniq`、`cut`、`tr`、`wc`、`head`、`tail`、`tac`、`paste`、`comm`、`nl`、`fold`、`join`、`split`、`od`、`shuf`、`cat`、`tee`、`seq`、`expr`、`yes`。
@@ -74,7 +74,9 @@
 
 ### 下载预编译二进制（Windows x64）
 
-前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.3-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
+如需接入 MCP，请从 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `fl-bash-mcp-1.0.4-win32-x64.zip`，按照包内 README 配置（需要 Node.js 22.15+）。独立运行解释器无需 Node.js。
+
+前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.0.4-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
 
 ```powershell
 .\flash-sh.exe --version
@@ -113,8 +115,10 @@ BUILD_STD=1 ./build-dist.sh x86_64-pc-windows-gnu
 
 ## 运行测试
 
+脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)。
+
 ```bash
-# Rust 单元与回归测试（30 项）
+# Rust 单元与回归测试
 cargo test --release --locked
 
 # 内置 jq 测试集（181 项）
@@ -126,7 +130,7 @@ python tests/windows/wintest.py target/release/flash-sh.exe
 # Linux 进程隔离与超时测试
 bash tests/process/run.sh ./target/release/flash-sh
 
-# Bash 一致性对照测试（461 项，对比 bash / Git Bash）
+# Bash 一致性对照测试（对比 bash / Git Bash）
 python tests/conformance/run.py target/release/flash-sh --ref /bin/bash
 
 # Windows 完整差分与基准套件（PowerShell 5.1 / 7）
