@@ -1599,9 +1599,9 @@ fn format_unix_perms(mode: u32) -> String {
 #[derive(Default)]
 struct LsIdCache {
     #[cfg(unix)]
-    users: std::collections::HashMap<u32, String>,
+    users: crate::shell::HashMap<u32, String>,
     #[cfg(unix)]
-    groups: std::collections::HashMap<u32, String>,
+    groups: crate::shell::HashMap<u32, String>,
 }
 
 #[cfg(unix)]
@@ -1746,7 +1746,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, bool, u64, SystemTime)], opt
     if opts.no_sort {
         return;
     }
-    entries.sort_unstable_by(|a, b| {
+    crate::applets::sort_cold(entries, |a, b| {
         let ord = if opts.group_dirs_first && a.2 != b.2 {
             b.2.cmp(&a.2)
         } else if opts.sort_time {

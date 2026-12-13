@@ -608,3 +608,66 @@ fn read_nul_and_applet_edge_regressions() {
     w.check(&["-c", r#"printf a >a; printf ab >b; cmp -s a b; echo "$?"; cmp -n1 a b; echo "$?"; cmp -s a missing; echo "$?""#], 0, "1\n0\n2\n");
     w.check(&["-c", r#"printf 'YQ' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)"; printf 'YQ?=' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)"; printf 'YQ==\r\n' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)""#], 0, "1:a\n1:a\n1:a\n");
 }
+
+#[test]
+fn perf_fastpath_correctness_regressions() {
+    let w = Work::new();
+    // Value::Int & compiled arithmetic for-loops, including @A, declare -p, negative numbers
+    w.check(&["-c", r#"s=0; for ((i=1; i<=100; i++)); do ((s+=i)); done; echo "$s:${#s}:${s@A}""#], 0, "5050:4:s='5050'\n");
+    w.check(&["-c", r#"x=-42; y=$((x * 2)); printf '%s|%s\n' "$y" "${y@A}""#], 0, "-84|y='-84'\n");
+
+    // sort | head fusion: normal, reverse, unique, numeric, multi-file, missing file PIPESTATUS, -z
+    w.check(&["-c", r#"printf '%s\n' d b a c b | sort | head -n 3"#], 0, "a\nb\nb\n");
+    w.check(&["-c", r#"printf '%s\n' d b a c b | sort -r | head -n 3"#], 0, "d\nc\nb\n");
+    w.check(&["-c", r#"printf '%s\n' d b a c b | sort -u | head -n 3"#], 0, "a\nb\nc\n");
+    w.check(&["-c", r#"printf 'd\nb\n' >s1; printf 'c\na' >s2; sort s1 s2 | head -n 3; sort -r s1 s2 | head -n 2"#], 0, "a\nb\nc\nd\nc\n");
+    w.check(&["-c", r#"sort nonexistent_sort_file 2>/dev/null | head -n 5; echo "$?:${PIPESTATUS[*]}""#], 0, "0:2 0\n");
+    w.check(&["-c", r#"printf 'b\0a\0c\0' >sz; sort -z sz | head -n 1 | wc -c"#], 0, "6\n");
+
+    // cat | grep fusion: literal, regex, -n, missing file, directory, CRLF
+    w.check(&["-c", r#"printf 'alpha\r\nERR_999\r\nomega\n' >cg; cat cg | grep -c ERR_999; cat cg | grep -n ERR_999; cat cg | grep -E -c 'ERR_[0-9]+'"#], 0, "1\n2:ERR_999\r\n1\n");
+    w.check(&["-c", r#"cat missing_cg 2>/dev/null | grep -c x; echo "$?:${PIPESTATUS[*]}""#], 0, "0\n1:1 1\n");
+
+    // grep -rn parallel multi-file (>= 20 files) deterministic ordering, line numbers, -c, -l
+    let gdir = w.0.join("gtree");
+    fs::create_dir_all(&gdir).unwrap();
+    for i in 0..20 {
+        let body = if i % 5 == 0 {
+            format!("l1\nNEEDLE_{i:02}\nl3\nNEEDLE_end\n")
+        } else {
+            format!("plain_{i:02}\nanother\n")
+        };
+        fs::write(gdir.join(format!("f{i:02}.txt")), body).unwrap();
+    }
+    w.check(
+        &["-c", "grep -rn 'NEEDLE' gtree"],
+        0,
+        "gtree/f00.txt:2:NEEDLE_00\ngtree/f00.txt:4:NEEDLE_end\ngtree/f05.txt:2:NEEDLE_05\ngtree/f05.txt:4:NEEDLE_end\ngtree/f10.txt:2:NEEDLE_10\ngtree/f10.txt:4:NEEDLE_end\ngtree/f15.txt:2:NEEDLE_15\ngtree/f15.txt:4:NEEDLE_end\n",
+    );
+    w.check(&["-c", "grep -rl 'NEEDLE' gtree"], 0, "gtree/f00.txt\ngtree/f05.txt\ngtree/f10.txt\ngtree/f15.txt\n");
+
+    // Chunk-boundary (>256 KiB) tests for grep whole-buffer carry & sed literal global fast path
+    let mut big = vec![b'a'; 262_140];
+    big.extend_from_slice(b"FOOBAR\nline2 FOOBAR\n");
+    big.extend_from_slice(&vec![b'b'; 262_140]);
+    big.extend_from_slice(b"FOOBAR"); // no trailing newline
+    fs::write(w.0.join("bigchunk.txt"), &big).unwrap();
+    w.check(&["-c", "grep -c FOOBAR bigchunk.txt; grep -E -c 'FOO[A-Z]+' bigchunk.txt"], 0, "3\n3\n");
+    w.check(&["-c", "sed 's/FOOBAR/XY/g' bigchunk.txt | grep -c XY; sed 's/FOOBAR/XY/g' bigchunk.txt | wc -c"], 0, "3\n524294\n");
+
+    // sed -s and -i range reset (reset_cmds without Cmd::clone)
+    w.check(&["-c", r#"printf 'a\nb\nc\n' >si1; printf 'x\nb\ny\n' >si2; sed -s '0,/b/d' si1 si2"#], 0, "c\ny\n");
+    w.check(&["-c", r#"sed -i '0,/b/d' si1 si2; cat si1 si2"#], 0, "c\ny\n");
+
+    // base64 streaming encode (-w 76, -w 0, -w 4, -w 5, empty, 57B, 58B, >200 KiB round-trip)
+    w.check(&["-c", r#"printf '' | base64 | wc -c; printf 'abcdef' | base64 -w 4; printf 'abcdef' | base64 -w 5; printf 'abcdef' | base64 -w 0; echo"#], 0, "0\nYWJj\nZGVm\nYWJjZ\nGVm\nYWJjZGVm\n");
+    fs::write(w.0.join("b64in.bin"), (0..200_000u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>()).unwrap();
+    w.check(&["-c", "base64 b64in.bin | base64 -d | cmp -s - b64in.bin; echo $?"], 0, "0\n");
+
+    // awk fast single-byte RS / field_slice_fast / RT change / sub default $0
+    w.check(&["-c", r#"printf 'a 10 2\nb 20 3\nc 30 4' | awk '{s+=$2; c+=$3; r=RT} END{printf "%d:%d:<%s>\n", s, c, r}'"#], 0, "60:9:<>\n");
+    w.check(&["-c", r#"printf 'x,15,y\nz,25,w\n' | awk -F, '{s+=$2; sub(/x/,"X"); print $0} END{print s}'"#], 0, "X,15,y\nz,25,w\n40\n");
+
+    // wc -c regular file O(1) stat vs pipe vs /dev/null
+    w.check(&["-c", r#"printf 'hello\nworld\n' >wcf; wc -c wcf; cat wcf | wc -c; wc -c /dev/null; wc -l wcf"#], 0, "12 wcf\n12\n0 /dev/null\n2 wcf\n");
+}

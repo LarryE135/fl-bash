@@ -6,9 +6,8 @@ use crate::applets::grep::{bre_to_ere, ere_to_rust};
 use crate::path;
 use crate::shell::Io;
 use regex::bytes::{CaptureLocations, Regex as BytesRegex, RegexBuilder};
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -826,7 +825,6 @@ impl BackrefRegex {
 
 // ===================================================================== sed AST & parser
 
-#[derive(Clone)]
 enum Addr {
     Line(usize),
     Last,
@@ -834,7 +832,6 @@ enum Addr {
     Regex(Option<SedRegex>), // None = // (reuse last regex)
 }
 
-#[derive(Clone)]
 struct AddrSpec {
     start: Option<Addr>,
     end: Option<AddrEnd>,
@@ -843,21 +840,18 @@ struct AddrSpec {
     start_line: usize,
 }
 
-#[derive(Clone)]
 enum AddrEnd {
     Addr(Addr),
     RelLines(usize),   // +N
     MultStep(usize),   // ~N
 }
 
-#[derive(Clone)]
 enum SubstRepl {
     Lit(Vec<u8>),
     Group(usize), // 0 = &, 1..9 = \1..\9
     Case(char),   // u, U, l, L, E
 }
 
-#[derive(Clone)]
 struct SubstCmd {
     re: Option<SedRegex>, // None = reuse last regex
     repl: Vec<SubstRepl>,
@@ -868,7 +862,6 @@ struct SubstCmd {
     wfile: Option<String>,
 }
 
-#[derive(Clone)]
 enum Action {
     Subst(SubstCmd),
     Delete,
@@ -899,10 +892,19 @@ enum Action {
     Nop,
 }
 
-#[derive(Clone)]
 struct Cmd {
     addr: AddrSpec,
     action: Action,
+}
+
+fn reset_cmds(cmds: &mut [Cmd]) {
+    for c in cmds {
+        c.addr.in_range = matches!(c.addr.start, Some(Addr::Line(0)));
+        c.addr.start_line = 0;
+        if let Action::Block(sub) = &mut c.action {
+            reset_cmds(sub);
+        }
+    }
 }
 
 fn compile_sed_regex(pat: &str, ere: bool, icase: bool) -> Result<SedRegex, String> {
@@ -1881,7 +1883,7 @@ struct ExecState<'a> {
     sep: u8,
     last_re: Option<SedRegex>,
     appends: Vec<PendingAppend>,
-    wfiles: HashMap<String, BufWriter<File>>,
+    wfiles: Vec<(String, BufWriter<File>)>,
     out: &'a mut dyn Write,
     src: &'a mut LineSource<'a>,
     cwd: PathBuf,
@@ -1927,13 +1929,17 @@ impl<'a> ExecState<'a> {
 
     fn write_to_file(&mut self, fname: &str, text: &[u8]) -> Result<(), String> {
         let sep = self.sep;
-        if !self.wfiles.contains_key(fname) {
-            let p = path::resolve(&self.cwd, fname);
-            let f = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).truncate(true))
-                .map_err(|e| format!("couldn't open file {}: {}", fname, crate::shell::io_err_text(&e)))?;
-            self.wfiles.insert(fname.to_string(), BufWriter::new(f));
-        }
-        let w = self.wfiles.get_mut(fname).unwrap();
+        let idx = match self.wfiles.iter().position(|(k, _)| k == fname) {
+            Some(i) => i,
+            None => {
+                let p = path::resolve(&self.cwd, fname);
+                let f = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).truncate(true))
+                    .map_err(|e| format!("couldn't open file {}: {}", fname, crate::shell::io_err_text(&e)))?;
+                self.wfiles.push((fname.to_string(), BufWriter::new(f)));
+                self.wfiles.len() - 1
+            }
+        };
+        let w = &mut self.wfiles[idx].1;
         let _ = w.write_all(text);
         let _ = w.write_all(&[sep]);
         Ok(())
@@ -2162,7 +2168,7 @@ fn run_stream(
         sep,
         last_re: None,
         appends: Vec::new(),
-        wfiles: HashMap::new(),
+        wfiles: Vec::new(),
         out,
         src: &mut src,
         cwd,
@@ -2228,7 +2234,7 @@ fn run_stream(
                         let _ = st.write_line(&p, hs);
                     }
                     let _ = st.flush_appends();
-                    for (_, mut wf) in st.wfiles.drain() {
+                    for (_, mut wf) in st.wfiles.drain(..) {
                         let _ = wf.flush();
                     }
                     let _ = st.out.flush();
@@ -2237,7 +2243,7 @@ fn run_stream(
             }
         }
     }
-    for (_, mut wf) in st.wfiles.drain() {
+    for (_, mut wf) in st.wfiles.drain(..) {
         let _ = wf.flush();
     }
     if let Err(e) = st.out.flush() {
@@ -2315,16 +2321,27 @@ fn try_fast_subst(
                 let mut raw_locs: Option<CaptureLocations> = None;
                 let want_nth = if sc.nth > 0 { sc.nth } else { 1 };
                 let direct_stream = !sc.print && !quiet && want_nth <= 1;
+                // Whole-chunk SIMD `memmem` fast path for unconditional literal `s/pat/rep/g`.
+                let lit_subst = if direct_stream
+                    && sc.global
+                    && !fast.icase
+                    && !fast.raw_pat.is_empty()
+                    && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
+                {
+                    sc.simple_repl.as_deref().map(|rep| (memchr::memmem::Finder::new(fast.raw_pat.as_bytes()), fast.raw_pat.as_bytes(), rep))
+                } else {
+                    None
+                };
                 let mut scratch: Vec<u8> = if direct_stream { Vec::new() } else { Vec::with_capacity(4096) };
 
                 for entry in files {
-                    let mut rd: Box<dyn BufRead> = match entry {
+                    let mut raw_rd: File = match entry {
                         None => match stdin.take() {
-                            Some(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                            Some(f) => f,
                             None => continue,
                         },
                         Some(p) => match File::open(p) {
-                            Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                            Ok(f) => f,
                             Err(e) => {
                                 let msg = format!("can't read {}: {}", p.display(), crate::shell::io_err_text(&e));
                                 if abort_on_read_err {
@@ -2336,6 +2353,60 @@ fn try_fast_subst(
                             }
                         },
                     };
+                    if let Some((ref finder, pat, rep)) = lit_subst {
+                        if line_buf.len() < 256 * 1024 {
+                            line_buf.resize(256 * 1024, 0);
+                        }
+                        let mut valid = 0usize;
+                        let mut eof = false;
+                        while !eof || valid > 0 {
+                            while !eof && valid < line_buf.len() {
+                                match raw_rd.read(&mut line_buf[valid..]) {
+                                    Ok(0) => eof = true,
+                                    Ok(n) => valid += n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                                }
+                            }
+                            if valid == 0 {
+                                break;
+                            }
+                            let cut = if eof {
+                                valid
+                            } else if let Some(nl) = memchr::memrchr(b'\n', &line_buf[..valid]) {
+                                nl + 1
+                            } else {
+                                valid.saturating_sub(pat.len().saturating_sub(1))
+                            };
+                            if cut == 0 {
+                                line_buf.resize(line_buf.len() * 2, 0);
+                                continue;
+                            }
+                            let chunk = &line_buf[..cut];
+                            scratch.clear();
+                            let mut last = 0usize;
+                            for pos in finder.find_iter(chunk) {
+                                scratch.extend_from_slice(&chunk[last..pos]);
+                                scratch.extend_from_slice(rep);
+                                last = pos + pat.len();
+                            }
+                            let wr = if last == 0 {
+                                out.write_all(chunk)
+                            } else {
+                                scratch.extend_from_slice(&chunk[last..]);
+                                out.write_all(&scratch)
+                            };
+                            if let Err(e) = wr {
+                                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                            }
+                            if cut < valid {
+                                line_buf.copy_within(cut..valid, 0);
+                            }
+                            valid -= cut;
+                        }
+                        continue;
+                    }
+                    let mut rd = BufReader::with_capacity(64 * 1024, raw_rd);
                     loop {
                         line_buf.clear();
                         match rd.read_until(b'\n', &mut line_buf) {
@@ -2752,10 +2823,10 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             let p = path::resolve(&cwd, fname);
             let orig_perms = std::fs::symlink_metadata(&p).ok().map(|m| m.permissions());
             let mut out_buf: Vec<u8> = Vec::new();
-            let mut file_cmds = cmds.clone();
-            let r = match try_fast_subst(&file_cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true) {
+            reset_cmds(&mut cmds);
+            let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true) {
                 Some(res) => res,
-                None => run_stream(&mut file_cmds, quiet, sep, vec![Some(p.clone())], None, &mut out_buf, cwd.clone(), io, true),
+                None => run_stream(&mut cmds, quiet, sep, vec![Some(p.clone())], None, &mut out_buf, cwd.clone(), io, true),
             };
             match r {
                 Ok(_) => {
@@ -2844,11 +2915,11 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         let mut stdin_opt = stdin_f;
         let mut exit_code = 0;
         for inp in inputs {
-            let mut file_cmds = cmds.clone();
+            reset_cmds(&mut cmds);
             let this_stdin = if inp.is_none() { stdin_opt.take() } else { None };
-            let r = match try_fast_subst(&file_cmds, quiet, sep, std::slice::from_ref(&inp), this_stdin.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false) {
+            let r = match try_fast_subst(&cmds, quiet, sep, std::slice::from_ref(&inp), this_stdin.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false) {
                 Some(res) => res,
-                None => run_stream(&mut file_cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false),
+                None => run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false),
             };
             match r {
                 Ok(141) => return 141,

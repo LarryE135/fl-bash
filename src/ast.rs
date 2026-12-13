@@ -2,7 +2,8 @@
 use std::sync::{Arc, OnceLock};
 
 /// A word is a sequence of parts that are expanded and concatenated.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Word {
     pub parts: Vec<WordPart>,
 }
@@ -29,7 +30,8 @@ impl Word {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum WordPart {
     /// Unquoted literal text (globs active).
     Lit(String),
@@ -46,7 +48,8 @@ pub enum WordPart {
     Tilde(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Subscript {
     None,
     At,
@@ -54,14 +57,16 @@ pub enum Subscript {
     Index(Word),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ParamExp {
     pub name: String,
     pub sub: Subscript,
     pub op: ParamOp,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum ParamOp {
     Plain,
     Length,
@@ -106,7 +111,8 @@ pub enum RedirOp {
     HereString, // <<<
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Redir {
     pub fd: Option<i32>,
     pub fd_var: Option<String>,
@@ -116,7 +122,8 @@ pub struct Redir {
     pub heredoc: Option<Arc<OnceLock<Word>>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Assign {
     pub name: String,
     pub index: Option<Word>,
@@ -124,20 +131,23 @@ pub struct Assign {
     pub value: AssignValue,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum AssignValue {
     Scalar(Word),
     Array(Vec<Word>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Command {
     Simple(SimpleCmd),
     Compound(Compound, Vec<Redir>),
     FuncDef(String, Arc<Command>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct SimpleCmd {
     pub assigns: Vec<Assign>,
     pub words: Vec<Word>,
@@ -154,7 +164,8 @@ pub enum CaseTerm {
     Continue,    // ;;&
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Compound {
     Brace(Program),
     Subshell(Program),
@@ -170,7 +181,8 @@ pub enum Compound {
     Arith(Word, usize),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum CondExpr {
     And(Box<CondExpr>, Box<CondExpr>),
     Or(Box<CondExpr>, Box<CondExpr>),
@@ -180,10 +192,11 @@ pub enum CondExpr {
     Word(Word),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Pipeline {
     pub negate: bool,
-    pub cmds: Vec<Command>,
+    pub cmds: Vec<Arc<Command>>,
     /// `time` / `time -p` in front of the pipeline: Some(posix_format)
     pub time: Option<bool>,
 }
@@ -194,19 +207,22 @@ pub enum AndOrOp {
     Or,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct AndOr {
     pub first: Pipeline,
     pub rest: Vec<(AndOrOp, Pipeline)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ListItem {
-    pub cmd: AndOr,
+    pub cmd: Arc<AndOr>,
     pub background: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Program {
     pub items: Vec<ListItem>,
 }

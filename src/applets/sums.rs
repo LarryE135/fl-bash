@@ -38,7 +38,7 @@ fn hex(b: &[u8]) -> String {
 
 fn digest(algo: Algo, r: &mut dyn Read) -> std::io::Result<String> {
     use md5::Digest;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     match algo {
         Algo::Md5 => {
             let mut h = md5::Md5::new();

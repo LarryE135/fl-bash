@@ -38,9 +38,33 @@ pub fn has(name: &str) -> bool {
     BUILTIN_APPLETS.contains(&name)
 }
 
+/// Non-generic in-place O(n log n) heapsort: `op(i, j, false)` returns `a[i] < a[j]`,
+/// and `op(i, j, true)` swaps `i` and `j`. Lets cold metadata sorts share one ~250 B body
+/// instead of ~3 KB of monomorphized `slice::sort_unstable` per element type.
+pub fn compact_sort(n: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+    if n < 2 { return; }
+    fn sift(mut i: usize, end: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+        loop {
+            let mut c = (i << 1) + 1;
+            if c >= end { break; }
+            if c + 1 < end && op(c, c + 1, false) { c += 1; }
+            if op(i, c, false) { op(i, c, true); i = c; } else { break; }
+        }
+    }
+    for start in (0..n / 2).rev() { sift(start, n, op); }
+    for end in (1..n).rev() { op(0, end, true); sift(0, end, op); }
+}
+
+#[inline]
+pub fn sort_cold<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    compact_sort(s.len(), &mut |i, j, sw| {
+        if sw { s.swap(i, j); false } else { cmp(&s[i], &s[j]) == std::cmp::Ordering::Less }
+    });
+}
+
 pub fn names() -> Vec<&'static str> {
     let mut v: Vec<&str> = BUILTIN_APPLETS.to_vec();
-    v.sort_unstable();
+    sort_cold(&mut v, |a, b| a.cmp(b));
     v
 }
 

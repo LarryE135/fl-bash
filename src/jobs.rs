@@ -367,7 +367,7 @@ pub fn command_src(c: &Command) -> String {
 
 pub fn andor_src(ao: &AndOr) -> String {
     let pl = |p: &Pipeline| {
-        let s: Vec<String> = p.cmds.iter().map(command_src).collect();
+        let s: Vec<String> = p.cmds.iter().map(|c| command_src(c)).collect();
         format!("{}{}", if p.negate { "! " } else { "" }, s.join(" | "))
     };
     let mut s = pl(&ao.first);

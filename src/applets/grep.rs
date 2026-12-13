@@ -1,7 +1,6 @@
 //! A self-written `grep` covering the commonly used GNU options, on top of the `regex` crate.
 use regex::bytes::Regex;
-use std::io::BufRead;
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 
 // In-process support: the shell can run grep on its own thread (see fast.rs). Everything that
 // would touch process-global state (cwd, stdin/stdout/stderr) goes through this context instead.
@@ -199,15 +198,26 @@ struct GrepRegex {
     src: String,
     bytes_only: bool,
     bytes: std::sync::OnceLock<Option<Regex>>,
+    lit: Option<memchr::memmem::Finder<'static>>,
+    whole_buf_ok: bool,
 }
 
 impl GrepRegex {
-    fn new(src: String, bytes_only: bool) -> Result<Self, regex::Error> {
+    fn new(src: String, bytes_only: bool, lit: Option<memchr::memmem::Finder<'static>>, allow_whole: bool) -> Result<Self, regex::Error> {
         let utf8 = regex::bytes::RegexBuilder::new(&src)
             .multi_line(false)
             .unicode(!bytes_only)
             .build()?;
-        Ok(Self { utf8, src, bytes_only, bytes: std::sync::OnceLock::new() })
+        let whole_buf_ok = allow_whole && (lit.is_some() || (!src.is_empty() && !utf8.is_match(b"") && {
+            let b = src.as_bytes();
+            !b.iter().any(|&c| matches!(c, b'^' | b'$' | b'\r'))
+                && !b.windows(2).any(|w| matches!(
+                    w,
+                    b"[^" | b"(?" | b"[:" | b"\\s" | b"\\n" | b"\\W" | b"\\D"
+                        | b"\\A" | b"\\z" | b"\\x" | b"\\u" | b"\\p" | b"\\P"
+                ))
+        }));
+        Ok(Self { utf8, src, bytes_only, bytes: std::sync::OnceLock::new(), lit, whole_buf_ok })
     }
     #[inline]
     fn pick(&self, line: &[u8]) -> &Regex {
@@ -228,6 +238,9 @@ impl GrepRegex {
     }
     #[inline]
     fn is_match_ascii(&self, line: &[u8], ascii_hint: bool) -> bool {
+        if let Some(ref f) = self.lit {
+            return f.find(line).is_some();
+        }
         if self.bytes_only || ascii_hint {
             self.utf8.is_match(line)
         } else {
@@ -235,35 +248,17 @@ impl GrepRegex {
         }
     }
     #[inline]
+    fn find_whole(&self, buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+        if let Some(ref f) = self.lit {
+            f.find(&buf[pos..]).map(|r| (pos + r, pos + r + f.needle().len()))
+        } else {
+            self.utf8.find_at(buf, pos).map(|m| (m.start(), m.end()))
+        }
+    }
+    #[inline]
     fn find_iter<'r, 't>(&'r self, line: &'t [u8]) -> regex::bytes::Matches<'r, 't> {
         self.pick(line).find_iter(line)
     }
-}
-
-/// Fast 8-byte SWAR record delimiter search (stays fast even under `opt-level = "z"`).
-#[inline]
-fn find_delim(hay: &[u8], delim: u8) -> Option<usize> {
-    let mut i = 0usize;
-    let len = hay.len();
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let mask = LO * u64::from(delim);
-    while i + 8 <= len {
-        let chunk: [u8; 8] = hay[i..i + 8].try_into().unwrap();
-        let w = u64::from_le_bytes(chunk) ^ mask;
-        let m = w.wrapping_sub(LO) & !w & HI;
-        if m != 0 {
-            return Some(i + (m.trailing_zeros() as usize >> 3));
-        }
-        i += 8;
-    }
-    while i < len {
-        if hay[i] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 #[derive(Default)]
@@ -503,7 +498,17 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     if o.line { src.push_str(")$"); }
     let bytes_only = !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
         && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
-    let re = match GrepRegex::new(src, bytes_only) {
+    let lit = if !multi && !o.icase && !o.line && !o.word {
+        patterns.first().filter(|p| {
+            !p.is_empty() && !p.contains('\r') && (o.mode == 'F'
+                || p.bytes().all(|b| b >= 0x80 || b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'-' | b':' | b'/' | b'=' | b',' | b' ')))
+        }).map(|p| memchr::memmem::Finder::new(p.as_bytes()).into_owned())
+    } else {
+        None
+    };
+    let allow_whole = !o.zero && !o.invert && !o.line && !o.word && !o.icase && !first;
+    let re = match GrepRegex::new(src, bytes_only, lit, allow_whole) {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -537,43 +542,97 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     } else {
         targets = files;
     }
-    for f in targets {
-        // r4: stream the input line by line instead of reading it all first, so
-        // `producer | grep -q x` / `grep -m1` stop (and close the pipe) at the first match.
-        let stdin = f == "-";
-        let name = if stdin { "(standard input)" } else { &f };
-        let file;
-        let fd = if stdin {
-            let Some(fd) = io.fds[0].as_deref() else { continue };
-            fd
-        } else {
-            let p = rp(&f);
-            if p.is_dir() {
-                if !o.nomsg { eprintln!("grep: {}: Is a directory", f); }
-                err = true;
-                continue;
+
+    // Parallel scan for large multi-file searches (e.g. `grep -rn`): splits targets into
+    // contiguous chunks so stdout and stderr are flushed in exact deterministic order.
+    let nt = if targets.len() >= 16 && !o.quiet && !o.has_context && !targets.iter().any(|f| f == "-") {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(targets.len() / 8)
+    } else {
+        1
+    };
+    if nt > 1 {
+        let cwd = CWD.with(|c| c.borrow().clone());
+        let chunk_sz = targets.len().div_ceil(nt);
+        let chunks: Vec<(Vec<u8>, Vec<u8>, bool, bool)> = std::thread::scope(|s| {
+            let mut jhs = Vec::with_capacity(nt);
+            for slice in targets.chunks(chunk_sz) {
+                let re = &re;
+                let o = &o;
+                let cwd = &cwd;
+                jhs.push(s.spawn(move || {
+                    let mut loc_out: Vec<u8> = Vec::new();
+                    let mut loc_err: Vec<u8> = Vec::new();
+                    let mut small_buf: Vec<u8> = Vec::new();
+                    let mut loc_any = false;
+                    let mut loc_err_flag = false;
+                    let mut loc_printed = false;
+                    for f in slice {
+                        let p = crate::path::resolve(cwd, f);
+                        let mut file = match open_grep_file(&p) {
+                            Ok(fh) => fh,
+                            Err(msg) => {
+                                if !o.nomsg { let _ = writeln!(loc_err, "grep: {}: {}", f, msg); }
+                                loc_err_flag = true;
+                                continue;
+                            }
+                        };
+                        let m = scan_regular_file(
+                            re, &mut file, f, show_name, o, &mut loc_printed,
+                            &mut loc_out, &mut loc_err, &mut small_buf,
+                        );
+                        if let Ok(true) = m { loc_any = true; }
+                    }
+                    (loc_out, loc_err, loc_any, loc_err_flag)
+                }));
             }
-            file = match std::fs::File::open(p) {
-                Ok(fh) => fh,
-                Err(e) => {
-                    if !o.nomsg { eprintln!("grep: {}: {}", f, crate::shell::io_err_text(&e)); }
-                    err = true;
-                    continue;
-                }
-            };
-            &file
-        };
-        let mut rd = std::io::BufReader::with_capacity(64 * 1024, fd);
-        let res = grep_stream(&re, &mut rd, name, stdin, show_name, &o, &mut any_printed, &mut out);
-        let m = match res {
-            Ok(m) => m,
-            Err(()) => return 141, // reader of our output went away (SIGPIPE in bash)
-        };
-        if m {
-            any = true;
-            if o.quiet {
+            jhs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (loc_out, loc_err, loc_any, loc_err_flag) in chunks {
+            if !loc_out.is_empty() && out.write_all(&loc_out).is_err() {
+                return 141;
+            }
+            if !loc_err.is_empty() {
                 let _ = out.flush();
-                return 0;
+                if let Some(efd) = io.fds[2].as_deref() {
+                    let _ = (&*efd).write_all(&loc_err);
+                }
+            }
+            any |= loc_any;
+            err |= loc_err_flag;
+        }
+    } else {
+        let mut small_buf: Vec<u8> = Vec::new();
+        let mut err_sink = ErrSink(io.fds[2].as_deref());
+        for f in targets {
+            // r4: stream the input line by line instead of reading it all first, so
+            // `producer | grep -q x` / `grep -m1` stop (and close the pipe) at the first match.
+            let stdin = f == "-";
+            let res = if stdin {
+                let Some(fd) = io.fds[0].as_deref() else { continue };
+                let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, fd));
+                grep_stream(&re, &mut inp, "(standard input)", true, show_name, &o, &mut any_printed, &mut out, &mut err_sink)
+            } else {
+                let p = rp(&f);
+                let mut file = match open_grep_file(&p) {
+                    Ok(fh) => fh,
+                    Err(msg) => {
+                        if !o.nomsg { eprintln!("grep: {}: {}", f, msg); }
+                        err = true;
+                        continue;
+                    }
+                };
+                scan_regular_file(&re, &mut file, &f, show_name, &o, &mut any_printed, &mut out, &mut err_sink, &mut small_buf)
+            };
+            let m = match res {
+                Ok(m) => m,
+                Err(()) => return 141, // reader of our output went away (SIGPIPE in bash)
+            };
+            if m {
+                any = true;
+                if o.quiet {
+                    let _ = out.flush();
+                    return 0;
+                }
             }
         }
     }
@@ -628,6 +687,91 @@ fn walk(dir: &str, o: &Opts, out: &mut Vec<String>) {
     }
 }
 
+struct ErrSink<'a>(Option<&'a std::fs::File>);
+
+impl Write for ErrSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(mut f) = self.0 { let _ = f.write_all(buf); }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[inline(never)]
+fn open_grep_file(p: &std::path::Path) -> Result<std::fs::File, String> {
+    match std::fs::File::open(p) {
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_dir() => Err("Is a directory".into()),
+        #[cfg(not(windows))]
+        Ok(fh) if fh.metadata().is_ok_and(|m| m.is_dir()) => Err("Is a directory".into()),
+        Ok(fh) => Ok(fh),
+        Err(e) => Err(crate::shell::io_err_text(&e)),
+    }
+}
+
+enum Input<'a> {
+    Buf(std::io::BufReader<&'a std::fs::File>),
+    Slice(std::io::Cursor<&'a [u8]>),
+}
+
+impl Input<'_> {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Input::Buf(r) => r.fill_buf(),
+            Input::Slice(c) => c.fill_buf(),
+        }
+    }
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        match self {
+            Input::Buf(r) => r.consume(n),
+            Input::Slice(c) => c.consume(n),
+        }
+    }
+    #[inline]
+    fn is_whole(&self) -> bool {
+        matches!(self, Input::Slice(_))
+    }
+    fn rewind_unread(&mut self, extra: u64) {
+        if let Input::Buf(r) = self {
+            use std::io::{Seek, SeekFrom};
+            let back = extra + r.buffer().len() as u64;
+            if back != 0 { let _ = r.get_mut().seek(SeekFrom::Current(-(back as i64))); }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_regular_file(
+    re: &GrepRegex,
+    file: &mut std::fs::File,
+    name: &str,
+    show_name: bool,
+    o: &Opts,
+    any_printed: &mut bool,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+    small_buf: &mut Vec<u8>,
+) -> Result<bool, ()> {
+    let small_len = if !o.quiet && o.max.is_none() {
+        file.metadata().ok().filter(|m| m.is_file() && m.len() <= 64 * 1024).map(|m| m.len() as usize)
+    } else {
+        None
+    };
+    if let Some(len) = small_len {
+        small_buf.clear();
+        small_buf.reserve(len + 1);
+        if file.read_to_end(small_buf).is_ok() {
+            let mut inp = Input::Slice(std::io::Cursor::new(&small_buf[..]));
+            return grep_stream(re, &mut inp, name, false, show_name, o, any_printed, out, err_out);
+        }
+    }
+    let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, &*file));
+    grep_stream(re, &mut inp, name, false, show_name, o, any_printed, out, err_out)
+}
+
 fn is_broken(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232)
 }
@@ -662,7 +806,8 @@ impl StreamState {
         show_name: bool,
         o: &Opts,
         any_printed: &mut bool,
-        out: &mut impl Write,
+        out: &mut dyn Write,
+        err_out: &mut dyn Write,
     ) -> Result<LineAct, ()> {
         let line_offset = self.offset;
         self.offset += nread as u64;
@@ -684,7 +829,7 @@ impl StreamState {
             }
             if self.binary {
                 let _ = out.flush();
-                eprintln!("grep: {}: binary file matches", name);
+                let _ = writeln!(err_out, "grep: {}: binary file matches", name);
                 return Ok(LineAct::Return(true));
             }
             if o.has_context {
@@ -737,9 +882,21 @@ impl StreamState {
 
 /// Grep one input. Ok(matched) or Err(()) when writing hit a closed pipe.
 #[allow(clippy::too_many_arguments)]
-fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name: &str, stdin: bool, show_name: bool, o: &Opts, any_printed: &mut bool, out: &mut impl Write) -> Result<bool, ()> {
+fn grep_stream(
+    re: &GrepRegex,
+    rd: &mut Input<'_>,
+    name: &str,
+    stdin: bool,
+    show_name: bool,
+    o: &Opts,
+    any_printed: &mut bool,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> Result<bool, ()> {
     let delim = if o.zero { 0 } else { b'\n' };
-    let binary = !o.zero && o.bin_mode != BinMode::Text && rd.fill_buf().map(|b| b[..b.len().min(8192)].contains(&0)).unwrap_or(false);
+    let binary = !o.zero && o.bin_mode != BinMode::Text && rd.fill_buf()
+        .map(|b| memchr::memchr(0, &b[..b.len().min(8192)]).is_some())
+        .unwrap_or(false);
     let sep = if o.null { "\0" } else { ":" };
     let mut state = StreamState {
         binary,
@@ -755,6 +912,9 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
     let fast_plain = !binary && !o.zero && !o.color && !o.only && !show_name && !o.number
         && !o.byte_offset && !o.has_context && !o.count && !o.list && !o.list_non
         && !o.quiet && o.max.is_none();
+    let whole_buf_mode = !binary && re.whole_buf_ok && !o.has_context && !o.only && !o.color
+        && !o.byte_offset && o.max.is_none() && !o.list_non;
+    let whole_file = rd.is_whole();
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_ascii = true;
     if !skip_scan {
@@ -764,12 +924,108 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
                 Ok(b) => b,
                 Err(_) => break,
             };
-            // Check ASCII once per 64 KiB buffer (skipped altogether for byte-only patterns).
-            let chunk_ascii = re.bytes_only || avail.is_ascii();
+            // Check ASCII once per buffer (skipped altogether for literal or byte-only patterns).
+            let chunk_ascii = re.lit.is_some() || re.bytes_only || avail.is_ascii();
             let mut pos = 0usize;
             let mut stop: Option<Result<bool, ()>> = None;
-            while pos < avail.len() {
-                if let Some(rel) = find_delim(&avail[pos..], delim) {
+
+            // Whole-buffer SIMD fast path: scan entire newline-terminated chunk without
+            // splitting non-matching lines; computes line numbers only on matching hits.
+            if whole_buf_mode {
+                if !carry.is_empty() {
+                    if let Some(rel) = memchr::memchr(b'\n', avail) {
+                        carry.extend_from_slice(&avail[..rel]);
+                        let nread = carry.len() + 1;
+                        let asc = carry_ascii && chunk_ascii;
+                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        carry.clear();
+                        carry_ascii = true;
+                        pos = rel + 1;
+                        match act {
+                            Ok(LineAct::Continue) => {}
+                            Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                            Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                            Err(()) => { stop = Some(Err(())); }
+                        }
+                    } else {
+                        carry_ascii &= chunk_ascii;
+                        carry.extend_from_slice(avail);
+                        pos = avail.len();
+                    }
+                }
+                if stop.is_none() && pos < avail.len() && carry.is_empty() {
+                    let slice = &avail[pos..];
+                    if re.lit.is_some() || (chunk_ascii && (o.binary_raw || memchr::memchr(b'\r', slice).is_none())) {
+                        if whole_file && pos == 0 && re.find_whole(slice, 0).is_none() {
+                            let n = avail.len();
+                            rd.consume(n);
+                            break;
+                        }
+                        if let Some(last_nl) = memchr::memrchr(b'\n', slice) {
+                            let complete = &slice[..=last_nl];
+                            let mut p = 0usize;
+                            while p < complete.len() {
+                                let Some((m_start, m_end)) = re.find_whole(complete, p) else {
+                                    if o.number && (!whole_file || pos + last_nl + 1 < avail.len()) {
+                                        state.ln += memchr::memchr_iter(b'\n', &complete[p..]).count();
+                                    }
+                                    p = complete.len();
+                                    break;
+                                };
+                                let line_end = m_end + memchr::memchr(b'\n', &complete[m_end..]).unwrap_or(complete.len() - 1 - m_end);
+                                if o.quiet {
+                                    stop = Some(Ok(true));
+                                    p = line_end + 1;
+                                    break;
+                                }
+                                state.count += 1;
+                                if o.list {
+                                    stop = Some(Ok(false));
+                                    p = line_end + 1;
+                                    break;
+                                }
+                                if !o.count {
+                                    let line_start = memchr::memrchr(b'\n', &complete[p..m_start])
+                                        .map_or(p, |rel| p + rel + 1);
+                                    if o.number {
+                                        state.ln += memchr::memchr_iter(b'\n', &complete[p..line_start]).count() + 1;
+                                    }
+                                    let wr = (|| -> std::io::Result<()> {
+                                        if show_name { write!(out, "{}{}", name, sep)?; }
+                                        if o.number { write!(out, "{}:", state.ln)?; }
+                                        out.write_all(&complete[line_start..=line_end])
+                                    })();
+                                    if wr.is_err() {
+                                        stop = Some(Err(()));
+                                        p = line_end + 1;
+                                        break;
+                                    }
+                                    *any_printed = true;
+                                }
+                                p = line_end + 1;
+                            }
+                            pos += if stop.is_some() { p } else { last_nl + 1 };
+                            if stop.is_none() && pos < avail.len() {
+                                carry_ascii = chunk_ascii;
+                                carry.extend_from_slice(&avail[pos..]);
+                                pos = avail.len();
+                            }
+                            rd.consume(pos);
+                            if let Some(res) = stop {
+                                match res {
+                                    Ok(true) => return Ok(true),
+                                    Ok(false) => break,
+                                    Err(()) => return Err(()),
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            while stop.is_none() && pos < avail.len() {
+                if let Some(rel) = memchr::memchr(delim, &avail[pos..]) {
                     let end = pos + rel;
                     if fast_plain && carry.is_empty() {
                         let raw = &avail[pos..end];
@@ -786,12 +1042,12 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
                         continue;
                     }
                     let act = if carry.is_empty() {
-                        state.feed_line(&avail[pos..end], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out)
+                        state.feed_line(&avail[pos..end], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out)
                     } else {
                         carry.extend_from_slice(&avail[pos..end]);
                         let nread = carry.len() + 1;
                         let asc = carry_ascii && chunk_ascii;
-                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out);
+                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
                         carry.clear();
                         carry_ascii = true;
                         act
@@ -834,7 +1090,7 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
     }
     if !skip_scan && !carry.is_empty() {
         let nread = carry.len();
-        match state.feed_line(&carry, nread, carry_ascii, re, name, show_name, o, any_printed, out) {
+        match state.feed_line(&carry, nread, carry_ascii, re, name, show_name, o, any_printed, out, err_out) {
             Ok(LineAct::Return(v)) => return Ok(v),
             Err(()) => return Err(()),
             _ => {}
@@ -844,9 +1100,7 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
         if let Some(end) = state.stop_at {
             // A regular stdin may be shared with the next command. Rewind both
             // buffered read-ahead and -A context; a pipe is not seekable.
-            use std::io::{Seek, SeekFrom};
-            let back = (state.offset - end) + rd.buffer().len() as u64;
-            if back != 0 { let _ = rd.get_mut().seek(SeekFrom::Current(-(back as i64))); }
+            rd.rewind_unread(state.offset - end);
         }
     }
     let count = state.count;
@@ -873,7 +1127,7 @@ fn grep_stream(re: &GrepRegex, rd: &mut std::io::BufReader<&std::fs::File>, name
 
 #[allow(clippy::too_many_arguments)]
 fn print_line(
-    out: &mut impl Write,
+    out: &mut dyn Write,
     name: &str,
     show_name: bool,
     o: &Opts,

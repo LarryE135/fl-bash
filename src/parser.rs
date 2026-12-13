@@ -298,14 +298,14 @@ impl Parser {
                 }
                 None => {}
                 _ => {
-                    items.push(ListItem { cmd, background });
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
                     if stop(self) || self.at_list_end() {
                         break;
                     }
                     return Err(self.unexpected());
                 }
             }
-            items.push(ListItem { cmd, background });
+            items.push(ListItem { cmd: Arc::new(cmd), background });
         }
         Ok(Program { items })
     }
@@ -362,7 +362,7 @@ impl Parser {
             }
             break;
         }
-        let mut cmds = vec![self.parse_command()?];
+        let mut cmds = vec![Arc::new(self.parse_command()?)];
         loop {
             self.skip_blanks();
             if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
@@ -370,7 +370,7 @@ impl Parser {
                 self.pos += if both { 2 } else { 1 };
                 if both {
                     // |& == 2>&1 |
-                    let last = cmds.last_mut().unwrap();
+                    let last = Arc::get_mut(cmds.last_mut().unwrap()).unwrap();
                     let r = Redir { fd: Some(2), fd_var: None, op: RedirOp::DupOut, target: Word::lit("1"), heredoc: None };
                     match last {
                         Command::Simple(sc) => sc.redirs.push(r),
@@ -379,7 +379,7 @@ impl Parser {
                     }
                 }
                 self.skip_ws_nl()?;
-                cmds.push(self.parse_command()?);
+                cmds.push(Arc::new(self.parse_command()?));
             } else {
                 break;
             }
@@ -940,7 +940,7 @@ impl Parser {
                 };
                 if *op == RedirOp::HereDoc {
                     let quoted = target.parts.iter().any(|p| !matches!(p, WordPart::Lit(_)));
-                    let delim = word_raw_text(&target);
+                    let delim = word_raw_text(&target.parts);
                     let slot = Arc::new(OnceLock::new());
                     self.pending.push(PendingHeredoc { delim, strip_tabs: strip, quoted, slot: slot.clone() });
                     return Ok(Redir { fd, fd_var, op: op.clone(), target, heredoc: Some(slot) });
@@ -1586,7 +1586,7 @@ impl Parser {
         }
         let mut indirect_op = false;
         if let Some(op) = prefix_op {
-            if matches!(op, ParamOp::Indirect) && sub == Subscript::None && matches!(self.peek(), Some('*') | Some('@')) && self.peek_at(1) == Some('}') {
+            if matches!(op, ParamOp::Indirect) && matches!(sub, Subscript::None) && matches!(self.peek(), Some('*') | Some('@')) && self.peek_at(1) == Some('}') {
                 let star = self.peek() == Some('*');
                 self.pos += 2;
                 return Ok(ParamExp { name, sub, op: ParamOp::PrefixNames(star) });
@@ -1786,12 +1786,12 @@ fn push_sq(parts: &mut Vec<WordPart>, c: char) {
 }
 
 /// Text of a word with quotes removed (for here-doc delimiters).
-fn word_raw_text(w: &Word) -> String {
+fn word_raw_text(parts: &[WordPart]) -> String {
     let mut s = String::new();
-    for p in &w.parts {
+    for p in parts {
         match p {
             WordPart::Lit(t) | WordPart::SQ(t) => s.push_str(t),
-            WordPart::DQ(inner) => s.push_str(&word_raw_text(&Word { parts: inner.clone() })),
+            WordPart::DQ(inner) => s.push_str(&word_raw_text(inner)),
             WordPart::Param(pe) => {
                 s.push('$');
                 s.push_str(&pe.name)

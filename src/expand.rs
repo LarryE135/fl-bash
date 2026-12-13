@@ -333,8 +333,8 @@ impl Shell {
 
     fn is_at_list(&self, pe: &ParamExp) -> bool {
         !matches!(pe.op, ParamOp::Length)
-            && ((pe.name == "@" && pe.sub == Subscript::None)
-                || pe.sub == Subscript::At
+            && ((pe.name == "@" && matches!(pe.sub, Subscript::None))
+                || matches!(pe.sub, Subscript::At)
                 || matches!(self.list_ref(pe), Some((_, false)))
                 || matches!(pe.op, ParamOp::PrefixNames(false)))
     }
@@ -386,7 +386,7 @@ impl Shell {
 
     /// `<(cmd)`: run cmd to completion into a temp file and return its path (no /dev/fd on Windows).
     /// `>(cmd)`: return a temp file path; cmd is run on it with the file as stdin when the shell exits the command.
-    fn process_subst(&mut self, prog: &Program, input: bool, io: &Io) -> R<String> {
+    fn process_subst(&mut self, prog: &std::sync::Arc<Program>, input: bool, io: &Io) -> R<String> {
         let dir = std::env::temp_dir();
         let n = PROCSUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut created = None;
@@ -415,7 +415,7 @@ impl Shell {
             let _ = sub.run_program(prog, &io2);
         } else {
             drop(f);
-            crate::shell::register_outsub(file.clone(), std::sync::Arc::new(prog.clone()), self.clone(), io.clone());
+            crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.clone(), io.clone());
         }
         Ok(path::to_posix(&file))
     }
@@ -425,7 +425,7 @@ impl Shell {
         if prog.items.len() == 1 && !prog.items[0].background && prog.items[0].cmd.rest.is_empty() {
             let pl = &prog.items[0].cmd.first;
             if pl.cmds.len() == 1 && !pl.negate {
-                if let Command::Simple(sc) = &pl.cmds[0] {
+                if let Command::Simple(sc) = &*pl.cmds[0] {
                     if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1 && sc.redirs[0].op == RedirOp::In {
                         let result = self.expand_redirect(&sc.redirs[0].target, io).and_then(|t| {
                             std::fs::read(path::resolve(&self.cwd, &t))
@@ -499,7 +499,7 @@ impl Shell {
     // A quoted scalar nameref to a[@] can expand to zero or many fields.
     // Recognize it before selecting a single-field fast path.
     fn list_ref<'a>(&'a self, pe: &'a ParamExp) -> Option<(&'a str, bool)> {
-        if !self.has_nref || pe.sub != Subscript::None { return None; }
+        if !self.has_nref || !matches!(pe.sub, Subscript::None) { return None; }
         let t = self.ref_name(&pe.name);
         if let Some(n) = t.strip_suffix("[@]") { return Some((n, false)); }
         t.strip_suffix("[*]").map(|n| (n, true))
@@ -562,6 +562,7 @@ impl Shell {
         let values = match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
             None => vec![],
             Some(Value::Str(s)) => vec![s.clone()],
+            Some(Value::Int(n)) => vec![n.to_string()],
             Some(Value::Arr(m)) => m.values().cloned().collect(),
             Some(Value::Assoc(m)) => m.values().cloned().collect(),
         };
@@ -584,7 +585,7 @@ impl Shell {
                             self.errmsg(io, &format!("{}: unbound variable", name));
                             return Err(Flow::Exit(1));
                         }
-                        Some(Value::Str(_)) => 1,
+                        Some(Value::Str(_) | Value::Int(_)) => 1,
                         None => 0,
                     }
                 } else {
@@ -633,6 +634,7 @@ impl Shell {
                         let flags = v.flags();
                         let body = match &v.val {
                             Value::Str(x) => quote_q(x),
+                            Value::Int(n) => quote_q(&n.to_string()),
                             Value::Arr(m) => format!("({})", m.iter().map(|(k, x)| format!("[{}]={}", k, dquote(x))).collect::<Vec<_>>().join(" ")),
                             Value::Assoc(m) => format!("({} )", m.iter().map(|(k, x)| format!("[{}]={}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")),
                         };
@@ -646,6 +648,7 @@ impl Shell {
                         // K / k: key value pairs
                         let pairs: Vec<(String, String)> = match &v.val {
                             Value::Str(x) => vec![("0".into(), x.clone())],
+                            Value::Int(n) => vec![("0".into(), n.to_string())],
                             Value::Arr(m) => m.iter().map(|(k, x)| (k.to_string(), x.clone())).collect(),
                             Value::Assoc(m) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
                         };
@@ -662,7 +665,7 @@ impl Shell {
                 if out.len() == 1 {
                     acc.push_str(&out[0], dq, !dq);
                 } else {
-                    self.emit_list(out, u8::from(pe.sub == Subscript::Star), dq, acc);
+                    self.emit_list(out, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
                 }
                 return Ok(());
             }
@@ -670,10 +673,10 @@ impl Shell {
                 let keys: Vec<String> = match self.lookup(&pe.name).filter(|v| !v.unset).map(|v| &v.val) {
                     Some(Value::Arr(m)) => m.keys().map(|k| k.to_string()).collect(),
                     Some(Value::Assoc(m)) => m.keys().cloned().collect(),
-                    Some(Value::Str(_)) => vec!["0".into()],
+                    Some(Value::Str(_) | Value::Int(_)) => vec!["0".into()],
                     None => vec![],
                 };
-                self.emit_list(keys, u8::from(pe.sub == Subscript::Star), dq, acc);
+                self.emit_list(keys, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
                 return Ok(());
             }
             ParamOp::Indirect => {
@@ -871,7 +874,7 @@ impl Shell {
     /// reference (`indirect_target`); it is never parsed as shell code. A nameref gives the name
     /// it points at (bash), and an unset positional / empty `$@` gives `Unbound`.
     fn indirect_resolve(&mut self, pe: &ParamExp, io: &Io) -> R<Ind> {
-        if self.has_nref && pe.sub == Subscript::None {
+        if self.has_nref && matches!(pe.sub, Subscript::None) {
             // bash: on a nameref, `${!ref}` is the name it points at (followed to the end of a
             // chain), not that variable's value
             if let Some(v) = self.lookup_raw(&pe.name) {
@@ -1251,7 +1254,7 @@ impl Shell {
                     if base.is_empty() {
                         acc = vec![String::new()];
                     }
-                    let mut visited = std::collections::HashSet::new();
+                    let mut visited = rustc_hash::FxHashSet::default();
                     let root_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                     if let Ok(canon) = std::fs::canonicalize(&root_native) {
                         visited.insert(canon);

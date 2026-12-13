@@ -107,7 +107,7 @@ fn cmp(a: &J, b: &J) -> std::cmp::Ordering {
 
 fn sorted_keys(o: &[(Rc<str>, J)]) -> Vec<Rc<str>> {
     let mut v: Vec<Rc<str>> = o.iter().map(|(k, _)| k.clone()).collect();
-    v.sort_unstable();
+    crate::applets::sort_cold(&mut v, |a, b| a.cmp(b));
     v
 }
 
@@ -1998,7 +1998,7 @@ fn setpath(v: &J, p: &[J], new: J) -> Result<J, JE> {
 
 /// jq's `delpaths`: longest / last paths first, so earlier indices stay valid.
 fn delpaths(v: &J, mut ps: Vec<Path>) -> Result<J, JE> {
-    ps.sort_unstable_by(|a, b| {
+    crate::applets::sort_cold(&mut ps, |a, b| {
         for (x, y) in a.iter().zip(b.iter()) {
             let c = cmp(x, y);
             if !c.is_eq() {

@@ -53,7 +53,9 @@ fn open_reader(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<File, Error
 }
 
 fn read_contents(mut f: &File, name: &str, io: &Io, cmd: &str) -> Result<Vec<u8>, ()> {
-    let mut buf = Vec::new();
+    let cap = f.metadata().ok().filter(|m| m.is_file())
+        .map_or(0, |m| (m.len() as usize).min(256 * 1024 * 1024));
+    let mut buf = Vec::with_capacity(cap.saturating_add(1));
     f.read_to_end(&mut buf).map_err(|e| io.err(&format!("{}: {}: {}\n", cmd, name, io_err(&e))))?;
     Ok(buf)
 }
@@ -84,13 +86,11 @@ fn split_records<'a>(data: &'a [u8], sep: u8) -> Vec<&'a [u8]> {
     if data.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((data.len() / 32).clamp(16, 1 << 20));
     let mut start = 0;
-    for (i, &b) in data.iter().enumerate() {
-        if b == sep {
-            out.push(&data[start..i]);
-            start = i + 1;
-        }
+    for i in memchr::memchr_iter(sep, data) {
+        out.push(&data[start..i]);
+        start = i + 1;
     }
     if start < data.len() {
         out.push(&data[start..]);
@@ -99,6 +99,32 @@ fn split_records<'a>(data: &'a [u8], sep: u8) -> Vec<&'a [u8]> {
 }
 
 // ========================================================================= cat
+
+#[inline(never)]
+fn cat_plain(files: &[&str], io: &Io, cwd: &Path, mut out_fd: &File) -> i32 {
+    let mut st = 0;
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    for &f in files {
+        let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
+        loop {
+            let slice: &mut [u8] = if heap_buf.is_empty() { &mut stack_buf } else { &mut heap_buf };
+            let n = match rd.read(slice) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => { io.err(&format!("cat: {}: {}\n", f, io_err(&e))); st = 1; break; }
+            };
+            if let Err(e) = out_fd.write_all(&slice[..n]) {
+                return finish_w(Err(e), st);
+            }
+            if heap_buf.is_empty() && n == stack_buf.len() {
+                heap_buf.resize(256 * 1024, 0);
+            }
+        }
+    }
+    st
+}
 
 pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut number, mut nonblank, mut squeeze, mut show_ends, mut show_tabs, mut show_nonprint) = (false, false, false, false, false, false);
@@ -140,21 +166,16 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     if files.is_empty() { files.push("-"); }
     let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
-    let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let plain = !(number || nonblank || squeeze || show_ends || show_tabs || show_nonprint);
+    if plain {
+        return cat_plain(&files, io, cwd, out_fd);
+    }
     let mut st = 0;
+    let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
     let mut line_no = 1u64;
     let mut prev_blank = false;
     for f in files {
-        let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
-        if plain {
-            if let Err(e) = std::io::copy(&mut rd, &mut out) {
-                if is_broken(&e) || e.kind() == std::io::ErrorKind::WriteZero { return SIGPIPE; }
-                io.err(&format!("cat: {}: {}\n", f, io_err(&e)));
-                st = 1;
-            }
-            continue;
-        }
+        let rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
         let mut br = BufReader::with_capacity(64 * 1024, rd);
         let mut buf = Vec::new();
         loop {
@@ -566,7 +587,9 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
     let single = num_cols == 1 && files.len() == 1;
     let mut nonregular = false;
 
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let bytes_only = fc && !(fl || fw || fm || f_l);
     for &f in &files {
         let mut rd = match open_reader(f, io, cwd, "wc") {
             Ok(r) => r,
@@ -580,31 +603,32 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                 continue;
             }
         };
-        if !single && !nonregular { nonregular = !crate::builtins::is_seekable_file(&rd); }
+        let seekable = crate::builtins::is_seekable_file(&rd);
+        if !single && !nonregular { nonregular = !seekable; }
         let (mut l, mut w, mut c, mut m, mut max_l, mut cur_l) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        if bytes_only && f != "-" && seekable {
+            if let Ok(meta) = rd.metadata() {
+                if meta.is_file() {
+                    c = meta.len();
+                    tot.c += c;
+                    rows.push(Counts { c, name: (!no_args).then_some(f), ..Counts::default() });
+                    continue;
+                }
+            }
+        }
         let mut in_word = false;
         loop {
-            let n = match rd.read(&mut buf) {
+            let slice: &mut [u8] = if heap_buf.is_empty() { &mut stack_buf } else { &mut heap_buf };
+            let n = match rd.read(slice) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => { io.err(&format!("wc: {}: {}\n", f, io_err(&e))); st = 1; break; }
             };
-            let chunk = &buf[..n];
+            let chunk = &slice[..n];
             c += n as u64;
             if fl && !f_l {
-                const LO: u64 = 0x0101_0101_0101_0101;
-                const NL: u64 = LO * (b'\n' as u64);
-                const MASK7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-                let mut chunks = chunk.chunks_exact(8);
-                for ch in &mut chunks {
-                    let x = u64::from_ne_bytes(ch.try_into().unwrap()) ^ NL;
-                    let z = !((x & MASK7).wrapping_add(MASK7) | x | MASK7);
-                    l += z.count_ones() as u64;
-                }
-                for &b in chunks.remainder() {
-                    if b == b'\n' { l += 1; }
-                }
+                l += memchr::memchr_iter(b'\n', chunk).count() as u64;
             } else if fl || f_l {
                 for &b in chunk {
                     if b == b'\n' {
@@ -631,6 +655,9 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                     // Count UTF-8 code points (non-continuation bytes)
                     m += chunk.iter().filter(|&&b| (b & 0xc0) != 0x80).count() as u64;
                 }
+            }
+            if heap_buf.is_empty() && n == stack_buf.len() {
+                heap_buf.resize(256 * 1024, 0);
             }
         }
         if cur_l > max_l { max_l = cur_l; }
@@ -1103,7 +1130,166 @@ impl<'a> PreKey<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PlainRec {
+    prefix: u64,
+    off: u32,
+    len: u32,
+}
+
+#[inline]
+fn make_plain_rec(data: &[u8], off: usize, len: usize) -> PlainRec {
+    let s = &data[off..off + len];
+    let prefix = if len >= 8 {
+        u64::from_be_bytes(s[..8].try_into().unwrap())
+    } else {
+        let mut b = [0u8; 8];
+        b[..len].copy_from_slice(s);
+        u64::from_be_bytes(b)
+    };
+    PlainRec { prefix, off: off as u32, len: len as u32 }
+}
+
+#[inline(always)]
+fn cmp_plain(data: &[u8], a: PlainRec, b: PlainRec, rev: bool) -> Ordering {
+    let ord = a.prefix.cmp(&b.prefix).then_with(|| {
+        if a.len <= 8 || b.len <= 8 {
+            a.len.cmp(&b.len)
+        } else {
+            let sa = &data[a.off as usize + 8..a.off as usize + a.len as usize];
+            let sb = &data[b.off as usize + 8..b.off as usize + b.len as usize];
+            sa.cmp(sb)
+        }
+    });
+    if rev { ord.reverse() } else { ord }
+}
+
+fn merge_plain_into(data: &[u8], a: &[PlainRec], b: &[PlainRec], dst: &mut [PlainRec], rev: bool) {
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if cmp_plain(data, a[i], b[j], rev) != Ordering::Greater {
+            dst[k] = a[i];
+            i += 1;
+        } else {
+            dst[k] = b[j];
+            j += 1;
+        }
+        k += 1;
+    }
+    let ra = a.len() - i;
+    if ra > 0 { dst[k..k + ra].copy_from_slice(&a[i..]); k += ra; }
+    let rb = b.len() - j;
+    if rb > 0 { dst[k..k + rb].copy_from_slice(&b[j..]); }
+}
+
+fn par_sort_plain(data: &[u8], src: &mut [PlainRec], tmp: &mut [PlainRec], depth: u8, rev: bool) {
+    if depth == 0 || src.len() < 32_768 {
+        src.sort_unstable_by(|&a, &b| cmp_plain(data, a, b, rev));
+        return;
+    }
+    let mid = src.len() / 2;
+    let (sa, sb) = src.split_at_mut(mid);
+    let (ta, tb) = tmp.split_at_mut(mid);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| par_sort_plain(data, sb, tb, depth - 1, rev));
+        par_sort_plain(data, sa, ta, depth - 1, rev);
+        let _ = h.join();
+    });
+    merge_plain_into(data, sa, sb, tmp, rev);
+    src.copy_from_slice(tmp);
+}
+
+fn topk_push(data: &[u8], heap: &mut Vec<PlainRec>, k: usize, rec: PlainRec, rev: bool) {
+    if heap.len() < k {
+        let mut i = heap.len();
+        heap.push(rec);
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if cmp_plain(data, heap[i], heap[p], rev) == Ordering::Greater {
+                heap.swap(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+    if (!rev && rec.prefix > heap[0].prefix) || (rev && rec.prefix < heap[0].prefix) {
+        return;
+    }
+    if cmp_plain(data, rec, heap[0], rev) != Ordering::Less {
+        return;
+    }
+    heap[0] = rec;
+    let mut i = 0usize;
+    loop {
+        let l = (i << 1) + 1;
+        if l >= k { break; }
+        let r = l + 1;
+        let big = if r < k && cmp_plain(data, heap[r], heap[l], rev) == Ordering::Greater { r } else { l };
+        if cmp_plain(data, heap[big], heap[i], rev) == Ordering::Greater {
+            heap.swap(i, big);
+            i = big;
+        } else {
+            break;
+        }
+    }
+}
+
+fn sort_plain_records(data: &[u8], recs: &mut Vec<PlainRec>, rev: bool, limit: Option<usize>, unique: bool) {
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let depth = if recs.len() >= 262_144 && avail >= 8 {
+        3
+    } else if recs.len() >= 65_536 && avail >= 4 {
+        2
+    } else if recs.len() >= 32_768 && avail >= 2 {
+        1
+    } else {
+        0
+    };
+    if depth == 0 {
+        par_sort_plain(data, recs, &mut [], 0, rev);
+    } else {
+        let mut tmp = vec![PlainRec { prefix: 0, off: 0, len: 0 }; recs.len()];
+        par_sort_plain(data, recs, &mut tmp, depth, rev);
+    }
+    if unique {
+        recs.dedup_by(|a, b| cmp_plain(data, *a, *b, rev) == Ordering::Equal);
+    }
+    if let Some(k) = limit {
+        recs.truncate(k);
+    }
+}
+
+fn write_sort_out(out_file: Option<String>, io: &Io, cwd: &Path, f: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> i32 {
+    if let Some(of) = out_file {
+        let p = path::resolve(cwd, &of);
+        match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(true)) {
+            Ok(fh) => {
+                let mut bw = BufWriter::with_capacity(256 * 1024, &fh);
+                if let Err(e) = f(&mut bw) {
+                    io.err(&format!("sort: {}: {}\n", of, io_err(&e)));
+                    return 2;
+                }
+                0
+            }
+            Err(e) => {
+                io.err(&format!("sort: open failed: {}: {}\n", of, io_err(&e)));
+                2
+            }
+        }
+    } else {
+        let out_fd = match io.fds[1].as_deref() { Some(fh) => fh, None => return 1 };
+        let mut bw = BufWriter::with_capacity(256 * 1024, out_fd);
+        finish_w(f(&mut bw), 0)
+    }
+}
+
 pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    sort_limit(args, None, io, cwd)
+}
+
+pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) -> i32 {
     let mut gflags = SortFlags::default();
     let mut keys: Vec<KeySpec> = Vec::new();
     let mut delim: Option<u8> = None;
@@ -1220,6 +1406,71 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Err(()) => return 2,
         }
     }
+    let plain_bytes = keys.is_empty()
+        && !gflags.numeric && !gflags.general_num && !gflags.human_num
+        && !gflags.month && !gflags.random && !gflags.version
+        && !gflags.ignore_case && !gflags.dict_order && !gflags.ignore_blanks
+        && !gflags.ignore_nonprinting;
+    let eff_limit = if out_file.is_some() || check || zero { None } else { limit };
+
+    // Plain-bytes fast path: pack 8-byte prefix + (off, len) into 16 bytes directly from
+    // memchr, with streaming top-K heap (for `sort | head`) and parallel sort/merge.
+    if plain_bytes && !merge && !check {
+        let total: usize = bufs.iter().map(|b| b.len() + 1).sum();
+        if total <= u32::MAX as usize {
+            if bufs.len() > 1 {
+                let mut combined = Vec::with_capacity(total);
+                for b in &bufs {
+                    if !b.is_empty() {
+                        combined.extend_from_slice(b);
+                        if b.last() != Some(&sep) {
+                            combined.push(sep);
+                        }
+                    }
+                }
+                bufs.clear();
+                bufs.push(combined);
+            }
+            let data = &bufs[0];
+            let top_k = eff_limit.filter(|&k| !unique && k <= 128);
+            let recs = if data.is_empty() || top_k == Some(0) {
+                Vec::new()
+            } else {
+                let cap = top_k.unwrap_or_else(|| (data.len() / 32).clamp(16, 1 << 20));
+                let mut v = Vec::with_capacity(cap);
+                let mut start = 0usize;
+                for pos in memchr::memchr_iter(sep, data) {
+                    let r = make_plain_rec(data, start, pos - start);
+                    if let Some(k) = top_k { topk_push(data, &mut v, k, r, gflags.reverse); } else { v.push(r); }
+                    start = pos + 1;
+                }
+                if start < data.len() {
+                    let r = make_plain_rec(data, start, data.len() - start);
+                    if let Some(k) = top_k { topk_push(data, &mut v, k, r, gflags.reverse); } else { v.push(r); }
+                }
+                if top_k.is_some() {
+                    par_sort_plain(data, &mut v, &mut [], 0, gflags.reverse);
+                } else {
+                    sort_plain_records(data, &mut v, gflags.reverse, eff_limit, unique);
+                }
+                v
+            };
+            return write_sort_out(out_file, io, cwd, &mut |w| {
+                for r in &recs {
+                    let off = r.off as usize;
+                    let end = off + r.len as usize;
+                    if end < data.len() && data[end] == sep {
+                        w.write_all(&data[off..=end])?;
+                    } else {
+                        w.write_all(&data[off..end])?;
+                        w.write_all(&[sep])?;
+                    }
+                }
+                w.flush()
+            });
+        }
+    }
+
     // Merge builds its own runs. Avoid splitting every file twice.
     let mut lines = Vec::new();
     if !merge || check {
@@ -1273,19 +1524,13 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return 0;
     }
 
-    // Fast direct byte sort when no keys and no special transforms
-    let plain_bytes = keys.is_empty()
-        && !gflags.numeric && !gflags.general_num && !gflags.human_num
-        && !gflags.month && !gflags.random && !gflags.version
-        && !gflags.ignore_case && !gflags.dict_order && !gflags.ignore_blanks
-        && !gflags.ignore_nonprinting;
-
     if merge {
         // GNU sort -m: k-way merge of already-sorted input files (preserving intra-file order)
         let runs: Vec<Vec<&[u8]>> = bufs.iter().map(|b| split_records(b, sep)).collect();
         let mut pos = vec![0usize; runs.len()];
         let mut merged: Vec<&[u8]> = Vec::with_capacity(runs.iter().map(Vec::len).sum());
         loop {
+            if eff_limit.is_some_and(|k| merged.len() >= k) { break; }
             let mut best: Option<usize> = None;
             for r in 0..runs.len() {
                 if pos[r] >= runs[r].len() { continue; }
@@ -1313,10 +1558,6 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
             merged.push(line);
         }
         lines = merged;
-    } else if plain_bytes {
-        lines.sort_unstable();
-        if gflags.reverse { lines.reverse(); }
-        if unique { lines.dedup(); }
     } else {
         // Store numeric keys densely: one f64 per line instead of a tagged
         // union per line. Both layouts share the stable index sort below.
@@ -1364,38 +1605,17 @@ pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
             else { lines[i].cmp(lines[j]) }
         });
         if unique { order.dedup_by(|a, b| compare(*a, *b) == Ordering::Equal); }
+        if let Some(k) = eff_limit { order.truncate(k); }
         lines = order.into_iter().map(|i| lines[i]).collect();
     }
 
-    let write_to = |w: &mut dyn Write| -> std::io::Result<()> {
+    write_sort_out(out_file, io, cwd, &mut |w| {
         for l in &lines {
             w.write_all(l)?;
             w.write_all(&[sep])?;
         }
         w.flush()
-    };
-
-    if let Some(of) = out_file {
-        let p = path::resolve(cwd, &of);
-        match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(true)) {
-            Ok(f) => {
-                let mut bw = BufWriter::with_capacity(64 * 1024, f);
-                if let Err(e) = write_to(&mut bw) {
-                    io.err(&format!("sort: {}: {}\n", of, io_err(&e)));
-                    return 2;
-                }
-                0
-            }
-            Err(e) => {
-                io.err(&format!("sort: open failed: {}: {}\n", of, io_err(&e)));
-                2
-            }
-        }
-    } else {
-        let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
-        let mut bw = BufWriter::with_capacity(64 * 1024, out_fd);
-        finish_w(write_to(&mut bw), 0)
-    }
+    })
 }
 
 // ========================================================================= uniq
@@ -1521,7 +1741,9 @@ fn parse_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
 }
 
 fn normalize_ranges(mut ranges: Vec<(usize, Option<usize>)>, complement: bool) -> Vec<(usize, Option<usize>)> {
-    ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi.unwrap_or(usize::MAX)));
+    crate::applets::sort_cold(&mut ranges, |&(a0, a1), &(b0, b1)| {
+        (a0, a1.unwrap_or(usize::MAX)).cmp(&(b0, b1.unwrap_or(usize::MAX)))
+    });
     let mut merged: Vec<(usize, Option<usize>)> = Vec::with_capacity(ranges.len());
     for (lo, hi) in ranges {
         if let Some(last) = merged.last_mut() {
@@ -3077,35 +3299,109 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
         i += 1;
     }
     let inp = files.first().map(|s| s.as_str()).unwrap_or("-");
+    if !decode {
+        let mut rd = match open_reader(inp, io, cwd, "base64") {
+            Ok(r) => r,
+            Err(_) => return 1,
+        };
+        let mut out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
+        let aligned_wrap = wrap > 0 && wrap % 4 == 0 && wrap <= 65536;
+        let raw_line = if aligned_wrap { (wrap / 4) * 3 } else { 0 };
+        let chunk_cap = if aligned_wrap {
+            (180 * 1024 / raw_line).max(1) * raw_line
+        } else {
+            180 * 1024
+        };
+        let mut in_buf = vec![0u8; chunk_cap];
+        let mut out_buf = if aligned_wrap {
+            vec![0u8; (chunk_cap / raw_line) * (wrap + 1)]
+        } else if wrap == 0 {
+            vec![0u8; (chunk_cap / 3) * 4]
+        } else {
+            Vec::with_capacity((chunk_cap / 3) * 4 + (chunk_cap * 4) / (3 * wrap) + 4)
+        };
+        let enc_block = |src: &[u8], dst: &mut [u8]| -> usize {
+            let mut pos = 0usize;
+            let it = src.chunks_exact(3);
+            let rem = it.remainder();
+            for ch in it {
+                let n = ((ch[0] as usize) << 16) | ((ch[1] as usize) << 8) | (ch[2] as usize);
+                let d = &mut dst[pos..pos + 4];
+                d[0] = ENC[(n >> 18) & 63];
+                d[1] = ENC[(n >> 12) & 63];
+                d[2] = ENC[(n >> 6) & 63];
+                d[3] = ENC[n & 63];
+                pos += 4;
+            }
+            if !rem.is_empty() {
+                let b0 = rem[0] as usize;
+                let b1 = if rem.len() > 1 { rem[1] as usize } else { 0 };
+                let n = (b0 << 16) | (b1 << 8);
+                let d = &mut dst[pos..pos + 4];
+                d[0] = ENC[(n >> 18) & 63];
+                d[1] = ENC[(n >> 12) & 63];
+                d[2] = if rem.len() > 1 { ENC[(n >> 6) & 63] } else { b'=' };
+                d[3] = b'=';
+                pos += 4;
+            }
+            pos
+        };
+        let mut col = 0usize;
+        let mut eof = false;
+        while !eof {
+            let mut filled = 0usize;
+            while filled < in_buf.len() {
+                match rd.read(&mut in_buf[filled..]) {
+                    Ok(0) => { eof = true; break; }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => { io.err(&format!("base64: {}: {}\n", inp, io_err(&e))); return 1; }
+                }
+            }
+            if filled == 0 { break; }
+            let src = &in_buf[..filled];
+            let written = if aligned_wrap || wrap == 0 {
+                let step = if aligned_wrap { raw_line } else { src.len() };
+                let mut pos = 0usize;
+                for chunk in src.chunks(step) {
+                    pos += enc_block(chunk, &mut out_buf[pos..]);
+                    if aligned_wrap {
+                        out_buf[pos] = b'\n';
+                        pos += 1;
+                    }
+                }
+                pos
+            } else {
+                out_buf.clear();
+                let mut tmp = [0u8; 4];
+                for ch in src.chunks(3) {
+                    let k = enc_block(ch, &mut tmp);
+                    for &b in &tmp[..k] {
+                        out_buf.push(b);
+                        col += 1;
+                        if col == wrap {
+                            out_buf.push(b'\n');
+                            col = 0;
+                        }
+                    }
+                }
+                out_buf.len()
+            };
+            if let Err(e) = out_fd.write_all(&out_buf[..written]) {
+                return finish_w(Err(e), 0);
+            }
+        }
+        if !aligned_wrap && wrap > 0 && col > 0 {
+            if let Err(e) = out_fd.write_all(b"\n") {
+                return finish_w(Err(e), 0);
+            }
+        }
+        return 0;
+    }
+
     let data = match read_all_input(inp, io, cwd, "base64") { Ok(d) => d, Err(()) => return 1 };
     let out_fd = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
     let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
-
-    if !decode {
-        let mut encoded = Vec::with_capacity((data.len() + 2) / 3 * 4);
-        for chunk in data.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            encoded.push(ENC[((n >> 18) & 63) as usize]);
-            encoded.push(ENC[((n >> 12) & 63) as usize]);
-            encoded.push(if chunk.len() > 1 { ENC[((n >> 6) & 63) as usize] } else { b'=' });
-            encoded.push(if chunk.len() > 2 { ENC[(n & 63) as usize] } else { b'=' });
-        }
-        let r = (|| -> std::io::Result<()> {
-            if wrap == 0 {
-                out.write_all(&encoded)?;
-            } else {
-                for line in encoded.chunks(wrap) {
-                    out.write_all(line)?;
-                    out.write_all(b"\n")?;
-                }
-            }
-            out.flush()
-        })();
-        return finish_w(r, 0);
-    }
 
     let mut dec_tbl = [255u8; 256];
     for (idx, &c) in ENC.iter().enumerate() { dec_tbl[c as usize] = idx as u8; }

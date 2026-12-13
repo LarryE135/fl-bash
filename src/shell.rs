@@ -302,16 +302,26 @@ fn dup_std(n: i32) -> Option<File> {
 }
 
 pub fn make_pipe() -> std::io::Result<(File, File)> {
-    let (r, w) = std::io::pipe()?;
     #[cfg(unix)]
     {
         use std::os::fd::OwnedFd;
+        let (r, w) = std::io::pipe()?;
         Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::OwnedHandle;
-        Ok((File::from(OwnedHandle::from(r)), File::from(OwnedHandle::from(w))))
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+        // 256 KiB kernel buffer (vs 4 KiB default from std::io::pipe) cuts syscall/wakeup
+        // round-trips by 64x on multi-megabyte pipelines while staying non-inheritable.
+        let mut r: HANDLE = std::ptr::null_mut();
+        let mut w: HANDLE = std::ptr::null_mut();
+        let ok = unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 256 * 1024) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { Ok((File::from_raw_handle(r as RawHandle), File::from_raw_handle(w as RawHandle))) }
     }
 }
 
@@ -374,7 +384,7 @@ impl AMap {
         let mut v: Vec<(u32, u64, &String, &String)> =
             self.m.iter().map(|(k, (q, val))| (bash_hash_bucket(k), *q, k, val)).collect();
         // Insertion sequence uniquely breaks bucket ties; no stable sort or second Vec needed.
-        v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        crate::applets::sort_cold(&mut v, |a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         v.into_iter().map(|(_, _, k, val)| (k, val))
     }
     pub fn keys(&self) -> impl Iterator<Item = &String> {
@@ -388,6 +398,7 @@ impl AMap {
 #[derive(Clone, Debug)]
 pub enum Value {
     Str(String),
+    Int(i64),
     Arr(BTreeMap<usize, String>),
     Assoc(AMap),
 }
@@ -436,6 +447,7 @@ impl Var {
         }
         match &self.val {
             Value::Str(s) => Some(s.clone()),
+            Value::Int(n) => Some(n.to_string()),
             Value::Arr(m) => m.get(&0).cloned(),
             Value::Assoc(m) => m.get("0").cloned(),
         }
@@ -779,7 +791,7 @@ impl Shell {
 
     pub fn is_set(&self, name: &str) -> bool {
         self.lookup(name).is_some_and(|v| !v.unset && match &v.val {
-            Value::Str(_) => true,
+            Value::Str(_) | Value::Int(_) => true,
             Value::Arr(m) => m.contains_key(&0),
             Value::Assoc(m) => m.contains_key("0"),
         })
@@ -829,6 +841,7 @@ impl Shell {
                         Value::Arr(m) => { m.insert(0, val); }
                         Value::Assoc(m) => { m.insert("0".into(), val); }
                         Value::Str(s) => *s = val,
+                        Value::Int(_) => v.val = Value::Str(val),
                     }
                     if allexport { v.exported = true; }
                     return Ok(());
@@ -874,6 +887,7 @@ impl Shell {
                 Value::Arr(m) => { m.insert(0, val); }
                 Value::Assoc(m) => { m.insert("0".into(), val); }
                 Value::Str(s) => *s = val,
+                Value::Int(_) => v.val = Value::Str(val),
             }
             if allexport { v.exported = true; }
             return Ok(());
@@ -901,27 +915,35 @@ impl Shell {
         self.set_var(name, val.to_owned())
     }
 
-    /// `set_var(name, v.to_string())`, but rewriting the existing string in place when the
-    /// variable already holds a plain string (arithmetic loops: no new allocation per step).
+    /// Store an integer directly in `Value::Int(i64)` when safe (no decimal formatting or
+    /// parsing overhead across arithmetic loops; converted lazily if read as text).
     pub fn set_var_int(&mut self, name: &str, v: i64) -> Result<(), String> {
-        if name != "RANDOM" && name != "OPTIND" {
+        self.set_var_int_scoped(name, v, false)
+    }
+
+    pub fn set_var_int_scoped(&mut self, name: &str, v: i64, global: bool) -> Result<(), String> {
+        if name != "RANDOM" && name != "OPTIND" && name != "IFS" {
             let allexport = self.opts.allexport;
-            if let Some(var) = self.lookup_mut(name) {
-                if !var.readonly {
-                    if let Value::Str(s) = &mut var.val {
-                        use std::fmt::Write as _;
-                        var.unset = false;
-                        s.clear();
-                        let _ = write!(s, "{}", v);
-                        if allexport {
-                            var.exported = true;
-                        }
-                        return Ok(());
-                    }
+            if let Some(var) = self.binding_mut(name, global) {
+                if var.readonly {
+                    return Err(format!("{}: readonly variable", name));
                 }
+                if matches!(var.val, Value::Str(_) | Value::Int(_)) && !var.nref {
+                    var.unset = false;
+                    var.val = Value::Int(v);
+                    if allexport {
+                        var.exported = true;
+                    }
+                    return Ok(());
+                }
+            } else if !self.has_nref {
+                let mut var = Var { val: Value::Int(v), ..Var::new(String::new()) };
+                var.exported = allexport;
+                self.globals.insert(name.to_string(), var);
+                return Ok(());
             }
         }
-        self.set_var(name, v.to_string())
+        self.set_scalar_mode(name, v.to_string(), global, false)
     }
 
     pub fn set_elem(&mut self, name: &str, key: &str, idx: i64, val: String) -> Result<(), String> {
@@ -983,6 +1005,16 @@ impl Shell {
                 }
                 let mut m = BTreeMap::new();
                 if was_set { m.insert(0usize, std::mem::take(s)); }
+                m.insert(i as usize, val);
+                v.val = Value::Arr(m);
+            }
+            Value::Int(n) => {
+                let i = if idx < 0 { i64::from(was_set) + idx } else { idx };
+                if i < 0 {
+                    return Err(format!("{}[{}]: bad array subscript", name, idx));
+                }
+                let mut m = BTreeMap::new();
+                if was_set { m.insert(0usize, n.to_string()); }
                 m.insert(i as usize, val);
                 v.val = Value::Arr(m);
             }
@@ -1128,6 +1160,7 @@ impl Shell {
         match self.lookup("IFS") {
             Some(v) if !v.unset => match &v.val {
                 Value::Str(s) => s.as_str(),
+                Value::Int(_) => "",
                 Value::Arr(m) => m.get(&0).map(|s| s.as_str()).unwrap_or(""),
                 Value::Assoc(m) => m.get("0").map(|s| s.as_str()).unwrap_or(""),
             },
@@ -1243,7 +1276,7 @@ impl Shell {
         }
     }
 
-    fn run_background(&mut self, ao: &AndOr, io: &Io) -> i32 {
+    fn run_background(&mut self, ao: &Arc<AndOr>, io: &Io) -> i32 {
         let text = crate::jobs::andor_src(ao) + " &";
         // `cmd args &` with an external program / applet: start the process right here so $! is
         // its real PID (kill -0 $!, wait $!, ps all see the same number as in bash).
@@ -1252,7 +1285,7 @@ impl Shell {
         }
         let mut sub = self.subshell_clone();
         let id = sub.bashpid;
-        let ao = ao.clone();
+        let ao = Arc::clone(ao);
         let io2 = io.clone();
         let ctl = Arc::new(crate::jobs::JobCtl::default());
         let ctl2 = ctl.clone();
@@ -1286,7 +1319,7 @@ impl Shell {
         if !ao.rest.is_empty() || ao.first.cmds.len() != 1 || ao.first.negate {
             return None;
         }
-        let sc = match &ao.first.cmds[0] {
+        let sc = match &*ao.first.cmds[0] {
             Command::Simple(sc) => sc,
             _ => return None,
         };
@@ -1371,29 +1404,38 @@ impl Shell {
         r
     }
 
+    #[cold]
+    #[inline(never)]
+    fn run_timed_pipeline(&mut self, pl: &Pipeline, posix: bool, io: &Io) -> R<i32> {
+        let t0 = std::time::Instant::now();
+        let c0 = cpu_times();
+        let r = self.run_pipeline_body(pl.negate, &pl.cmds, io);
+        let real = t0.elapsed().as_secs_f64();
+        let c1 = cpu_times();
+        let fmt = match self.get_str("TIMEFORMAT") {
+            Some(f) if !posix => f,
+            _ if posix => "real %2R\nuser %2U\nsys %2S".to_string(),
+            _ => "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS".to_string(),
+        };
+        if !fmt.is_empty() {
+            flush_out();
+            let txt = format_times(&fmt, real, (c1.0 - c0.0).max(0.0), (c1.1 - c0.1).max(0.0));
+            io.err(&(txt + "\n"));
+        }
+        r
+    }
+
     pub fn run_pipeline(&mut self, pl: &Pipeline, io: &Io) -> R<i32> {
         if let Some(posix) = pl.time {
-            // `time pipeline`: like bash, report on the shell's stderr after the pipeline ends
-            let t0 = std::time::Instant::now();
-            let c0 = cpu_times();
-            let inner = Pipeline { negate: pl.negate, cmds: pl.cmds.clone(), time: None };
-            let r = self.run_pipeline(&inner, io);
-            let real = t0.elapsed().as_secs_f64();
-            let c1 = cpu_times();
-            let fmt = match self.get_str("TIMEFORMAT") {
-                Some(f) if !posix => f,
-                _ if posix => "real %2R\nuser %2U\nsys %2S".to_string(),
-                _ => "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS".to_string(),
-            };
-            if !fmt.is_empty() {
-                flush_out();
-                let txt = format_times(&fmt, real, (c1.0 - c0.0).max(0.0), (c1.1 - c0.1).max(0.0));
-                io.err(&(txt + "\n"));
-            }
-            return r;
+            return self.run_timed_pipeline(pl, posix, io);
         }
-        let (st, handled) = if let [cmd] = pl.cmds.as_slice() {
-            let result = if pl.negate {
+        self.run_pipeline_body(pl.negate, &pl.cmds, io)
+    }
+
+    #[inline(always)]
+    fn run_pipeline_body(&mut self, negate: bool, cmds: &[Arc<Command>], io: &Io) -> R<i32> {
+        let (st, handled) = if let [cmd] = cmds {
+            let result = if negate {
                 self.in_cond(|s| s.run_stage(cmd, io))?
             } else {
                 self.run_stage(cmd, io)?
@@ -1401,16 +1443,16 @@ impl Shell {
             self.set_pipestatus(&[result.0]);
             result
         } else {
-            let (st, all, flow) = self.run_multi_pipeline(&pl.cmds, io);
+            let (st, all, flow) = self.run_multi_pipeline(cmds, io);
             self.set_pipestatus(&all);
             if let Some(f) = flow {
                 return Err(f);
             }
             (st, false)
         };
-        let st = if pl.negate { (st == 0) as i32 } else { st };
+        let st = if negate { (st == 0) as i32 } else { st };
         self.status = st;
-        if st != 0 && !pl.negate && !handled && self.cond_depth == 0 {
+        if st != 0 && !negate && !handled && self.cond_depth == 0 {
             if !self.in_trap && self.traps.contains_key("ERR") && (self.func_names.is_empty() || self.opts.errtrace) {
                 self.run_trap("ERR", io)?;
             }
@@ -1509,19 +1551,88 @@ impl Shell {
         Ok(Some((argv, tz)))
     }
 
-    fn run_multi_pipeline(&mut self, cmds: &[Command], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
+    /// Zero-pipe fusion for common 2-stage stateless pipelines when `!lastpipe && !pipefail`.
+    #[inline(never)]
+    fn try_fuse_pipeline(&mut self, cmds: &[Arc<Command>], io: &Io) -> Option<(i32, Vec<i32>, Option<Flow>)> {
+        fn lit_stage(cmd: &Command) -> Option<(&str, usize)> {
+            let Command::Simple(sc) = cmd else { return None };
+            if !sc.redirs.is_empty() || !sc.assigns.is_empty() { return None; }
+            match sc.words.first()?.parts.as_slice() {
+                [WordPart::Lit(s)] => Some((s.as_str(), sc.words.len())),
+                _ => None,
+            }
+        }
+        fn parse_head_lines(args: &[String]) -> Option<usize> {
+            let (mut count, mut i) = (10usize, 0);
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "-q" || a == "--quiet" || a == "--silent" { i += 1; continue; }
+                let val = if a == "-n" || a == "--lines" { i += 1; args.get(i)?.as_str() }
+                    else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-n")) { v }
+                    else if a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) { &a[1..] }
+                    else { return None; };
+                let v = val.strip_prefix('+').unwrap_or(val);
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                count = v.parse::<usize>().ok().filter(|&n| n > 0)?;
+                i += 1;
+            }
+            Some(count)
+        }
+        let (n0, w0) = lit_stage(&cmds[0])?;
+        let (n1, w1) = lit_stage(&cmds[1])?;
+        if n0 == "cat" && (w0 == 2 || w0 == 3) && matches!(n1, "grep" | "egrep" | "fgrep") {
+            let Ok(Some((argv0, _))) = self.try_prepare_fast_stage(&cmds[0], io) else { return None };
+            let cf = match &argv0[1..] {
+                [f] if !f.starts_with('-') => f.as_str(),
+                [a, f] if a == "--" && f != "-" => f.as_str(),
+                _ => return None,
+            };
+            let fh = std::fs::File::open(crate::path::resolve(&self.cwd, cf)).ok()?;
+            if !fh.metadata().is_ok_and(|m| m.is_file()) { return None; }
+            match self.try_prepare_fast_stage(&cmds[1], io) {
+                Ok(Some((argv1, tz1))) => {
+                    let mut io_g = io.clone();
+                    io_g.fds[0] = Some(Arc::new(fh));
+                    let st = crate::fast::try_run_stateless(&argv1, &self.cwd, tz1.as_deref(), &io_g).unwrap_or(1);
+                    flush_out();
+                    return Some((st, vec![0, st], None));
+                }
+                Err(st1) => return Some((st1, vec![0, st1], None)),
+                Ok(None) => return None,
+            }
+        }
+        if n0 == "sort" && n1 == "head" && w1 <= 4 {
+            let Ok(Some((argv0, _))) = self.try_prepare_fast_stage(&cmds[0], io) else { return None };
+            if argv0[1..].iter().any(|a| a == "--zero-terminated" || (a.starts_with('-') && !a.starts_with("--") && a.contains('z'))) {
+                return None;
+            }
+            let Ok(Some((argv1, _))) = self.try_prepare_fast_stage(&cmds[1], io) else { return None };
+            let k = parse_head_lines(&argv1[1..])?;
+            let st0 = crate::applets::text::sort_limit(&argv0[1..], Some(k), io, &self.cwd);
+            flush_out();
+            return Some(if st0 == 141 { (141, vec![141, 141], None) } else { (0, vec![st0, 0], None) });
+        }
+        None
+    }
+
+    fn run_multi_pipeline(&mut self, cmds: &[Arc<Command>], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
         enum StageWait {
             Thread(std::thread::JoinHandle<i32>),
             Done(i32),
         }
         flush_out();
         let n = cmds.len();
-        let mut handles: Vec<StageWait> = vec![];
         let lastpipe = self.opts.lastpipe;
-        let mut last_here: Option<i32> = None;
-        let mut last_flow: Option<Flow> = None;
         // the stages run at the same time (see builtins::Window: deferred `read` hand-back)
         builtins::hand_off_pipeline(io);
+        if n == 2 && !lastpipe && !self.opts.pipefail && crate::fast::enabled() && !self.opts.xtrace {
+            if let Some(res) = self.try_fuse_pipeline(cmds, io) {
+                return res;
+            }
+        }
+        let mut handles: Vec<StageWait> = vec![];
+        let mut last_here: Option<i32> = None;
+        let mut last_flow: Option<Flow> = None;
         let mut next_in: Option<Fd> = io.fds[0].clone();
         for (i, cmd) in cmds.iter().enumerate() {
             let mut io2 = io.clone();
@@ -1597,7 +1708,7 @@ impl Shell {
             let mut sub = self.subshell_clone();
             sub.jobs.inherit(&self.jobs);
             sub.paren_sub = false;
-            let cmd = cmd.clone();
+            let cmd = Arc::clone(cmd);
             let ctl = crate::jobs::current();
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
@@ -1802,12 +1913,37 @@ impl Shell {
                 if self.arith_cmd(init, io)?.is_none() {
                     return Ok(1);
                 }
+                // Pre-compile static `cond` and `step` once outside the loop.
+                let cond_static = match cond.parts.as_slice() {
+                    [WordPart::Lit(t)] => match crate::arith::compile(t) {
+                        Ok(c) => Some((t.as_str(), c)),
+                        Err(e) => {
+                            if self.arith_eval_result(Err(e), io)?.is_none() {
+                                return Ok(1);
+                            }
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                let step_static = match step.parts.as_slice() {
+                    [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c)),
+                    _ => None,
+                };
                 self.loop_depth += 1;
                 let r = (|| -> R<i32> {
                     loop {
                         let empty = cond.parts.is_empty();
                         if !empty {
-                            match self.arith_cmd(cond, io)? {
+                            let cv = match &cond_static {
+                                Some((_, None)) => Some(0),
+                                Some((src, Some(e))) => {
+                                    let r = crate::arith::eval_compiled(e, src, self);
+                                    self.arith_eval_result(r, io)?
+                                }
+                                None => self.arith_cmd(cond, io)?,
+                            };
+                            match cv {
                                 Some(0) => break,
                                 Some(_) => {}
                                 None => return Ok(1),
@@ -1828,7 +1964,15 @@ impl Shell {
                             }
                             Err(e) => return Err(e),
                         }
-                        if self.arith_cmd(step, io)?.is_none() {
+                        let sv = match &step_static {
+                            Some((_, None)) => Some(0),
+                            Some((src, Some(e))) => {
+                                let r = crate::arith::eval_compiled(e, src, self);
+                                self.arith_eval_result(r, io)?
+                            }
+                            None => self.arith_cmd(step, io)?,
+                        };
+                        if sv.is_none() {
                             return Ok(1);
                         }
                     }
@@ -1902,7 +2046,12 @@ impl Shell {
                 &owned
             }
         };
-        match crate::arith::eval(s, self) {
+        let r = crate::arith::eval(s, self);
+        self.arith_eval_result(r, io)
+    }
+
+    fn arith_eval_result(&mut self, res: Result<i64, String>, io: &Io) -> R<Option<i64>> {
+        match res {
             Ok(v) => Ok(Some(v)),
             Err(e) => {
                 // bash: `((: 1/0 : division by 0 (...)`; a readonly name is reported bare
@@ -2165,7 +2314,7 @@ impl Shell {
                     let mut dargs = vec![];
                     for (i, w) in sc.words.iter().enumerate().skip(1) {
                         if let Some((_, a)) = sc.decl_assigns.iter().find(|(j, _)| *j == i) {
-                            dargs.push(builtins::DeclArg::Assign(a.clone()));
+                            dargs.push(builtins::DeclArg::Assign(a));
                         } else {
                             for s in self.expand_words(std::slice::from_ref(w), io)? {
                                 dargs.push(builtins::DeclArg::Word(s));
@@ -2735,6 +2884,12 @@ impl Shell {
     pub fn do_assign(&mut self, a: &Assign, io: &Io, global: bool) -> R<Result<(), String>> {
         match &a.value {
             AssignValue::Scalar(w) => {
+                if a.index.is_none() && !a.append {
+                    if let [WordPart::Arith(aw)] = w.parts.as_slice() {
+                        let n = self.arith_word(aw, io)?;
+                        return Ok(self.set_var_int_scoped(&a.name, n, global));
+                    }
+                }
                 let v = self.expand_nosplit(w, io)?;
                 if let Some(idx) = &a.index {
                     let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
@@ -2848,6 +3003,10 @@ impl Shell {
                             let mut mm = BTreeMap::new();
                             mm.insert(0usize, std::mem::take(s));
                             var.val = Value::Arr(mm);
+                        } else if let Value::Int(n) = var.val {
+                            let mut mm = BTreeMap::new();
+                            mm.insert(0usize, n.to_string());
+                            var.val = Value::Arr(mm);
                         }
                         var.unset = false;
                         if let Value::Arr(map) = &mut var.val {
@@ -2868,6 +3027,7 @@ impl Shell {
                         match &mut var.val {
                             Value::Arr(old) => m = std::mem::take(old),
                             Value::Str(s) => { m.insert(0usize, std::mem::take(s)); }
+                            Value::Int(n) => { m.insert(0usize, n.to_string()); }
                             _ => {}
                         }
                     }
@@ -2929,6 +3089,13 @@ impl Shell {
             Value::Str(s) => {
                 if idx == 0 {
                     Some(s.clone())
+                } else {
+                    None
+                }
+            }
+            Value::Int(n) => {
+                if idx == 0 {
+                    Some(n.to_string())
                 } else {
                     None
                 }
@@ -3274,7 +3441,7 @@ pub fn spawn_with_io(cmd: &mut std::process::Command, io: &Io) -> std::io::Resul
 struct CmdCache {
     path: String,
     cwd: PathBuf,
-    map: std::collections::HashMap<String, PathBuf>,
+    map: HashMap<String, PathBuf>,
 }
 
 static CMD_CACHE: Mutex<Option<CmdCache>> = Mutex::new(None);
@@ -3485,6 +3652,7 @@ impl crate::arith::ArithEnv for Shell {
             return None;
         }
         match self.lookup(name) {
+            Some(Var { val: Value::Int(n), unset: false, .. }) => Some(*n),
             Some(Var { val: Value::Str(s), unset: false, .. }) => crate::arith::plain_int(s),
             _ => None,
         }

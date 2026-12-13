@@ -25,9 +25,9 @@ pub fn is_builtin(name: &str) -> bool {
     )
 }
 
-pub enum DeclArg {
+pub enum DeclArg<'a> {
     Word(String),
-    Assign(Assign),
+    Assign(&'a Assign),
 }
 
 fn usage(sh: &Shell, io: &Io, msg: &str) -> i32 {
@@ -116,7 +116,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 (crate::expand::ElemTarget::All, Value::Arr(m)) => {
                                     m.clear();
                                 }
-                                (crate::expand::ElemTarget::All, Value::Str(_)) => {
+                                (crate::expand::ElemTarget::All, Value::Str(_) | Value::Int(_)) => {
                                     if let Err(e) = sh.unset_var(n) {
                                         sh.errmsg(io, &format!("unset: {}", e));
                                         st = 1;
@@ -140,7 +140,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                     m.remove(&(i as usize));
                                 }
                                 // a scalar is element 0
-                                (crate::expand::ElemTarget::Elem(_, _, idx), Value::Str(_)) => {
+                                (crate::expand::ElemTarget::Elem(_, _, idx), Value::Str(_) | Value::Int(_)) => {
                                     if idx == 0 || idx == -1 {
                                         if let Err(e) = sh.unset_var(n) {
                                             sh.errmsg(io, &format!("unset: {}", e));
@@ -1330,11 +1330,11 @@ fn sorted_vars(sh: &Shell) -> Vec<(&String, &Var)> {
         names.retain(|(n, _)| !frame.contains_key(*n));
         names.extend(frame);
     }
-    names.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    crate::applets::sort_cold(&mut names, |a, b| a.0.cmp(b.0));
     names
 }
 
-pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32> {
+pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<i32> {
     let mut flags_on = String::new();
     let mut flags_off = String::new();
     let mut items = vec![];
@@ -1381,7 +1381,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         // list functions
         let mut names: Vec<&String> = sh.funcs.keys().collect();
-        names.sort_unstable();
+        crate::applets::sort_cold(&mut names, |a, b| a.cmp(b));
         let mut st = 0;
         if items.is_empty() {
             for n in names {
@@ -1417,14 +1417,18 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         return Ok(0);
     }
+    enum AssignRef<'a> { Borrow(&'a Assign), Owned(Assign) }
+    impl<'a> AssignRef<'a> {
+        fn get(&self) -> &Assign { match self { Self::Borrow(a) => a, Self::Owned(a) => a } }
+    }
     let mut st = 0;
     for it in items {
-        let (name, assign): (String, Option<Assign>) = match it {
+        let (name, assign): (String, Option<AssignRef<'_>>) = match it {
             DeclArg::Word(w) if cmd == "local" && w == "-" => {
                 sh.local_opts.get_or_insert(sh.opts.set);
                 continue;
             }
-            DeclArg::Assign(a) => (a.name.clone(), Some(a)),
+            DeclArg::Assign(a) => (a.name.clone(), Some(AssignRef::Borrow(a))),
             DeclArg::Word(w) => {
                 if let Some(eq) = w.find('=') {
                     let (n, v) = w.split_at(eq);
@@ -1442,7 +1446,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                         append,
                         value: crate::ast::AssignValue::Scalar(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(v[1..].to_string())] }),
                     };
-                    (n, Some(a))
+                    (n, Some(AssignRef::Owned(a)))
                 } else {
                     (w, None)
                 }
@@ -1468,7 +1472,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         // Bash 5.3 still resolves a subscripted assignment through the visible
         // array. Whole-array and scalar declarations with -g target globals.
         let global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset")
-            && !assign.as_ref().is_some_and(|a| a.index.is_some());
+            && !assign.as_ref().is_some_and(|a| a.get().index.is_some());
         if is_local && sh.globals.get(&name).is_some_and(|v| v.readonly) {
             sh.errmsg(io, &format!("{}: {}: readonly variable", cmd, name));
             st = 1;
@@ -1484,7 +1488,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         if flags_on.contains('n') && cmd != "export" {
             // nameref: store the target name itself, never resolved through
             let target = match &assign {
-                Some(a) => match &a.value {
+                Some(a) => match &a.get().value {
                     crate::ast::AssignValue::Scalar(w) => sh.expand_nosplit(w, io)?,
                     _ => String::new(),
                 },
@@ -1516,6 +1520,10 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                         let mut m = BTreeMap::new();
                         if !v.unset { m.insert(0, std::mem::take(s)); }
                         v.val = Value::Arr(m);
+                    } else if let Value::Int(n) = v.val {
+                        let mut m = BTreeMap::new();
+                        if !v.unset { m.insert(0, n.to_string()); }
+                        v.val = Value::Arr(m);
                     }
                 }
                 if flags_on.contains('i') { v.integer = true; }
@@ -1530,7 +1538,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             }
         }
         if let Some(a) = assign {
-            match sh.do_assign(&a, io, global)? {
+            match sh.do_assign(a.get(), io, global)? {
                 Ok(()) => {}
                 Err(e) => {
                     // an integer variable's arithmetic failing ends the script like bash
@@ -1568,6 +1576,7 @@ fn describe_var(name: &str, v: &Var) -> String {
     }
     let val = match &v.val {
         Value::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")),
+        Value::Int(n) => format!("\"{}\"", n),
         Value::Arr(m) => {
             let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]=\"{}\"", k, v.replace('"', "\\\""))).collect();
             format!("({})", items.join(" "))
@@ -2874,7 +2883,7 @@ impl<'a> ByteSrc<'a> {
         loop {
             if self.pos < self.buf.len() {
                 let avail = &self.buf[self.pos..];
-                if let Some(rel) = avail.iter().position(|&b| b == delim) {
+                if let Some(rel) = memchr::memchr(delim, avail) {
                     if skip_nul && self.has_nul {
                         push_no_nul(out, &avail[..rel]);
                     } else {
@@ -3808,7 +3817,7 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if args.is_empty() || args[0] == "-p" || args[0] == "-P" {
         let want: Vec<String> = args.iter().skip(1).filter_map(|a| trap_name(a)).collect();
         let mut v: Vec<(&String, &String)> = sh.traps.iter().filter(|(k, _)| want.is_empty() || want.contains(k)).collect();
-        v.sort_unstable_by(|a, b| trap_sort_key(a.0).cmp(&trap_sort_key(b.0)));
+        crate::applets::sort_cold(&mut v, |a, b| trap_sort_key(a.0).cmp(&trap_sort_key(b.0)));
         let mut out = String::new();
         for (sig, cmd) in v {
             out.push_str(&format!("trap -- '{}' {}\n", cmd.replace('\'', "'\\''"), trap_display(sig)));
