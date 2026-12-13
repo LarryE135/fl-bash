@@ -8,6 +8,9 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target
 $exe = 'target/gnu/release/flash-sh.exe'
 python -X utf8 tests/compat-edge/run.py $exe --json target/edge-win.json
 python -X utf8 tests/compat-edge/standby.py $exe
+# 只测扩展集，或合并运行基线和扩展集
+python -X utf8 tests/compat-edge/run.py $exe --suite extended --json target/edge-extended.json
+python -X utf8 tests/compat-edge/run.py $exe --suite all --json target/edge-all.json
 # 单项复测：仅运行命令模式和预热模式
 python -X utf8 tests/compat-edge/run.py $exe --only io/redirect-protect --modes c standby --json target/one.json
 ```
@@ -18,6 +21,13 @@ cargo build --release --locked
 python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --json target/edge-linux.json
 python3 tests/compat-edge/standby.py target/release/flash-sh
 ```
+
+## 选择用例
+
+- 不传 `--suite` 等同于 `--suite base`，保留 v1.0.4 发布时的 `cases.txt` 基线。
+- `--suite extended` 只运行 `extended.txt` 的 302 条组合测试：294 条各跑文件、`-c`、预热三种模式，另有 8 条 CLI 语法检查，共 890 次比较。`--suite all` 合并两套，共 708 个 ID、2,084 次比较。各套件可叠加 `--only`、`--modes` 和 `--no-inproc`。
+- 例如，`--suite extended --only protect/` 对照 `set -C` 下的普通、合并、强制和追加重定向；`--only laststage/` 和 `--only writer/` 检查 `lastpipe` 末段是否跳过后续命令；`--only bindings/assoc-` 检查关联数组赋值。写入标记和输出文件由运行器在各自的临时目录内比较，不要在工作目录直接执行用例正文。
+- 参照端需要 GNU 工具（包括 `awk` 对应的 gawk、grep、sed、coreutils、findutils 和 diffutils）。`read` 的返回值、`sed` 提前退出时保留的输入、`mv -n` 等随版本或平台而异。不能仅根据一组差分计数推算总体兼容率。
 
 ## 读结果
 

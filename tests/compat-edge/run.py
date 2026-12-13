@@ -16,17 +16,21 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 WIN = os.name == 'nt'
+SUITES = {'base': ('cases.txt',), 'extended': ('extended.txt',)}
+SUITES['all'] = SUITES['base'] + SUITES['extended']
 
 
-def cases():
+def cases(suite='base'):
     seen = set()
-    for section in re.split(r'^### ', (HERE / 'cases.txt').read_text(encoding='utf-8'), flags=re.M)[1:]:
-        header, script = section.split('\n', 1)
-        name, *argv = shlex.split(header)
-        if name in seen or not script.strip():
-            raise ValueError(header)
-        seen.add(name)
-        yield name, script.rstrip('\n') + '\n', argv
+    for filename in SUITES[suite]:
+        source = (HERE / filename).read_text(encoding='utf-8')
+        for section in re.split(r'^### ', source, flags=re.M)[1:]:
+            header, script = section.split('\n', 1)
+            name, *argv = shlex.split(header)
+            if name in seen or not script.strip():
+                raise ValueError(f'{filename}: {header}')
+            seen.add(name)
+            yield name, script.rstrip('\n') + '\n', argv
 
 
 def environment(home):
@@ -132,6 +136,8 @@ def main():
     p.add_argument('--ref', default=r'C:\Program Files\Git\bin\bash.exe' if WIN else '/bin/bash')
     p.add_argument('--modes', nargs='+', choices=['file', 'c', 'standby', 'cli'],
                    default=['file', 'c', 'standby', 'cli'])
+    p.add_argument('--suite', choices=SUITES, default='base',
+                   help='case set to run (default: base)')
     p.add_argument('--only', default='', help='substring of case ID')
     p.add_argument('--jobs', type=int, default=4)
     p.add_argument('--timeout', type=float, default=6)
@@ -146,7 +152,7 @@ def main():
     ref = os.path.abspath(ref)
     if os.path.samefile(ref, flash):
         p.error('reference and candidate must be different executables')
-    todo = [c for c in cases() if a.only in c[0] and any((m == 'cli') == bool(c[2]) for m in a.modes)]
+    todo = [c for c in cases(a.suite) if a.only in c[0] and any((m == 'cli') == bool(c[2]) for m in a.modes)]
     if not todo:
         p.error('no matching cases')
 
@@ -186,7 +192,7 @@ def main():
         def version(cmd):
             return text(subprocess.check_output([cmd, '--version'])).splitlines()[0]
         report = dict(platform=sys.platform, bash=version(ref), flash=version(flash),
-                      no_inproc=a.no_inproc, cases=rows)
+                      suite=a.suite, no_inproc=a.no_inproc, cases=rows)
         a.json.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=text) + '\n', encoding='utf-8')
     return int(bool(failures))
 
