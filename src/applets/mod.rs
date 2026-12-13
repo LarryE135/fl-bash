@@ -40,83 +40,43 @@ pub fn has(name: &str) -> bool {
 
 pub fn names() -> Vec<&'static str> {
     let mut v: Vec<&str> = BUILTIN_APPLETS.to_vec();
-    v.sort();
+    v.sort_unstable();
     v
+}
+
+pub fn cmp_dir_entry(a: &std::fs::DirEntry, b: &std::fs::DirEntry) -> std::cmp::Ordering {
+    a.file_name().cmp(&b.file_name())
 }
 
 /// Entry point in the applet process. `args[0]` is the applet name.
 pub fn run(args: Vec<String>) -> i32 {
-    let name = args[0].clone();
-    let rest: Vec<String> = args[1..].to_vec();
+    let name = args[0].as_str();
     let io = crate::shell::Io::from_std();
     let cwd = std::env::current_dir().unwrap_or_default();
-    match name.as_str() {
-        "grep" => grep::main(rest),
-        "egrep" => grep::main(std::iter::once("-E".to_string()).chain(rest).collect()),
-        "fgrep" => grep::main(std::iter::once("-F".to_string()).chain(rest).collect()),
-        "awk" | "gawk" => awk::main(rest),
-        "sed" => sed::run(rest, &io, cwd),
-        "diff" => diff::main(rest),
-        "cygpath" => crate::path::cygpath_main(rest),
-        "find" => find::main(rest),
-        "xargs" => xargs::main(rest),
-        "jq" => jq::main(rest),
-        "nproc" => small::nproc(&rest, &io),
-        "cmp" => small::cmp(&rest, &io, &cwd),
+    let tz = if name == "date" {
+        std::env::var("TZ").ok()
+    } else if name == "wc" && text::is_c_locale_env() {
+        Some("C".to_string())
+    } else {
+        None
+    };
+    if let Some(code) = crate::fast::try_run_stateless(&args, &cwd, tz.as_deref(), &io) {
+        return code;
+    }
+    let rest = &args[1..];
+    match name {
+        "awk" | "gawk" => awk::main(rest.to_vec()),
+        "find" => find::main(rest.to_vec()),
+        "xargs" => xargs::main(rest.to_vec()),
+        "jq" => jq::main(rest.to_vec()),
         "timeout" => {
             crate::proc::init_applet_tree();
             let mut sh = crate::shell::Shell::new("timeout", vec![]);
             crate::timeout::run(&mut sh, &args, &[], &io)
         }
-        "md5sum" => sums::run(sums::Algo::Md5, rest, &io, cwd),
-        "sha256sum" => sums::run(sums::Algo::Sha256, rest, &io, cwd),
-        // Text utilities
-        "cat" => text::cat(&rest, &io, &cwd),
-        "head" => text::head(&rest, &io, &cwd),
-        "tail" => text::tail(&rest, &io, &cwd),
-        "wc" => text::wc(&rest, &io, &cwd),
-        "sort" => text::sort(&rest, &io, &cwd),
-        "uniq" => text::uniq(&rest, &io, &cwd),
-        "cut" => text::cut(&rest, &io, &cwd),
-        "tr" => text::tr(&rest, &io),
-        "tee" => text::tee(&rest, &io, &cwd),
-        "tac" => text::tac(&rest, &io, &cwd),
-        "paste" => text::paste(&rest, &io, &cwd),
-        "comm" => text::comm(&rest, &io, &cwd),
-        "nl" => text::nl(&rest, &io, &cwd),
-        "fold" => text::fold(&rest, &io, &cwd),
-        "join" => text::join(&rest, &io, &cwd),
-        "split" => text::split(&rest, &io, &cwd),
-        "shuf" => text::shuf(&rest, &io, &cwd),
-        "base64" => text::base64(&rest, &io, &cwd),
-        "od" => text::od(&rest, &io, &cwd),
-        "seq" => text::seq(&rest, &io),
-        "expr" => text::expr(&rest, &io),
-        "basename" => text::basename(&rest, &io),
-        "dirname" => text::dirname(&rest, &io),
-        "yes" => text::yes(&rest, &io),
-        // Filesystem utilities
-        "mkdir" => fs_ops::mkdir(&rest, &io, &cwd),
-        "rm" => fs_ops::rm(&rest, &io, &cwd),
-        "rmdir" => fs_ops::rmdir(&rest, &io, &cwd),
-        "cp" => fs_ops::cp(&rest, &io, &cwd),
-        "mv" => fs_ops::mv(&rest, &io, &cwd),
-        "touch" => fs_ops::touch(&rest, &io, &cwd),
-        "ls" => fs_ops::ls(&rest, &io, &cwd),
-        "ln" => fs_ops::ln(&rest, &io, &cwd),
-        "realpath" => fs_ops::realpath(&rest, &io, &cwd),
-        "mktemp" => fs_ops::mktemp(&rest, &io, &cwd),
-        "du" => fs_ops::du(&rest, &io, &cwd),
-        // System & time utilities
-        "date" => {
-            let tz = std::env::var("TZ").ok();
-            sys_ops::date(&rest, &io, &cwd, tz.as_deref())
-        }
-        "sleep" => sys_ops::sleep_cmd(&rest, &io),
-        "env" => sys_ops::env_main(&rest, &io),
-        "printenv" => sys_ops::printenv_main(&rest, &io),
-        "uname" => sys_ops::uname(&rest, &io),
-        "whoami" => sys_ops::whoami(&rest, &io),
+        "sleep" => sys_ops::sleep_cmd(rest, &io),
+        "env" => sys_ops::env_main(rest, &io),
+        "printenv" => sys_ops::printenv_main(rest, &io),
         _ => {
             eprintln!("flash-sh: {}: no such applet", name);
             127

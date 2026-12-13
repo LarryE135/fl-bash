@@ -537,3 +537,74 @@ fn zero_counts_and_failed_opens_preserve_stream_boundaries() {
     w.check(&["-c", "wc -l missing"], 1, "");
     w.check(&["-c", "printf hi | wc -lc -"], 0, "      0       2 -\n");
 }
+
+#[test]
+fn noclobber_dynamic_fd_and_move_redirects() {
+    let w = Work::new();
+    w.check(&["-c", r#"printf old >keep; set -C; echo new &>keep; rc=$?; echo "$rc:$(cat keep)""#], 0, "1:old\n");
+    w.check(&["-c", r#"printf old >keep; set -C; echo new >&keep; rc=$?; echo "$rc:$(cat keep)""#], 0, "1:old\n");
+    w.check(&["-c", r#"printf old >keep; set -eC; echo new &>keep; echo bad >after"#], 1, "");
+    assert!(!w.0.join("after").exists());
+    w.check(&["-c", r#"exec {fd}>dyn; printf hello >&"$fd"; exec {fd}>&-; echo "end:$(cat dyn)""#], 0, "end:hello\n");
+    w.check(&["-c", r#"printf keep >ro; readonly rfd; exec {rfd}>ro; echo "$?:$(cat ro)""#], 0, "1:keep\n");
+    w.check(
+        &["-c", r#"exec 4>log; { printf A >&5; printf B >&4; echo "status:$?"; } 5>&4-; printf C >&4; exec 4>&-; cat log"#],
+        0,
+        "status:1\nA",
+    );
+    w.check(&["-c", "n=0; cat <<A <<B\n$((++n))\nA\n$((++n))\nB\necho \"n=$n\""], 0, "2\nn=0\n");
+    w.check(&["-c", "set -- 'a b' '' 'z'; IFS=:; cat <<E\n<$@>|<$*>|<${@}>|<${*}>\nE"], 0, "<a b  z>|<a b  z>|<a b  z>|<a b  z>\n");
+}
+
+#[test]
+fn lastpipe_traps_source_and_getopts_control_flow() {
+    let w = Work::new();
+    w.check(&["-c", "shopt -s lastpipe; echo x | { read -r x; exit 7; }; echo wrong > marker"], 7, "");
+    assert!(!w.0.join("marker").exists());
+    w.check(&["-c", r#"shopt -s lastpipe; f(){ echo x | { read -r x; return 7; }; echo bad > marker; }; f; echo "$?:$x""#], 0, "7:x\n");
+    assert!(!w.0.join("marker").exists());
+    w.check(&["-c", r#"shopt -s lastpipe; for i in 1 2; do echo x | { read -r x; break; }; echo wrong; done; echo "$i:$x""#], 0, "1:x\n");
+    w.check(&["-c", r#"shopt -s lastpipe; trap 'echo "exit:$?:$x"' EXIT; echo x | { read -r x; exit 9; }; echo bad"#], 9, "exit:9:x\n");
+    w.check(&["-c", r#"f(){ local x=inner; trap 'echo "exit:$?:$x"' EXIT; exit 6; }; x=outer; f"#], 6, "exit:6:inner\n");
+    w.check(&["-c", r#"set -o pipefail; trap 'echo "caught:$?:${PIPESTATUS[*]}"' ERR; false | true; echo "next:$?:${PIPESTATUS[*]}""#], 0, "caught:1:1 0\nnext:1:1 0\n");
+    w.check(&["-c", r#"printf '%s\n' 'shift; set -- changed; return 7' > lib; set -- first second; . ./lib a b; echo "$?:$#:$1:$2""#], 0, "7:1:changed:\n");
+    w.check(
+        &["-c", r#"f(){ local OPTIND=1 opt; while getopts ':ab:' opt; do echo "$opt:${OPTARG--}:$OPTIND"; done; }; set -- -abfoo -- x; getopts ':ab:' opt; f -ba -a; getopts ':ab:' opt; echo "$opt:$OPTARG:$OPTIND""#],
+        0,
+        "b:a:2\na:-:3\nb:foo:2\n",
+    );
+}
+
+#[test]
+fn typed_arrays_compound_append_local_export_and_expansion() {
+    let w = Work::new();
+    w.check(&["-c", r#"declare -A m=([k]=A); m+=([k]+=B [next]=C); echo "${m[k]}:${m[next]-missing}:${#m[@]}""#], 0, "AB:C:2\n");
+    w.check(&["-c", r#"declare -A m=([k]=A); m+=([k]+= [next]=C); echo "${m[k]}:${m[next]-missing}:${#m[@]}""#], 0, "A:C:2\n");
+    w.check(&["-c", r#"declare -A m=([k]=A); m+=([k]+='two words' ['other key']='more words'); echo "${m[k]}|${m[other key]-missing}|${#m[@]}""#], 0, "Atwo words|more words|2\n");
+    w.check(&["-c", r#"declare -ai n=(10); n[0]+=2; n+=(4+5); echo "${n[*]}""#], 0, "12 9\n");
+    w.check(&["-c", r#"declare -Ai m; k='my key'; m[$k]=1+2; m[$k]+=4; printf -v 'm[other]' '%s' '4*3'; echo "${m[$k]}:${m[other]}""#], 0, "7:12\n");
+    w.check(&["-c", r#"declare -i a=1; read -r a <<< '2+3'; echo "$?:$a"; printf -v a '%s' '4+1'; echo "$?:$a""#], 0, "0:5\n0:5\n");
+    w.check(&["-c", r#"declare -Au m=([k]=abc); m+=([j]=xy); m[k]+=y; echo "${m[k]}:${m[j]}""#], 0, "ABCY:XY\n");
+    w.check(&["-c", r#"a=(X Y); a+=([0]+=A [2]=Z); echo "${!a[*]}:${a[*]}""#], 0, "0 1 2:XA Y Z\n");
+    w.check(&["-c", r#"declare -A m=([one]=A); key=one; [[ -v 'm[$key]' ]]; echo "$?"; test -v 'm[$key]'; echo "$?""#], 0, "0\n0\n");
+    w.check(&["-c", r#"x=global; a=(A B); f(){ local -I x a; echo "$x:${a[*]}"; x=inner; a[0]=q; }; f; echo "$x:${a[*]}""#], 0, "global:A B\nglobal:A B\n");
+    w.check(&["-c", r#"export val=outer; f(){ local val=inner; printenv val; export -n val; printenv val; echo "rc=$?"; }; f; printenv val"#], 0, "inner\nouter\nrc=0\nouter\n");
+    w.check(&["-c", r#"set --; printf '<%s>\n' "${@+yes}" "${*+yes}"; a=(); b=("${a[@]/x/y}" "${a[@]#z}" "${a[@]^^}" "${!__no_var_@}" "${!__no_var_*}"); echo "${#b[@]}""#], 0, "<>\n1\n");
+    w.check(&["-c", r#"v=ab; r='[&]'; printf '<%s>\n' "${v//?/$r}" "${v//?/"$r"}" "${v//?/\&}" "${v//?/'&'}""#], 0, "<[a][b]>\n<[&][&]>\n<&&>\n<&&>\n");
+    w.check(&["-c", r#"shopt -s extglob; s='abca'; printf '<%s>\n' "${s//?(a)/X}" "${s//*(a)/X}" "${s//+(a)/X}""#], 0, "<XXbXcX>\n<XXbXcX>\n<XbcX>\n");
+    w.check(&["-c", r#"s='abcdefgh'; i=0; echo "${s:i++:i+1}:$i"; echo "${s: (i==1?2:3):2}""#], 0, "ab:1\ncd\n");
+}
+
+#[test]
+fn read_nul_and_applet_edge_regressions() {
+    let w = Work::new();
+    w.check(&["-c", r#"printf 'a\0b\nc' | { IFS= read -r -n2 x; echo "$?:<$x>"; cat; }"#], 0, "0:<ab>\n\nc");
+    w.check(&["-c", r#"printf 'a\0b\0c\0d\0' | { IFS= read -r -N4 v; printf '[%s]:%s\n' "$v" "${#v}"; cat; }"#], 0, "[abcd]:4\n\0");
+    w.check(&["-c", r#"printf 'a\nb\n' >one; printf 'a\nb\n' >two; grep -h -A1 a one two; grep -vc '' one; echo "rc=$?""#], 0, "a\nb\n--\na\nb\nrc=1\n");
+    w.check(&["-c", r#"printf 'a\nb\0x\0' | sed -z -e 's/^a.b$/ok/' -e 's/^x$/last/'"#], 0, "ok\0last\0");
+    w.check(&["-c", r#"printf 'a::b::::c::' | awk 'BEGIN{RS=":+"} {printf "[%s]<%s>\n",$0,RT}'"#], 0, "[a]<::>\n[b]<::::>\n[c]<::>\n");
+    w.check(&["-c", r#"printf '%s\n' 1 +2 3 | sort -n"#], 0, "+2\n1\n3\n");
+    w.check(&["-c", r#"printf 'abcdefghij\n' | cut -b 7-9,2-4,3-6 --output-delimiter=:"#], 0, "bcdef:ghi\n");
+    w.check(&["-c", r#"printf a >a; printf ab >b; cmp -s a b; echo "$?"; cmp -n1 a b; echo "$?"; cmp -s a missing; echo "$?""#], 0, "1\n0\n2\n");
+    w.check(&["-c", r#"printf 'YQ' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)"; printf 'YQ?=' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)"; printf 'YQ==\r\n' | base64 -d >dec 2>/dev/null; echo "$?:$(cat dec)""#], 0, "1:a\n1:a\n1:a\n");
+}

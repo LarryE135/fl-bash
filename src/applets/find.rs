@@ -546,7 +546,7 @@ fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, 
                     vec![]
                 }
             };
-            names.sort();
+            names.sort_unstable();
             for n in names {
                 let d = if disp.ends_with('/') { format!("{}{}", disp, n) } else { format!("{}/{}", disp, n) };
                 let nat = Path::new(native).join(&n).to_string_lossy().to_string();

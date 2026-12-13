@@ -195,6 +195,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                     }
                 },
             };
+            sh.status = code;
+            let tio = crate::shell::TOP_IO.with(|t| t.borrow().clone()).unwrap_or_else(|| io.clone());
+            let code = sh.run_exit_trap(&tio).unwrap_or(code);
             return Err(Flow::Exit(code));
         }
         "return" => {
@@ -350,7 +353,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                 }
             };
             let old = sh.cwd.clone();
-            let st = cd(sh, &[target], &Io { fds: [None, None, io.fds[2].clone(), None, None, None, None, None, None, None] });
+            let st = cd(sh, &[target], &Io { fds: [None, None, io.fds[2].clone(), None, None, None, None, None, None, None], extra: None });
             if st == 0 {
                 sh.dir_stack.push(old);
                 print_dirs(sh, io);
@@ -1474,7 +1477,8 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         if is_local {
             let exists_here = sh.locals.last().map_or(false, |f| f.contains_key(&name));
             if !exists_here {
-                sh.declare_local(&name);
+                let inherit = flags_on.contains('I') || sh.opts.misc_shopt.iter().any(|x| x == "localvar_inherit");
+                sh.declare_local_inherit(&name, inherit);
             }
         }
         if flags_on.contains('n') && cmd != "export" {
@@ -1615,11 +1619,13 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         let a = &args[i];
         if a == "--" {
             sh.pos = args[i + 1..].to_vec();
+            sh.pos_replaced = true;
             return Ok(0);
         }
         if a == "-" {
             sh.opts.xtrace = false;
             sh.pos = args[i + 1..].to_vec();
+            sh.pos_replaced = true;
             return Ok(0);
         }
         if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
@@ -1660,6 +1666,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             continue;
         }
         sh.pos = args[i..].to_vec();
+        sh.pos_replaced = true;
         return Ok(0);
     }
     Ok(0)
@@ -1803,6 +1810,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         return Ok(1);
     }
     let saved = if args.len() > 1 { Some(std::mem::replace(&mut sh.pos, args[1..].to_vec())) } else { None };
+    let prev_replaced = std::mem::replace(&mut sh.pos_replaced, false);
     sh.source_depth += 1;
     sh.source_stack.push(file.clone());
     let r = match crate::parser::parse_script(&src) {
@@ -1814,8 +1822,11 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     };
     sh.source_stack.pop();
     sh.source_depth -= 1;
+    let replaced = std::mem::replace(&mut sh.pos_replaced, prev_replaced);
     if let Some(s) = saved {
-        sh.pos = s;
+        if !replaced {
+            sh.pos = s;
+        }
     }
     match r {
         Err(Flow::Return(n)) => Ok(n),
@@ -2260,6 +2271,7 @@ struct Window {
     /// Equal to `start` unless the hand-back is deferred (`excl`); see `settle`
     os_at: usize,
     excl: bool,
+    has_nul: bool,
     next_w: usize,
 }
 
@@ -2466,9 +2478,9 @@ fn has_pushback(f: &crate::shell::Fd) -> bool {
     READ_PUSHBACK.with(|p| p.borrow().iter().any(|(w, b)| same(w, f) && !b.is_empty()))
 }
 
-/// The window for `f`, if it is still valid (see `Window`): (bytes, start, os_at, next_w, excl).
+/// The window for `f`, if it is still valid (see `Window`): (bytes, start, os_at, next_w, excl, has_nul).
 /// Any other window is settled and dropped.
-fn take_window(f: &crate::shell::Fd, kind: SrcKind) -> Option<(Vec<u8>, usize, usize, usize, bool)> {
+fn take_window(f: &crate::shell::Fd, kind: SrcKind) -> Option<(Vec<u8>, usize, usize, usize, bool, bool)> {
     let old = READ_WIN.with(|w| w.borrow_mut().take())?;
     let mut win = old;
     if same(&win.key, f) && win.kind == kind {
@@ -2479,7 +2491,7 @@ fn take_window(f: &crate::shell::Fd, kind: SrcKind) -> Option<(Vec<u8>, usize, u
             let os = if kind == SrcKind::File { win.os_at } else { win.os_at.min(s) };
             // handed on whole: nothing left for Drop to settle
             win.os_at = win.start;
-            return Some((std::mem::take(&mut win.bytes), s, os, win.next_w, win.excl));
+            return Some((std::mem::take(&mut win.bytes), s, os, win.next_w, win.excl, win.has_nul));
         }
     }
     drop(win); // settles a deferred hand-back
@@ -2487,8 +2499,8 @@ fn take_window(f: &crate::shell::Fd, kind: SrcKind) -> Option<(Vec<u8>, usize, u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn store_window(f: &crate::shell::Fd, kind: SrcKind, bytes: Vec<u8>, start: usize, os_at: usize, excl: bool, next_w: usize, gens_at_start: (u64, u64)) {
-    let win = Window { key: std::sync::Arc::downgrade(f), gens: gens_at_start, kind, bytes, start, os_at, excl, next_w };
+fn store_window(f: &crate::shell::Fd, kind: SrcKind, bytes: Vec<u8>, start: usize, os_at: usize, excl: bool, has_nul: bool, next_w: usize, gens_at_start: (u64, u64)) {
+    let win = Window { key: std::sync::Arc::downgrade(f), gens: gens_at_start, kind, bytes, start, os_at, excl, has_nul, next_w };
     // something else ran while we were reading (another thread): do not keep a prediction
     // (dropping it settles a deferred hand-back)
     if gens() != gens_at_start {
@@ -2640,6 +2652,8 @@ struct ByteSrc<'a> {
     scratch: Vec<u8>,
     /// the file is exclusive to this shell: defer the hand-back (see `Window`)
     excl: bool,
+    /// true if `buf` may contain a NUL byte (checked once per refill, not per line)
+    has_nul: bool,
     /// pipe: where this read's bytes start in `buf` (before it: used by earlier reads whose
     /// bytes are taken from the pipe now - deferred hand-back)
     rstart: usize,
@@ -2647,7 +2661,7 @@ struct ByteSrc<'a> {
 
 impl<'a> ByteSrc<'a> {
     fn new(io: &'a Io, fd: usize) -> ByteSrc<'a> {
-        let a = io.fds[fd].as_ref();
+        let a = io.get_fd(fd);
         let kind = a.map_or(SrcKind::Byte, kind_cached);
         let gens = gens();
         // leftovers from an earlier read come first; they are already taken from the OS
@@ -2658,6 +2672,7 @@ impl<'a> ByteSrc<'a> {
         // where this read starts in `buf`: a window is handed on whole, its spent head skipped
         let mut start = 0;
         let mut excl = false;
+        let mut has_nul = parked > 0 && buf.contains(&0);
         if let Some(f) = a {
             if kind != SrcKind::Byte {
                 if parked > 0 {
@@ -2665,11 +2680,12 @@ impl<'a> ByteSrc<'a> {
                     // window cannot coexist with parked bytes - a failed seek turns the file
                     // into Byte; pipe: the prediction is simply peeked again)
                     settle_read_window();
-                } else if let Some((w, ws, os, nw, ex)) = take_window(f, kind) {
+                } else if let Some((w, ws, os, nw, ex, hn)) = take_window(f, kind) {
                     next_w = nw;
                     buf = w;
                     start = ws;
                     excl = ex;
+                    has_nul = hn;
                     // pipe: buf[..os] is taken from the pipe (os < start: the hand-back of
                     // earlier reads is still owed); file: the OS offset is at buf[os]
                     base = os;
@@ -2679,7 +2695,7 @@ impl<'a> ByteSrc<'a> {
             }
         }
         let taken = if kind == SrcKind::Pipe && base > start { buf[start..base].to_vec() } else { vec![] };
-        ByteSrc { fd: a, kind, buf, pos: start, base, taken, desync: false, next_w, gens, scratch: vec![], excl, rstart: start }
+        ByteSrc { fd: a, kind, buf, pos: start, base, taken, desync: false, next_w, gens, scratch: vec![], excl, has_nul, rstart: start }
     }
 
     fn force_bytes(&mut self) {
@@ -2770,6 +2786,7 @@ impl<'a> ByteSrc<'a> {
                 self.rstart = 0;
                 match r {
                     Peek::Data => {
+                        self.has_nul = self.buf.contains(&0);
                         self.next_w = (w * 4).min(WIN_MAX);
                         self.pos = 1;
                         Some(self.buf[0])
@@ -2796,6 +2813,7 @@ impl<'a> ByteSrc<'a> {
                         if self.kind == SrcKind::Pipe {
                             self.taken.push(b[0]);
                             self.buf.push(b[0]);
+                            self.has_nul = b[0] == 0;
                             self.base = 1;
                             self.pos = 1;
                         }
@@ -2825,6 +2843,7 @@ impl<'a> ByteSrc<'a> {
                         }
                         Ok(n) => {
                             self.buf.truncate(n);
+                            self.has_nul = self.buf.contains(&0);
                             self.base = n;
                             self.pos = 1;
                             return Some(self.buf[0]);
@@ -2842,20 +2861,38 @@ impl<'a> ByteSrc<'a> {
 
     /// Bulk slice scan for `read -r` without `-n`/`-N`/`-t`: copies whole slices up to `delim`
     /// while preserving all `ByteSrc` window/pipe invariants identically to byte-by-byte `next()`.
-    fn read_raw_until(&mut self, delim: u8, out: &mut Vec<u8>) -> (bool, bool) {
+    fn read_raw_until(&mut self, delim: u8, out: &mut Vec<u8>, skip_nul: bool) -> (bool, bool) {
+        #[cold]
+        #[inline(never)]
+        fn push_no_nul(out: &mut Vec<u8>, s: &[u8]) {
+            for &b in s {
+                if b != 0 {
+                    out.push(b);
+                }
+            }
+        }
         loop {
             if self.pos < self.buf.len() {
                 let avail = &self.buf[self.pos..];
                 if let Some(rel) = avail.iter().position(|&b| b == delim) {
-                    out.extend_from_slice(&avail[..rel]);
+                    if skip_nul && self.has_nul {
+                        push_no_nul(out, &avail[..rel]);
+                    } else {
+                        out.extend_from_slice(&avail[..rel]);
+                    }
                     self.pos += rel + 1;
                     return (true, false);
                 }
-                out.extend_from_slice(avail);
+                if skip_nul && self.has_nul {
+                    push_no_nul(out, avail);
+                } else {
+                    out.extend_from_slice(avail);
+                }
                 self.pos = self.buf.len();
             }
             match self.next() {
                 Some(b) if b == delim => return (true, false),
+                Some(0) if skip_nul => continue,
                 Some(b) => out.push(b),
                 None => return (false, true),
             }
@@ -2864,19 +2901,24 @@ impl<'a> ByteSrc<'a> {
 
     /// Bulk slice scan for non-raw `read` without `-n`/`-N`/`-t`: copies slices until `delim` or `\\`.
     fn read_escaped_until(&mut self, delim: u8, out: &mut Vec<u8>, escaped: &mut Vec<usize>) -> (bool, bool) {
+        let skip_nul = delim != 0;
         loop {
             if self.pos < self.buf.len() {
                 let avail = &self.buf[self.pos..];
-                if let Some(rel) = avail.iter().position(|&b| b == delim || b == b'\\') {
+                if let Some(rel) = avail.iter().position(|&b| b == delim || b == b'\\' || (skip_nul && b == 0)) {
                     let hit = avail[rel];
                     out.extend_from_slice(&avail[..rel]);
                     self.pos += rel + 1;
                     if hit == delim {
                         return (true, false);
                     }
+                    if skip_nul && hit == 0 {
+                        continue;
+                    }
                     // hit == b'\\'
                     match self.next() {
                         Some(b'\n') => continue,
+                        Some(0) if skip_nul => continue,
                         Some(n) => {
                             escaped.push(out.len());
                             out.push(n);
@@ -2891,6 +2933,7 @@ impl<'a> ByteSrc<'a> {
             match self.next() {
                 Some(b) if b == b'\\' => match self.next() {
                     Some(b'\n') => continue,
+                    Some(0) if skip_nul => continue,
                     Some(n) => {
                         escaped.push(out.len());
                         out.push(n);
@@ -2898,6 +2941,7 @@ impl<'a> ByteSrc<'a> {
                     None => return (false, true),
                 },
                 Some(b) if b == delim => return (true, false),
+                Some(0) if skip_nul => continue,
                 Some(b) => out.push(b),
                 None => return (false, true),
             }
@@ -2921,7 +2965,7 @@ impl<'a> ByteSrc<'a> {
                 if !self.desync && self.excl && pos >= self.base {
                     // exclusive: the used bytes stay in the pipe until the window is settled
                     let os = self.base;
-                    store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), pos, os, true, self.next_w, self.gens);
+                    store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), pos, os, true, self.has_nul, self.next_w, self.gens);
                     self.pos = 0;
                     return true;
                 }
@@ -2939,7 +2983,7 @@ impl<'a> ByteSrc<'a> {
                     put_pushback(fd, self.buf[pos..self.base].to_vec());
                 }
                 let at = self.base.max(pos);
-                store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), at, at, self.excl, self.next_w, self.gens);
+                store_window(fd, SrcKind::Pipe, std::mem::take(&mut self.buf), at, at, self.excl, self.has_nul, self.next_w, self.gens);
             }
             SrcKind::File => {
                 let mut f: &std::fs::File = fd;
@@ -2947,7 +2991,7 @@ impl<'a> ByteSrc<'a> {
                 if self.excl && back >= 0 {
                     // exclusive: the offset stays at the end of the block until the window is settled
                     let os = self.base;
-                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, os, true, self.next_w, self.gens);
+                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, os, true, self.has_nul, self.next_w, self.gens);
                     self.pos = 0;
                     return true;
                 }
@@ -2958,7 +3002,7 @@ impl<'a> ByteSrc<'a> {
                     set_kind(fd, SrcKind::Byte);
                     READ_WIN.with(|w| *w.borrow_mut() = None);
                 } else {
-                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, pos, false, self.next_w, self.gens);
+                    store_window(fd, SrcKind::File, std::mem::take(&mut self.buf), pos, pos, false, self.has_nul, self.next_w, self.gens);
                 }
             }
         }
@@ -2970,7 +3014,7 @@ impl<'a> ByteSrc<'a> {
 
 /// Wait until `fd` has input (or EOF). `None` waits forever; returns false on timeout.
 fn wait_readable(io: &Io, fd: usize, timeout: Option<std::time::Duration>) -> bool {
-    let Some(f) = io.fds[fd].as_ref() else { return true };
+    let Some(f) = io.get_fd(fd) else { return true };
     let Some(t) = timeout else { return true };
     #[cfg(unix)]
     {
@@ -3080,7 +3124,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         break;
                     }
                     b'u' => {
-                        fd = take(&mut i, k).and_then(|s| s.parse().ok()).unwrap_or(0).min(9);
+                        fd = take(&mut i, k).and_then(|s| s.parse().ok()).unwrap_or(0);
                         break;
                     }
                     _ => {
@@ -3116,7 +3160,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if let Some(p) = prompt {
         // bash shows the prompt (on stderr) only when the input is a terminal
         use std::io::IsTerminal;
-        if io.fds[fd].as_ref().is_some_and(|f| f.is_terminal()) {
+        if io.get_fd(fd).is_some_and(|f| f.is_terminal()) {
             io.err(p);
         }
     }
@@ -3124,7 +3168,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         // -t 0: only report whether input is waiting; nothing is read. A deferred hand-back is
         // settled first: bytes already used would otherwise count as waiting
         settle_read_window();
-        if io.fds[fd].as_ref().is_some_and(has_pushback) {
+        if io.get_fd(fd).is_some_and(has_pushback) {
             return 0;
         }
         return if wait_readable(io, fd, timeout) { 0 } else { 1 };
@@ -3150,7 +3194,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if !exact && nchars.is_none() && deadline.is_none() {
         if let Some(d) = delim {
             let (gd, ef) = if raw {
-                src.read_raw_until(d, &mut buf)
+                src.read_raw_until(d, &mut buf, d != 0)
             } else {
                 src.read_escaped_until(d, &mut buf, &mut escaped_positions)
             };
@@ -3162,6 +3206,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         // character yet; retrying a speculative pipe read resets both counters.
         let mut chars = 0;
         let mut start = 0;
+        let skip_nul = delim != Some(0);
         while nchars != Some(chars) {
             if let Some(d) = deadline.filter(|_| !src.buffered()) {
                 src.settle_before_wait();
@@ -3177,9 +3222,13 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     break;
                 }
             };
+            if skip_nul && b == 0 {
+                continue;
+            }
             let b = if !raw && b == b'\\' {
                 match src.next() {
                     Some(b'\n') => continue,
+                    Some(0) if skip_nul => continue,
                     Some(n) => {
                         escaped_positions.push(buf.len());
                         n
@@ -3431,7 +3480,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                     Some(n) if c == 's' => skip = n,
                     Some(n) if c == 'O' => origin = Some(n),
                     Some(n) if c == 'c' && n != 0 => quantum = n,
-                    Some(n) if c == 'u' && n < io.fds.len() && io.fds[n].is_some() => fd = n,
+                    Some(n) if c == 'u' && io.get_fd(n).is_some() => fd = n,
                     _ => {
                         sh.errmsg(io, &format!("mapfile: {}: invalid argument for -{}", v, c));
                         return Ok(1);
@@ -3462,13 +3511,27 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     if count == 0 && callback.is_none() {
         // No other consumer can run before EOF. Split borrowed slices rather
         // than growing a temporary byte vector for every record.
-        if let Some(f) = &io.fds[fd] {
+        if let Some(f) = io.get_fd(fd) {
             let mut data = take_pushback(f);
             let _ = (&**f).read_to_end(&mut data);
             for rec in data.split_inclusive(|&b| b == delim).skip(skip) {
                 items.push(value(rec));
             }
         }
+    } else if callback.is_none() && io.get_fd(fd).is_some_and(|f| kind_cached(f) == SrcKind::File) {
+        let mut src = ByteSrc::new(io, fd);
+        let mut n = 0;
+        let mut buf = Vec::new();
+        while n < count {
+            buf.clear();
+            let (ended, _) = src.read_raw_until(delim, &mut buf, false);
+            if ended { buf.push(delim); }
+            if buf.is_empty() { break; }
+            if skip > 0 { skip -= 1; continue; }
+            items.push(value(&buf));
+            n += 1;
+        }
+        src.finish();
     } else {
         // A callback may read from this very descriptor. Commit one record
         // before evaluating it, and publish previous elements immediately.
@@ -3517,7 +3580,7 @@ fn read_record(io: &Io, fd: usize, delim: u8, buf: &mut Vec<u8>) -> bool {
         buf.clear();
         let mut src = ByteSrc::new(io, fd);
         if attempt >= 2 { src.force_bytes(); }
-        let (ended, _) = src.read_raw_until(delim, buf);
+        let (ended, _) = src.read_raw_until(delim, buf, false);
         if src.finish() {
             if ended { buf.push(delim); }
             return !buf.is_empty();

@@ -44,10 +44,11 @@ pub fn fatal_expansion_status() -> i32 {
     }
 }
 
-/// The file descriptors a command sees (0..9). Cloning shares the underlying files.
+/// The file descriptors a command sees (0..9 inline, >=10 in `extra`). Cloning shares the underlying files.
 #[derive(Clone, Default)]
 pub struct Io {
     pub fds: [Option<Fd>; 10],
+    pub extra: Option<Box<Vec<(usize, Fd)>>>,
 }
 
 /// Encode arbitrary raw bytes into a Rust String without losing non-UTF-8 bytes:
@@ -108,8 +109,55 @@ impl Io {
         io.fds[2] = dup_std(2).map(Arc::new);
         io
     }
+    #[inline(always)]
+    pub fn get_fd(&self, n: usize) -> Option<&Fd> {
+        if n < 10 {
+            self.fds[n].as_ref()
+        } else {
+            self.get_extra_fd(n)
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn get_extra_fd(&self, n: usize) -> Option<&Fd> {
+        self.extra.as_deref()?.iter().find(|(k, _)| *k == n).map(|(_, f)| f)
+    }
+    #[inline(always)]
+    pub fn set_fd(&mut self, n: usize, f: Option<Fd>) {
+        if n < 10 {
+            self.fds[n] = f;
+        } else {
+            self.set_extra_fd(n, f);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn set_extra_fd(&mut self, n: usize, f: Option<Fd>) {
+        match f {
+            Some(file) => {
+                let v = self.extra.get_or_insert_with(|| Box::new(Vec::new()));
+                if let Some((_, slot)) = v.iter_mut().find(|(k, _)| *k == n) {
+                    *slot = file;
+                } else {
+                    v.push((n, file));
+                }
+            }
+            None => {
+                if let Some(v) = self.extra.as_deref_mut() {
+                    v.retain(|(k, _)| *k != n);
+                }
+            }
+        }
+    }
+    pub fn alloc_fd(&self) -> usize {
+        let mut n = 10;
+        while self.get_fd(n).is_some() {
+            n += 1;
+        }
+        n
+    }
     pub fn write(&self, fd: usize, data: &[u8]) -> bool {
-        match &self.fds[fd] {
+        match self.get_fd(fd) {
             Some(f) => buffered_write(f, data),
             None => false,
         }
@@ -483,6 +531,12 @@ pub struct Shell {
     pub test_v: Vec<(String, bool)>,
     /// Current file creation mask (`umask`), defaults to 0o022.
     pub umask: u32,
+    /// True if `set -- ...` replaced positional parameters inside the current `source` frame.
+    pub pos_replaced: bool,
+    /// True if the current function frame declared a local `OPTIND` (to restore `getopts_sub`).
+    pub optind_local: bool,
+    /// Bitmask of fds (0..63) closed by `m>&n-` / `m<&n-` moves that must stay closed.
+    pub moved_closed: u64,
 }
 
 
@@ -494,20 +548,13 @@ pub enum Resolved {
     NotFound,
 }
 
-/// `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/0`…`/dev/fd/9`: the descriptor they name.
+/// `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`: the descriptor they name.
 fn dev_std_fd(target: &str) -> Option<usize> {
     match target {
         "/dev/stdin" => Some(0),
         "/dev/stdout" => Some(1),
         "/dev/stderr" => Some(2),
-        _ => {
-            let n = target.strip_prefix("/dev/fd/")?;
-            if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() {
-                Some((n.as_bytes()[0] - b'0') as usize)
-            } else {
-                None
-            }
-        }
+        _ => target.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
     }
 }
 
@@ -568,6 +615,9 @@ impl Shell {
             pending_exit: None,
             test_v: Vec::new(),
             umask: crate::umask::process_umask(),
+            pos_replaced: false,
+            optind_local: false,
+            moved_closed: 0,
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
@@ -604,11 +654,10 @@ impl Shell {
         sh.globals.insert("IFS".into(), Var::new(" \t\n".into()));
         sh.globals.insert("OPTIND".into(), Var::new("1".into()));
         sh.globals.insert("BASH_VERSION".into(), Var::new("5.2.0(1)-flash".into()));
-        let vi: BTreeMap<usize, String> = ["5", "2", "0", "1", "release", if path::IS_WIN { "x86_64-pc-msys" } else { "x86_64-pc-linux-gnu" }]
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.to_string()))
-            .collect();
+        let mut vi = BTreeMap::new();
+        for (i, s) in ["5", "2", "0", "1", "release", if path::IS_WIN { "x86_64-pc-msys" } else { "x86_64-pc-linux-gnu" }].iter().enumerate() {
+            vi.insert(i, (*s).to_string());
+        }
         sh.globals.insert("BASH_VERSINFO".into(), Var { val: Value::Arr(vi), readonly: true, ..Var::new(String::new()) });
         if let Ok(exe) = std::env::current_exe() {
             sh.globals.insert("BASH".into(), Var::new(path::to_posix(&exe)));
@@ -746,11 +795,21 @@ impl Shell {
         if global { self.globals.get_mut(name) } else { self.lookup_mut(name) }
     }
 
-    pub fn set_var(&mut self, name: &str, val: String) -> Result<(), String> {
-        self.set_scalar(name, val, false)
+    fn eval_int_val(&mut self, val: &str, append: bool, old: Option<&str>) -> Result<String, String> {
+        let n = crate::arith::eval(val, self)?;
+        let total = if append {
+            old.and_then(crate::arith::plain_int).unwrap_or(0).wrapping_add(n)
+        } else {
+            n
+        };
+        Ok(total.to_string())
     }
 
-    fn set_scalar(&mut self, name: &str, val: String, global: bool) -> Result<(), String> {
+    pub fn set_var(&mut self, name: &str, val: String) -> Result<(), String> {
+        self.set_scalar_mode(name, val, false, false)
+    }
+
+    fn set_scalar_mode(&mut self, name: &str, val: String, global: bool, append: bool) -> Result<(), String> {
         if name == "OPTIND" { self.getopts_sub = 1; }
         if name == "RANDOM" {
             let seed: u64 = val.trim().parse().unwrap_or(0);
@@ -758,6 +817,53 @@ impl Shell {
             return Ok(());
         }
         let allexport = self.opts.allexport;
+        if !append {
+            if let Some(v) = self.binding_mut(name, global) {
+                if v.readonly {
+                    return Err(format!("{}: readonly variable", name));
+                }
+                if !v.integer {
+                    v.unset = false;
+                    let val = v.convert(val);
+                    match &mut v.val {
+                        Value::Arr(m) => { m.insert(0, val); }
+                        Value::Assoc(m) => { m.insert("0".into(), val); }
+                        Value::Str(s) => *s = val,
+                    }
+                    if allexport { v.exported = true; }
+                    return Ok(());
+                }
+            }
+        }
+        if !global && self.has_nref {
+            let target = self.resolve_ref(name);
+            if let std::borrow::Cow::Owned(t) = target {
+                if t.contains('[') {
+                    let (n, k, i) = self.ref_element(&t)?;
+                    return self.set_elem_mode(&n, &k, i, val, append);
+                }
+            }
+        }
+        let (is_ro, is_int) = match self.binding(name, global) {
+            Some(v) => (v.readonly, v.integer),
+            None => (false, false),
+        };
+        if is_ro {
+            return Err(format!("{}: readonly variable", name));
+        }
+        let val = if is_int {
+            let old = if append { self.binding(name, global).and_then(Var::scalar) } else { None };
+            self.eval_int_val(&val, append, old.as_deref())?
+        } else if append {
+            let old = if global {
+                self.binding(name, true).and_then(Var::scalar)
+            } else {
+                self.scalar_value(name)?
+            };
+            old.unwrap_or_default() + &val
+        } else {
+            val
+        };
         if let Some(v) = self.binding_mut(name, global) {
             if v.readonly {
                 return Err(format!("{}: readonly variable", name));
@@ -765,24 +871,14 @@ impl Shell {
             v.unset = false;
             let val = v.convert(val);
             match &mut v.val {
-                Value::Arr(m) => {
-                    m.insert(0, val);
-                }
-                Value::Assoc(m) => {
-                    m.insert("0".into(), val);
-                }
+                Value::Arr(m) => { m.insert(0, val); }
+                Value::Assoc(m) => { m.insert("0".into(), val); }
                 Value::Str(s) => *s = val,
             }
-            if allexport {
-                v.exported = true;
-            }
+            if allexport { v.exported = true; }
             return Ok(());
         }
         let name = if global { name.to_owned() } else { self.resolve_ref(name).into_owned() };
-        if name.contains('[') {
-            let (n, k, i) = self.ref_element(&name)?;
-            return self.set_elem(&n, &k, i, val);
-        }
         let mut v = Var::new(val);
         v.exported = allexport;
         self.globals.insert(name, v);
@@ -794,7 +890,7 @@ impl Shell {
     pub fn set_var_str(&mut self, name: &str, val: &str) -> Result<(), String> {
         if name != "RANDOM" && name != "OPTIND" {
             let allexport = self.opts.allexport;
-            if let Some(Var { val: Value::Str(s), readonly: false, case: 0, unset, exported, .. }) = self.lookup_mut(name) {
+            if let Some(Var { val: Value::Str(s), readonly: false, integer: false, case: 0, unset, exported, .. }) = self.lookup_mut(name) {
                 *unset = false;
                 *exported |= allexport;
                 s.clear();
@@ -829,15 +925,38 @@ impl Shell {
     }
 
     pub fn set_elem(&mut self, name: &str, key: &str, idx: i64, val: String) -> Result<(), String> {
-        let resolved = self.resolve_ref(name);
-        let name = resolved.as_ref();
+        self.set_elem_mode(name, key, idx, val, false)
+    }
+
+    pub fn set_elem_mode(&mut self, name: &str, key: &str, idx: i64, val: String, append: bool) -> Result<(), String> {
+        let resolved = if self.has_nref { Some(self.resolve_ref(name).into_owned()) } else { None };
+        let name = resolved.as_deref().unwrap_or(name);
         if self.has_nref && name.contains('[') {
             return Err(format!("{}: bad array subscript", name));
         }
-        if self.lookup_raw(name).is_none() {
-            self.globals.insert(name.to_string(), Var { val: Value::Arr(BTreeMap::new()), ..Var::new(String::new()) });
+        let (is_ro, is_int) = match self.lookup_raw(name) {
+            Some(v) => (v.readonly, v.integer),
+            None => (false, false),
+        };
+        if is_ro {
+            return Err(format!("{}: readonly variable", name));
         }
-        let v = self.lookup_mut_raw(name).unwrap();
+        let val = if is_int {
+            let old = if append { self.get_elem(name, key, idx) } else { None };
+            self.eval_int_val(&val, append, old.as_deref())?
+        } else if append {
+            self.get_elem(name, key, idx).unwrap_or_default() + &val
+        } else {
+            val
+        };
+        let v = if let Some(v) = self.lookup_mut_raw(name) {
+            v
+        } else {
+            self.globals.entry(name.to_string()).or_insert_with(|| Var {
+                val: Value::Arr(BTreeMap::new()),
+                ..Var::new(String::new())
+            })
+        };
         if v.readonly {
             return Err(format!("{}: readonly variable", name));
         }
@@ -919,10 +1038,33 @@ impl Shell {
     }
 
     pub fn declare_local(&mut self, name: &str) {
-        if self.globals.get(name).is_some_and(|v| v.readonly) { return; }
-        if let Some(f) = self.locals.last_mut() {
-            f.entry(name.to_string()).or_insert(Var { unset: true, ..Var::new(String::new()) });
+        self.declare_local_inherit(name, false);
+    }
+
+    pub fn declare_local_inherit(&mut self, name: &str, inherit: bool) {
+        let len = self.locals.len();
+        if len == 0 || self.locals[len - 1].contains_key(name) { return; }
+        let global_var = self.globals.get(name);
+        if global_var.is_some_and(|v| v.readonly) { return; }
+        if name == "OPTIND" {
+            self.getopts_sub = 1;
+            self.optind_local = true;
         }
+        let var = if inherit {
+            match self.locals[..len - 1].iter().rev().find_map(|f| f.get(name)).or(global_var) {
+                Some(v) => {
+                    let mut c = v.clone();
+                    c.readonly = false;
+                    c
+                }
+                None => Var { unset: true, ..Var::new(String::new()) },
+            }
+        } else {
+            let exported = global_var.is_some_and(|v| v.exported)
+                || self.locals[..len - 1].iter().rev().any(|f| f.get(name).is_some_and(|v| v.exported));
+            Var { unset: true, exported, ..Var::new(String::new()) }
+        };
+        self.locals[len - 1].insert(name.to_string(), var);
     }
 
     pub fn is_c_locale(&self, temps: &[(String, String)]) -> bool {
@@ -932,7 +1074,9 @@ impl Shell {
             }
             for f in self.locals.iter().rev() {
                 if let Some(v) = f.get(k) {
-                    return if v.exported { v.scalar() } else { None };
+                    if v.exported {
+                        if let Some(s) = v.scalar() { return Some(s); }
+                    }
                 }
             }
             self.globals.get(k).filter(|v| v.exported).and_then(|v| v.scalar())
@@ -959,16 +1103,9 @@ impl Shell {
         for f in &self.locals {
             for (k, v) in f {
                 if v.exported {
-                    match v.scalar() {
-                        Some(s) => {
-                            seen.insert(k.clone(), s);
-                        }
-                        None => {
-                            seen.remove(k);
-                        }
+                    if let Some(s) = v.scalar() {
+                        seen.insert(k.clone(), s);
                     }
-                } else {
-                    seen.remove(k);
                 }
             }
         }
@@ -1050,6 +1187,25 @@ impl Shell {
 
     // ------------------------------------------------------------ execution
 
+    #[cold]
+    #[inline(never)]
+    fn apply_moved_closed(&mut self, cur: &mut Option<Io>, io: &Io, clear: bool, update_top: bool) {
+        let mut mask = if clear { std::mem::replace(&mut self.moved_closed, 0) } else { self.moved_closed };
+        let io_mut = cur.get_or_insert_with(|| io.clone());
+        while mask != 0 {
+            let fd = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            io_mut.set_fd(fd, None);
+        }
+        if update_top {
+            TOP_IO.with(|t| {
+                if let Some(top) = t.borrow_mut().as_mut() {
+                    *top = io_mut.clone();
+                }
+            });
+        }
+    }
+
     pub fn run_program(&mut self, prog: &Program, io: &Io) -> R<i32> {
         let mut st = self.status;
         let mut cur: Option<Io> = None;
@@ -1062,7 +1218,11 @@ impl Shell {
             }
             self.status = st;
             if let Some(n) = EXEC_IO.with(|e| e.borrow_mut().take()) {
+                TOP_IO.with(|t| *t.borrow_mut() = Some(n.clone()));
                 cur = Some(n);
+            }
+            if self.moved_closed != 0 {
+                self.apply_moved_closed(&mut cur, io, true, true);
             }
         }
         Ok(st)
@@ -1103,6 +1263,7 @@ impl Shell {
         let h = std::thread::spawn(move || {
             crate::jobs::set_current(Some(ctl2));
             let _um = crate::umask::scope(sub.umask);
+            TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
             let st = match sub.run_andor(&ao, &io2) {
                 Ok(s) => s,
                 Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
@@ -1176,15 +1337,27 @@ impl Shell {
     }
 
     pub fn run_andor(&mut self, ao: &AndOr, io: &Io) -> R<i32> {
+        if ao.rest.is_empty() {
+            return self.run_pipeline(&ao.first, io);
+        }
+        self.run_andor_chain(ao, io)
+    }
+
+    fn run_andor_chain(&mut self, ao: &AndOr, io: &Io) -> R<i32> {
         let n = ao.rest.len();
-        let mut st = if n > 0 { self.in_cond(|s| s.run_pipeline(&ao.first, io))? } else { self.run_pipeline(&ao.first, io)? };
+        let mut st = self.in_cond(|s| s.run_pipeline(&ao.first, io))?;
+        let mut cur: Option<Io> = None;
         for (i, (op, pl)) in ao.rest.iter().enumerate() {
+            if self.moved_closed != 0 {
+                self.apply_moved_closed(&mut cur, io, false, false);
+            }
             let go = match op {
                 AndOrOp::And => st == 0,
                 AndOrOp::Or => st != 0,
             };
             if go {
-                st = if i == n - 1 { self.run_pipeline(pl, io)? } else { self.in_cond(|s| s.run_pipeline(pl, io))? };
+                let io_now = cur.as_ref().unwrap_or(io);
+                st = if i == n - 1 { self.run_pipeline(pl, io_now)? } else { self.in_cond(|s| s.run_pipeline(pl, io_now))? };
             }
             self.status = st;
         }
@@ -1228,8 +1401,11 @@ impl Shell {
             self.set_pipestatus(&[result.0]);
             result
         } else {
-            let (st, all) = self.run_multi_pipeline(&pl.cmds, io);
+            let (st, all, flow) = self.run_multi_pipeline(&pl.cmds, io);
             self.set_pipestatus(&all);
+            if let Some(f) = flow {
+                return Err(f);
+            }
             (st, false)
         };
         let st = if pl.negate { (st == 0) as i32 } else { st };
@@ -1264,7 +1440,10 @@ impl Shell {
                 return;
             }
         }
-        let m: BTreeMap<usize, String> = v.iter().enumerate().map(|(i, s)| (i, s.to_string())).collect();
+        let mut m = BTreeMap::new();
+        for (i, s) in v.iter().enumerate() {
+            m.insert(i, s.to_string());
+        }
         self.globals.insert("PIPESTATUS".into(), Var { val: Value::Arr(m), ..Var::new(String::new()) });
     }
 
@@ -1330,7 +1509,7 @@ impl Shell {
         Ok(Some((argv, tz)))
     }
 
-    fn run_multi_pipeline(&mut self, cmds: &[Command], io: &Io) -> (i32, Vec<i32>) {
+    fn run_multi_pipeline(&mut self, cmds: &[Command], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
         enum StageWait {
             Thread(std::thread::JoinHandle<i32>),
             Done(i32),
@@ -1340,6 +1519,7 @@ impl Shell {
         let mut handles: Vec<StageWait> = vec![];
         let lastpipe = self.opts.lastpipe;
         let mut last_here: Option<i32> = None;
+        let mut last_flow: Option<Flow> = None;
         // the stages run at the same time (see builtins::Window: deferred `read` hand-back)
         builtins::hand_off_pipeline(io);
         let mut next_in: Option<Fd> = io.fds[0].clone();
@@ -1356,7 +1536,7 @@ impl Shell {
                     }
                     Err(e) => {
                         self.errmsg(io, &format!("pipe: {}", e));
-                        return (1, vec![1]);
+                        return (1, vec![1], None);
                     }
                 }
             }
@@ -1367,8 +1547,14 @@ impl Shell {
                 drop(io2);
                 last_here = Some(match r {
                     Ok(s) => s,
-                    Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
-                    Err(_) => 0,
+                    Err(f) => {
+                        let s = match f {
+                            Flow::Exit(s) | Flow::Return(s) => s,
+                            _ => 0,
+                        };
+                        last_flow = Some(f);
+                        s
+                    }
                 });
                 break;
             }
@@ -1416,6 +1602,7 @@ impl Shell {
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
                 let _um = crate::umask::scope(sub.umask);
+                TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
                 let r = sub.run_command(&cmd, &io2);
                 let st = match r {
                     Ok(s) => s,
@@ -1449,7 +1636,7 @@ impl Shell {
         } else {
             *statuses.last().unwrap_or(&0)
         };
-        (st, statuses)
+        (st, statuses, last_flow)
     }
 
     fn run_command(&mut self, cmd: &Command, io: &Io) -> R<i32> {
@@ -1475,17 +1662,27 @@ impl Shell {
                 Ok(0)
             }
             Command::Compound(c, redirs) => {
+                let saved_moved = self.moved_closed;
+                self.moved_closed = 0;
                 let io2 = match self.apply_redirs_cow(redirs, io) {
                     Ok(x) => x,
                     Err(e) => {
+                        self.moved_closed = saved_moved;
                         self.errmsg(io, &e);
                         return Ok((1, false));
                     }
                 };
+                let my_moved = std::mem::replace(&mut self.moved_closed, 0);
                 handled = matches!(c, Compound::Brace(_) | Compound::If(..) | Compound::While(..)
                     | Compound::For(..) | Compound::ArithFor(..) | Compound::Case(..));
                 let r = self.run_compound(c, &io2);
                 drop(io2);
+                let inner_moved = self.moved_closed;
+                self.moved_closed = if matches!(c, Compound::Subshell(_)) {
+                    saved_moved
+                } else {
+                    saved_moved | my_moved | inner_moved
+                };
                 // a subshell's own `exec >(…)` ends with it
                 run_outsubs_since(mark, matches!(c, Compound::Subshell(_)));
                 r
@@ -1507,8 +1704,10 @@ impl Shell {
             Compound::Subshell(p) => {
                 let mut sub = self.subshell_clone();
                 sub.paren_sub = true;
+                let saved_top = TOP_IO.with(|t| t.borrow_mut().replace(io.clone()));
                 let _um = crate::umask::scope(sub.umask);
                 let r = sub.run_program(p, io);
+                TOP_IO.with(|t| *t.borrow_mut() = saved_top);
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) => s,
@@ -1863,8 +2062,18 @@ impl Shell {
             Some(x) if !x.unset => &x.val,
             _ => return Ok(false),
         };
-        if let Value::Assoc(m) = val {
-            return Ok(m.contains_key(key));
+        if matches!(val, Value::Assoc(_)) {
+            if !self.opts.misc_shopt.iter().any(|x| x == "assoc_expand_once")
+                && key.contains(['$', '\\', '\'', '"', '`'])
+            {
+                if let Ok(w) = crate::parser::parse_subscript(key) {
+                    if crate::expand::inert_parts(&w.parts) {
+                        let k = self.expand_nosplit(&w, io)?;
+                        return Ok(matches!(self.lookup(name).filter(|x| !x.unset).map(|x| &x.val), Some(Value::Assoc(m)) if m.contains_key(&k)));
+                    }
+                }
+            }
+            return Ok(matches!(val, Value::Assoc(m) if m.contains_key(key)));
         }
         match key {
             "" => return Ok(false),
@@ -1923,10 +2132,7 @@ impl Shell {
             {
                 let mut st = 0;
                 for (_, a) in &sc.decl_assigns {
-                    let exists_here = self.locals.last().map_or(false, |f| f.contains_key(&a.name));
-                    if !exists_here {
-                        self.declare_local(&a.name);
-                    }
+                    self.declare_local(&a.name);
                     if self.lookup(&a.name).map_or(false, |v| v.readonly) {
                         self.errmsg(io, &format!("{}: readonly variable", a.name));
                         st = 1;
@@ -2014,13 +2220,6 @@ impl Shell {
             }
             return Ok(st);
         }
-        let mut io2 = match self.apply_redirs_cow(&sc.redirs, io) {
-            Ok(x) => x,
-            Err(e) => {
-                self.errmsg(io, &e);
-                return Ok(1);
-            }
-        };
         if self.opts.xtrace {
             let mut t = String::new();
             for a in &argv {
@@ -2042,10 +2241,24 @@ impl Shell {
             };
             temps.push((a.name.clone(), v));
         }
-        if let Some(body) = self.funcs.get(name).cloned() {
+        let func_body = if self.funcs.is_empty() { None } else { self.funcs.get(name).cloned() };
+        let is_bi = func_body.is_none() && builtins::is_builtin(name);
+        let redir_res = if func_body.is_none() && !is_bi && !sc.redirs.is_empty() && redirs_may_mutate(&sc.redirs) {
+            self.subshell_clone().apply_redirs(&sc.redirs, io).map(std::borrow::Cow::Owned)
+        } else {
+            self.apply_redirs_cow(&sc.redirs, io)
+        };
+        let mut io2 = match redir_res {
+            Ok(x) => x,
+            Err(e) => {
+                self.errmsg(io, &e);
+                return Ok(1);
+            }
+        };
+        if let Some(body) = func_body {
             return self.with_temps(temps, |s| s.call_function(name, body, &argv, &io2));
         }
-        if builtins::is_builtin(name) {
+        if is_bi {
             if !builtins::keeps_read_window(name) {
                 builtins::note_other_reader();
             }
@@ -2145,6 +2358,9 @@ impl Shell {
             return Err(Flow::Exit(1));
         }
         let saved = std::mem::replace(&mut self.pos, argv[1..].to_vec());
+        let saved_pos_replaced = std::mem::replace(&mut self.pos_replaced, false);
+        let saved_optind_local = std::mem::replace(&mut self.optind_local, false);
+        let saved_getopts_sub = self.getopts_sub;
         // reuse an emptied local-variable table (keeps its allocation) instead of a new one per call
         let frame = FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
         self.locals.push(frame);
@@ -2161,7 +2377,11 @@ impl Shell {
         }
         self.loop_depth = saved_loop;
         self.func_names.pop();
+        if std::mem::replace(&mut self.optind_local, saved_optind_local) {
+            self.getopts_sub = saved_getopts_sub;
+        }
         self.release_frame();
+        self.pos_replaced = saved_pos_replaced;
         self.pos = saved;
         match r {
             Ok(s) => Ok(s),
@@ -2366,15 +2586,35 @@ impl Shell {
                 RedirOp::In | RedirOp::InOut | RedirOp::DupIn | RedirOp::HereDoc | RedirOp::HereString => 0,
                 _ => 1,
             };
-            let fd = r.fd.unwrap_or(default_fd) as usize;
-            if fd > 9 {
-                return Err(format!("{}: bad file descriptor", fd));
-            }
+            let mut assign_var: Option<&str> = None;
+            let fd = if let Some(var) = &r.fd_var {
+                if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) {
+                    let target = self.expand_redirect(&r.target, &out)?;
+                    if target == "-" {
+                        let Some(n) = self.get_str(var).and_then(|s| s.parse::<usize>().ok()) else {
+                            return Err(format!("{}: Bad file descriptor", var));
+                        };
+                        out.set_fd(n, None);
+                        continue;
+                    }
+                }
+                if self.lookup(var).is_some_and(|v| v.readonly) {
+                    return Err(format!("{}: readonly variable", var));
+                }
+                assign_var = Some(var.as_str());
+                out.alloc_fd()
+            } else {
+                let fd = r.fd.unwrap_or(default_fd) as usize;
+                if fd > 1023 {
+                    return Err(format!("{}: bad file descriptor", fd));
+                }
+                fd
+            };
             match r.op {
                 RedirOp::HereDoc | RedirOp::HereString => {
                     let text = if r.op == RedirOp::HereDoc {
                         let w = r.heredoc.as_ref().and_then(|s| s.get().cloned()).unwrap_or(Word { parts: vec![] });
-                        self.expand_nosplit(&w, &out).map_err(|_| "here-document expansion failed".to_string())?
+                        self.expand_heredoc(&w, &out).map_err(|_| "here-document expansion failed".to_string())?
                     } else {
                         let mut s = self.expand_nosplit(&r.target, &out).map_err(|_| "expansion failed".to_string())?;
                         s.push('\n');
@@ -2388,7 +2628,8 @@ impl Shell {
                     });
                     let rd = Arc::new(rd);
                     builtins::register_owned(&rd);
-                    out.fds[fd] = Some(rd);
+                    out.set_fd(fd, Some(rd));
+                    if let Some(var) = assign_var { self.set_var(var, fd.to_string())?; }
                     continue;
                 }
                 _ => {}
@@ -2397,18 +2638,21 @@ impl Shell {
             match r.op {
                 RedirOp::DupOut | RedirOp::DupIn => {
                     if target == "-" {
-                        out.fds[fd] = None;
+                        out.set_fd(fd, None);
                     } else if let Ok(n) = target.trim_end_matches('-').parse::<usize>() {
-                        if n > 9 || out.fds[n].is_none() {
+                        let Some(f) = out.get_fd(n).cloned() else {
                             return Err(format!("{}: Bad file descriptor", target));
-                        }
-                        out.fds[fd] = out.fds[n].clone();
+                        };
+                        out.set_fd(fd, Some(f));
                         if target.ends_with('-') {
-                            out.fds[n] = None;
+                            out.set_fd(n, None);
+                            if n < 64 {
+                                self.moved_closed |= 1u64 << n;
+                            }
                         }
-                    } else if r.op == RedirOp::DupOut && r.fd.is_none() {
+                    } else if r.op == RedirOp::DupOut && r.fd.is_none() && r.fd_var.is_none() {
                         // >&file  == &>file
-                        let f = self.open_out(&target, false, &out)?;
+                        let f = self.open_out(&target, false, false, &out)?;
                         out.fds[1] = Some(f.clone());
                         out.fds[2] = Some(f);
                     } else {
@@ -2417,14 +2661,14 @@ impl Shell {
                 }
                 RedirOp::In if dev_special_enabled() && dev_kind(&target).is_some() => {
                     let f = dev_pipe(dev_kind(&target).unwrap()).ok_or_else(|| format!("{}: cannot open", target))?;
-                    out.fds[fd] = Some(f);
+                    out.set_fd(fd, Some(f));
                 }
                 RedirOp::In if dev_std_fd(&target).is_some() => {
                     // `< /dev/stdin`, `< /dev/fd/3`: the shell's current descriptor (bash on
                     // Linux opens /proc/self/fd/N, Git Bash emulates it)
                     let n = dev_std_fd(&target).unwrap();
-                    match out.fds[n].clone() {
-                        Some(f) => out.fds[fd] = Some(f),
+                    match out.get_fd(n).cloned() {
+                        Some(f) => out.set_fd(fd, Some(f)),
                         None => return Err(format!("{}: Bad file descriptor", target)),
                     }
                 }
@@ -2433,7 +2677,7 @@ impl Shell {
                     let f = File::open(&p).map_err(|e| format!("{}: {}", target, io_err_text(&e)))?;
                     let f = Arc::new(f);
                     builtins::register_owned(&f);
-                    out.fds[fd] = Some(f);
+                    out.set_fd(fd, Some(f));
                 }
                 RedirOp::InOut => {
                     builtins::note_write_open();
@@ -2442,24 +2686,21 @@ impl Shell {
                     oo.read(true).write(true).create(true).truncate(false);
                     let f = crate::umask::open_create(&p, &oo)
                         .map_err(|e| format!("{}: {}", target, io_err_text(&e)))?;
-                    out.fds[fd] = Some(Arc::new(f));
+                    out.set_fd(fd, Some(Arc::new(f)));
                 }
                 RedirOp::Out | RedirOp::Clobber | RedirOp::Append => {
-                    if self.opts.noclobber && r.op == RedirOp::Out {
-                        let p = path::resolve(&self.cwd, &target);
-                        if p.is_file() {
-                            return Err(format!("{}: cannot overwrite existing file", target));
-                        }
-                    }
-                    let f = self.open_out(&target, r.op == RedirOp::Append, &out)?;
-                    out.fds[fd] = Some(f);
+                    let f = self.open_out(&target, r.op == RedirOp::Append, r.op == RedirOp::Clobber, &out)?;
+                    out.set_fd(fd, Some(f));
                 }
                 RedirOp::AndOut | RedirOp::AndAppend => {
-                    let f = self.open_out(&target, r.op == RedirOp::AndAppend, &out)?;
+                    let f = self.open_out(&target, r.op == RedirOp::AndAppend, false, &out)?;
                     out.fds[1] = Some(f.clone());
                     out.fds[2] = Some(f);
                 }
                 _ => {}
+            }
+            if let Some(var) = assign_var {
+                self.set_var(var, fd.to_string())?;
             }
         }
         Ok(out)
@@ -2469,12 +2710,15 @@ impl Shell {
     /// shell's *current* descriptors (`cur`), as with bash: `{ echo x >/dev/stdout; } >f` writes
     /// to f, and `x=$(echo y >/dev/stdout)` captures y. (Before 1.0.3 they were the descriptors
     /// flash-sh was started with, so such output escaped redirections and `$(…)`.)
-    fn open_out(&self, target: &str, append: bool, cur: &Io) -> Result<Fd, String> {
+    fn open_out(&self, target: &str, append: bool, clobber: bool, cur: &Io) -> Result<Fd, String> {
         builtins::note_write_open();
         if let Some(n) = dev_std_fd(target) {
-            return cur.fds[n].clone().ok_or_else(|| format!("{}: Bad file descriptor", target));
+            return cur.get_fd(n).cloned().ok_or_else(|| format!("{}: Bad file descriptor", target));
         }
         let p = path::resolve(&self.cwd, target);
+        if self.opts.noclobber && !append && !clobber && p.is_file() {
+            return Err(format!("{}: cannot overwrite existing file", target));
+        }
         let mut oo = std::fs::OpenOptions::new();
         oo.write(true).create(true);
         if append {
@@ -2489,101 +2733,136 @@ impl Shell {
 
     /// Returns Ok(Err(msg)) for a non-fatal assignment error.
     pub fn do_assign(&mut self, a: &Assign, io: &Io, global: bool) -> R<Result<(), String>> {
-        let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
         match &a.value {
             AssignValue::Scalar(w) => {
                 let v = self.expand_nosplit(w, io)?;
                 if let Some(idx) = &a.index {
+                    let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
                     let (key, i) = if is_assoc {
                         (self.expand_nosplit(idx, io)?, 0)
                     } else {
                         let i = self.arith_word(idx, io)?;
                         (i.to_string(), i)
                     };
-                    let v = if a.append {
-                        let cur = self.get_elem(&a.name, &key, i).unwrap_or_default();
-                        cur + &v
-                    } else {
-                        v
-                    };
-                    return Ok(self.set_elem(&a.name, &key, i, v));
+                    return Ok(self.set_elem_mode(&a.name, &key, i, v, a.append));
                 }
-                let target = self.binding(&a.name, global);
-                let v = if target.is_some_and(|x| x.integer) {
-                    let old = if a.append {
-                        target.and_then(Var::scalar).and_then(|s| crate::arith::plain_int(&s)).unwrap_or(0)
-                    } else { 0 };
-                    match crate::arith::eval(&v, self) {
-                        Ok(n) => old.wrapping_add(n).to_string(),
-                        Err(e) => return Ok(Err(e)),
-                    }
-                } else if a.append {
-                    let old = if global { target.and_then(Var::scalar) } else {
-                        match self.scalar_value(&a.name) { Ok(v) => v, Err(e) => return Ok(Err(e)) }
-                    };
-                    old.unwrap_or_default() + &v
-                } else { v };
-                Ok(self.set_scalar(&a.name, v, global))
+                Ok(self.set_scalar_mode(&a.name, v, global, a.append))
             }
             AssignValue::Array(ws) => {
+                let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
                 if is_assoc {
-                    // Bash selects [key]=value or alternating key/value from the
+                    // Bash selects [key]=value / [key]+=value or alternating key/value from the
                     // first word. Expand all words before replacing the old map.
-                    let mut items = Vec::with_capacity(ws.len());
-                    for w in ws { items.push(self.expand_nosplit(w, io)?); }
-                    let Some(var) = self.binding_mut(&a.name, global) else { return Ok(Ok(())); };
-                    if var.readonly { return Ok(Err(format!("{}: readonly variable", a.name))); }
-                    let Value::Assoc(map) = &mut var.val else { return Ok(Ok(())); };
-                    if !a.append { *map = AMap::default(); }
-                    var.unset = false;
-                    let explicit = items.first().is_some_and(|s| s.starts_with('[') && s.contains("]="))
-                        && matches!(ws[0].parts.first(), Some(WordPart::Lit(t)) if t.starts_with('['));
-                    let mut items = items.into_iter();
-                    while let Some(item) = items.next() {
-                        let (key, val) = if explicit {
-                            let Some((k, v)) = item.strip_prefix('[').and_then(|s| s.split_once("]=")) else { continue; };
-                            (k.to_owned(), v.to_owned())
-                        } else {
-                            (item, items.next().unwrap_or_default())
-                        };
+                    let explicit = ws.first().is_some_and(|w| split_compound_elem(w).is_some());
+                    let mut entries: Vec<(String, bool, String)> = Vec::with_capacity(ws.len());
+                    if explicit {
+                        for w in ws {
+                            if let Some((kw, app, vw)) = split_compound_elem(w) {
+                                let k = self.expand_nosplit(&kw, io)?;
+                                let v = self.expand_nosplit(&vw, io)?;
+                                entries.push((k, app, v));
+                            }
+                        }
+                    } else {
+                        let mut it = ws.iter();
+                        while let Some(kw) = it.next() {
+                            let k = self.expand_nosplit(kw, io)?;
+                            let v = match it.next() {
+                                Some(vw) => self.expand_nosplit(vw, io)?,
+                                None => String::new(),
+                            };
+                            entries.push((k, false, v));
+                        }
+                    }
+                    let (is_ro, is_int, case) = match self.binding(&a.name, global) {
+                        Some(v) => (v.readonly, v.integer, v.case),
+                        None => return Ok(Ok(())),
+                    };
+                    if is_ro { return Ok(Err(format!("{}: readonly variable", a.name))); }
+                    if let Some(var) = self.binding_mut(&a.name, global) {
+                        if let Value::Assoc(map) = &mut var.val {
+                            if !a.append { *map = AMap::default(); }
+                        }
+                        var.unset = false;
+                    }
+                    for (key, elem_append, val) in entries {
                         if key.is_empty() { self.errmsg(io, "bad array subscript"); return Ok(Ok(())); }
-                        map.insert(key, val);
+                        let val = if is_int {
+                            let old = if elem_append {
+                                self.binding(&a.name, global).and_then(|v| match &v.val {
+                                    Value::Assoc(m) => m.get(&key).cloned(),
+                                    _ => None,
+                                })
+                            } else { None };
+                            match self.eval_int_val(&val, elem_append, old.as_deref()) {
+                                Ok(s) => s,
+                                Err(e) => return Ok(Err(e)),
+                            }
+                        } else if elem_append {
+                            let old = self.binding(&a.name, global).and_then(|v| match &v.val {
+                                Value::Assoc(m) => m.get(&key).cloned(),
+                                _ => None,
+                            });
+                            old.unwrap_or_default() + &val
+                        } else {
+                            val
+                        };
+                        let val = match case {
+                            b'u' => val.to_uppercase(),
+                            b'l' => val.to_lowercase(),
+                            _ => val,
+                        };
+                        if let Some(Var { val: Value::Assoc(map), .. }) = self.binding_mut(&a.name, global) {
+                            map.insert(key, val);
+                        }
                     }
                     return Ok(Ok(()));
                 }
-                let mut vals: Vec<(Option<i64>, String)> = vec![];
+                let mut vals: Vec<(Option<i64>, bool, String)> = vec![];
                 for w in ws {
-                    // [n]=value element syntax
-                    if let Some(WordPart::Lit(first)) = w.parts.first() {
-                        if first.starts_with('[') {
-                            if let Some(close) = first.find("]=") {
-                                let idx_src = first[1..close].to_string();
-                                let mut rest_parts = w.parts.clone();
-                                rest_parts[0] = WordPart::Lit(first[close + 2..].to_string());
-                                let v = self.expand_nosplit(&Word { parts: rest_parts }, io)?;
-                                let i = match crate::arith::eval(&idx_src, self) {
-                                    Ok(i) => i,
-                                    Err(e) => return Ok(Err(e)),
-                                };
-                                vals.push((Some(i), v));
-                                continue;
-                            }
-                        }
+                    if let Some((kw, app, vw)) = split_compound_elem(w) {
+                        let i = self.arith_word(&kw, io)?;
+                        let v = self.expand_nosplit(&vw, io)?;
+                        vals.push((Some(i), app, v));
+                        continue;
                     }
                     for s in self.expand_word(w, io)? {
-                        vals.push((None, s));
+                        vals.push((None, false, s));
                     }
                 }
-                // All expansions have completed. Move the old map instead of
-                // cloning every previous element for each successive +=.
-                let target = self.binding_mut(&a.name, global);
-                if target.as_ref().is_some_and(|v| v.readonly) {
-                    return Ok(Err(format!("{}: readonly variable", a.name)));
-                }
+                // All expansions have completed. Update in-place for plain append/assign
+                // without moving the BTreeMap out when no arithmetic or keyed subscripts apply.
+                let mut is_int = false;
+                let mut case = 0u8;
                 let mut m = BTreeMap::new();
-                if let Some(var) = target {
-                    if var.case != 0 {
-                        for (_, v) in &mut vals { *v = var.convert(std::mem::take(v)); }
+                if let Some(var) = self.binding_mut(&a.name, global) {
+                    if var.readonly {
+                        return Ok(Err(format!("{}: readonly variable", a.name)));
+                    }
+                    is_int = var.integer;
+                    case = var.case;
+                    if !is_int && vals.iter().all(|(i, app, _)| i.is_none() && !app) {
+                        if !a.append || var.unset {
+                            var.val = Value::Arr(BTreeMap::new());
+                        } else if let Value::Str(s) = &mut var.val {
+                            let mut mm = BTreeMap::new();
+                            mm.insert(0usize, std::mem::take(s));
+                            var.val = Value::Arr(mm);
+                        }
+                        var.unset = false;
+                        if let Value::Arr(map) = &mut var.val {
+                            let mut next = map.keys().last().map_or(0, |k| k + 1);
+                            for (_, _, v) in vals {
+                                let v = match case {
+                                    b'u' => v.to_uppercase(),
+                                    b'l' => v.to_lowercase(),
+                                    _ => v,
+                                };
+                                map.insert(next, v);
+                                next += 1;
+                            }
+                        }
+                        return Ok(Ok(()));
                     }
                     if a.append && !var.unset {
                         match &mut var.val {
@@ -2594,7 +2873,7 @@ impl Shell {
                     }
                 }
                 let mut next = m.keys().last().map_or(0, |k| k + 1);
-                for (i, v) in vals {
+                for (i, elem_append, v) in vals {
                     let idx = match i {
                         // `[-1]=v` counts from the end; before the first element bash reports
                         // "[-9]=v: bad array subscript" and skips it (no write to element 0)
@@ -2608,6 +2887,28 @@ impl Shell {
                         }
                         Some(x) => x as usize,
                         None => next,
+                    };
+                    let v = if is_int {
+                        let old = if elem_append { m.get(&idx).cloned() } else { None };
+                        match self.eval_int_val(&v, elem_append, old.as_deref()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if let Some(var) = self.binding_mut(&a.name, global) {
+                                    var.val = Value::Arr(m);
+                                    var.unset = false;
+                                }
+                                return Ok(Err(e));
+                            }
+                        }
+                    } else if elem_append {
+                        m.get(&idx).cloned().unwrap_or_default() + &v
+                    } else {
+                        v
+                    };
+                    let v = match case {
+                        b'u' => v.to_uppercase(),
+                        b'l' => v.to_lowercase(),
+                        _ => v,
                     };
                     m.insert(idx, v);
                     next = idx + 1;
@@ -2676,13 +2977,14 @@ impl Shell {
     /// A copy of the shell for a subshell: own $BASHPID, traps reset (ignored signals stay ignored).
     pub fn subshell_clone(&self) -> Shell {
         let mut sub = self.clone();
+        sub.moved_closed = 0;
         sub.subshell += 1;
         sub.bashpid = crate::jobs::synthetic_id();
         sub.traps.retain(|k, v| v.is_empty() || (self.opts.errtrace && k == "ERR"));
         sub
     }
 
-    /// Run a trap's command text with $? preserved; `exit` inside it propagates.
+    /// Run a trap's command text with $? and $PIPESTATUS preserved; `exit` inside it propagates.
     pub fn run_trap(&mut self, name: &str, io: &Io) -> R<()> {
         let cmd = match self.traps.get(name) {
             Some(c) if !c.is_empty() => c.clone(),
@@ -2694,12 +2996,16 @@ impl Shell {
         self.in_trap = true;
         let st = self.status;
         let line = self.line;
+        let saved_ps = self.globals.get("PIPESTATUS").cloned();
         self.trap_line = Some(line);
         let r = self.run_source(&cmd, io);
         self.trap_line = None;
         self.in_trap = false;
         self.status = st;
         self.line = line;
+        if let Some(ps) = saved_ps {
+            self.globals.insert("PIPESTATUS".into(), ps);
+        }
         match r {
             Err(Flow::Exit(n)) => Err(Flow::Exit(n)),
             _ => Ok(()),
@@ -2853,6 +3159,92 @@ thread_local! {
 thread_local! {
     /// `exec >file` with no command: the new Io to use for the rest of the current program.
     pub static EXEC_IO: std::cell::RefCell<Option<Io>> = const { std::cell::RefCell::new(None) };
+    /// Shell's top-level descriptors (updated by bare `exec`), used by `exit` to run EXIT traps.
+    pub static TOP_IO: std::cell::RefCell<Option<Io>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Split a compound array word `[key]=val` or `[key]+=val` into `(key_word, append, val_word)`.
+fn split_compound_elem(w: &Word) -> Option<(Word, bool, Word)> {
+    let WordPart::Lit(first) = w.parts.first()? else { return None };
+    if !first.starts_with('[') {
+        return None;
+    }
+    let mut key_parts: Vec<WordPart> = Vec::new();
+    let mut depth = 0usize;
+    for (pi, part) in w.parts.iter().enumerate() {
+        if let WordPart::Lit(s) = part {
+            let bytes = s.as_bytes();
+            let start = if pi == 0 { depth = 1; 1 } else { 0 };
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let (append, val_off) = if bytes.get(i + 1) == Some(&b'=') {
+                                (false, i + 2)
+                            } else if bytes.get(i + 1) == Some(&b'+') && bytes.get(i + 2) == Some(&b'=') {
+                                (true, i + 3)
+                            } else {
+                                return None;
+                            };
+                            if i > start {
+                                key_parts.push(WordPart::Lit(s[start..i].to_owned()));
+                            }
+                            let mut val_parts = Vec::new();
+                            if val_off < s.len() {
+                                val_parts.push(WordPart::Lit(s[val_off..].to_owned()));
+                            }
+                            val_parts.extend_from_slice(&w.parts[pi + 1..]);
+                            return Some((Word { parts: key_parts }, append, Word { parts: val_parts }));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if start < s.len() {
+                key_parts.push(WordPart::Lit(s[start..].to_owned()));
+            }
+        } else {
+            key_parts.push(part.clone());
+        }
+    }
+    None
+}
+
+fn word_may_mutate(w: &Word) -> bool {
+    w.parts.iter().any(|p| match p {
+        WordPart::Arith(_) | WordPart::CmdSub(_) => true,
+        WordPart::DQ(inner) => inner.iter().any(|x| match x {
+            WordPart::Arith(_) | WordPart::CmdSub(_) => true,
+            WordPart::Param(pe) => param_may_mutate(pe),
+            _ => false,
+        }),
+        WordPart::Param(pe) => param_may_mutate(pe),
+        _ => false,
+    })
+}
+
+fn param_may_mutate(pe: &ParamExp) -> bool {
+    matches!(pe.op, ParamOp::Assign(..) | ParamOp::Substr(..))
+        || matches!(&pe.sub, Subscript::Index(w) if word_may_mutate(w))
+        || match &pe.op {
+            ParamOp::Default(_, w) | ParamOp::Alt(_, w) | ParamOp::Error(_, w)
+            | ParamOp::RemPrefix(_, w) | ParamOp::RemSuffix(_, w) => word_may_mutate(w),
+            ParamOp::Replace(_, p, r) => word_may_mutate(p) || word_may_mutate(r),
+            ParamOp::Case(_, _, Some(w)) => word_may_mutate(w),
+            ParamOp::IndirectOp(inner) => matches!(**inner, ParamOp::Assign(..)),
+            _ => false,
+        }
+}
+
+fn redirs_may_mutate(redirs: &[Redir]) -> bool {
+    redirs.iter().any(|r| {
+        word_may_mutate(&r.target)
+            || r.heredoc.as_ref().and_then(|s| s.get()).is_some_and(word_may_mutate)
+    })
 }
 
 pub fn spawn_with_io(cmd: &mut std::process::Command, io: &Io) -> std::io::Result<std::process::Child> {

@@ -19,11 +19,6 @@ struct Opts {
     ignore_blank: bool,
 }
 
-pub fn main(args: Vec<String>) -> i32 {
-    let io = Io::from_std();
-    run(args, &io, std::env::current_dir().unwrap_or_default())
-}
-
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let mut o = Opts {
         unified: None,
@@ -233,7 +228,7 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
     let mut entries: Vec<String> = std::fs::read_dir(dir_path)
         .map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
-    entries.sort();
+    entries.sort_unstable();
     let mut st = 0;
     for n in entries {
         let sa = format!("{}/{}", a.trim_end_matches('/'), n);
@@ -253,13 +248,13 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
 fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
     let names = |p: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-        v.sort();
+        v.sort_unstable();
         v
     };
     let na = names(pa);
     let nb = names(pb);
     let mut all: Vec<String> = na.iter().chain(nb.iter()).cloned().collect();
-    all.sort();
+    all.sort_unstable();
     all.dedup();
     let mut st = 0;
     for n in all {

@@ -371,7 +371,7 @@ impl Parser {
                 if both {
                     // |& == 2>&1 |
                     let last = cmds.last_mut().unwrap();
-                    let r = Redir { fd: Some(2), op: RedirOp::DupOut, target: Word::lit("1"), heredoc: None };
+                    let r = Redir { fd: Some(2), fd_var: None, op: RedirOp::DupOut, target: Word::lit("1"), heredoc: None };
                     match last {
                         Command::Simple(sc) => sc.redirs.push(r),
                         Command::Compound(_, rs) => rs.push(r),
@@ -855,9 +855,34 @@ impl Parser {
 
     // ------------------------------------------------------- simple commands
 
+    fn redir_var_end(&self) -> Option<usize> {
+        if self.peek() != Some('{') {
+            return None;
+        }
+        let mut i = self.pos + 1;
+        if !self.s.get(i).is_some_and(|c| *c == '_' || c.is_ascii_alphabetic()) {
+            return None;
+        }
+        i += 1;
+        while self.s.get(i).is_some_and(|c| *c == '_' || c.is_ascii_alphanumeric()) {
+            i += 1;
+        }
+        if self.s.get(i) == Some(&'}')
+            && matches!(self.s.get(i + 1), Some('<') | Some('>'))
+            && self.s.get(i + 2) != Some(&'(')
+        {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
     fn at_redir_start(&self) -> bool {
         if self.starts_with("<(") || self.starts_with(">(") {
             return false;
+        }
+        if self.redir_var_end().is_some() {
+            return true;
         }
         let mut i = self.pos;
         while i < self.s.len() && self.s[i].is_ascii_digit() {
@@ -872,17 +897,23 @@ impl Parser {
 
     fn parse_redir(&mut self) -> PResult<Redir> {
         let mut fd = None;
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
+        let mut fd_var = None;
+        if let Some(end) = self.redir_var_end() {
+            fd_var = Some(self.s[self.pos + 1..end].iter().collect());
+            self.pos = end + 1;
+        } else {
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
-        }
-        if self.pos > start {
-            let n: String = self.s[start..self.pos].iter().collect();
-            fd = n.parse().ok();
+            if self.pos > start {
+                let n: String = self.s[start..self.pos].iter().collect();
+                fd = n.parse().ok();
+            }
         }
         let ops: &[(&str, RedirOp)] = &[
             ("&>>", RedirOp::AndAppend),
@@ -912,9 +943,9 @@ impl Parser {
                     let delim = word_raw_text(&target);
                     let slot = Arc::new(OnceLock::new());
                     self.pending.push(PendingHeredoc { delim, strip_tabs: strip, quoted, slot: slot.clone() });
-                    return Ok(Redir { fd, op: op.clone(), target, heredoc: Some(slot) });
+                    return Ok(Redir { fd, fd_var, op: op.clone(), target, heredoc: Some(slot) });
                 }
-                return Ok(Redir { fd, op: op.clone(), target, heredoc: None });
+                return Ok(Redir { fd, fd_var, op: op.clone(), target, heredoc: None });
             }
         }
         Err(self.unexpected())
@@ -1143,11 +1174,8 @@ impl Parser {
                             self.pos += 1;
                             push_sq(&mut parts, n);
                         }
-                        (Mode::DQ | Mode::ParamDQ | Mode::ParamRepDQ, Some(n)) => {
-                            if matches!(n, '$' | '`' | '"' | '\\')
-                                || (matches!(mode, Mode::ParamDQ | Mode::ParamRepDQ) && n == '}')
-                                || (mode == Mode::ParamRepDQ && n == '/')
-                            {
+                        (Mode::DQ | Mode::ParamDQ, Some(n)) => {
+                            if matches!(n, '$' | '`' | '"' | '\\') || (mode == Mode::ParamDQ && n == '}') {
                                 self.pos += 1;
                                 push_sq(&mut parts, n);
                             } else {
@@ -1639,10 +1667,9 @@ impl Parser {
                     }
                     pat_parts.extend(self.parse_parts(Mode::Param, &|p: &Parser| matches!(p.peek(), Some('/') | Some('}')))?);
                     let pat = Word { parts: pat_parts };
-                    let rmode = if wmode == Mode::ParamDQ { Mode::ParamRepDQ } else { wmode };
                     let rep = if self.peek() == Some('/') {
                         self.pos += 1;
-                        Word { parts: self.parse_parts(rmode, &close)? }
+                        Word { parts: self.parse_parts(Mode::Param, &close)? }
                     } else {
                         Word { parts: vec![] }
                     };
@@ -1650,10 +1677,10 @@ impl Parser {
                 }
                 Some(':') => {
                     self.pos += 1;
-                    let off = Word { parts: self.parse_parts(Mode::Arith, &|p: &Parser| matches!(p.peek(), Some(':') | Some('}')))? };
+                    let off = self.parse_substr_arith(true)?;
                     let len = if self.peek() == Some(':') {
                         self.pos += 1;
-                        Some(Word { parts: self.parse_parts(Mode::Arith, &close)? })
+                        Some(self.parse_substr_arith(false)?)
                     } else {
                         None
                     };
@@ -1684,6 +1711,51 @@ impl Parser {
         let op = if indirect_op { ParamOp::IndirectOp(Box::new(op)) } else { op };
         Ok(ParamExp { name, sub, op })
     }
+
+    fn parse_substr_arith(&mut self, stop_colon: bool) -> PResult<Word> {
+        let mut parts = vec![];
+        let mut paren = 0i32;
+        let mut ternary = 0i32;
+        loop {
+            match self.peek() {
+                None => break,
+                Some('}') if paren == 0 => break,
+                Some(':') if stop_colon && paren == 0 && ternary == 0 => break,
+                Some('(') => {
+                    paren += 1;
+                    self.pos += 1;
+                    push_lit(&mut parts, '(');
+                }
+                Some(')') => {
+                    paren = (paren - 1).max(0);
+                    self.pos += 1;
+                    push_lit(&mut parts, ')');
+                }
+                Some('?') => {
+                    ternary += 1;
+                    self.pos += 1;
+                    push_lit(&mut parts, '?');
+                }
+                Some(':') => {
+                    if ternary > 0 {
+                        ternary -= 1;
+                    }
+                    self.pos += 1;
+                    push_lit(&mut parts, ':');
+                }
+                _ => {
+                    let mut sub = self.parse_parts(Mode::Arith, &|p: &Parser| {
+                        matches!(p.peek(), Some('(') | Some(')') | Some('?') | Some(':') | Some('}'))
+                    })?;
+                    if sub.is_empty() {
+                        break;
+                    }
+                    parts.append(&mut sub);
+                }
+            }
+        }
+        Ok(Word { parts })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1693,7 +1765,6 @@ enum Mode {
     DQ,
     Param,
     ParamDQ,
-    ParamRepDQ,
     Heredoc,
     Arith,
 }

@@ -1437,7 +1437,7 @@ impl OrdMap {
     }
     fn keys(&self) -> Vec<String> {
         let mut v: Vec<(&u64, &String)> = self.map.iter().map(|(k, (s, _))| (s, k)).collect();
-        v.sort();
+        v.sort_unstable();
         v.into_iter().map(|(_, k)| k.clone()).collect()
     }
 }
@@ -1500,6 +1500,7 @@ struct Specials {
     fnr: usize,
     fs: usize,
     rs: usize,
+    rt: usize,
     ofs: usize,
     ors: usize,
     convfmt: usize,
@@ -1557,7 +1558,7 @@ struct Interp<'a> {
 }
 
 fn special_scalar(name: &str) -> bool {
-    matches!(name, "NF" | "NR" | "FNR" | "FS" | "OFS" | "ORS" | "RS" | "SUBSEP" | "RSTART" | "RLENGTH" | "FILENAME" | "CONVFMT" | "OFMT")
+    matches!(name, "NF" | "NR" | "FNR" | "FS" | "OFS" | "ORS" | "RS" | "RT" | "SUBSEP" | "RSTART" | "RLENGTH" | "FILENAME" | "CONVFMT" | "OFMT")
 }
 
 impl<'a> Interp<'a> {
@@ -2547,7 +2548,8 @@ impl<'a> Interp<'a> {
                     InStream::Cmd(_, r) => r.as_mut(),
                 };
                 match read_record(rd, &rs) {
-                    Some(rec) => {
+                    Some((rec, rt)) => {
+                        self.globals.vals[self.sp.rt] = Cell::Scalar(Val::Str(Rc::from(rt.as_str())));
                         match var {
                             Some(v) => {
                                 self.assign(v, strnum(&rec))?;
@@ -2840,7 +2842,10 @@ impl<'a> Interp<'a> {
             let rs = self.sget_slot(self.sp.rs);
             let rd = self.cur.as_mut().unwrap();
             match read_record(rd.as_mut(), &rs) {
-                Some(r) => return Some(r),
+                Some((r, rt)) => {
+                    self.globals.vals[self.sp.rt] = Cell::Scalar(Val::Str(Rc::from(rt.as_str())));
+                    return Some(r);
+                }
                 None => {
                     self.cur = None;
                 }
@@ -3117,17 +3122,20 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
     }
 }
 
-fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
+fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<(String, String)> {
     let mut buf = Vec::new();
-    if rs == "\n" || rs.is_empty() && false {
+    if rs == "\n" {
         match rd.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => return None,
             Ok(_) => {}
         }
-        if buf.last() == Some(&b'\n') {
+        let rt = if buf.last() == Some(&b'\n') {
             buf.pop();
-        }
-        return Some(bytes_to_string(buf));
+            "\n".to_string()
+        } else {
+            String::new()
+        };
+        return Some((bytes_to_string(buf), rt));
     }
     if rs.is_empty() {
         // paragraph mode: skip leading newlines, record ends at a blank line
@@ -3143,6 +3151,7 @@ fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
             }
         }
         let mut line = Vec::new();
+        let mut rt = String::new();
         loop {
             line.clear();
             match rd.read_until(b'\n', &mut line) {
@@ -3150,10 +3159,14 @@ fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
                 Ok(_) => {}
             }
             if line == b"\n" {
+                rt.push('\n');
                 // eat further blank lines
                 loop {
                     match rd.fill_buf() {
-                        Ok(b) if !b.is_empty() && b[0] == b'\n' => rd.consume(1),
+                        Ok(b) if !b.is_empty() && b[0] == b'\n' => {
+                            rd.consume(1);
+                            rt.push('\n');
+                        }
                         _ => break,
                     }
                 }
@@ -3166,19 +3179,23 @@ fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
         }
         while buf.last() == Some(&b'\n') {
             buf.pop();
+            rt.insert(0, '\n');
         }
-        return Some(bytes_to_string(buf));
+        return Some((bytes_to_string(buf), rt));
     }
-    if rs.chars().count() == 1 && rs.len() == 1 {
+    if rs.len() == 1 {
         let d = rs.as_bytes()[0];
         match rd.read_until(d, &mut buf) {
             Ok(0) | Err(_) => return None,
             Ok(_) => {}
         }
-        if buf.last() == Some(&d) {
+        let rt = if buf.last() == Some(&d) {
             buf.pop();
-        }
-        return Some(bytes_to_string(buf));
+            rs.to_string()
+        } else {
+            String::new()
+        };
+        return Some((bytes_to_string(buf), rt));
     }
     // regex RS (gawk): read everything that is left and split lazily
     let re = compile_re(rs).ok()?;
@@ -3191,12 +3208,12 @@ fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<String> {
     }
     // put back the remainder through a small trick: we cannot unread, so handle by returning
     // the first record and keeping the rest in a thread-local
-    let (first, rest) = match re.find(&text) {
-        Some(m) => (text[..m.start()].to_string(), text[m.end()..].to_string()),
-        None => (text.trim_end_matches('\n').to_string(), String::new()),
+    let (first, rt, rest) = match re.find(&text) {
+        Some(m) => (text[..m.start()].to_string(), text[m.start()..m.end()].to_string(), text[m.end()..].to_string()),
+        None => (text, String::new(), String::new()),
     };
     PENDING.with(|p| *p.borrow_mut() = rest);
-    Some(first)
+    Some((first, rt))
 }
 
 thread_local! {
@@ -3488,7 +3505,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         broken: false,
     };
     let g = &mut it.globals;
-    for (k, v) in [("FS", " "), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", "")] {
+    for (k, v) in [("FS", " "), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("RT", ""), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", "")] {
         g.insert(k.into(), Cell::Scalar(Val::Str(Rc::from(v))));
     }
     for k in ["NR", "FNR", "RSTART"] {
@@ -3518,6 +3535,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         fnr: g.slot_of("FNR"),
         fs: g.slot_of("FS"),
         rs: g.slot_of("RS"),
+        rt: g.slot_of("RT"),
         ofs: g.slot_of("OFS"),
         ors: g.slot_of("ORS"),
         convfmt: g.slot_of("CONVFMT"),

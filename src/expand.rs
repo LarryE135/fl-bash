@@ -28,11 +28,16 @@ struct Acc {
     /// one plain String instead of one tagged `XC` per character (field breaks become ' ',
     /// exactly what `expand_nosplit` does with them).
     fast: Option<String>,
+    /// Inside an unquoted here-document: `$*` joins with `' '` (or `""` if `IFS=""`), not `IFS[0]`.
+    heredoc: bool,
 }
 
 impl Acc {
     fn fast() -> Acc {
         Acc { fast: Some(String::new()), ..Default::default() }
+    }
+    fn heredoc() -> Acc {
+        Acc { fast: Some(String::new()), heredoc: true, ..Default::default() }
     }
     fn push_str(&mut self, s: &str, q: bool, split: bool) {
         if let Some(f) = &mut self.fast {
@@ -114,7 +119,8 @@ fn glob_has_magic(pat: &[(char, bool)]) -> bool {
 enum PVal {
     Unset,
     Str(String),
-    List(Vec<String>, bool /* star (joins) */),
+    /// 0 = `@` (fields), 1 = array `[*]` (joins with IFS[0]), 2 = positional `$*`
+    List(Vec<String>, u8),
 }
 
 impl Shell {
@@ -277,44 +283,60 @@ impl Shell {
 
     /// Expand without field splitting or globbing (assignments, case words, here-strings).
     pub fn expand_nosplit(&mut self, w: &Word, io: &Io) -> R<String> {
+        self.expand_fast(w, false, io)
+    }
+
+    /// Expand an unquoted here-document body.
+    pub fn expand_heredoc(&mut self, w: &Word, io: &Io) -> R<String> {
+        self.expand_fast(w, true, io)
+    }
+
+    fn expand_fast(&mut self, w: &Word, heredoc: bool, io: &Io) -> R<String> {
         if let [WordPart::Lit(t)] | [WordPart::SQ(t)] = w.parts.as_slice() {
             return Ok(t.clone());
         }
-        let mut acc = Acc::fast();
+        let mut acc = if heredoc { Acc::heredoc() } else { Acc::fast() };
         self.expand_parts(&w.parts, false, &mut acc, io)?;
         Ok(acc.fast.take().unwrap_or_default())
     }
 
-    pub fn expand_pattern(&mut self, w: &Word, io: &Io) -> R<Pattern> {
+    fn expand_tagged(&mut self, w: &Word, join_space: bool, io: &Io) -> R<Vec<(char, bool)>> {
         let mut acc = Acc::default();
         self.expand_parts(&w.parts, false, &mut acc, io)?;
         let fields = acc.finish();
         let mut chars = vec![];
         for (i, (f, _)) in fields.into_iter().enumerate() {
-            if i > 0 {
+            if join_space && i > 0 {
                 chars.push((' ', true));
             }
             chars.extend(f.iter().map(|x| (x.c, x.q)));
         }
-        Ok(pattern::compile(&chars))
+        Ok(chars)
+    }
+
+    pub fn expand_pattern(&mut self, w: &Word, io: &Io) -> R<Pattern> {
+        Ok(pattern::compile(&self.expand_tagged(w, true, io)?))
     }
 
     /// RHS of =~ : quoted parts are matched literally.
     pub fn expand_regex(&mut self, w: &Word, io: &Io) -> R<String> {
-        let mut acc = Acc::default();
-        self.expand_parts(&w.parts, false, &mut acc, io)?;
-        let fields = acc.finish();
         let mut s = String::new();
-        for (f, _) in fields {
-            for x in f {
-                if x.q {
-                    s.push_str(&regex::escape(&x.c.to_string()));
-                } else {
-                    s.push(x.c);
-                }
+        for (c, q) in self.expand_tagged(w, false, io)? {
+            if q {
+                s.push_str(&regex::escape(&c.to_string()));
+            } else {
+                s.push(c);
             }
         }
         Ok(s)
+    }
+
+    fn is_at_list(&self, pe: &ParamExp) -> bool {
+        !matches!(pe.op, ParamOp::Length)
+            && ((pe.name == "@" && pe.sub == Subscript::None)
+                || pe.sub == Subscript::At
+                || matches!(self.list_ref(pe), Some((_, false)))
+                || matches!(pe.op, ParamOp::PrefixNames(false)))
     }
 
     fn expand_parts(&mut self, parts: &[WordPart], dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
@@ -326,8 +348,7 @@ impl Shell {
                     acc.push_str(t, true, false);
                 }
                 WordPart::DQ(inner) => {
-                    let only_at = inner.len() == 1
-                        && matches!(&inner[0], WordPart::Param(pe) if (pe.name == "@" && pe.sub == Subscript::None || pe.sub == Subscript::At || matches!(self.list_ref(pe), Some((_, false)))) && matches!(pe.op, ParamOp::Plain | ParamOp::Substr(..)));
+                    let only_at = matches!(inner.as_slice(), [WordPart::Param(pe)] if self.is_at_list(pe));
                     if !only_at {
                         acc.cur_q = true;
                     }
@@ -440,6 +461,7 @@ impl Shell {
         let _um = crate::umask::scope(sub.umask);
         let mut io2 = io.clone();
         io2.fds[1] = Some(std::sync::Arc::new(w));
+        let saved_top = crate::shell::TOP_IO.with(|t| t.borrow_mut().replace(io2.clone()));
         let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
         let mark = crate::shell::outsub_mark();
         let st = match sub.run_program(prog, &io2) {
@@ -453,6 +475,7 @@ impl Shell {
         // it exited early) write into this substitution: run them before reading its end
         crate::shell::run_outsubs_since(mark, true);
         crate::shell::flush_out();
+        crate::shell::TOP_IO.with(|t| *t.borrow_mut() = saved_top);
         crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
         drop(io2);
         drop(sub);
@@ -486,7 +509,7 @@ impl Shell {
         let name = pe.name.as_str();
         match name {
             "@" | "*" => {
-                return Ok(PVal::List(self.pos.clone(), name == "*"));
+                return Ok(PVal::List(self.pos.clone(), if name == "*" { 2 } else { 0 }));
             }
             "#" => return Ok(PVal::Str(self.pos.len().to_string())),
             "?" => return Ok(PVal::Str(self.status.to_string())),
@@ -520,7 +543,7 @@ impl Shell {
                 let i = if i < 0 { values.len() as i64 + i } else { i };
                 return Ok(values.get(i as usize).cloned().map_or(PVal::Unset, PVal::Str));
             }
-            return Ok(PVal::List(values, star));
+            return Ok(PVal::List(values, u8::from(star)));
         }
         if let Subscript::Index(w) = &pe.sub {
             let value = if matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) {
@@ -542,7 +565,7 @@ impl Shell {
             Some(Value::Arr(m)) => m.values().cloned().collect(),
             Some(Value::Assoc(m)) => m.values().cloned().collect(),
         };
-        PVal::List(values, star)
+        PVal::List(values, u8::from(star))
     }
 
     fn expand_param(&mut self, pe: &ParamExp, dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
@@ -584,8 +607,8 @@ impl Shell {
                     }
                 }
                 names.retain(|n| self.lookup(n).map_or(false, |v| !v.unset));
-                names.sort();
-                self.emit_list(names, *star, dq, acc);
+                names.sort_unstable();
+                self.emit_list(names, u8::from(*star), dq, acc);
                 return Ok(());
             }
             ParamOp::Transform(t) if matches!(t, 'A' | 'a' | 'K' | 'k') => {
@@ -639,7 +662,7 @@ impl Shell {
                 if out.len() == 1 {
                     acc.push_str(&out[0], dq, !dq);
                 } else {
-                    self.emit_list(out, pe.sub == Subscript::Star, dq, acc);
+                    self.emit_list(out, u8::from(pe.sub == Subscript::Star), dq, acc);
                 }
                 return Ok(());
             }
@@ -650,7 +673,7 @@ impl Shell {
                     Some(Value::Str(_)) => vec!["0".into()],
                     None => vec![],
                 };
-                self.emit_list(keys, pe.sub == Subscript::Star, dq, acc);
+                self.emit_list(keys, u8::from(pe.sub == Subscript::Star), dq, acc);
                 return Ok(());
             }
             ParamOp::Indirect => {
@@ -692,15 +715,21 @@ impl Shell {
         let is_unset = matches!(val, PVal::Unset);
         match &pe.op {
             ParamOp::Default(colon, w) | ParamOp::Alt(colon, w) | ParamOp::Assign(colon, w) | ParamOp::Error(colon, w) => {
-                let missing = if *colon { is_null(&val) } else { is_unset || matches!(&val, PVal::List(l, _) if l.is_empty() && pe.name != "@" && pe.name != "*") };
+                let missing = if *colon { is_null(&val) } else { is_unset || matches!(&val, PVal::List(l, _) if l.is_empty()) };
                 match &pe.op {
                     ParamOp::Default(..) => {
                         if missing {
+                            if dq && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
+                                acc.cur_q = true;
+                            }
                             return self.expand_parts(&w.parts, dq, acc, io);
                         }
                     }
                     ParamOp::Alt(..) => {
                         if !missing {
+                            if dq && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
+                                acc.cur_q = true;
+                            }
                             return self.expand_parts(&w.parts, dq, acc, io);
                         }
                         return Ok(());
@@ -1029,15 +1058,22 @@ impl Shell {
         match v {
             PVal::Unset => {}
             PVal::Str(s) => acc.push_str(&s, dq, !dq),
-            PVal::List(l, star) => self.emit_list(l, star, dq, acc),
+            PVal::List(l, kind) => self.emit_list(l, kind, dq, acc),
         }
     }
 
-    fn emit_list(&mut self, l: Vec<String>, star: bool, dq: bool, acc: &mut Acc) {
+    fn emit_list(&mut self, l: Vec<String>, kind: u8, dq: bool, acc: &mut Acc) {
+        let star = kind != 0;
         if dq && star || (star && acc.fast.is_some()) {
-            // "$*", and $* where no splitting happens (x=$*): joined with the first IFS character
-            let sep = self.ifs().chars().next().map(|c| c.to_string()).unwrap_or_default();
-            acc.push_str(&l.join(&sep), true, false);
+            // "$*", and $* where no splitting happens (x=$*): joined with the first IFS character;
+            // inside an unquoted here-document, positional $* joins with space (or "" if IFS="").
+            let mut tmp = [0u8; 4];
+            let sep = if acc.heredoc && kind == 2 {
+                if self.ifs_str().is_empty() { "" } else { " " }
+            } else {
+                self.ifs_str().chars().next().map_or("", |c| c.encode_utf8(&mut tmp))
+            };
+            acc.push_str(&l.join(sep), true, false);
             return;
         }
         if dq {
@@ -1083,10 +1119,13 @@ impl Shell {
                 }
             }
             ParamOp::Replace(mode, pw, rw) => {
-                let pat = self.expand_pattern(pw, io)?;
-                let rep = self.expand_nosplit(rw, io)?;
-                let expand_amp = rep.contains('&') && !self.opts.misc_shopt.iter().any(|x| x == "patsub_replacement");
-                replace_pattern(&s, &pat, &rep, *mode, expand_amp)
+                let pat_chars = self.expand_tagged(pw, true, io)?;
+                let pat_empty = pat_chars.is_empty();
+                let pat = pattern::compile(&pat_chars);
+                let rep = self.expand_tagged(rw, true, io)?;
+                let expand_amp = rep.iter().any(|&(c, q)| !q && c == '&')
+                    && !self.opts.misc_shopt.iter().any(|x| x == "patsub_replacement");
+                replace_pattern(&s, &pat, pat_empty, &rep, *mode, expand_amp)
             }
             ParamOp::Substr(off, len) => {
                 let ascii = s.is_ascii();
@@ -1248,7 +1287,7 @@ impl Shell {
                 }
                 let dot_ok = comp.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob || globignore_set;
                 let mut names = self.list_dir(base);
-                names.sort();
+                names.sort_unstable();
                 for name in names {
                     if name.starts_with('.') && !dot_ok {
                         continue;
@@ -1278,7 +1317,7 @@ impl Shell {
                 base != "." && base != ".." && !pats.iter().any(|p| p.matches(r))
             });
         }
-        results.sort();
+        results.sort_unstable();
         results.dedup();
         results
     }
@@ -1302,26 +1341,29 @@ fn join_glob(base: &str, name: &str) -> String {
     }
 }
 
-/// bash 5.2 `patsub_replacement`: `&` in the replacement stands for the matched text, `\&` is a literal `&`.
-fn append_replacement(o: &mut String, rep: &str, m: &[char], expand_amp: bool) {
-    if !expand_amp {
-        o.push_str(rep);
-        return;
-    }
-    let mut it = rep.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\\' && it.peek() == Some(&'&') {
-            o.push('&');
-            it.next();
-        } else if c == '&' {
-            o.extend(m.iter());
-        } else {
-            o.push(c);
+/// bash 5.2 `patsub_replacement`: unquoted `&` stands for the matched text; quoted `&` or `\&` is literal.
+fn append_replacement(o: &mut String, rep: &[(char, bool)], m: &[char], expand_amp: bool) {
+    let mut i = 0;
+    while i < rep.len() {
+        let (c, q) = rep[i];
+        if expand_amp && !q {
+            if c == '\\' && rep.get(i + 1).is_some_and(|&(n, nq)| !nq && (n == '&' || n == '\\')) {
+                o.push(rep[i + 1].0);
+                i += 2;
+                continue;
+            }
+            if c == '&' {
+                o.extend(m.iter());
+                i += 1;
+                continue;
+            }
         }
+        o.push(c);
+        i += 1;
     }
 }
 
-fn replace_pattern(s: &str, pat: &Pattern, rep: &str, mode: u8, expand_amp: bool) -> String {
+fn replace_pattern(s: &str, pat: &Pattern, pat_empty: bool, rep: &[(char, bool)], mode: u8, expand_amp: bool) -> String {
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     if mode == 3 {
@@ -1336,14 +1378,26 @@ fn replace_pattern(s: &str, pat: &Pattern, rep: &str, mode: u8, expand_amp: bool
         out.extend(&cs[n..]);
         return out;
     }
+    if pat_empty {
+        return s.to_owned();
+    }
     let mut i = 0;
     while i < cs.len() {
-        if let Some(end) = (i + 1..=cs.len()).rev().find(|&end| pat.match_chars(&cs[i..end])) {
+        if let Some(end) = (i..=cs.len()).rev().find(|&end| pat.match_chars(&cs[i..end])) {
             append_replacement(&mut out, rep, &cs[i..end], expand_amp);
-            i = end;
-            if mode == 0 {
-                out.extend(&cs[i..]);
-                break;
+            if end > i {
+                i = end;
+                if mode == 0 {
+                    out.extend(&cs[i..]);
+                    break;
+                }
+            } else {
+                if mode == 0 {
+                    out.extend(&cs[i..]);
+                    break;
+                }
+                out.push(cs[i]);
+                i += 1;
             }
         } else {
             out.push(cs[i]);
@@ -1707,7 +1761,7 @@ pub enum TargetErr {
 /// True when expanding these word parts can only read values: no command or process
 /// substitution, and parameter expansions limited to `$name`, `${name}`, `${name[i]}`, `${#name}`
 /// (no assignment, no pattern operators, no further indirection).
-fn inert_parts(parts: &[WordPart]) -> bool {
+pub(crate) fn inert_parts(parts: &[WordPart]) -> bool {
     parts.iter().all(|p| match p {
         WordPart::Lit(_) | WordPart::SQ(_) | WordPart::Tilde(_) => true,
         WordPart::DQ(v) => inert_parts(v),

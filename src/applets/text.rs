@@ -520,10 +520,6 @@ pub fn is_c_locale_env() -> bool {
     false
 }
 
-pub fn wc(args: &[String], io: &Io, cwd: &Path) -> i32 {
-    wc_with_locale(args, io, cwd, is_c_locale_env())
-}
-
 pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
     let (mut fl, mut fw, mut fc, mut fm, mut f_l) = (false, false, false, false, false);
     let mut files = Vec::new();
@@ -596,7 +592,20 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
             };
             let chunk = &buf[..n];
             c += n as u64;
-            if fl || f_l {
+            if fl && !f_l {
+                const LO: u64 = 0x0101_0101_0101_0101;
+                const NL: u64 = LO * (b'\n' as u64);
+                const MASK7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+                let mut chunks = chunk.chunks_exact(8);
+                for ch in &mut chunks {
+                    let x = u64::from_ne_bytes(ch.try_into().unwrap()) ^ NL;
+                    let z = !((x & MASK7).wrapping_add(MASK7) | x | MASK7);
+                    l += z.count_ones() as u64;
+                }
+                for &b in chunks.remainder() {
+                    if b == b'\n' { l += 1; }
+                }
+            } else if fl || f_l {
                 for &b in chunk {
                     if b == b'\n' {
                         l += 1;
@@ -838,7 +847,7 @@ fn leading_num(b: &[u8]) -> (f64, usize) {
     let mut i = 0;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
     let start = i;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') { i += 1; }
+    if i < b.len() && b[i] == b'-' { i += 1; }
     let mut dot = false;
     while i < b.len() {
         if b[i].is_ascii_digit() { i += 1; }
@@ -1511,9 +1520,60 @@ fn parse_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
     Ok(out)
 }
 
-fn in_ranges(idx1: usize, ranges: &[(usize, Option<usize>)], complement: bool) -> bool {
-    let hit = ranges.iter().any(|&(lo, hi)| idx1 >= lo && hi.map_or(true, |h| idx1 <= h));
-    if complement { !hit } else { hit }
+fn normalize_ranges(mut ranges: Vec<(usize, Option<usize>)>, complement: bool) -> Vec<(usize, Option<usize>)> {
+    ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi.unwrap_or(usize::MAX)));
+    let mut merged: Vec<(usize, Option<usize>)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut() {
+            let overlap = match last.1 {
+                None => true,
+                Some(prev_hi) => if complement { lo <= prev_hi.saturating_add(1) } else { lo <= prev_hi },
+            };
+            if overlap {
+                last.1 = match (last.1, hi) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    if !complement {
+        return merged;
+    }
+    let mut comp = Vec::new();
+    let mut cur = 1usize;
+    for (lo, hi) in merged {
+        if cur < lo {
+            comp.push((cur, Some(lo - 1)));
+        }
+        match hi {
+            Some(h) => cur = h.saturating_add(1),
+            None => return comp,
+        }
+    }
+    comp.push((cur, None));
+    comp
+}
+
+fn write_byte_ranges(buf: &[u8], ranges: &[(usize, Option<usize>)], odel: &[u8], out: &mut impl Write) -> std::io::Result<()> {
+    let mut first = true;
+    let len = buf.len();
+    for &(lo, hi) in ranges {
+        let s = lo - 1;
+        if s >= len { break; }
+        let e = hi.map_or(len, |h| h.min(len));
+        if s >= e { continue; }
+        if !first && !odel.is_empty() { out.write_all(odel)?; }
+        out.write_all(&buf[s..e])?;
+        first = false;
+    }
+    Ok(())
+}
+
+fn in_ranges(idx1: usize, ranges: &[(usize, Option<usize>)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| idx1 >= lo && hi.map_or(true, |h| idx1 <= h))
 }
 
 pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
@@ -1569,7 +1629,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     let mode = match mode { Some(m) => m, None => { io.err("cut: you must specify a list of bytes, characters, or fields\n"); return 1; } };
     let ranges = match parse_ranges(&spec) {
-        Ok(r) => r,
+        Ok(r) => normalize_ranges(r, complement),
         Err(e) => { io.err(&format!("cut: invalid range '{}'\n", e)); return 1; }
     };
     if files.is_empty() { files.push("-".into()); }
@@ -1594,16 +1654,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
             let r = (|| -> std::io::Result<()> {
                 match mode {
                     'b' => {
-                        let mut first = true;
-                        for (idx, &b) in buf.iter().enumerate() {
-                            if in_ranges(idx + 1, &ranges, complement) {
-                                if !first && !odel.is_empty() && !in_ranges(idx, &ranges, complement) {
-                                    out.write_all(odel.as_bytes())?;
-                                }
-                                out.write_all(&[b])?;
-                                first = false;
-                            }
-                        }
+                        write_byte_ranges(&buf, &ranges, odel.as_bytes(), &mut out)?;
                         out.write_all(&[sep])
                     }
                     'c' => {
@@ -1611,29 +1662,26 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             Ok(s) => {
                                 let mut cbuf = [0u8; 4];
                                 let mut first = true;
+                                let mut ri = 0usize;
+                                let mut in_cur = false;
                                 for (idx, ch) in s.chars().enumerate() {
-                                    if in_ranges(idx + 1, &ranges, complement) {
-                                        if !first && !odel.is_empty() && !in_ranges(idx, &ranges, complement) {
+                                    let pos = idx + 1;
+                                    while ri < ranges.len() && ranges[ri].1.is_some_and(|h| pos > h) {
+                                        ri += 1;
+                                        in_cur = false;
+                                    }
+                                    if ri >= ranges.len() { break; }
+                                    if pos >= ranges[ri].0 {
+                                        if !in_cur && !first && !odel.is_empty() {
                                             out.write_all(odel.as_bytes())?;
                                         }
                                         out.write_all(ch.encode_utf8(&mut cbuf).as_bytes())?;
                                         first = false;
+                                        in_cur = true;
                                     }
                                 }
                             }
-                            Err(_) => {
-                                // Non-UTF-8 line (e.g. GBK): preserve raw bytes without U+FFFD corruption
-                                let mut first = true;
-                                for (idx, &b) in buf.iter().enumerate() {
-                                    if in_ranges(idx + 1, &ranges, complement) {
-                                        if !first && !odel.is_empty() && !in_ranges(idx, &ranges, complement) {
-                                            out.write_all(odel.as_bytes())?;
-                                        }
-                                        out.write_all(&[b])?;
-                                        first = false;
-                                    }
-                                }
-                            }
+                            Err(_) => write_byte_ranges(&buf, &ranges, odel.as_bytes(), &mut out)?,
                         }
                         out.write_all(&[sep])
                     }
@@ -1650,7 +1698,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             }
                             let mut first = true;
                             for (idx, field) in buf.split(|&b| b == db).enumerate() {
-                                if in_ranges(idx + 1, &ranges, complement) {
+                                if in_ranges(idx + 1, &ranges) {
                                     if !first { out.write_all(odel.as_bytes())?; }
                                     out.write_all(field)?;
                                     first = false;
@@ -1675,7 +1723,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             fields.push(&buf[pos..]);
                             let mut first = true;
                             for (idx, field) in fields.into_iter().enumerate() {
-                                if in_ranges(idx + 1, &ranges, complement) {
+                                if in_ranges(idx + 1, &ranges) {
                                     if !first { out.write_all(odel.as_bytes())?; }
                                     out.write_all(field)?;
                                     first = false;
@@ -3061,45 +3109,58 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     let mut dec_tbl = [255u8; 256];
     for (idx, &c) in ENC.iter().enumerate() { dec_tbl[c as usize] = idx as u8; }
-    let mut vals: Vec<u8> = Vec::with_capacity(data.len());
+    let mut decoded = Vec::with_capacity(data.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad_need = 0u8;
+    let mut invalid = false;
     for &b in &data {
-        if b == b'\n' || b == b'\r' { continue; }
-        if b == b'=' { vals.push(64); continue; }
+        if b == b'\n' { continue; }
+        if pad_need > 0 {
+            if b == b'=' {
+                pad_need -= 1;
+                if pad_need == 0 { qlen = 0; }
+                continue;
+            }
+            if ignore_garbage && dec_tbl[b as usize] >= 64 { continue; }
+            invalid = true;
+            break;
+        }
+        if b == b'=' {
+            if qlen == 2 {
+                pad_need = 1;
+            } else if qlen == 3 {
+                qlen = 0;
+            } else {
+                invalid = true;
+                break;
+            }
+            continue;
+        }
         let v = dec_tbl[b as usize];
         if v < 64 {
-            vals.push(v);
-        } else if !ignore_garbage {
-            io.err("base64: invalid input\n");
-            return 1;
-        }
-    }
-    let mut decoded = Vec::with_capacity(vals.len() * 3 / 4);
-    let mut idx = 0;
-    while idx + 4 <= vals.len() {
-        let (a, b, c, d) = (vals[idx], vals[idx + 1], vals[idx + 2], vals[idx + 3]);
-        if a == 64 || b == 64 { io.err("base64: invalid input\n"); return 1; }
-        decoded.push((a << 2) | (b >> 4));
-        if c != 64 {
-            decoded.push((b << 4) | (c >> 2));
-            if d != 64 {
-                decoded.push((c << 6) | d);
+            q[qlen] = v;
+            qlen += 1;
+            match qlen {
+                2 => decoded.push((q[0] << 2) | (q[1] >> 4)),
+                3 => decoded.push((q[1] << 4) | (q[2] >> 2)),
+                4 => { decoded.push((q[2] << 6) | q[3]); qlen = 0; }
+                _ => {}
             }
-        }
-        idx += 4;
-    }
-    if idx < vals.len() {
-        let rem = &vals[idx..];
-        if rem.len() == 2 && rem[0] < 64 && rem[1] < 64 {
-            decoded.push((rem[0] << 2) | (rem[1] >> 4));
-        } else if rem.len() == 3 && rem[0] < 64 && rem[1] < 64 && rem[2] < 64 {
-            decoded.push((rem[0] << 2) | (rem[1] >> 4));
-            decoded.push((rem[1] << 4) | (rem[2] >> 2));
         } else if !ignore_garbage {
-            io.err("base64: invalid input\n");
-            return 1;
+            invalid = true;
+            break;
         }
     }
-    finish_w(out.write_all(&decoded).and_then(|_| out.flush()), 0)
+    if qlen != 0 || pad_need != 0 {
+        invalid = true;
+    }
+    let wr = out.write_all(&decoded).and_then(|_| out.flush());
+    if invalid {
+        io.err("base64: invalid input\n");
+        return finish_w(wr, 1);
+    }
+    finish_w(wr, 0)
 }
 
 // ========================================================================= od
@@ -3406,6 +3467,24 @@ pub fn seq(args: &[String], io: &Io) -> i32 {
         let mut first_out = true;
         let mut buf = [0u8; 24];
         let r = (|| -> std::io::Result<()> {
+            if !equal_w && sep == "\n" && step > 0 {
+                let mut batch = [0u8; 4096];
+                let mut bpos = 0usize;
+                while cur <= last {
+                    let s = fmt_i64(&mut buf, cur);
+                    if bpos + s.len() + 1 > batch.len() {
+                        out.write_all(&batch[..bpos])?;
+                        bpos = 0;
+                    }
+                    batch[bpos..bpos + s.len()].copy_from_slice(s);
+                    bpos += s.len();
+                    batch[bpos] = b'\n';
+                    bpos += 1;
+                    cur = match cur.checked_add(step) { Some(n) => n, None => break };
+                }
+                if bpos > 0 { out.write_all(&batch[..bpos])?; }
+                return out.flush();
+            }
             while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
                 if !first_out { out.write_all(sep.as_bytes())?; }
                 first_out = false;

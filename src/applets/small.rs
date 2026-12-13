@@ -67,30 +67,60 @@ fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<Box<dyn Read>> {
     }
 }
 
-/// `cmp [-s|--silent|--quiet] [-l|--verbose] [-b|--print-bytes] FILE1 [FILE2]` (GNU diffutils
+/// `cmp [-s|--silent|--quiet] [-l|--verbose] [-b|--print-bytes] [-n|--bytes=LIMIT] FILE1 [FILE2]` (GNU diffutils
 /// subset). Exit 0 same, 1 different, 2 trouble.
 pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut silent = false;
     let mut verbose = false;
     let mut bytes = false;
+    let mut limit: Option<u64> = None;
     let mut files: Vec<String> = vec![];
     let mut opts_done = false;
-    for a in args {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         if !opts_done && a.starts_with('-') && a.len() > 1 {
-            match a.as_str() {
-                "--" => opts_done = true,
-                "-s" | "--silent" | "--quiet" => silent = true,
-                "-l" | "--verbose" => verbose = true,
-                "-b" | "--print-bytes" => bytes = true,
-                s if !s.starts_with("--") && s[1..].chars().all(|c| "slb".contains(c)) => {
-                    silent |= s.contains('s');
-                    verbose |= s.contains('l');
-                    bytes |= s.contains('b');
+            if a == "--" {
+                opts_done = true;
+            } else if a == "--silent" || a == "--quiet" {
+                silent = true;
+            } else if a == "--verbose" {
+                verbose = true;
+            } else if a == "--print-bytes" {
+                bytes = true;
+            } else if let Some(v) = a.strip_prefix("--bytes=").map(str::to_owned).or_else(|| (a == "--bytes").then(|| it.next().cloned()).flatten()) {
+                match v.parse::<u64>() {
+                    Ok(n) => limit = Some(n),
+                    Err(_) => { io.err(&format!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
                 }
-                _ => {
-                    io.err(&format!("cmp: unrecognized option '{}'\n", a));
-                    return 2;
+            } else if !a.starts_with("--") {
+                let bs = a.as_bytes();
+                let mut k = 1;
+                while k < bs.len() {
+                    match bs[k] {
+                        b's' => silent = true,
+                        b'l' => verbose = true,
+                        b'b' => bytes = true,
+                        b'n' => {
+                            let Some(v) = (k + 1 < bs.len()).then(|| &a[k + 1..]).or_else(|| it.next().map(String::as_str)) else {
+                                io.err("cmp: option requires an argument -- 'n'\n");
+                                return 2;
+                            };
+                            match v.parse::<u64>() {
+                                Ok(n) => limit = Some(n),
+                                Err(_) => { io.err(&format!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
+                            }
+                            break;
+                        }
+                        _ => {
+                            io.err(&format!("cmp: unrecognized option '{}'\n", a));
+                            return 2;
+                        }
+                    }
+                    k += 1;
                 }
+            } else {
+                io.err(&format!("cmp: unrecognized option '{}'\n", a));
+                return 2;
             }
         } else {
             files.push(a.clone());
@@ -107,14 +137,14 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut r1 = match open_in(&n1, io, cwd) {
         Ok(r) => BufReader::with_capacity(64 * 1024, r),
         Err(e) => {
-            io.err(&format!("cmp: {}: {}\n", n1, crate::shell::io_err_text(&e)));
+            if !silent { io.err(&format!("cmp: {}: {}\n", n1, crate::shell::io_err_text(&e))); }
             return 2;
         }
     };
     let mut r2 = match open_in(&n2, io, cwd) {
         Ok(r) => BufReader::with_capacity(64 * 1024, r),
         Err(e) => {
-            io.err(&format!("cmp: {}: {}\n", n2, crate::shell::io_err_text(&e)));
+            if !silent { io.err(&format!("cmp: {}: {}\n", n2, crate::shell::io_err_text(&e))); }
             return 2;
         }
     };
@@ -129,6 +159,9 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut b2 = [0u8; 1];
     let mut last = 0u8;
     loop {
+        if limit.is_some_and(|m| byte >= m) {
+            break;
+        }
         let g1 = r1.read(&mut b1).unwrap_or(0);
         let g2 = r2.read(&mut b2).unwrap_or(0);
         if g1 == 0 || g2 == 0 {

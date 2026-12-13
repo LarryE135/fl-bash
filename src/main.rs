@@ -162,6 +162,7 @@ fn main() {
 }
 
 fn execute(mut sh: Shell, src: &str, io: &Io) -> ! {
+    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let code = match sh.run_source(src, io) {
         Ok(s) => s,

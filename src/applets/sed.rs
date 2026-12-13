@@ -26,6 +26,7 @@ impl FastRegex {
     fn new(rust_pat: String, icase: bool) -> Result<Self, String> {
         let utf8 = RegexBuilder::new(&rust_pat)
             .case_insensitive(icase)
+            .dot_matches_new_line(true)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { utf8, raw_pat: rust_pat, icase, bytes_re: OnceLock::new() })
@@ -40,6 +41,7 @@ impl FastRegex {
                 .get_or_init(|| {
                     RegexBuilder::new(&self.raw_pat)
                         .case_insensitive(self.icase)
+                        .dot_matches_new_line(true)
                         .unicode(false)
                         .build()
                         .ok()
@@ -751,12 +753,10 @@ impl BackrefRegex {
                     }
                 }
                 BrInst::Any => {
-                    if let Some((ch, adv)) = next_unit(hay, pos) {
-                        if ch != '\n' {
-                            pos += adv;
-                            pc += 1;
-                            continue;
-                        }
+                    if let Some((_, adv)) = next_unit(hay, pos) {
+                        pos += adv;
+                        pc += 1;
+                        continue;
                     }
                 }
                 BrInst::Lit(target) => {
@@ -1869,7 +1869,7 @@ enum Flow {
     Quit(i32, bool),
 }
 
-struct ExecState<'a, W: Write> {
+struct ExecState<'a> {
     pat: Vec<u8>,
     had_sep: bool,
     unterminated_out: bool,
@@ -1882,12 +1882,12 @@ struct ExecState<'a, W: Write> {
     last_re: Option<SedRegex>,
     appends: Vec<PendingAppend>,
     wfiles: HashMap<String, BufWriter<File>>,
-    out: &'a mut W,
+    out: &'a mut dyn Write,
     src: &'a mut LineSource<'a>,
     cwd: PathBuf,
 }
 
-impl<'a, W: Write> ExecState<'a, W> {
+impl<'a> ExecState<'a> {
     fn write_line(&mut self, s: &[u8], add_sep: bool) -> std::io::Result<()> {
         if self.unterminated_out {
             self.out.write_all(&[self.sep])?;
@@ -2138,13 +2138,13 @@ impl<'a, W: Write> ExecState<'a, W> {
     }
 }
 
-fn run_stream<W: Write>(
+fn run_stream(
     cmds: &mut [Cmd],
     quiet: bool,
     sep: u8,
     files: Vec<Option<PathBuf>>,
     stdin: Option<File>,
-    out: &mut W,
+    out: &mut dyn Write,
     cwd: PathBuf,
     io: &Io,
     abort_on_read_err: bool,
@@ -2255,11 +2255,11 @@ fn is_broken_pipe(e: &std::io::Error) -> bool {
 
 /// Write `repl` parts directly into a byte writer using pre-populated `CaptureLocations`.
 #[inline]
-fn write_repl_locs<W: Write>(
+fn write_repl_locs(
     parts: &[SubstRepl],
     locs: &CaptureLocations,
     sb: &[u8],
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> std::io::Result<()> {
     for p in parts {
         match p {
@@ -2277,13 +2277,13 @@ fn write_repl_locs<W: Write>(
 
 /// Fast byte-safe streaming path for simple `sed [-E] [-n] 's/.../.../[g][N][p]'` scripts.
 #[allow(clippy::too_many_arguments)]
-fn try_fast_subst<W: Write>(
+fn try_fast_subst(
     cmds: &[Cmd],
     quiet: bool,
     sep: u8,
     files: &[Option<PathBuf>],
     stdin: Option<File>,
-    out: &mut W,
+    out: &mut dyn Write,
     io: &Io,
     abort_on_read_err: bool,
 ) -> Option<Result<i32, String>> {

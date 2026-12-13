@@ -109,6 +109,7 @@ pub enum RedirOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redir {
     pub fd: Option<i32>,
+    pub fd_var: Option<String>,
     pub op: RedirOp,
     pub target: Word,
     /// heredoc body, filled in when the parser reaches the next newline

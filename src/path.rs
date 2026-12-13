@@ -254,7 +254,3 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
     io.out(&out);
     0
 }
-
-pub fn cygpath_main(args: Vec<String>) -> i32 {
-    cygpath(&args, &crate::shell::Io::from_std())
-}

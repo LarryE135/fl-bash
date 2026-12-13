@@ -382,7 +382,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
             if !confirm_prompt(io, &format!("rm: descend into directory '{}'? ", disp)) {
                 return Ok(());
             }
-            ents.sort_by_key(|e| e.file_name());
+            ents.sort_unstable_by(crate::applets::cmp_dir_entry);
             for ent in ents {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let child_disp = join_disp(disp, &name);
@@ -1746,7 +1746,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, bool, u64, SystemTime)], opt
     if opts.no_sort {
         return;
     }
-    entries.sort_by(|a, b| {
+    entries.sort_unstable_by(|a, b| {
         let ord = if opts.group_dirs_first && a.2 != b.2 {
             b.2.cmp(&a.2)
         } else if opts.sort_time {
@@ -1754,7 +1754,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, bool, u64, SystemTime)], opt
         } else if opts.sort_size {
             b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0))
         } else if opts.sort_version {
-            cmp_version(&a.0, &b.0)
+            cmp_version(&a.0, &b.0).then_with(|| a.0.cmp(&b.0))
         } else if opts.sort_ext {
             ext_of(&a.0).cmp(ext_of(&b.0)).then_with(|| a.0.cmp(&b.0))
         } else {
@@ -2386,7 +2386,7 @@ fn du_walk(
         match fs::read_dir(p) {
             Ok(rd) => {
                 let mut ents: Vec<_> = rd.flatten().collect();
-                ents.sort_by_key(|e| e.file_name());
+                ents.sort_unstable_by(crate::applets::cmp_dir_entry);
                 for ent in ents {
                     let name = ent.file_name().to_string_lossy().to_string();
                     let child_disp = if disp.ends_with('/') { format!("{}{}", disp, name) } else { format!("{}/{}", disp, name) };
