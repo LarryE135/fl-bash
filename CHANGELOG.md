@@ -2,6 +2,27 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.5] - 2026-12-13
+
+### Fixed
+- **Redirections and noclobber (`src/shell.rs`, `src/parser.rs`)**: enforce `set -C` (`noclobber`) on `&>` / `>&` redirections; reject unsupported dynamic file descriptor assignments (`exec {fd}>file`) before creating or truncating targets; fix fd-move (`>&-` / `{fd}>&-`) propagation across lists and subshells.
+- **`lastpipe` and control flow (`src/shell.rs`, `src/builtins.rs`)**: propagate `exit`, `return`, `break`, `continue`, `EXIT`/`ERR` traps, and `getopts` state cleanly from `lastpipe` final stages and sourced scripts.
+- **Typed arrays, compound append & expansion (`src/shell.rs`, `src/expand.rs`, `src/builtins.rs`)**: fix v1.0.4 regression where `m+=([k]+=B [next]=C)` on associative arrays dropped subsequent keys; honor `-i`/`-u`/`-l` attributes on indexed and associative array elements, `read`, and `printf -v`; fix empty array parameter expansion, `local -I`, `export -n` on locals, `extglob` replacements, and `[[ -v 'm[$k]' ]]`.
+- **NUL bytes and text applets (`src/builtins.rs`, `src/applets/*`)**: preserve NUL-byte counting and stream position in `read -n/-N`; fix `base64 -d` strict validation of incomplete/corrupt input; align `grep`, `sed -z`, `awk` regex `RS`/`RT`, `sort -n` signed numbers, `cut -b` overlapping ranges, and `cmp` exit/output edge cases with GNU tools.
+
+### Performance & Binary Size
+- **Shell & pipeline engine (`src/shell.rs`, `src/arith.rs`, `src/builtins.rs`)**: increase Windows anonymous pipe buffers to 256 KiB; add `Value::Int(i64)` and compiled `for (( ))` arithmetic expressions with `FxHashMap` parse cache; fuse common stateless 2-stage pipelines (`cat <file> | grep/egrep/fgrep`, `sort | head -n K`) without spawning extra threads or pipes; use `memchr` in `read`.
+- **Built-in applets (`src/applets/text.rs`, `grep.rs`, `awk.rs`, `sed.rs`, `sums.rs`)**:
+  - `sort`: 16-byte 8-byte-prefix-packed `PlainRec`, multi-core `std::thread::scope` parallel merge sort, and zero-allocation streaming top-K max-heap for `sort | head` (up to **12.8×** faster on 200k-line `sort | head -n 5`, **4.1×** faster on full 200k-line `sort`).
+  - `grep`: 256 KiB whole-buffer SIMD `memmem`/regex scanning and deterministic multi-file parallel scanning for `grep -rn` (**2.5×–3.6×** faster on 50 MiB logs and 500-file trees; `cat | grep -c` **3.2×** faster).
+  - `awk` / `sed` / `base64` / `wc` / `sha256sum`: zero-alloc single-byte `RS` reading and lazy field slicing in `awk` (**2.6×**); chunked `memmem` literal `s///g` in `sed` (**2.4×**); single-pass streaming `base64` encoder (**2.7×**); $O(1)$ `wc -c` stat + SIMD `wc -l` (**3.2×–6.8×**); 256 KiB read buffer + `opt-level = 3` on `sha2` (**2.0×**).
+  - Reversed the v1.0.4 `pipeline_12` (+1.5%) and `standby_mix` (+0.9%) regressions to **−45.9%** and **−8.3%**.
+- **Smaller binary with fewer dependencies**: disabled default features on `md-5`/`sha2` (removing `const-oid`; 17 Windows crates total), shared a non-generic `compact_sort` for cold metadata sorts, and eliminated dead AST `PartialEq`/`Clone` and remaining SipHash maps. Dist binary is **1,805,312 B** (−512 B vs v1.0.4); Stable Release is **2,267,136 B** (−43,520 B vs v1.0.4).
+
+### Verification
+- Expanded [tests/compat-edge](tests/compat-edge/README.md) with 302 extended edge cases (708 total across `cases.txt` + `extended.txt`, 0 confirmed diffs on the 302 extended cases; base diffs reduced from 9 to 8 after fixing `exec {fd}>file`).
+- 68/68 Rust unit & black-box tests, 5/5 standby, 181/181 jq, 30/30 Windows special, 19/19 randomized sort + 7/7 100k parallel sort checks, 460/490 Conformance, 772/785 WinSuite.
+
 ## [1.0.4] - 2026-12-12
 
 ### Fixed
