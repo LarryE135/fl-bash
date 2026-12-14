@@ -17,7 +17,18 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = Path(__file__).resolve().parent
 WIN = os.name == 'nt'
 SUITES = {'base': ('cases.txt',), 'extended': ('extended.txt',)}
+# Keep the published 908-case baseline stable.
 SUITES['all'] = SUITES['base'] + SUITES['extended']
+SUITES['incremental'] = ('incremental.txt',)
+SUITES['saturation'] = ('saturation.txt',)
+SUITES['stream-io'] = ('stream-io.txt',)
+SUITES['applet-data'] = ('applet-data.txt',)
+SUITES['launch-env'] = ('launch-env.txt',)
+SUITES['filesystem'] = ('filesystem.txt',)
+SUITES['module-grammar'] = ('module-grammar.txt',)
+SUITES['module-arith'] = ('module-arith.txt',)
+SUITES['module-awk-sed'] = ('module-awk-sed.txt',)
+SUITES['module-datetime'] = ('module-datetime.txt',)
 
 
 def cases(suite='base'):
@@ -77,13 +88,15 @@ def files(work):
     return result
 
 
-def execute(shell, mode, case, timeout, no_inproc=False):
+def execute(shell, mode, case, timeout, no_inproc=False, path_prefix=None):
     _, script, argv = case
     with tempfile.TemporaryDirectory(prefix='fsh-edge-') as tmp:
         home, work = Path(tmp) / 'home', Path(tmp) / 'work'
         home.mkdir()
         work.mkdir()
         env = environment(home)
+        if path_prefix is not None:
+            env['PATH'] = str(path_prefix) + os.pathsep + env['PATH']
         if no_inproc:
             env['FLASH_SH_NO_INPROC'] = '1'
         payload = b''
@@ -134,6 +147,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('flash', type=Path)
     p.add_argument('--ref', default=r'C:\Program Files\Git\bin\bash.exe' if WIN else '/bin/bash')
+    p.add_argument('--ref-path-prefix', type=Path,
+                   help='prepend a tool directory to the reference PATH only')
     p.add_argument('--modes', nargs='+', choices=['file', 'c', 'standby', 'cli'],
                    default=['file', 'c', 'standby', 'cli'])
     p.add_argument('--suite', choices=SUITES, default='base',
@@ -150,6 +165,10 @@ def main():
     if not ref or not Path(flash).is_file():
         p.error('reference or candidate not found')
     ref = os.path.abspath(ref)
+    if a.ref_path_prefix is not None:
+        a.ref_path_prefix = a.ref_path_prefix.resolve()
+        if not a.ref_path_prefix.is_dir() or os.pathsep in str(a.ref_path_prefix):
+            p.error('--ref-path-prefix must name one existing directory')
     if os.path.samefile(ref, flash):
         p.error('reference and candidate must be different executables')
     todo = [c for c in cases(a.suite) if a.only in c[0] and any((m == 'cli') == bool(c[2]) for m in a.modes)]
@@ -164,7 +183,7 @@ def main():
                 continue
             refmode = 'c' if mode == 'standby' else mode
             if refmode not in refs:
-                refs[refmode] = execute(ref, refmode, case, a.timeout)
+                refs[refmode] = execute(ref, refmode, case, a.timeout, path_prefix=a.ref_path_prefix)
             expected = refs[refmode]
             actual = execute(flash, mode, case, a.timeout, a.no_inproc)
             diff = compare(expected, actual)

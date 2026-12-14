@@ -38,6 +38,75 @@ python3 tests/compat-edge/standby.py target/release/flash-sh
 - 例如，`--suite extended --only protect/` 对照 `set -C` 下的普通、合并、强制和追加重定向；`--only laststage/` 和 `--only writer/` 检查 `lastpipe` 末段是否跳过后续命令；`--only bindings/assoc-` 检查关联数组赋值。写入标记和输出文件由运行器在各自的临时目录内比较，不要在工作目录直接执行用例正文。
 - 参照端需要 GNU 工具（包括 `awk` 对应的 gawk、grep、sed、coreutils、findutils 和 diffutils）。`read` 的返回值、`sed` 提前退出时保留的输入、`mv -n` 等随版本或平台而异。不能仅根据一组差分计数推算总体兼容率。
 
+## 单独复跑本轮增量用例
+
+`--suite incremental` 运行 48 条新增用例，覆盖参数与 IFS、`read` / `mapfile`、`printf`、`getopts`、作用域和流程控制。每条都跑脚本文件、`-c` 和预热模式，共 144 次比较。该套件不改变原来的 `--suite all` 和 908 项历史基线；对照失败会返回非零状态。
+
+```bash
+# Linux (也可用 --ref 指定另一个 GNU Bash 版本)
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite incremental --json target/edge-incremental.json
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite incremental --modes c --no-inproc --json target/edge-incremental-noinproc.json
+```
+
+```powershell
+# Windows（默认使用 Git for Windows Bash，也可通过 --ref 覆盖）
+python -X utf8 tests/compat-edge/run.py target/release/flash-sh.exe --suite incremental --json target/edge-incremental-win.json
+```
+
+## 复跑多轮续测发现
+
+`--suite saturation` 含 14 条最小对照：9 条当前有行为差异、5 条相邻行为对照。每条测试文件、`-c` 和预热三个入口，不改变 `--suite all` 的 908 项历史基线。
+
+```bash
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite saturation --json target/edge-saturation.json
+```
+
+## 文件描述符和流式 I/O 续测
+
+`--suite stream-io` 含 10 条定向复测，覆盖组命令内的描述符移动和复制、`tr` 多余操作数及进程替换的正确重定向写法。原有历史基线不变。
+
+```bash
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite stream-io --json target/edge-stream-io.json
+```
+
+## 内置工具的数据边界续测
+
+`--suite applet-data` 含 14 条定向用例，用于检查 Unicode 宽度、非法字节、EOF 偏移和错误状态。外部工具行为与版本有关；`cut -c` 的基准为 GNU coreutils 9.7，不应当作跨实现的字符语义。
+
+```bash
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite applet-data --json target/edge-applet-data.json
+```
+
+## 启动、参数和环境传递续测
+
+`--suite launch-env` 含 20 条 Linux 定向用例，覆盖 CLI 参数边界、`-u/-eu` 退出状态、前缀赋值以及内建 `exec` 选项。部分用例显式调用 `/usr/bin/printenv` 和 `/usr/bin/printf` 来区分子进程可见的环境，不能直接当成 Windows 套件。
+
+```bash
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite launch-env --json target/edge-launch-env.json
+```
+
+## 文件系统副作用续测
+
+`--suite filesystem` 含 19 条 Linux 定向用例，覆盖同文件复制、链接和路径解析。部分脚本会修改文件，务必通过运行器在独立临时目录执行，不要直接运行用例正文。
+
+```bash
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --suite filesystem --json target/edge-filesystem.json
+```
+
+## 并行模块续测
+
+四个独立套件：`module-grammar`（解析）、`module-arith`（算术/数组）、`module-awk-sed`（记录和文本）、`module-datetime`（时间转换）。它们不改变历史 `--suite all`。建议分别保存 JSON；测试发现差异时返回 1。
+
+AWK 参照要求 GNU gawk，不能用系统的 mawk 替代。若系统 `awk` 不是 gawk，可以在独立目录创建名为 `awk` 的 gawk 链接，并用 `--ref-path-prefix` 仅覆盖参照侧的查找顺序；候选仍使用内置 applet。
+
+```bash
+ref_tools=$(mktemp -d)
+ln -s "$(command -v gawk)" "$ref_tools/awk"
+python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --ref-path-prefix "$ref_tools" --suite module-awk-sed --json target/edge-module-awk-sed.json
+```
+
+其余模块用相同命令换对应套件名即可，并可省略 `--ref-path-prefix`。日期参照使用 GNU date，结果依赖本机时区数据库。
+
 ## 读结果
 
 - `cases.txt` 中 `### 组/编号` 后是一个脚本。无额外参数的 394 条分别跑文件、`-c` 和预热模式；带参数的 12 条按行首给定 argv 单独跑一次，`{stdin}` 表示把正文从标准输入送入。合计 406 个 ID、1,194 次比较；不要直接执行整个文件。三种通用模式分别与 Bash 文件、Bash `-c`、Bash `-c` 对照，后两种共用同一份参照结果。
