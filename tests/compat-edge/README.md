@@ -13,7 +13,11 @@ python -X utf8 tests/compat-edge/run.py $exe --suite extended --json target/edge
 python -X utf8 tests/compat-edge/run.py $exe --suite all --json target/edge-all.json
 # 单项复测：仅运行命令模式和预热模式
 python -X utf8 tests/compat-edge/run.py $exe --only io/redirect-protect --modes c standby --json target/one.json
+# 与仓库内 v1.0.5 基线自动对比（检测新增回归与已修复项）
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-all.json
 ```
+
+最新版本的完整兼容性实测状态、脱敏基线日志、剩余差异清单及跨设备续测指引见 [docs/compat/README.md](../../docs/compat/README.md)。
 
 ```sh
 # Linux

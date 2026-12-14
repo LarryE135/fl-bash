@@ -1,0 +1,141 @@
+# fl-bash 兼容性测试现状与跨设备续测指南
+
+> 当前记录基线：**`v1.0.5`**（提交 [`4dd3510`](../../CHANGELOG.md)，Windows x64 正式版 `flash-sh.exe` SHA-256：`1c960fe08ef0d73b690feba18beded6b2fa7413e94c0829d7a771bdcd09cc85b`）。
+>
+> 本文档及 [logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
+
+## 1. v1.0.5 全套件实测总览
+
+参照环境：Windows x64、Git for Windows Bash `5.3.15(1)-release (x86_64-pc-cygwin)`（`C.UTF-8`、UTC）。原始脱敏控制台输出见 [suite-runs.log](logs/v1.0.5/suite-runs.log)。
+
+| 测试套件 | 结果 | 说明与脱敏日志 |
+|---|---:|---|
+| 边界差分 `compat-edge --suite all` | **708 项 / 2,084 次比较** | 666 全同 · 31 仅 stderr 文本 · 1 仅 stderr 有无 · 10 行为差异（基础 8 项 + 扩展 2 项跨参照分歧，**扩展 302 项确认差异 0**）· [compat-edge-all-diffs.json](logs/v1.0.5/compat-edge-all-diffs.json) |
+| 边界差分 `--modes c --no-inproc` | **688 项** | 与常规 `-c` 逐项一致（654 全同 · 25 仅 stderr 文本 · 9 行为差异），禁用进程内加速无额外差异 · [compat-edge-noinproc-diffs.json](logs/v1.0.5/compat-edge-noinproc-diffs.json) |
+| Standby 协议专项 `standby.py` | **5 / 5** | `env-cwd`、`empty-stdin`、`streams-exit`、`long-frame`、`timeout` 全部通过 |
+| Rust 单元与黑盒回归 `cargo test --release` | **68 / 68** | 46 项单元测试 + 22 项 [compat_regressions.rs](../../tests/compat_regressions.rs) 黑盒测试 |
+| 内置 `jq` 测试套件 | **181 / 181** | 对照仓库固定预期 `tests/jq/expected.json`（源自 jq 1.7） |
+| Windows 专项 `wintest.py` | **30 / 30** | 盘符路径、`PATHEXT`、Job Object 杀进程树、Ctrl-C/Break、UTF-8、大管道 · [wintest-win.json](logs/v1.0.5/wintest-win.json) |
+| Conformance（Windows / Git Bash） | **460 / 490** (93.9%) | 30 项失败均为既有项（含 15 项依赖 `/bin/sh` 等外部 Unix 路径、3 项 umask 权限工具等）· [conformance-win.json](logs/v1.0.5/conformance-win.json) |
+| WinSuite（Windows） | **772 / 785** (98.3%) | 13 项失败均为既有项（工具/权限、CRLF、200 层递归、read 超时、`coproc`）· [winsuite-win.json](logs/v1.0.5/winsuite-win.json) |
+| MCP 适配层自测 `test/mcp.mjs` | **38 / 38** | 正式版 `fl-bash-mcp-1.0.5-win32-x64.zip` 解压后实测通过 |
+| GitHub Actions CI（`main`） | **Linux / Windows 全绿** | 发布提交 `4dd3510` 双平台构建、单测、jq、进程/Windows 专项全部通过 |
+
+### `compat-edge` 按套件与入口拆解（v1.0.5）
+
+| 维度 | 总数 | 完全一致 | 仅 stderr 文本不同 | 仅 stderr 有无不同 | 行为差异（rc/out/files） |
+|---|---:|---:|---:|---:|---:|
+| 基础集 `cases.txt`（去重） | 406 | 374 | 24 | 0 | **8** |
+| 扩展集 `extended.txt`（去重） | 302 | 292 | 7 | 1 | **2**（均属 Git Bash 5.3 与 Ubuntu 5.2 分歧，确认差异 **0**） |
+| 合并去重 `all` | 708 | 666 | 31 | 1 | 10 |
+| 入口：`file` | 688 | 655 | 25 | 0 | 8 |
+| 入口：`-c` | 688 | 654 | 25 | 0 | 9 |
+| 入口：`--standby` | 688 | 654 | 25 | 0 | 9 |
+| 入口：独立 CLI | 20 | 12 | 6 | 1 | 1 |
+
+> 注意：`compat-edge` 用例为专门构造的边界/偏门场景，以上计数反映的是已纳管边界集合的消除进度，**不代表对所有 Bash 脚本的总体兼容率**。
+
+## 2. 跨版本演进（v1.0.3 → v1.0.5）
+
+| 版本 | 基础集 406 项行为差异 | 扩展集 302 项确认差异 | WinSuite | Rust 测试 | Windows 精简版体积 |
+|---|---:|---:|---:|---:|---:|
+| `v1.0.3`（官方基线） | 179 | 112（297 有效项中） | 771 / 785 | 46 / 46 | 1,814,016 B |
+| `v1.0.4` | 9 | 85（含 2 项关联数组回归） | 772 / 785 | 63 / 63 | 1,805,824 B |
+| **`v1.0.5`** | **8**（修复动态 FD `exec {fd}>file`） | **0** | **772 / 785** | **68 / 68** | **1,805,312 B** |
+
+详细历轮排查过程见 [history.md](history.md)；v1.0.5 所有剩余差异的脚本、两端原始输出与根因分析见 [remaining-diffs.md](remaining-diffs.md)。
+
+---
+
+## 3. 在另一台设备上继续测试
+
+### 3.1 准备环境
+
+- **通用依赖**：Rust 工具链（`cargo`）、Python 3.10+、真正的 GNU Bash（不要把会自转发的 `flash-sh` 当参照）。
+- **Windows**：需要 Git for Windows（默认参照 `C:/Program Files/Git/bin/bash.exe`）；运行 WinSuite 需要 `pwsh`。
+- **Linux / WSL**：默认参照 `/bin/bash`，需要 GNU coreutils、grep、sed、gawk、findutils、diffutils。
+
+### 3.2 一键复跑全套件并对比 v1.0.5 基线
+
+**Windows（PowerShell，仓库根目录）：**
+
+```powershell
+# 1. 构建 release（或直接指向已下载的 v1.0.5 flash-sh.exe）
+cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target/gnu
+$exe = 'target/gnu/release/flash-sh.exe'
+$ref = 'C:/Program Files/Git/bin/bash.exe'
+
+# 2. 跑 708 项边界差分（all）与禁用进程内加速对照
+python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --json target/edge-new.json
+python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --modes c --no-inproc --json target/edge-new-noinproc.json
+
+# 3. 与仓库内 v1.0.5 基线自动 diff（检测新增回归 / 新修复项 / 参照变化）
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-new.json
+
+# 4. 其余套件
+python -X utf8 tests/compat-edge/standby.py $exe
+python -X utf8 tests/jq/run.py $exe
+python tests/windows/wintest.py $exe --json target/wintest-new.json
+python -X utf8 tests/conformance/run.py $exe --ref $ref --json target/conformance-new.json
+pwsh -NoProfile -File winsuite/run.ps1 -FlashSh $exe -NoBench -NoOpen -NoRefScore -OutDir target/winsuite-new
+cargo +stable-x86_64-pc-windows-gnu test --release --locked --target-dir target/gnu
+```
+
+**Linux / WSL（Bash，仓库根目录）：**
+
+```bash
+# 1. 构建与 Rust 单测
+cargo build --release --locked
+cargo test --release --locked
+exe=./target/release/flash-sh
+
+# 2. 跑 708 项边界差分并与 Windows v1.0.5 基线对照（关注跨平台/参照差异）
+python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite all --json target/edge-linux.json
+python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-linux.json
+python3 tests/compat-edge/standby.py "$exe"
+
+# 3. Linux 专项套件（Windows 未覆盖的 POSIX 专项）
+python3 tests/conformance/run.py "$exe" --ref /bin/bash --json target/conformance-linux.json
+python3 tests/jq/run.py "$exe"
+bash tests/process/run.sh "$exe"
+sh tests/read-fuzz/run.sh "$exe" 250 11 23 135 2026
+bash tests/awk-gawk/run.sh "$exe"
+bash tests/arith-errors/run.sh "$exe"
+```
+
+### 3.3 复现单条差异与新增边界用例
+
+```bash
+# 只复现某组或某条用例
+python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-incremental --modes c standby --json target/one.json
+```
+
+新增用例时请遵循 [tests/compat-edge/README.md](../../tests/compat-edge/README.md) 规范：
+1. 保持 `tests/compat-edge/cases.txt`（406 项）不动作为历史基线，把新用例追加到 `tests/compat-edge/extended.txt`（格式 `### group/case-name` + 脚本正文；CLI 用例写成 `### group/case-name | -n case.sh`）。
+2. 所有写盘用例只能操作当前临时工作目录的相对路径，切勿写入工作目录之外或直接把整份 `.txt` 当脚本运行。
+3. 发现新差异后，建议在 Linux GNU Bash 5.2/5.3 与 Git Bash 5.3 双参照下复核，排除单端平台/工具版本差异，再将最小复现固化为 [tests/compat_regressions.rs](../../tests/compat_regressions.rs) 黑盒回归断言。
+
+---
+
+## 4. 下一阶段建议测试与排查方向
+
+按优先级整理，方便在另一台设备直接切入：
+
+1. **Linux / WSL 原生 `v1.0.5` 全量跑分（尚未在本地完成）**
+   - 跑完 `compat-edge --suite all`（708 项）+ `--no-inproc` + `conformance` + `process` + `awk-gawk` + `read-fuzz` + `arith-errors`，核对 v1.0.5 相对 v1.0.3 Linux 档案的改进，并把 Linux 脱敏基线补入 `docs/compat/logs/v1.0.5/`。
+2. **MCP 适配层冷启动超长命令限制**
+   - 详见 [remaining-diffs.md#5-mcp-层已知边界](remaining-diffs.md#5-mcp-层已知边界)：未命中 standby 预热进程时，>32 KiB 命令因走 Windows `-c` 命令行触发 `spawn ENAMETOOLONG`。可排查在冷启动/并发耗尽待命池时改用 stdin `-s` 或临时脚本文件传递。
+3. **剩余 8 项基础差异中的可评估项**
+   - `grammar/parse-incremental`（多行脚本后续语法错误前已完整命令的增量执行）
+   - `scope/alias-parse`（`shopt -s expand_aliases` 解析期展开）
+   - `io/read-timeout-subst`（进程替换 `< <(...)` 与 `read -t` 返回 142 而非 1）
+   - `test/regex-longest` 与 `tools/grep-leftmost`（POSIX ERE 最左最长匹配，当前 `regex` crate 为 NFA 首分支优先）
+   - `io/read-raw-crlf`（Windows 文本换行 CR 剥离策略的取舍）
+   - `cli/stdin-read`（`-s` 从 stdin 读脚本时与内部 `read` 共享输入流）
+4. **新一轮偏门语法与内置工具深水区探索（尚未系统覆盖）**
+   - **Trap 与调试钩子**：`DEBUG` / `RETURN` trap、`set -T`（`functrace`）、`set -E` 叠加管道/子 shell/命令替换时的 trap 继承与复位。
+   - **高级参数展开与引用变换**：`${var@A}` / `${var@Q}` / `${var@P}` / `${var@K}` / `${var@k}` 在标量、稀疏数组、关联数组上的输出；`${var//pat/rep}` 中 `&`、`\`、换行与 `shopt -s patsub_replacement` / `extglob` 交互；`${!prefix@}` 与 `${!arr[@]}` 边界。
+   - **算术溢出与进制边界**：`base#num`（2–64 进制）、八进制前导零（`08` 报错）、`i64::MIN / -1` 与 `i64::MIN % -1`、逗号运算符、嵌套三元表达式、动态数组下标的副作用求值。
+   - **动态 FD 与并发进程控制**：`exec {fd}>file` 跨函数/子 shell/管道继承、`exec {fd}<&3`、只读变量作 `{fd}` 目标、重复关闭动态 FD、`coproc`（WinSuite `scope/coproc-basic` 当前不支持）。
+   - **内置工具复杂组合**：`sed` 多行模式空间（`N`/`P`/`D`）与保持空间（`h`/`H`/`g`/`G`/`x`）+ 分支标签循环；`awk` 多维数组、`getline var < file`、`close()`、自定义函数递归与 `ORS`/`OFS`/`SUBSEP`；`find -exec ... +` / `-prune` / `-depth`；`xargs -0 -P -I -n -L`；`sort -z` / 多键混合修饰符（`-k1,1nr -k2,2V`）；`diff -u -r -w -B`；`cut --complement` / `--output-delimiter`。
+   - **长时/高并发 MCP 压力**：多路并发 standby 进程池、大输出溢写清理、非 UTF-8（GBK/二进制）输出穿透、含空格与特殊符号的 Windows/UNC/中文路径。
