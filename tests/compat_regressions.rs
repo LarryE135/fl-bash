@@ -23,6 +23,7 @@ impl Work {
         let out = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
             .args(args)
             .env_remove("FLASH_SH_APPLET")
+            .env("FLASH_SH_JQ", "builtin")
             .current_dir(&self.0)
             .output()
             .unwrap();
