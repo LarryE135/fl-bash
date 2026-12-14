@@ -353,13 +353,15 @@ pub fn word_src(w: &Word) -> String {
     s
 }
 
+pub fn simple_cmd_src(sc: &SimpleCmd) -> String {
+    let mut v: Vec<String> = sc.assigns.iter().map(|a| format!("{}=...", a.name)).collect();
+    v.extend(sc.words.iter().map(word_src));
+    v.join(" ")
+}
+
 pub fn command_src(c: &Command) -> String {
     match c {
-        Command::Simple(sc) => {
-            let mut v: Vec<String> = sc.assigns.iter().map(|a| format!("{}=...", a.name)).collect();
-            v.extend(sc.words.iter().map(word_src));
-            v.join(" ")
-        }
+        Command::Simple(sc) => simple_cmd_src(sc),
         Command::Compound(..) => "{ ... }".into(),
         Command::FuncDef(n, _) => format!("{} () {{ ... }}", n),
     }

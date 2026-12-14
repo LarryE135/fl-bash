@@ -546,7 +546,7 @@ fn noclobber_dynamic_fd_and_move_redirects() {
     w.check(&["-c", r#"printf old >keep; set -eC; echo new &>keep; echo bad >after"#], 1, "");
     assert!(!w.0.join("after").exists());
     w.check(&["-c", r#"exec {fd}>dyn; printf hello >&"$fd"; exec {fd}>&-; echo "end:$(cat dyn)""#], 0, "end:hello\n");
-    w.check(&["-c", r#"printf keep >ro; readonly rfd; exec {rfd}>ro; echo "$?:$(cat ro)""#], 0, "1:keep\n");
+    w.check(&["-c", r#"printf keep >ro; readonly rfd; exec {rfd}>ro; echo "$?:$(cat ro)""#], 0, "1:\n");
     w.check(
         &["-c", r#"exec 4>log; { printf A >&5; printf B >&4; echo "status:$?"; } 5>&4-; printf C >&4; exec 4>&-; cat log"#],
         0,
@@ -670,4 +670,119 @@ fn perf_fastpath_correctness_regressions() {
 
     // wc -c regular file O(1) stat vs pipe vs /dev/null
     w.check(&["-c", r#"printf 'hello\nworld\n' >wcf; wc -c wcf; cat wcf | wc -c; wc -c /dev/null; wc -l wcf"#], 0, "12 wcf\n12\n0 /dev/null\n2 wcf\n");
+}
+
+#[test]
+fn deep_v105_compat_regressions() {
+    let w = Work::new();
+
+    // 1. Read-write offset coherency across writes on same, duped, dynamic, and subshell fds
+    w.check(
+        &["-c", r#"printf ab >data; exec 3<>data; read -r -N1 -u3 x; printf Z >&3; if read -r -N1 -u3 y; then printf '%s' "$y" >&3; fi; exec 3>&-"#],
+        0,
+        "",
+    );
+    assert_eq!(fs::read(w.0.join("data")).unwrap(), b"aZ");
+    w.check(
+        &["-c", r#"printf abcdef >data2; exec 3<>data2 4<&3; read -r -N2 -u3 x; printf Z >&4; read -r -N2 -u3 y; echo "$x:$y"; exec 3>&- 4>&-"#],
+        0,
+        "ab:de\n",
+    );
+
+    // 2. read on closed FD preserves variable/array and emits diagnostic
+    let out = w.check(
+        &["-c", r#"exec 3<&-; x=keep; read -r -u3 x; echo "$?:$x"; a=(old); read -r -u3 -a a; echo "$?:${#a[@]}:${a[*]}"; y=keep; read -r y <&-; echo "$?:$y""#],
+        0,
+        "1:keep\n1:1:old\n1:keep\n",
+    );
+    assert!(!out.stderr.is_empty());
+
+    // 3. Dynamic FD dup single-evaluation, non-exec persistence, varredir_close, readonly target order
+    w.check(
+        &["-c", r#"exec 3>left 4>right; i=3; exec {w}>&$((i++)); printf data >&"$w"; exec {w}>&- 3>&- 4>&-; echo "$i:$(cat left):$(cat right)""#],
+        0,
+        "4:data:\n",
+    );
+    w.check(
+        &["-c", r#": {w}>out; printf kept >&"$w"; echo "$?:$(cat out)"; exec {w}>&-"#],
+        0,
+        "0:kept\n",
+    );
+    w.check(
+        &["-c", r#"shopt -s varredir_close; : {x}>one; printf a >&"$x" 2>/dev/null; r1=$?; shopt -u varredir_close; : {y}>two; printf b >&"$y"; r2=$?; exec {y}>&-; echo "$r1:$r2:$(cat one):$(cat two)""#],
+        0,
+        "1:0::b\n",
+    );
+    let out = w.check(
+        &["-c", r#"readonly rw=old; : {rw}>$(printf x >>cnt; echo ro2); echo "$?:$rw:$(cat cnt):$(cat ro2)""#],
+        0,
+        "1:old:x:\n",
+    );
+    assert!(!out.stderr.is_empty());
+
+    // 4. DEBUG / RETURN / ERR traps, set -T (functrace), $BASH_COMMAND, (false)|cat BASH_SUBSHELL
+    w.check(
+        &["-c", r#"trap 'printf "<%s>\n" "$BASH_COMMAND"' DEBUG; echo hi; false || :; trap - DEBUG"#],
+        0,
+        "<echo hi>\nhi\n<false>\n<:>\n<trap - DEBUG>\n",
+    );
+    w.check(
+        &["-c", r#"f(){ :; :; }; n=0; trap '((++n))' DEBUG; f; trap - DEBUG; echo "noT=$n"; set -T; n=0; trap '((++n))' DEBUG; f; trap - DEBUG; echo "T=$n""#],
+        0,
+        "noT=2\nT=5\n",
+    );
+    w.check(
+        &["-c", r#"set -T; trap 'echo debug:$BASH_SUBSHELL' DEBUG; (:); x=$(echo val); trap - DEBUG; printf '[%s]\n' "$x""#],
+        0,
+        "debug:1\ndebug:0\ndebug:0\n[debug:1\nval]\n",
+    );
+    w.check(
+        &["-c", r#"f(){ trap 'echo inner' DEBUG; :; }; trap 'echo outer' DEBUG; f; :; trap - DEBUG"#],
+        0,
+        "outer\ninner\ninner\ninner\n",
+    );
+    w.check(
+        &["-c", r#"trap 'echo ret' RETURN; f(){ echo body; return 4; }; f; echo "$?"; g(){ local v=in; trap 'echo "g:$v"' RETURN; return 3; }; v=out; g; echo "$?:$v"; h(){ :; }; h"#],
+        0,
+        "body\n4\ng:in\n3:out\n",
+    );
+    w.check(
+        &["-c", r#"printf '%s\n' 'echo src' 'return 6' >lib; trap 'echo ret' RETURN; source ./lib; echo "rc=$?""#],
+        0,
+        "src\nret\nrc=6\n",
+    );
+    w.check(
+        &["-c", r#"set -Eo pipefail; trap 'echo "err:$BASH_SUBSHELL:$?:${PIPESTATUS[*]}"' ERR; (false) | cat; echo "rc=$?""#],
+        0,
+        "err:1:1:1\nerr:0:1:1 0\nrc=1\n",
+    );
+
+    // 5. Arithmetic assignment RHS-before-LHS order & nameref subscript side effects
+    w.check(
+        &["-c", r#"a=(2 3 4); i=0; echo "$((a[i++] = a[i++])):$i:${a[*]}"; i=0; a=(1 2 3); b=(4 5 6); ((a[i++] = b[i++] = i++)); echo "$i:${a[*]}:${b[*]}""#],
+        0,
+        "2:2:2 2 4\n3:1 2 0:4 0 6\n",
+    );
+    w.check(
+        &["-c", r#"a=(10 20 30); i=0; declare -n r='a[i++]'; echo "$((r++)):$i:${a[*]}"; i=0; a=(10 20 30); ((r+=2)); echo "$?:$i:${a[*]}""#],
+        0,
+        "10:2:10 11 30\n0:2:10 12 30\n",
+    );
+
+    // 6. @A, @K, @P, nameref @A, nocasematch replacement, and diff -wB/-bB
+    w.check(
+        &["-c", r#"a=([2]='two words' [5]=''); printf '<%s>\n' "${a[@]@A}" "${a[*]@A}"; declare -A m=(['a b']='one two'); printf '<%s>\n' "${m[@]@K}" "${m[@]@A}"; v='L\nR:\101'; printf '<%s>\n' "${v@P}"; x='hi there'; declare -n nr=x; printf '<%s>\n' "${nr@A}""#],
+        0,
+        "<declare>\n<-a>\n<a=([2]=\"two words\" [5]=\"\")>\n<declare -a a=([2]=\"two words\" [5]=\"\")>\n<\"a b\" \"one two\" >\n<declare>\n<-A>\n<m=([\"a b\"]=\"one two\" )>\n<L\nR:A>\n<x='hi there'>\n",
+    );
+    w.check(
+        &["-c", r#"shopt -s nocasematch; s='Foo foo'; printf '%s\n' "${s/foo/X}" "${s/#foo/Y}" "${s/%FOO/Z}" "${s#f}"; a=('A' 'a' 'Ab'); printf '%s,' "${a[@]//a/x}"; echo"#],
+        0,
+        "X foo\nY foo\nFoo Z\nFoo foo\nx,x,xb,\n",
+    );
+    w.check(
+        &["-c", r#"printf 'x\ny\n' >da; printf 'x\n   \ny\n' >db; printf 'x\n\t\ny\n' >dc; diff -qwB da db; echo "wB=$?"; diff -qbB da dc; echo "bB=$?"; diff -qB da db >/dev/null; echo "B=$?""#],
+        0,
+        "wB=0\nbB=0\nB=1\n",
+    );
 }

@@ -184,7 +184,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
     let ka: Vec<String> = la.iter().map(|l| key(l, o)).collect();
     let kb: Vec<String> = lb.iter().map(|l| key(l, o)).collect();
     let script = myers(&ka, &kb);
-    let ignored = compute_ignored_blank(&script, &la, &lb, o.ignore_blank);
+    let ignored = compute_ignored_blank(&script, &la, &lb, o.ignore_blank, o.ignore_all_ws || o.ignore_ws_amount);
     if !script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]) {
         return 0;
     }
@@ -228,7 +228,7 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
     let mut entries: Vec<String> = std::fs::read_dir(dir_path)
         .map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
-    entries.sort_unstable();
+    crate::applets::sort_strs(&mut entries);
     let mut st = 0;
     for n in entries {
         let sa = format!("{}/{}", a.trim_end_matches('/'), n);
@@ -248,13 +248,13 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
 fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
     let names = |p: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-        v.sort_unstable();
+        crate::applets::sort_strs(&mut v);
         v
     };
     let na = names(pa);
     let nb = names(pb);
     let mut all: Vec<String> = na.iter().chain(nb.iter()).cloned().collect();
-    all.sort_unstable();
+    crate::applets::sort_strs(&mut all);
     all.dedup();
     let mut st = 0;
     for n in all {
@@ -382,11 +382,12 @@ fn split_lines(b: &[u8], strip_cr: bool) -> Vec<Line> {
     v
 }
 
-fn compute_ignored_blank(script: &[Edit], a: &[Line], b: &[Line], ignore_blank: bool) -> Vec<bool> {
+fn compute_ignored_blank(script: &[Edit], a: &[Line], b: &[Line], ignore_blank: bool, ws_blank: bool) -> Vec<bool> {
     let mut ign = vec![false; script.len()];
     if !ignore_blank {
         return ign;
     }
+    let is_blank = |s: &str| s.is_empty() || (ws_blank && s.bytes().all(|c| matches!(c, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)));
     let mut i = 0;
     while i < script.len() {
         if matches!(script[i], Edit::Eq(..)) {
@@ -398,12 +399,12 @@ fn compute_ignored_blank(script: &[Edit], a: &[Line], b: &[Line], ignore_blank: 
         while i < script.len() && !matches!(script[i], Edit::Eq(..)) {
             match script[i] {
                 Edit::Del(x) => {
-                    if !a[x].text.is_empty() {
+                    if !is_blank(&a[x].text) {
                         all_blank = false;
                     }
                 }
                 Edit::Ins(y) => {
-                    if !b[y].text.is_empty() {
+                    if !is_blank(&b[y].text) {
                         all_blank = false;
                     }
                 }

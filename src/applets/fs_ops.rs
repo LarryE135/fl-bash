@@ -382,7 +382,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
             if !confirm_prompt(io, &format!("rm: descend into directory '{}'? ", disp)) {
                 return Ok(());
             }
-            ents.sort_unstable_by(crate::applets::cmp_dir_entry);
+            crate::applets::sort_dir_entries(&mut ents);
             for ent in ents {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let child_disp = join_disp(disp, &name);
@@ -2386,7 +2386,7 @@ fn du_walk(
         match fs::read_dir(p) {
             Ok(rd) => {
                 let mut ents: Vec<_> = rd.flatten().collect();
-                ents.sort_unstable_by(crate::applets::cmp_dir_entry);
+                crate::applets::sort_dir_entries(&mut ents);
                 for ent in ents {
                     let name = ent.file_name().to_string_lossy().to_string();
                     let child_disp = if disp.ends_with('/') { format!("{}{}", disp, name) } else { format!("{}/{}", disp, name) };

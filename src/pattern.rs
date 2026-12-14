@@ -265,16 +265,20 @@ impl Pattern {
 
     /// Length (in chars) of the shortest/longest prefix of `s` matching the pattern.
     pub fn match_prefix(&self, s: &[char], longest: bool) -> Option<usize> {
-        let range: Box<dyn Iterator<Item = usize>> =
-            if longest { Box::new((0..=s.len()).rev()) } else { Box::new(0..=s.len()) };
-        range.into_iter().find(|&n| self.match_chars(&s[..n]))
+        if longest {
+            (0..=s.len()).rev().find(|&n| self.match_chars(&s[..n]))
+        } else {
+            (0..=s.len()).find(|&n| self.match_chars(&s[..n]))
+        }
     }
 
     /// Start index of the shortest/longest suffix matching.
     pub fn match_suffix(&self, s: &[char], longest: bool) -> Option<usize> {
-        let range: Box<dyn Iterator<Item = usize>> =
-            if longest { Box::new(0..=s.len()) } else { Box::new((0..=s.len()).rev()) };
-        range.into_iter().find(|&st| self.match_chars(&s[st..]))
+        if longest {
+            (0..=s.len()).find(|&st| self.match_chars(&s[st..]))
+        } else {
+            (0..=s.len()).rev().find(|&st| self.match_chars(&s[st..]))
+        }
     }
 }
 

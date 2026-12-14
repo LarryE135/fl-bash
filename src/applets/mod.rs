@@ -14,19 +14,7 @@ pub mod sys_ops;
 pub mod text;
 pub mod xargs;
 
-const BUILTIN_APPLETS: &[&str] = &[
-    // Text & stream utilities (self-written, in-process capable)
-    "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "seq", "tee", "tac", "paste",
-    "comm", "nl", "fold", "base64", "join", "split", "od", "expr", "yes", "shuf", "basename",
-    "dirname", "sed",
-    // Filesystem utilities (self-written, in-process capable)
-    "mkdir", "rm", "rmdir", "cp", "mv", "touch", "ls", "ln", "realpath", "mktemp", "du",
-    // System & time utilities (self-written)
-    "env", "date", "sleep", "printenv", "uname", "whoami",
-    // Core specialized applets
-    "awk", "gawk", "diff", "cygpath", "grep", "egrep", "fgrep", "find", "xargs",
-    "md5sum", "sha256sum", "timeout", "jq", "nproc", "cmp",
-];
+const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
 
 /// Applets that only stand in when the real program is not on PATH (a minimal jq must never
 /// shadow a real one). `FLASH_SH_JQ=builtin` forces flash-sh's own.
@@ -35,7 +23,16 @@ pub fn path_first(name: &str) -> bool {
 }
 
 pub fn has(name: &str) -> bool {
-    BUILTIN_APPLETS.contains(&name)
+    matches!(
+        name,
+        "awk" | "base64" | "basename" | "cat" | "cmp" | "comm" | "cp" | "cut" | "cygpath" | "date"
+            | "diff" | "dirname" | "du" | "egrep" | "env" | "expr" | "fgrep" | "find" | "fold"
+            | "gawk" | "grep" | "head" | "join" | "jq" | "ln" | "ls" | "md5sum" | "mkdir"
+            | "mktemp" | "mv" | "nl" | "nproc" | "od" | "paste" | "printenv" | "realpath" | "rm"
+            | "rmdir" | "sed" | "seq" | "sha256sum" | "shuf" | "sleep" | "sort" | "split" | "tac"
+            | "tail" | "tee" | "timeout" | "touch" | "tr" | "uname" | "uniq" | "wc" | "whoami"
+            | "xargs" | "yes"
+    )
 }
 
 /// Non-generic in-place O(n log n) heapsort: `op(i, j, false)` returns `a[i] < a[j]`,
@@ -62,10 +59,16 @@ pub fn sort_cold<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Orderi
     });
 }
 
-pub fn names() -> Vec<&'static str> {
-    let mut v: Vec<&str> = BUILTIN_APPLETS.to_vec();
-    sort_cold(&mut v, |a, b| a.cmp(b));
-    v
+pub fn sort_strs(s: &mut [String]) {
+    sort_cold(s, String::cmp);
+}
+
+pub fn sort_dir_entries(s: &mut [std::fs::DirEntry]) {
+    sort_cold(s, cmp_dir_entry);
+}
+
+pub fn names() -> &'static str {
+    BUILTIN_APPLETS
 }
 
 pub fn cmp_dir_entry(a: &std::fs::DirEntry, b: &std::fs::DirEntry) -> std::cmp::Ordering {

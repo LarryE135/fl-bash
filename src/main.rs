@@ -88,7 +88,7 @@ fn main() {
                 return;
             }
             "--applets" => {
-                println!("{}", applets::names().join(" "));
+                println!("{}", applets::names());
                 return;
             }
             "--" | "-" => {
@@ -148,7 +148,7 @@ fn main() {
     } else {
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
         sh.arg0 = arg.unwrap();
-        sh.source_stack.push(sh.arg0.clone());
+        sh.rare.get_or_insert_with(Default::default).source_stack.push(sh.arg0.clone());
         match std::fs::read(path::resolve(&sh.cwd, &sh.arg0)) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {

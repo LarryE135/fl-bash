@@ -146,9 +146,9 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         "date" => {
             let tz_tmp = temps.iter().rev().find(|(k, _)| k == "TZ").map(|(_, v)| v.clone());
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
-            Some(sys_ops::date(args, io, &sh.cwd, tz.as_deref()))
+            try_run_stateless(argv, &sh.cwd, tz.as_deref(), io)
         }
-        "wc" => Some(text::wc_with_locale(args, io, &sh.cwd, sh.is_c_locale(temps))),
+        "wc" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
                 Some(merged_env(sh, temps))

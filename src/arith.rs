@@ -622,17 +622,20 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             if env.read_only() {
                 return Err(EvE::At(RO_MSG, 0));
             }
-            let k = key_text(x, env, d)?;
-            let r = ev(rhs, env, d)?;
-            let v = if *op == "=" {
+            if *op == "=" {
+                let r = ev(rhs, env, d)?;
+                let k = key_text(x, env, d)?;
+                env.set_key(name, &k, r)?;
                 r
             } else {
+                let k = key_text(x, env, d)?;
                 let cur = env.get_key(name, &k)?;
                 let cur = val_of(cur, name, env, d)?;
-                binop(&op[..op.len() - 1], cur, r).map_err(|m| EvE::At(m, *at))?
-            };
-            env.set_key(name, &k, v)?;
-            v
+                let r = ev(rhs, env, d)?;
+                let v = binop(&op[..op.len() - 1], cur, r).map_err(|m| EvE::At(m, *at))?;
+                env.set_key(name, &k, v)?;
+                v
+            }
         }
         E::IncDec(pre, inc, name, Some(x)) if env.is_assoc(name) => {
             if env.read_only() {
@@ -682,19 +685,25 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             if env.read_only() {
                 return Err(EvE::At(RO_MSG, 0));
             }
-            let i = match idx {
-                Some(x) => Some(ev(x, env, d)?),
-                None => None,
-            };
-            let r = ev(rhs, env, d)?;
-            let v = if *op == "=" {
+            if *op == "=" {
+                let r = ev(rhs, env, d)?;
+                let i = match idx {
+                    Some(x) => Some(ev(x, env, d)?),
+                    None => None,
+                };
+                env.set_var(name, i, r)?;
                 r
             } else {
+                let i = match idx {
+                    Some(x) => Some(ev(x, env, d)?),
+                    None => None,
+                };
                 let cur = read_var(name, i, env, d)?;
-                binop(&op[..op.len() - 1], cur, r).map_err(|m| EvE::At(m, *at))?
-            };
-            env.set_var(name, i, v)?;
-            v
+                let r = ev(rhs, env, d)?;
+                let v = binop(&op[..op.len() - 1], cur, r).map_err(|m| EvE::At(m, *at))?;
+                env.set_var(name, i, v)?;
+                v
+            }
         }
         E::IncDec(pre, inc, name, idx) => {
             if env.read_only() {

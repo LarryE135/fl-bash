@@ -215,6 +215,7 @@ fn outbuf_enabled() -> bool {
 }
 
 fn write_raw(f: &Fd, data: &[u8]) -> bool {
+    crate::builtins::before_fd_write(f);
     match (&**f).write_all(data) {
         Ok(()) => true,
         Err(e) => {
@@ -462,6 +463,7 @@ pub struct SetOpts {
     pub noexec: bool,
     pub posix: bool,
     pub errtrace: bool,
+    pub functrace: bool,
     pub nounset: bool,
     pub pipefail: bool,
     pub xtrace: bool,
@@ -476,6 +478,7 @@ pub struct Opts {
     pub inherit_errexit: bool,
     pub lastpipe: bool,
     pub localvar_unset: bool,
+    pub varredir_close: bool,
     pub nullglob: bool,
     pub dotglob: bool,
     pub failglob: bool,
@@ -492,6 +495,15 @@ impl std::ops::Deref for Opts {
 }
 impl std::ops::DerefMut for Opts {
     fn deref_mut(&mut self) -> &mut SetOpts { &mut self.set }
+}
+
+#[derive(Clone, Default)]
+pub struct RareShell {
+    pub bash_command: String,
+    pub persist_fds: Vec<(usize, Fd)>,
+    pub dir_stack: Vec<PathBuf>,
+    pub source_stack: Vec<String>,
+    pub test_v: Vec<(String, bool)>,
 }
 
 #[derive(Clone)]
@@ -526,21 +538,17 @@ pub struct Shell {
     /// inside `( )` or `$( )`: a fatal expansion error (`set -u`) ends it with status 1, as in
     /// bash, not the 127 of the main shell or a pipeline element
     pub paren_sub: bool,
-    pub dir_stack: Vec<PathBuf>,
     pub line: usize,
     pub start: std::time::Instant,
     pub shell_pid: u32,
     pub getopts_sub: usize,
     pub source_depth: usize,
-    pub source_stack: Vec<String>,
     /// > 0 while a `${!x}` target's subscript is evaluated: arithmetic may only read
     /// (no `=`, compound assignment, `++` or `--`), even through variable values
     pub arith_ro: u32,
     /// a fatal error inside a builtin that reports by status (`read 'a[1+]'`): the status
     /// the shell exits with once the builtin returns, like bash's expansion errors
     pub pending_exit: Option<i32>,
-    /// `test -v 'a[SUB]'` results, evaluated before the (read-only) test runs
-    pub test_v: Vec<(String, bool)>,
     /// Current file creation mask (`umask`), defaults to 0o022.
     pub umask: u32,
     /// True if `set -- ...` replaced positional parameters inside the current `source` frame.
@@ -549,6 +557,16 @@ pub struct Shell {
     pub optind_local: bool,
     /// Bitmask of fds (0..63) closed by `m>&n-` / `m<&n-` moves that must stay closed.
     pub moved_closed: u64,
+    /// Bumped whenever `trap` sets or clears DEBUG (so functions know whether DEBUG was modified).
+    pub trap_debug_gen: u32,
+    pub persist_ver: u32,
+    /// Fast-path dirty bits checked once per statement in `run_program`:
+    /// bit 0 = EXEC_IO pending, bit 1 = persist_fds active, bit 2 = moved_closed != 0.
+    pub io_dirty: u8,
+    /// Recursion guard for subscripted nameref resolution (separate from `${!x}` read-only `arith_ro`).
+    pub nref_depth: u8,
+    /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
+    pub rare: Option<Box<RareShell>>,
 }
 
 
@@ -616,20 +634,22 @@ impl Shell {
             traps: HashMap::default(),
             subshell: 0,
             paren_sub: false,
-            dir_stack: vec![],
             line: 0,
             start: std::time::Instant::now(),
             shell_pid: std::process::id(),
             getopts_sub: 1,
             source_depth: 0,
-            source_stack: vec![],
             arith_ro: 0,
             pending_exit: None,
-            test_v: Vec::new(),
             umask: crate::umask::process_umask(),
             pos_replaced: false,
             optind_local: false,
             moved_closed: 0,
+            trap_debug_gen: 0,
+            persist_ver: 0,
+            io_dirty: 0,
+            nref_depth: 0,
+            rare: None,
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
@@ -755,8 +775,9 @@ impl Shell {
             "LINENO" => return Some(self.trap_line.unwrap_or(self.line).to_string()),
             "BASHPID" => return Some(self.bashpid.to_string()),
             "BASH_SUBSHELL" => return Some(self.subshell.to_string()),
+            "BASH_COMMAND" => return Some(self.rare.as_deref().map_or_else(String::new, |r| r.bash_command.clone())),
             "FUNCNAME" => return self.func_names.last().cloned(),
-            "BASH_SOURCE" => return self.source_stack.last().cloned(),
+            "BASH_SOURCE" => return self.rare.as_deref().and_then(|r| r.source_stack.last().cloned()),
             _ => {}
         }
         self.lookup(name).and_then(|v| v.scalar())
@@ -766,10 +787,10 @@ impl Shell {
     // Resolve the subscript at access time with the same inert parser used by
     // read/printf. Report failures through the caller (also used by arithmetic).
     fn ref_element(&mut self, target: &str) -> Result<(String, String, i64), String> {
-        if self.arith_ro < 8 {
-            self.arith_ro += 1;
+        if self.nref_depth < 8 {
+            self.nref_depth += 1;
             let result = self.elem_target(target, &Io::default());
-            self.arith_ro -= 1;
+            self.nref_depth -= 1;
             if let Ok(Ok(crate::expand::ElemTarget::Elem(n, k, i))) = result {
                 return Ok((n, k, i));
             }
@@ -1178,6 +1199,8 @@ impl Shell {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn errmsg(&self, io: &Io, msg: &str) {
         let name = if self.arg0.is_empty() { "flash-sh" } else { &self.arg0 };
         if self.line > 0 {
@@ -1185,6 +1208,12 @@ impl Shell {
         } else {
             io.err(&format!("{}: {}\n", name, msg));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn errf(&self, io: &Io, args: std::fmt::Arguments<'_>) {
+        self.errmsg(io, &args.to_string());
     }
 
     // Trace the command on the caller's descriptors, before its own redirections.
@@ -1213,6 +1242,9 @@ impl Shell {
         if self.opts.noglob {
             s.push('f');
         }
+        if self.opts.functrace {
+            s.push('T');
+        }
         s.push('B');
         s.push('c');
         s
@@ -1239,9 +1271,61 @@ impl Shell {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn persist_fd(&mut self, fd: usize, f: Fd) {
+        let fds = &mut self.rare.get_or_insert_with(Default::default).persist_fds;
+        if let Some((_, slot)) = fds.iter_mut().find(|(k, _)| *k == fd) {
+            *slot = f;
+        } else {
+            fds.push((fd, f));
+        }
+        self.persist_ver = self.persist_ver.wrapping_add(1);
+        self.io_dirty |= 2;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_program_io(&mut self, cur: &mut Option<Io>, io: &Io, pver: &mut u32) {
+        if self.io_dirty & 1 != 0 {
+            self.io_dirty &= !1;
+            if let Some(n) = EXEC_IO.with(|e| e.borrow_mut().take()) {
+                TOP_IO.with(|t| *t.borrow_mut() = Some(n.clone()));
+                *cur = Some(n);
+                *pver = self.persist_ver;
+            }
+        }
+        if self.persist_ver != *pver {
+            self.apply_persist_fds(cur, io, true);
+            *pver = self.persist_ver;
+        }
+        if self.moved_closed != 0 {
+            self.apply_moved_closed(cur, io, true, true);
+            self.io_dirty &= !4;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_persist_fds(&self, cur: &mut Option<Io>, io: &Io, update_top: bool) {
+        let Some(r) = self.rare.as_deref() else { return };
+        let io_mut = cur.get_or_insert_with(|| io.clone());
+        for (fd, f) in &r.persist_fds {
+            io_mut.set_fd(*fd, Some(f.clone()));
+        }
+        if update_top {
+            TOP_IO.with(|t| {
+                if let Some(top) = t.borrow_mut().as_mut() {
+                    *top = io_mut.clone();
+                }
+            });
+        }
+    }
+
     pub fn run_program(&mut self, prog: &Program, io: &Io) -> R<i32> {
         let mut st = self.status;
         let mut cur: Option<Io> = None;
+        let mut pver = self.persist_ver;
         for item in &prog.items {
             let io_now = cur.as_ref().unwrap_or(io);
             if item.background {
@@ -1250,12 +1334,8 @@ impl Shell {
                 st = self.run_andor(&item.cmd, io_now)?;
             }
             self.status = st;
-            if let Some(n) = EXEC_IO.with(|e| e.borrow_mut().take()) {
-                TOP_IO.with(|t| *t.borrow_mut() = Some(n.clone()));
-                cur = Some(n);
-            }
-            if self.moved_closed != 0 {
-                self.apply_moved_closed(&mut cur, io, true, true);
+            if self.io_dirty != 0 {
+                self.sync_program_io(&mut cur, io, &mut pver);
             }
         }
         Ok(st)
@@ -1378,9 +1458,14 @@ impl Shell {
 
     fn run_andor_chain(&mut self, ao: &AndOr, io: &Io) -> R<i32> {
         let n = ao.rest.len();
+        let mut pver = self.persist_ver;
         let mut st = self.in_cond(|s| s.run_pipeline(&ao.first, io))?;
         let mut cur: Option<Io> = None;
         for (i, (op, pl)) in ao.rest.iter().enumerate() {
+            if self.persist_ver != pver {
+                self.apply_persist_fds(&mut cur, io, false);
+                pver = self.persist_ver;
+            }
             if self.moved_closed != 0 {
                 self.apply_moved_closed(&mut cur, io, false, false);
             }
@@ -1646,7 +1731,7 @@ impl Shell {
                         next_in = Some(r);
                     }
                     Err(e) => {
-                        self.errmsg(io, &format!("pipe: {}", e));
+                        self.errf(io, format_args!("pipe: {}", e));
                         return (1, vec![1], None);
                     }
                 }
@@ -1714,7 +1799,23 @@ impl Shell {
                 crate::jobs::set_current(ctl);
                 let _um = crate::umask::scope(sub.umask);
                 TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
-                let r = sub.run_command(&cmd, &io2);
+                // A `( ... )` stage is already inside the pipeline subshell; do not double-increment BASH_SUBSHELL.
+                let r = if let Command::Compound(Compound::Subshell(p), redirs) = &*cmd {
+                    sub.paren_sub = true;
+                    match sub.apply_redirs_cow(redirs, &io2) {
+                        Ok(io3) => {
+                            let r = sub.run_program(p, &io3);
+                            drop(io3);
+                            r
+                        }
+                        Err(e) => {
+                            sub.errmsg(&io2, &e);
+                            Ok(1)
+                        }
+                    }
+                } else {
+                    sub.run_command(&cmd, &io2)
+                };
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
@@ -1775,15 +1876,18 @@ impl Shell {
             Command::Compound(c, redirs) => {
                 let saved_moved = self.moved_closed;
                 self.moved_closed = 0;
+                self.io_dirty &= !4;
                 let io2 = match self.apply_redirs_cow(redirs, io) {
                     Ok(x) => x,
                     Err(e) => {
                         self.moved_closed = saved_moved;
+                        if saved_moved != 0 { self.io_dirty |= 4; }
                         self.errmsg(io, &e);
                         return Ok((1, false));
                     }
                 };
                 let my_moved = std::mem::replace(&mut self.moved_closed, 0);
+                self.io_dirty &= !4;
                 handled = matches!(c, Compound::Brace(_) | Compound::If(..) | Compound::While(..)
                     | Compound::For(..) | Compound::ArithFor(..) | Compound::Case(..));
                 let r = self.run_compound(c, &io2);
@@ -1794,6 +1898,11 @@ impl Shell {
                 } else {
                     saved_moved | my_moved | inner_moved
                 };
+                if self.moved_closed != 0 {
+                    self.io_dirty |= 4;
+                } else {
+                    self.io_dirty &= !4;
+                }
                 // a subshell's own `exec >(…)` ends with it
                 run_outsubs_since(mark, matches!(c, Compound::Subshell(_)));
                 r
@@ -2056,7 +2165,7 @@ impl Shell {
             Err(e) => {
                 // bash: `((: 1/0 : division by 0 (...)`; a readonly name is reported bare
                 if crate::arith::is_expr_err(&e) {
-                    self.errmsg(io, &format!("((: {}", e));
+                    self.errf(io, format_args!("((: {}", e));
                 } else {
                     self.errmsg(io, &e);
                 }
@@ -2104,7 +2213,7 @@ impl Shell {
             Ok(v) => Ok(Some(v)),
             Err(e) => {
                 if crate::arith::is_expr_err(&e) {
-                    self.errmsg(io, &format!("[[: {}", e));
+                    self.errf(io, format_args!("[[: {}", e));
                 } else {
                     self.errmsg(io, &e);
                 }
@@ -2162,7 +2271,7 @@ impl Shell {
                                 }
                             }
                             Err(_) => {
-                                self.errmsg(io, &format!("[[: invalid regular expression '{}'", re_src));
+                                self.errf(io, format_args!("[[: invalid regular expression '{}'", re_src));
                                 return Ok(None);
                             }
                         }
@@ -2252,7 +2361,7 @@ impl Shell {
             _ => idx,
         };
         if i < 0 {
-            self.errmsg(io, &format!("{}: bad array subscript", name));
+            self.errf(io, format_args!("{}: bad array subscript", name));
             return Ok(false);
         }
         Ok(match val {
@@ -2263,10 +2372,20 @@ impl Shell {
 
     // ------------------------------------------------------- simple commands
 
+    #[cold]
+    #[inline(never)]
+    fn maybe_debug_simple(&mut self, sc: &SimpleCmd, io: &Io) -> R<()> {
+        if !self.in_trap && self.traps.contains_key("DEBUG") {
+            self.rare.get_or_insert_with(Default::default).bash_command = crate::jobs::simple_cmd_src(sc);
+            self.run_trap("DEBUG", io)?;
+        }
+        Ok(())
+    }
+
     fn run_simple(&mut self, sc: &SimpleCmd, io: &Io) -> R<i32> {
         self.line = sc.line;
-        if !self.traps.is_empty() && !self.in_trap && self.traps.contains_key("DEBUG") {
-            self.run_trap("DEBUG", io)?;
+        if !self.traps.is_empty() {
+            self.maybe_debug_simple(sc, io)?;
         }
         if !sc.decl_assigns.is_empty() {
             // perf: `local a=$1 b=x` inside a function (plain scalar assignments only, no options,
@@ -2283,13 +2402,13 @@ impl Shell {
                 for (_, a) in &sc.decl_assigns {
                     self.declare_local(&a.name);
                     if self.lookup(&a.name).map_or(false, |v| v.readonly) {
-                        self.errmsg(io, &format!("{}: readonly variable", a.name));
+                        self.errf(io, format_args!("{}: readonly variable", a.name));
                         st = 1;
                         continue;
                     }
                     if let Err(e) = self.do_assign(a, io, false)? {
                         if crate::arith::is_expr_err(&e) {
-                            self.errmsg(io, &format!("local: {}", e));
+                            self.errf(io, format_args!("local: {}", e));
                             return Err(Flow::Exit(1));
                         }
                         self.errmsg(io, &e);
@@ -2455,7 +2574,14 @@ impl Shell {
         if argv.len() == 1 {
             // `exec >file` : redirections become permanent. We cannot change the caller's Io
             // from here, so the top level handles this through self.exec_io.
+            if let Some(r) = self.rare.as_deref_mut() {
+                r.persist_fds.retain(|(n, _)| io2.get_fd(*n).is_some());
+                if r.persist_fds.is_empty() {
+                    self.io_dirty &= !2;
+                }
+            }
             EXEC_IO.with(|e| *e.borrow_mut() = Some(io2.clone()));
+            self.io_dirty |= 1;
             return Ok(0);
         }
         if builtins::is_builtin(&argv[1]) && matches!(self.resolve_command(&argv[1]), Resolved::NotFound) {
@@ -2494,6 +2620,58 @@ impl Shell {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn finish_func_traps(&mut self, entry_functrace: bool, r: &mut R<i32>, io: &Io) {
+        if !self.in_trap && !matches!(r, Err(Flow::Exit(_))) && self.traps.contains_key("RETURN") {
+            let ret_st = match &*r {
+                Ok(s) | Err(Flow::Return(s)) => *s,
+                _ => self.status,
+            };
+            self.status = ret_st;
+            if let Err(e) = self.run_trap("RETURN", io) { *r = Err(e); }
+        }
+        if !entry_functrace && !self.opts.functrace {
+            self.traps.remove("RETURN");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_func_with_traps(&mut self, body: &Command, io: &Io) -> R<i32> {
+        let entry_functrace = self.opts.functrace;
+        let (saved_debug, saved_return) = if !entry_functrace {
+            (
+                self.traps.remove("DEBUG").map(|c| (c, self.trap_debug_gen)),
+                self.traps.remove("RETURN"),
+            )
+        } else {
+            (None, None)
+        };
+        let mut r = if entry_functrace && !self.in_trap && self.traps.contains_key("DEBUG") {
+            match self.run_trap("DEBUG", io) {
+                Ok(()) => self.run_command(body, io),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.run_command(body, io)
+        };
+        if !self.traps.is_empty() {
+            self.finish_func_traps(entry_functrace, &mut r, io);
+        }
+        if let Some((old_dbg, gen)) = saved_debug {
+            if self.trap_debug_gen == gen {
+                self.traps.insert("DEBUG".into(), old_dbg);
+            }
+        }
+        if let Some(old_ret) = saved_return {
+            if !self.opts.functrace {
+                self.traps.insert("RETURN".into(), old_ret);
+            }
+        }
+        r
+    }
+
     pub fn call_function(&mut self, name: &str, body: Arc<Command>, argv: &[String], io: &Io) -> R<i32> {
         let user_limit = self
             .get_str("FUNCNEST")
@@ -2503,7 +2681,7 @@ impl Shell {
         const HARD_MAX_NEST: usize = 200;
         let limit = user_limit.map(|n| n.min(HARD_MAX_NEST)).unwrap_or(HARD_MAX_NEST);
         if self.func_names.len() >= limit {
-            self.errmsg(io, &format!("{}: maximum function nesting level exceeded ({})", name, limit));
+            self.errf(io, format_args!("{}: maximum function nesting level exceeded ({})", name, limit));
             return Err(Flow::Exit(1));
         }
         let saved = std::mem::replace(&mut self.pos, argv[1..].to_vec());
@@ -2516,10 +2694,16 @@ impl Shell {
         self.func_names.push(name.to_string());
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
         let outer_opts = self.local_opts.take();
-        let mut r = self.run_command(&body, io);
-        if self.traps.contains_key("RETURN") && !self.in_trap {
-            if let Err(e) = self.run_trap("RETURN", io) { r = Err(e); }
-        }
+        let r = if self.traps.is_empty() {
+            let entry_ft = self.opts.functrace;
+            let mut r = self.run_command(&body, io);
+            if !self.traps.is_empty() {
+                self.finish_func_traps(entry_ft, &mut r, io);
+            }
+            r
+        } else {
+            self.run_func_with_traps(&body, io)
+        };
         if let Some(flags) = std::mem::replace(&mut self.local_opts, outer_opts) {
             if flags.posix != self.opts.posix { self.opts.inherit_errexit = flags.posix; }
             self.opts.set = flags;
@@ -2708,7 +2892,7 @@ impl Shell {
                 Ok(st)
             }
             Err(e) => {
-                self.errmsg(io, &format!("{}: {}", argv[0], e));
+                self.errf(io, format_args!("{}: {}", argv[0], e));
                 Ok(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
             }
         }
@@ -2731,59 +2915,65 @@ impl Shell {
         }
         let mut out = io.clone();
         for r in redirs {
-            let default_fd = match r.op {
-                RedirOp::In | RedirOp::InOut | RedirOp::DupIn | RedirOp::HereDoc | RedirOp::HereString => 0,
-                _ => 1,
-            };
-            let mut assign_var: Option<&str> = None;
-            let fd = if let Some(var) = &r.fd_var {
-                if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) {
-                    let target = self.expand_redirect(&r.target, &out)?;
-                    if target == "-" {
-                        let Some(n) = self.get_str(var).and_then(|s| s.parse::<usize>().ok()) else {
-                            return Err(format!("{}: Bad file descriptor", var));
-                        };
-                        out.set_fd(n, None);
-                        continue;
+            if matches!(r.op, RedirOp::HereDoc | RedirOp::HereString) {
+                let fd = if r.fd_var.is_some() {
+                    out.alloc_fd()
+                } else {
+                    let n = r.fd.unwrap_or(0) as usize;
+                    if n > 1023 {
+                        return Err(format!("{}: bad file descriptor", n));
+                    }
+                    n
+                };
+                let text = if r.op == RedirOp::HereDoc {
+                    let w = r.heredoc.as_ref().and_then(|s| s.get().cloned()).unwrap_or(Word { parts: vec![] });
+                    self.expand_heredoc(&w, &out).map_err(|_| "here-document expansion failed".to_string())?
+                } else {
+                    let mut s = self.expand_nosplit(&r.target, &out).map_err(|_| "expansion failed".to_string())?;
+                    s.push('\n');
+                    s
+                };
+                let bytes = decode_raw_bytes(&text).into_owned();
+                let (rd, wr) = make_pipe().map_err(|e| e.to_string())?;
+                std::thread::spawn(move || {
+                    let mut wr = wr;
+                    let _ = wr.write_all(&bytes);
+                });
+                let rd = Arc::new(rd);
+                builtins::register_owned(&rd);
+                out.set_fd(fd, Some(rd.clone()));
+                if let Some(var) = &r.fd_var {
+                    self.set_var(var, fd.to_string())?;
+                    if !self.opts.varredir_close {
+                        self.persist_fd(fd, rd);
                     }
                 }
-                if self.lookup(var).is_some_and(|v| v.readonly) {
-                    return Err(format!("{}: readonly variable", var));
+                continue;
+            }
+            let mut fd = if r.fd_var.is_none() {
+                let default_fd = match r.op {
+                    RedirOp::In | RedirOp::InOut | RedirOp::DupIn => 0,
+                    _ => 1,
+                };
+                let n = r.fd.unwrap_or(default_fd) as usize;
+                if n > 1023 {
+                    return Err(format!("{}: bad file descriptor", n));
                 }
-                assign_var = Some(var.as_str());
-                out.alloc_fd()
+                n
             } else {
-                let fd = r.fd.unwrap_or(default_fd) as usize;
-                if fd > 1023 {
-                    return Err(format!("{}: bad file descriptor", fd));
-                }
-                fd
+                0
             };
-            match r.op {
-                RedirOp::HereDoc | RedirOp::HereString => {
-                    let text = if r.op == RedirOp::HereDoc {
-                        let w = r.heredoc.as_ref().and_then(|s| s.get().cloned()).unwrap_or(Word { parts: vec![] });
-                        self.expand_heredoc(&w, &out).map_err(|_| "here-document expansion failed".to_string())?
-                    } else {
-                        let mut s = self.expand_nosplit(&r.target, &out).map_err(|_| "expansion failed".to_string())?;
-                        s.push('\n');
-                        s
+            let target = self.expand_redirect(&r.target, &out)?;
+            if let Some(var) = &r.fd_var {
+                if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) && target == "-" {
+                    let Some(n) = self.get_str(var).and_then(|s| s.parse::<usize>().ok()) else {
+                        return Err(format!("{}: Bad file descriptor", var));
                     };
-                    let bytes = decode_raw_bytes(&text).into_owned();
-                    let (rd, wr) = make_pipe().map_err(|e| e.to_string())?;
-                    std::thread::spawn(move || {
-                        let mut wr = wr;
-                        let _ = wr.write_all(&bytes);
-                    });
-                    let rd = Arc::new(rd);
-                    builtins::register_owned(&rd);
-                    out.set_fd(fd, Some(rd));
-                    if let Some(var) = assign_var { self.set_var(var, fd.to_string())?; }
+                    out.set_fd(n, None);
                     continue;
                 }
-                _ => {}
+                fd = out.alloc_fd();
             }
-            let target = self.expand_redirect(&r.target, &out)?;
             match r.op {
                 RedirOp::DupOut | RedirOp::DupIn => {
                     if target == "-" {
@@ -2797,6 +2987,7 @@ impl Shell {
                             out.set_fd(n, None);
                             if n < 64 {
                                 self.moved_closed |= 1u64 << n;
+                                self.io_dirty |= 4;
                             }
                         }
                     } else if r.op == RedirOp::DupOut && r.fd.is_none() && r.fd_var.is_none() {
@@ -2848,8 +3039,13 @@ impl Shell {
                 }
                 _ => {}
             }
-            if let Some(var) = assign_var {
+            if let Some(var) = &r.fd_var {
                 self.set_var(var, fd.to_string())?;
+                if !self.opts.varredir_close {
+                    if let Some(f) = out.get_fd(fd) {
+                        self.persist_fd(fd, f.clone());
+                    }
+                }
             }
         }
         Ok(out)
@@ -3040,7 +3236,7 @@ impl Shell {
                         Some(x) if x < 0 => {
                             let r = m.keys().last().map_or(0, |k| *k as i64 + 1) + x;
                             if r < 0 {
-                                self.errmsg(io, &format!("[{}]={}: bad array subscript", x, v));
+                                self.errf(io, format_args!("[{}]={}: bad array subscript", x, v));
                                 continue;
                             }
                             r as usize
@@ -3145,9 +3341,14 @@ impl Shell {
     pub fn subshell_clone(&self) -> Shell {
         let mut sub = self.clone();
         sub.moved_closed = 0;
+        sub.io_dirty &= !5;
         sub.subshell += 1;
         sub.bashpid = crate::jobs::synthetic_id();
-        sub.traps.retain(|k, v| v.is_empty() || (self.opts.errtrace && k == "ERR"));
+        sub.traps.retain(|k, v| {
+            v.is_empty()
+                || (self.opts.errtrace && k == "ERR")
+                || (self.opts.functrace && (k == "DEBUG" || k == "RETURN"))
+        });
         sub
     }
 

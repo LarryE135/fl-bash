@@ -5,12 +5,7 @@ use crate::shell::{Flow, Io, Shell, Value, Var, R};
 use std::collections::BTreeMap;
 use std::io::Read;
 
-pub const BUILTINS: &[&str] = &[
-    ":", "true", "false", "echo", "printf", "cd", "pwd", "export", "unset", "local", "declare", "typeset", "readonly",
-    "set", "shift", "exit", "return", "break", "continue", "eval", "source", ".", "test", "[", "read", "type", "command",
-    "which", "hash", "wait", "trap", "getopts", "let", "shopt", "exec", "pushd", "popd", "dirs", "umask", "alias",
-    "unalias", "mapfile", "readarray", "builtin", "kill", "jobs", "ulimit", "disown", "help", "times", "caller", "enable",
-];
+pub const BUILTINS: &str = ": true false echo printf cd pwd export unset local declare typeset readonly set shift exit return break continue eval source . test [ read type command which hash wait trap getopts let shopt exec pushd popd dirs umask alias unalias mapfile readarray builtin kill jobs ulimit disown help times caller enable";
 
 pub fn is_builtin(name: &str) -> bool {
     // asked for every simple command: a `match` (compiled to length + byte compares) instead of
@@ -71,7 +66,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                         } else if nrefs {
                             if sh.lookup_raw(a).is_some_and(|v| v.nref) {
                                 if let Err(e) = sh.unset_raw(a) {
-                                    sh.errmsg(io, &format!("unset: {}", e));
+                                    sh.errf(io, format_args!("unset: {}", e));
                                     st = 1;
                                 }
                             }
@@ -106,7 +101,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 None => continue,
                             };
                             if v.readonly {
-                                sh.errmsg(io, &format!("unset: {}: cannot unset: readonly variable", n));
+                                sh.errf(io, format_args!("unset: {}: cannot unset: readonly variable", n));
                                 st = 1;
                                 continue;
                             }
@@ -118,7 +113,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 }
                                 (crate::expand::ElemTarget::All, Value::Str(_) | Value::Int(_)) => {
                                     if let Err(e) = sh.unset_var(n) {
-                                        sh.errmsg(io, &format!("unset: {}", e));
+                                        sh.errf(io, format_args!("unset: {}", e));
                                         st = 1;
                                     }
                                     continue;
@@ -133,7 +128,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 (crate::expand::ElemTarget::Elem(_, _, idx), Value::Arr(m)) => {
                                     let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
                                     if i < 0 {
-                                        sh.errmsg(io, &format!("unset: [{}]: bad array subscript", idx));
+                                        sh.errf(io, format_args!("unset: [{}]: bad array subscript", idx));
                                         st = 1;
                                         continue;
                                     }
@@ -143,11 +138,11 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 (crate::expand::ElemTarget::Elem(_, _, idx), Value::Str(_) | Value::Int(_)) => {
                                     if idx == 0 || idx == -1 {
                                         if let Err(e) = sh.unset_var(n) {
-                                            sh.errmsg(io, &format!("unset: {}", e));
+                                            sh.errf(io, format_args!("unset: {}", e));
                                             st = 1;
                                         }
                                     } else if idx < -1 {
-                                        sh.errmsg(io, &format!("unset: [{}]: bad array subscript", idx));
+                                        sh.errf(io, format_args!("unset: [{}]: bad array subscript", idx));
                                         st = 1;
                                     }
                                     continue;
@@ -155,7 +150,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                                 (crate::expand::ElemTarget::Var(_), _) => continue,
                             }
                         } else if let Err(e) = sh.unset_raw(a) {
-                            sh.errmsg(io, &format!("unset: {}", e));
+                            sh.errf(io, format_args!("unset: {}", e));
                             st = 1;
                         }
                     }
@@ -190,7 +185,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                 Some(a) => match a.parse::<i64>() {
                     Ok(n) => (n & 0xff) as i32,
                     Err(_) => {
-                        sh.errmsg(io, &format!("exit: {}: numeric argument required", a));
+                        sh.errf(io, format_args!("exit: {}: numeric argument required", a));
                         2
                     }
                 },
@@ -206,7 +201,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                 Some(a) => match a.parse::<i64>() {
                     Ok(n) => (n & 0xff) as i32,
                     Err(_) => {
-                        sh.errmsg(io, &format!("return: {}: numeric argument required", a));
+                        sh.errf(io, format_args!("return: {}: numeric argument required", a));
                         2
                     }
                 },
@@ -220,7 +215,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "break" | "continue" => {
             let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
             if sh.loop_depth == 0 {
-                sh.errmsg(io, &format!("{}: only meaningful in a `for', `while', or `until' loop", name));
+                sh.errf(io, format_args!("{}: only meaningful in a `for', `while', or `until' loop", name));
                 return Ok(0);
             }
             let n = n.min(sh.loop_depth);
@@ -234,7 +229,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             return match crate::parser::parse_script(&src) {
                 Ok(p) => sh.run_program(&p, io),
                 Err(e) => {
-                    sh.errmsg(io, &format!("eval: {}", e.msg));
+                    sh.errf(io, format_args!("eval: {}", e.msg));
                     Ok(2)
                 }
             };
@@ -270,7 +265,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             } else if is_builtin(&args[0]) {
                 return run(sh, args, io);
             } else {
-                sh.errmsg(io, &format!("builtin: {}: not a shell builtin", args[0]));
+                sh.errf(io, format_args!("builtin: {}: not a shell builtin", args[0]));
                 1
             }
         }
@@ -305,8 +300,11 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "ulimit" => ulimit_builtin(sh, args, io),
         "umask" => umask_builtin(sh, args, io),
         "help" => {
-            io.out(&format!("flash-sh {}: builtins: {}\n", env!("CARGO_PKG_VERSION"), BUILTINS.join(" ")));
-            io.out(&format!("applets: {}\n", crate::applets::names().join(" ")));
+            io.out(concat!("flash-sh ", env!("CARGO_PKG_VERSION"), ": builtins: "));
+            io.out(BUILTINS);
+            io.out("\napplets: ");
+            io.out(crate::applets::names());
+            io.out("\n");
             0
         }
         "wait" => wait_builtin(sh, args, io),
@@ -323,7 +321,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                     Ok(x) => v = x,
                     Err(e) => {
                         if crate::arith::is_expr_err(&e) {
-                            sh.errmsg(io, &format!("let: {}", e));
+                            sh.errf(io, format_args!("let: {}", e));
                         } else {
                             sh.errmsg(io, &e);
                         }
@@ -344,23 +342,23 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "pushd" => {
             let target = match args.first() {
                 Some(t) => t.clone(),
-                None => {
-                    if sh.dir_stack.is_empty() {
+                None => match sh.rare.as_deref().and_then(|r| r.dir_stack.last()) {
+                    Some(d) => path::to_posix(d),
+                    None => {
                         sh.errmsg(io, "pushd: no other directory");
                         return Ok(1);
                     }
-                    path::to_posix(sh.dir_stack.last().unwrap())
-                }
+                },
             };
             let old = sh.cwd.clone();
             let st = cd(sh, &[target], &Io { fds: [None, None, io.fds[2].clone(), None, None, None, None, None, None, None], extra: None });
             if st == 0 {
-                sh.dir_stack.push(old);
+                sh.rare.get_or_insert_with(Default::default).dir_stack.push(old);
                 print_dirs(sh, io);
             }
             st
         }
-        "popd" => match sh.dir_stack.pop() {
+        "popd" => match sh.rare.as_deref_mut().and_then(|r| r.dir_stack.pop()) {
             Some(d) => {
                 sh.set_cwd(d);
                 print_dirs(sh, io);
@@ -373,11 +371,15 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         },
         "dirs" => {
             if args.iter().any(|a| a == "-c") {
-                sh.dir_stack.clear();
+                if let Some(r) = sh.rare.as_deref_mut() {
+                    r.dir_stack.clear();
+                }
             } else if args.iter().any(|a| a == "-p" || a == "-v") {
                 let mut v = vec![path::to_posix(&sh.cwd)];
-                for d in sh.dir_stack.iter().rev() {
-                    v.push(path::to_posix(d));
+                if let Some(r) = sh.rare.as_deref() {
+                    for d in r.dir_stack.iter().rev() {
+                        v.push(path::to_posix(d));
+                    }
                 }
                 let verbose = args.iter().any(|a| a == "-v");
                 for (i, d) in v.iter().enumerate() {
@@ -397,10 +399,13 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
 
 fn print_dirs(sh: &Shell, io: &Io) {
     let mut v = vec![path::to_posix(&sh.cwd)];
-    for d in sh.dir_stack.iter().rev() {
-        v.push(path::to_posix(d));
+    if let Some(r) = sh.rare.as_deref() {
+        for d in r.dir_stack.iter().rev() {
+            v.push(path::to_posix(d));
+        }
     }
-    io.out(&format!("{}\n", v.join(" ")));
+    io.out(&v.join(" "));
+    io.out("\n");
 }
 
 // ------------------------------------------------------------------ echo
@@ -408,7 +413,7 @@ fn print_dirs(sh: &Shell, io: &Io) {
 fn write_stdout(sh: &Shell, name: &str, io: &Io, out: &[u8]) -> i32 {
     if out.is_empty() || io.write(1, out) { return 0; }
     if io.fds[1].is_none() {
-        sh.errmsg(io, &format!("{}: write error: Bad file descriptor", name));
+        sh.errf(io, format_args!("{}: write error: Bad file descriptor", name));
     }
     1
 }
@@ -572,7 +577,7 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     'S' => symbolic = true,
                     'p' => reusable = true,
                     _ => {
-                        sh.errmsg(io, &format!("umask: -{}: invalid option", c));
+                        sh.errf(io, format_args!("umask: -{}: invalid option", c));
                         return 2;
                     }
                 }
@@ -619,12 +624,12 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 0
             }
             _ => {
-                sh.errmsg(io, &format!("umask: {}: octal number out of range", spec));
+                sh.errf(io, format_args!("umask: {}: octal number out of range", spec));
                 1
             }
         }
     } else {
-        sh.errmsg(io, &format!("umask: {}: invalid symbolic mode or octal mask", spec));
+        sh.errf(io, format_args!("umask: {}: invalid symbolic mode or octal mask", spec));
         1
     }
 }
@@ -672,7 +677,7 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     }
     let (out, st, errs) = format_printf_bytes(sh, &args[0], &args[1..]);
     for e in errs {
-        sh.errmsg(io, &format!("printf: {}", e));
+        sh.errf(io, format_args!("printf: {}", e));
     }
     match var {
         Some(v) => {
@@ -685,7 +690,7 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 Ok(crate::expand::ElemTarget::All) => Err(format!("{}: bad array subscript", v)),
                 Err(crate::expand::TargetErr::BadSub) => return Ok(1),
                 Err(crate::expand::TargetErr::Invalid) => {
-                    sh.errmsg(io, &format!("printf: `{}': not a valid identifier", v));
+                    sh.errf(io, format_args!("printf: `{}': not a valid identifier", v));
                     return Ok(2);
                 }
             };
@@ -1308,11 +1313,11 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let p = path::normalize(&path::resolve(&sh.cwd, &target));
     if !p.is_dir() {
         let why = if p.exists() { "Not a directory" } else { "No such file or directory" };
-        sh.errmsg(io, &format!("cd: {}: {}", target, why));
+        sh.errf(io, format_args!("cd: {}: {}", target, why));
         return 1;
     }
     if std::fs::read_dir(&p).is_err() {
-        sh.errmsg(io, &format!("cd: {}: Permission denied", target));
+        sh.errf(io, format_args!("cd: {}: Permission denied", target));
         return 1;
     }
     sh.set_cwd(p);
@@ -1453,7 +1458,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             }
         };
         if !crate::parser::is_name(&name) {
-            sh.errmsg(io, &format!("{}: `{}': not a valid identifier", cmd, name));
+            sh.errf(io, format_args!("{}: `{}': not a valid identifier", cmd, name));
             st = 1;
             continue;
         }
@@ -1463,7 +1468,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     io.out(&format!("{}\n", describe_var(&name, v)));
                 }
                 None => {
-                    sh.errmsg(io, &format!("declare: {}: not found", name));
+                    sh.errf(io, format_args!("declare: {}: not found", name));
                     st = 1;
                 }
             }
@@ -1474,7 +1479,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         let global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset")
             && !assign.as_ref().is_some_and(|a| a.get().index.is_some());
         if is_local && sh.globals.get(&name).is_some_and(|v| v.readonly) {
-            sh.errmsg(io, &format!("{}: {}: readonly variable", cmd, name));
+            sh.errf(io, format_args!("{}: {}: readonly variable", cmd, name));
             st = 1;
             continue;
         }
@@ -1504,7 +1509,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             continue;
         }
         if assign.is_some() && sh.binding(&name, global).is_some_and(|v| v.readonly) {
-            sh.errmsg(io, &format!("{}: readonly variable", name));
+            sh.errf(io, format_args!("{}: readonly variable", name));
             st = 1;
             continue;
         }
@@ -1544,7 +1549,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     // an integer variable's arithmetic failing ends the script like bash
                     // (`declare: 5/0: division by 0 ...`, status 1)
                     if crate::arith::is_expr_err(&e) {
-                        sh.errmsg(io, &format!("{}: {}", cmd, e));
+                        sh.errf(io, format_args!("{}: {}", cmd, e));
                         return Err(crate::shell::Flow::Exit(1));
                     }
                     sh.errmsg(io, &e);
@@ -1592,9 +1597,11 @@ fn describe_var(name: &str, v: &Var) -> String {
 // ------------------------------------------------------------------ set
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
+    const IGNORED: &str = "verbose v hashall h braceexpand B monitor m notify b vi emacs interactive-comments histexpand H history ignoreeof physical P keyword k onecmd t privileged p";
     match name {
         "errexit" | "e" => sh.opts.errexit = on,
         "errtrace" | "E" => sh.opts.errtrace = on,
+        "functrace" | "T" => sh.opts.functrace = on,
         "nounset" | "u" => sh.opts.nounset = on,
         "pipefail" => sh.opts.pipefail = on,
         "xtrace" | "x" => sh.opts.xtrace = on,
@@ -1606,9 +1613,7 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
             sh.opts.posix = on;
             if on { sh.opts.inherit_errexit = true; }
         }
-        "verbose" | "v" | "hashall" | "h" | "braceexpand" | "B" | "monitor" | "m" | "notify" | "b" | "vi"
-        | "emacs" | "interactive-comments" | "histexpand" | "H" | "history" | "ignoreeof" | "physical" | "P" | "functrace"
-        | "T" | "keyword" | "k" | "onecmd" | "t" | "privileged" | "p" => {}
+        _ if IGNORED.split(' ').any(|x| x == name) => {}
         _ => return false,
     }
     true
@@ -1645,7 +1650,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                     match args.get(i) {
                         Some(name) => {
                             if !set_opt(sh, name, on) {
-                                sh.errmsg(io, &format!("set: {}: invalid option name", name));
+                                sh.errf(io, format_args!("set: {}: invalid option name", name));
                                 return Ok(2);
                             }
                         }
@@ -1654,6 +1659,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                                 ("allexport", sh.opts.allexport),
                                 ("errexit", sh.opts.errexit),
                                 ("errtrace", sh.opts.errtrace),
+                                ("functrace", sh.opts.functrace),
                                 ("noclobber", sh.opts.noclobber),
                                 ("noexec", sh.opts.noexec),
                                 ("noglob", sh.opts.noglob),
@@ -1667,7 +1673,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                         }
                     }
                 } else if !set_opt(sh, c.encode_utf8(&mut [0; 4]), on) {
-                    sh.errmsg(io, &format!("set: -{}: invalid option", c));
+                    sh.errf(io, format_args!("set: -{}: invalid option", c));
                     return Ok(2);
                 }
             }
@@ -1682,6 +1688,15 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 }
 
 pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    // Prefix '+' = default on, '-' = default off (packed into one &str to avoid static pointer/reloc tables).
+    const MISC: &str = "-extglob -expand_aliases +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath -globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -xpg_echo -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation +progcomp_alias -restricted_shell";
+    let print_opt = |n: &str, v: bool, reusable: bool| {
+        if reusable {
+            io.out(&format!("shopt {} {}\n", if v { "-s" } else { "-u" }, n));
+        } else {
+            io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+        }
+    };
     let mut on = None;
     let mut quiet = false;
     let mut print_reusable = false;
@@ -1711,13 +1726,8 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         ];
         if !quiet {
             for (n, v) in list {
-                if on.is_some_and(|want| want != v) {
-                    continue;
-                }
-                if print_reusable {
-                    io.out(&format!("shopt {} {}\n", if v { "-s" } else { "-u" }, n));
-                } else {
-                    io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+                if on.is_none_or(|want| want == v) {
+                    print_opt(n, v, print_reusable);
                 }
             }
         }
@@ -1735,49 +1745,33 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             "inherit_errexit" => Some(&mut sh.opts.inherit_errexit),
             "lastpipe" => Some(&mut sh.opts.lastpipe),
             "localvar_unset" => Some(&mut sh.opts.localvar_unset),
-            "extglob" | "expand_aliases" | "checkwinsize" | "histappend" | "extquote"
-            | "progcomp" | "promptvars" | "sourcepath" | "globasciiranges" | "cmdhist" | "complete_fullquote"
-            | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "shift_verbose"
-            | "xpg_echo" | "assoc_expand_once" | "localvar_inherit" | "extdebug" | "gnu_errfmt"
-            | "dirspell" | "cdspell" | "autocd" | "cdable_vars" | "checkhash" | "checkjobs" | "direxpand" 
-            | "execfail" | "globskipdots" | "huponexit" | "lithist" | "login_shell" | "mailwarn" | "no_empty_cmd_completion"
-            | "noexpand_translation" | "progcomp_alias" | "restricted_shell" | "varredir_close" => None,
-            _ => {
-                sh.errmsg(io, &format!("shopt: {}: invalid shell option name", n));
-                st = 1;
-                continue;
-            }
+            "varredir_close" => Some(&mut sh.opts.varredir_close),
+            _ => None,
         };
-        // options without their own flag: on/off is remembered in misc_shopt (defaults as in bash)
-        let default_on = matches!(
-            n,
-            "extquote" | "progcomp" | "promptvars" | "sourcepath" | "checkwinsize" | "cmdhist" | "complete_fullquote"
-                | "force_fignore" | "hostcomplete" | "interactive_comments" | "patsub_replacement" | "globskipdots"
-                | "progcomp_alias"
-        );
-        let v = match (on, slot) {
-            (Some(v), Some(s)) => {
+        let v = if let Some(s) = slot {
+            if let Some(v) = on {
                 *s = v;
                 continue;
             }
-            (None, Some(s)) => *s,
-            (Some(v), None) => {
+            *s
+        } else if let Some(entry) = MISC.split(' ').find(|e| &e[1..] == n) {
+            let default_on = entry.as_bytes()[0] == b'+';
+            if let Some(v) = on {
                 if n == "extglob" {
                     crate::parser::EXTGLOB.store(v, std::sync::atomic::Ordering::Relaxed);
                 }
-                // Store only deviations from the default, without formatting on queries.
                 sh.opts.misc_shopt.retain(|x| x != n);
                 if v != default_on { sh.opts.misc_shopt.push(n.into()); }
                 continue;
             }
-            (None, None) => default_on ^ sh.opts.misc_shopt.iter().any(|x| x == n),
+            default_on ^ sh.opts.misc_shopt.iter().any(|x| x == n)
+        } else {
+            sh.errf(io, format_args!("shopt: {}: invalid shell option name", n));
+            st = 1;
+            continue;
         };
         if !quiet {
-            if print_reusable {
-                io.out(&format!("shopt {} {}\n", if v { "-s" } else { "-u" }, n));
-            } else {
-                io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
-            }
+            print_opt(n, v, print_reusable);
         }
         if !v {
             st = 1;
@@ -1810,26 +1804,38 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let src = match std::fs::read(&p) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
-            sh.errmsg(io, &format!("{}: {}", file, crate::shell::io_err_text(&e)));
+            sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
             return Ok(1);
         }
     };
     if sh.source_depth >= 128 {
-        sh.errmsg(io, &format!("{}: maximum source nesting level exceeded", file));
+        sh.errf(io, format_args!("{}: maximum source nesting level exceeded", file));
         return Ok(1);
     }
     let saved = if args.len() > 1 { Some(std::mem::replace(&mut sh.pos, args[1..].to_vec())) } else { None };
     let prev_replaced = std::mem::replace(&mut sh.pos_replaced, false);
     sh.source_depth += 1;
-    sh.source_stack.push(file.clone());
-    let r = match crate::parser::parse_script(&src) {
+    sh.rare.get_or_insert_with(Default::default).source_stack.push(file.clone());
+    let mut r = match crate::parser::parse_script(&src) {
         Ok(prog) => sh.run_program(&prog, io),
         Err(e) => {
-            sh.errmsg(io, &format!("{}: line {}: {}", file, e.line, e.msg));
+            sh.errf(io, format_args!("{}: line {}: {}", file, e.line, e.msg));
             Ok(2)
         }
     };
-    sh.source_stack.pop();
+    if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_))) {
+        let ret_st = match &r {
+            Ok(s) | Err(Flow::Return(s)) => *s,
+            _ => sh.status,
+        };
+        sh.status = ret_st;
+        if let Err(e) = sh.run_trap("RETURN", io) {
+            r = Err(e);
+        }
+    }
+    if let Some(r) = sh.rare.as_deref_mut() {
+        r.source_stack.pop();
+    }
     sh.source_depth -= 1;
     let replaced = std::mem::replace(&mut sh.pos_replaced, prev_replaced);
     if let Some(s) = saved {
@@ -1935,6 +1941,7 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
             "errexit" => sh.opts.errexit,
             "errtrace" => sh.opts.errtrace,
             "posix" => sh.opts.posix,
+            "functrace" => sh.opts.functrace,
             "noexec" => sh.opts.noexec,
             "nounset" => sh.opts.nounset,
             "pipefail" => sh.opts.pipefail,
@@ -1942,7 +1949,7 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
             _ => false,
         },
         // `-v 'a[SUB]'` was evaluated before the test ran (test_v_elems)
-        "-v" if a.contains('[') => sh.test_v.iter().find(|(n, _)| n == a).map_or(false, |(_, b)| *b),
+        "-v" if a.contains('[') => sh.rare.as_deref().and_then(|r| r.test_v.iter().find(|(n, _)| n == a)).is_some_and(|(_, b)| *b),
         "-v" => sh.is_set(a),
         _ => false,
     }
@@ -1951,11 +1958,13 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
 /// `test -v 'a[SUB]'`: evaluate each array-element operand up front with the shell writable
 /// (arithmetic errors end the script like bash's), so the read-only test can look it up.
 fn test_v_elems(sh: &mut Shell, args: &[String], io: &Io) -> R<()> {
-    sh.test_v.clear();
+    if let Some(r) = sh.rare.as_deref_mut() {
+        r.test_v.clear();
+    }
     for w in args.windows(2) {
-        if w[0] == "-v" && w[1].contains('[') && !sh.test_v.iter().any(|(n, _)| *n == w[1]) {
+        if w[0] == "-v" && w[1].contains('[') && !sh.rare.as_deref().is_some_and(|r| r.test_v.iter().any(|(n, _)| n == &w[1])) {
             let b = sh.var_test_set(&w[1], io)?;
-            sh.test_v.push((w[1].clone(), b));
+            sh.rare.get_or_insert_with(Default::default).test_v.push((w[1].clone(), b));
         }
     }
     Ok(())
@@ -2023,7 +2032,7 @@ fn test_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {
-            sh.errmsg(io, &format!("test: {}", e));
+            sh.errf(io, format_args!("test: {}", e));
             2
         }
     }
@@ -2182,6 +2191,9 @@ enum SrcKind {
 static READ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bumped when a file is opened for writing (a file window could go stale).
 static WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic guard: stays false until `store_window` installs a `READ_WIN` on any thread,
+/// letting `settle_read_window` and `before_fd_write` skip TLS/RefCell when `read` is unused.
+static READ_WIN_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn note_other_reader() {
     settle_read_window();
@@ -2189,7 +2201,16 @@ pub fn note_other_reader() {
 }
 
 /// Settle and drop this thread's `read` window (pay a deferred hand-back; see `Window`).
+#[inline]
 pub fn settle_read_window() {
+    if READ_WIN_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        settle_read_window_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn settle_read_window_slow() {
     let w = READ_WIN.try_with(|w| w.borrow_mut().take()).ok().flatten();
     drop(w);
 }
@@ -2245,6 +2266,26 @@ fn exclusive(f: &crate::shell::Fd) -> bool {
 
 pub fn note_write_open() {
     WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Settle and discard any cached `read` window for `f` before writing directly to `f`
+/// (e.g. `printf Z >&3` on a `3<>data` descriptor or its dup).
+#[inline]
+pub fn before_fd_write(f: &crate::shell::Fd) {
+    if READ_WIN_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        before_fd_write_slow(f);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn before_fd_write_slow(f: &crate::shell::Fd) {
+    READ_WIN.with(|w| {
+        let hit = w.borrow().as_ref().is_some_and(|win| same(&win.key, f));
+        if hit {
+            drop(w.borrow_mut().take());
+        }
+    });
 }
 
 /// Builtins that never read input and never start anything that could: they leave `read`'s
@@ -2515,6 +2556,9 @@ fn store_window(f: &crate::shell::Fd, kind: SrcKind, bytes: Vec<u8>, start: usiz
     if gens() != gens_at_start {
         drop(win);
         return;
+    }
+    if !READ_WIN_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        READ_WIN_EVER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let old = READ_WIN.with(|w| w.borrow_mut().replace(win));
     drop(old);
@@ -3077,6 +3121,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut nchars: Option<usize> = None;
     let mut exact = false;
     let mut fd = 0usize;
+    let mut has_u = false;
     let mut first_name: Option<&str> = None;
     let mut extra_names: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -3126,19 +3171,27 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         match v.parse::<f64>().ok().and_then(crate::proc::safe_duration) {
                             Some(d) => timeout = Some(d),
                             None => {
-                                sh.errmsg(io, &format!("read: {}: invalid timeout specification", v));
+                                sh.errf(io, format_args!("read: {}: invalid timeout specification", v));
                                 return 1;
                             }
                         }
                         break;
                     }
                     b'u' => {
-                        fd = take(&mut i, k).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        has_u = true;
+                        let raw_fd = take(&mut i, k).unwrap_or_default();
+                        match raw_fd.parse::<usize>() {
+                            Ok(n) => fd = n,
+                            Err(_) => {
+                                sh.errf(io, format_args!("read: {}: invalid file descriptor specification", raw_fd));
+                                return 1;
+                            }
+                        }
                         break;
                     }
                     _ => {
                         let ch = a[k..].chars().next().unwrap_or('?');
-                        sh.errmsg(io, &format!("read: -{}: invalid option", ch));
+                        sh.errf(io, format_args!("read: -{}: invalid option", ch));
                         return 2;
                     }
                 }
@@ -3155,16 +3208,27 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     // `name[SUB]` (SUB is evaluated when the value is assigned)
     if let Some(a) = arr {
         if !crate::parser::is_name(a) {
-            sh.errmsg(io, &format!("read: `{}': not a valid identifier", a));
+            sh.errf(io, format_args!("read: `{}': not a valid identifier", a));
             return 1;
         }
     }
     for n in first_name.iter().chain(extra_names.iter()) {
         let ok = crate::parser::is_name(n) || crate::expand::split_subscripted(n).is_some_and(|(_, sub)| !sub.is_empty());
         if !ok {
-            sh.errmsg(io, &format!("read: `{}': not a valid identifier", n));
+            sh.errf(io, format_args!("read: `{}': not a valid identifier", n));
             return 1;
         }
+    }
+    if io.get_fd(fd).is_none() {
+        sh.errf(
+            io,
+            format_args!(
+                "read: {}: {}: Bad file descriptor",
+                fd,
+                if has_u { "invalid file descriptor" } else { "read error" }
+            ),
+        );
+        return 1;
     }
     if let Some(p) = prompt {
         // bash shows the prompt (on stderr) only when the input is a terminal
@@ -3320,7 +3384,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         if let Err(e) = r {
             if !e.is_empty() {
-                sh.errmsg(io, &format!("read: {}", e));
+                sh.errf(io, format_args!("read: {}", e));
             }
             return 1;
         }
@@ -3340,14 +3404,14 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         let first = first_name.unwrap();
         if let Err(e) = read_assign(sh, first, line, io) {
             if !e.is_empty() {
-                sh.errmsg(io, &format!("read: {}", e));
+                sh.errf(io, format_args!("read: {}", e));
             }
             return 1;
         }
         for n in extra_names {
             if let Err(e) = read_assign(sh, n, String::new(), io) {
                 if !e.is_empty() {
-                sh.errmsg(io, &format!("read: {}", e));
+                sh.errf(io, format_args!("read: {}", e));
             }
                 return 1;
             }
@@ -3376,7 +3440,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         if let Err(e) = read_assign(sh, n, v, io) {
             if !e.is_empty() {
-                sh.errmsg(io, &format!("read: {}", e));
+                sh.errf(io, format_args!("read: {}", e));
             }
             return 1;
         }
@@ -3404,7 +3468,7 @@ fn read_assign_elem(sh: &mut Shell, n: &str, v: String, io: &Io) -> Result<(), S
             String::new()
         }),
         Ok(Ok(crate::expand::ElemTarget::All)) => {
-            sh.errmsg(io, &format!("{}: bad array subscript", n));
+            sh.errf(io, format_args!("{}: bad array subscript", n));
             Err(String::new())
         }
         Ok(Err(crate::expand::TargetErr::Invalid)) => Err(format!("`{}': not a valid identifier", n)),
@@ -3491,7 +3555,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                     Some(n) if c == 'c' && n != 0 => quantum = n,
                     Some(n) if c == 'u' && io.get_fd(n).is_some() => fd = n,
                     _ => {
-                        sh.errmsg(io, &format!("mapfile: {}: invalid argument for -{}", v, c));
+                        sh.errf(io, format_args!("mapfile: {}: invalid argument for -{}", v, c));
                         return Ok(1);
                     }
                 },
@@ -3501,13 +3565,13 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     }
     let name = args.next().unwrap_or("MAPFILE");
     if !crate::parser::is_name(name) {
-        sh.errmsg(io, &format!("mapfile: '{}': not a valid identifier", name));
+        sh.errf(io, format_args!("mapfile: '{}': not a valid identifier", name));
         return Ok(1);
     }
     if let Some(v) = sh.lookup(name) {
         if v.readonly || matches!(v.val, Value::Assoc(_)) {
             let why = if v.readonly { "readonly variable" } else { "not an indexed array" };
-            sh.errmsg(io, &format!("mapfile: {}: {}", name, why));
+            sh.errf(io, format_args!("mapfile: {}: {}", name, why));
             return Ok(1);
         }
     }
@@ -3625,6 +3689,33 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
     let mut tflag = false;
     let mut pflag = false;
     let mut aflag = false;
+    let emit = |a: &str, kind: &str, p: &str, tflag: bool, pflag: bool, allow_which_fallback: bool| {
+        if name == "which" || pflag {
+            if kind == "file" || kind == "applet" {
+                io.out(p);
+                io.out("\n");
+            } else if allow_which_fallback && name == "which" {
+                io.out(a);
+                io.out("\n");
+            }
+        } else if tflag {
+            io.out(if kind == "applet" { "file" } else { kind });
+            io.out("\n");
+        } else {
+            io.out(a);
+            io.out(match kind {
+                "keyword" => " is a shell keyword\n",
+                "function" => " is a function\n",
+                "builtin" => " is a shell builtin\n",
+                "applet" => " is a flash-sh applet (built-in coreutils)\n",
+                _ => " is ",
+            });
+            if !matches!(kind, "keyword" | "function" | "builtin" | "applet") {
+                io.out(p);
+                io.out("\n");
+            }
+        }
+    };
     for a in args {
         match a.as_str() {
             "-t" => {
@@ -3643,10 +3734,9 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             _ => {}
         }
         if aflag {
-            // every meaning of the name, in lookup order (keyword, function, builtin, applet, PATH)
             let mut all: Vec<(String, String)> = vec![];
-            const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function", "[[", "]]", "{", "}", "!", "in", "time"];
-            if KW.contains(&a.as_str()) {
+            const KW: &str = "if then else elif fi case esac for while until do done function [[ ]] { } ! in time";
+            if KW.split(' ').any(|x| x == a.as_str()) {
                 all.push(("keyword".into(), a.clone()));
             }
             if sh.funcs.contains_key(a.as_str()) {
@@ -3676,59 +3766,23 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             }
             if all.is_empty() {
                 if name == "type" && !tflag {
-                    sh.errmsg(io, &format!("type: {}: not found", a));
+                    sh.errf(io, format_args!("type: {}: not found", a));
                 }
                 st = 1;
             }
             for (kind, p) in all {
-                if name == "which" || pflag {
-                    if kind == "file" || kind == "applet" {
-                        io.out(&format!("{}\n", p));
-                    }
-                } else if tflag {
-                    let k = if kind == "applet" { "file" } else { kind.as_str() };
-                    io.out(&format!("{}\n", k));
-                } else {
-                    let s = match kind.as_str() {
-                        "keyword" => format!("{} is a shell keyword", a),
-                        "function" => format!("{} is a function", a),
-                        "builtin" => format!("{} is a shell builtin", a),
-                        "applet" => format!("{} is a flash-sh applet (built-in coreutils)", a),
-                        _ => format!("{} is {}", a, p),
-                    };
-                    io.out(&format!("{}\n", s));
-                }
+                emit(a, &kind, &p, tflag, pflag, false);
             }
             continue;
         }
         match describe_cmd(sh, a) {
             None => {
                 if name == "type" && !tflag {
-                    sh.errmsg(io, &format!("type: {}: not found", a));
+                    sh.errf(io, format_args!("type: {}: not found", a));
                 }
                 st = 1;
             }
-            Some((kind, p)) => {
-                if name == "which" || pflag {
-                    if kind == "file" || kind == "applet" {
-                        io.out(&format!("{}\n", p));
-                    } else if name == "which" {
-                        io.out(&format!("{}\n", a));
-                    }
-                } else if tflag {
-                    let k = if kind == "applet" { "file" } else { kind.as_str() };
-                    io.out(&format!("{}\n", k));
-                } else {
-                    let s = match kind.as_str() {
-                        "keyword" => format!("{} is a shell keyword", a),
-                        "function" => format!("{} is a function", a),
-                        "builtin" => format!("{} is a shell builtin", a),
-                        "applet" => format!("{} is a flash-sh applet (built-in coreutils)", a),
-                        _ => format!("{} is {}", a, p),
-                    };
-                    io.out(&format!("{}\n", s));
-                }
-            }
+            Some((kind, p)) => emit(a, &kind, &p, tflag, pflag, true),
         }
     }
     st
@@ -3849,16 +3903,21 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut st = 0;
     for s in sigs {
         match trap_name(s) {
-            Some(name) => match &action {
-                None => {
-                    sh.traps.remove(&name);
+            Some(name) => {
+                if name == "DEBUG" {
+                    sh.trap_debug_gen = sh.trap_debug_gen.wrapping_add(1);
                 }
-                Some(a) => {
-                    sh.traps.insert(name, a.clone());
+                match &action {
+                    None => {
+                        sh.traps.remove(&name);
+                    }
+                    Some(a) => {
+                        sh.traps.insert(name, a.clone());
+                    }
                 }
-            },
+            }
             None => {
-                sh.errmsg(io, &format!("trap: {}: invalid signal specification", s));
+                sh.errf(io, format_args!("trap: {}: invalid signal specification", s));
                 st = 1;
             }
         }
@@ -3876,7 +3935,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let optstring = &args[0];
     let var = &args[1];
     if !crate::parser::is_name(var) {
-        sh.errmsg(io, &format!("getopts: `{}': not a valid identifier", var));
+        sh.errf(io, format_args!("getopts: `{}': not a valid identifier", var));
         return 1;
     }
     let params = if args.len() > 2 { &args[2..] } else { &sh.pos };
@@ -3915,7 +3974,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if silent {
             let _ = sh.set_var("OPTARG", c.to_string());
         } else {
-            sh.errmsg(io, &format!("illegal option -- {}", c));
+            sh.errf(io, format_args!("illegal option -- {}", c));
             let _ = sh.unset_var("OPTARG");
         }
     } else if takes {
@@ -3931,7 +3990,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 let _ = sh.set_var("OPTARG", c.to_string());
             } else {
                 let _ = sh.set_var(var, "?".into());
-                sh.errmsg(io, &format!("option requires an argument -- {}", c));
+                sh.errf(io, format_args!("option requires an argument -- {}", c));
             }
             optind += 1;
             sh.getopts_sub = 1;
@@ -3975,11 +4034,11 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> i32 {
     }
     if let Some(name) = dest {
         if !crate::parser::is_name(name) {
-            sh.errmsg(io, &format!("wait: '{}': not a valid identifier", name));
+            sh.errf(io, format_args!("wait: '{}': not a valid identifier", name));
             return 1;
         }
         if let Err(e) = sh.unset_var(name) {
-            sh.errmsg(io, &format!("wait: {}", e));
+            sh.errf(io, format_args!("wait: {}", e));
             return 1;
         }
     }
@@ -3994,7 +4053,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> i32 {
             if let Some(i) = sh.jobs.find(id) {
                 indices.push(i);
             } else if sh.jobs.completed(id).is_none() {
-                sh.errmsg(io, &format!("wait: '{}': not a pid or valid job spec", id));
+                sh.errf(io, format_args!("wait: '{}': not a pid or valid job spec", id));
             }
         }
         if sh.jobs.list.is_empty() || (!args.is_empty() && indices.is_empty()) { return 127; }
@@ -4021,11 +4080,11 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> i32 {
             };
             if result.is_none() {
                 if id.starts_with('%') {
-                    sh.errmsg(io, &format!("wait: {}: no such job", id));
+                    sh.errf(io, format_args!("wait: {}: no such job", id));
                 } else if id.parse::<u32>().is_ok() {
-                    sh.errmsg(io, &format!("wait: pid {} is not a child of this shell", id));
+                    sh.errf(io, format_args!("wait: pid {} is not a child of this shell", id));
                 } else {
-                    sh.errmsg(io, &format!("wait: '{}': not a pid or valid job spec", id));
+                    sh.errf(io, format_args!("wait: '{}': not a pid or valid job spec", id));
                 }
             }
         }
@@ -4054,7 +4113,7 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     'r' => running_only = true,
                     's' | 'n' => {}
                     _ => {
-                        sh.errmsg(io, &format!("jobs: -{}: invalid option", c));
+                        sh.errf(io, format_args!("jobs: -{}: invalid option", c));
                         return 2;
                     }
                 }
@@ -4132,7 +4191,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             match jobs::sig_num(&v) {
                 Some(n) => sig = n,
                 None => {
-                    sh.errmsg(io, &format!("kill: {}: invalid signal specification", v));
+                    sh.errf(io, format_args!("kill: {}: invalid signal specification", v));
                     return 1;
                 }
             }
@@ -4140,7 +4199,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             match jobs::sig_num(&a[1..]) {
                 Some(n) => sig = n,
                 None => {
-                    sh.errmsg(io, &format!("kill: {}: invalid signal specification", &a[1..]));
+                    sh.errf(io, format_args!("kill: {}: invalid signal specification", &a[1..]));
                     return 1;
                 }
             }
@@ -4170,7 +4229,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         io.out(&format!("{}\n", name));
                     }
                     None => {
-                        sh.errmsg(io, &format!("kill: {}: invalid signal specification", t));
+                        sh.errf(io, format_args!("kill: {}: invalid signal specification", t));
                         st = 1;
                     }
                 }
@@ -4180,7 +4239,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         io.out(&format!("{}\n", n));
                     }
                     None => {
-                        sh.errmsg(io, &format!("kill: {}: invalid signal specification", t));
+                        sh.errf(io, format_args!("kill: {}: invalid signal specification", t));
                         st = 1;
                     }
                 }
@@ -4199,7 +4258,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             if let Some(k) = j.find(t) {
                 if !jobs::signal_entry(&j.list[k], sig) {
                     if sig != 0 {
-                        sh.errmsg(io, &format!("kill: ({}) - No such process", t));
+                        sh.errf(io, format_args!("kill: ({}) - No such process", t));
                     }
                     st = 1;
                 }
@@ -4207,14 +4266,14 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         }
         if t.starts_with('%') {
-            sh.errmsg(io, &format!("kill: {}: no such job", t));
+            sh.errf(io, format_args!("kill: {}: no such job", t));
             st = 1;
             continue;
         }
         let pid: u32 = match t.parse() {
             Ok(p) => p,
             Err(_) => {
-                sh.errmsg(io, &format!("kill: {}: arguments must be process or job IDs", t));
+                sh.errf(io, format_args!("kill: {}: arguments must be process or job IDs", t));
                 st = 1;
                 continue;
             }
@@ -4257,7 +4316,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         if !jobs::signal_pid(pid, sig) {
             if sig != 0 {
-                sh.errmsg(io, &format!("kill: ({}) - No such process", pid));
+                sh.errf(io, format_args!("kill: ({}) - No such process", pid));
             }
             st = 1;
         }
@@ -4269,10 +4328,12 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 mod builtin_table_tests {
     #[test]
     fn is_builtin_matches_list() {
-        for b in super::BUILTINS {
+        let mut count = 0;
+        for b in super::BUILTINS.split(' ') {
             assert!(super::is_builtin(b), "{}", b);
+            count += 1;
         }
-        assert_eq!(super::BUILTINS.len(), 52);
+        assert_eq!(count, 52);
         assert!(!super::is_builtin("ls") && !super::is_builtin("") && !super::is_builtin("[["));
     }
 }

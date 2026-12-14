@@ -250,7 +250,7 @@ impl Shell {
                     }
                     if self.opts.failglob {
                         let pat: String = field.iter().map(|x| x.c).collect();
-                        self.errmsg(io, &format!("no match: {}", pat));
+                        self.errf(io, format_args!("no match: {}", pat));
                         return Err(Flow::Exit(1));
                     }
                 }
@@ -535,7 +535,11 @@ impl Shell {
         }
         let star = matches!(pe.sub, Subscript::Star);
         if matches!(name, "FUNCNAME" | "BASH_SOURCE") {
-            let stack = if name == "FUNCNAME" { &self.func_names } else { &self.source_stack };
+            let stack: &[String] = if name == "FUNCNAME" {
+                &self.func_names
+            } else {
+                self.rare.as_deref().map_or(&[], |r| r.source_stack.as_slice())
+            };
             let mut values: Vec<_> = stack.iter().rev().cloned().collect();
             if name == "FUNCNAME" && !values.is_empty() { values.push("main".into()); }
             if let Subscript::Index(w) = &pe.sub {
@@ -582,7 +586,7 @@ impl Shell {
                         Some(Value::Arr(m)) => m.len(),
                         Some(Value::Assoc(m)) => m.len(),
                         _ if self.opts.nounset => {
-                            self.errmsg(io, &format!("{}: unbound variable", name));
+                            self.errf(io, format_args!("{}: unbound variable", name));
                             return Err(Flow::Exit(1));
                         }
                         Some(Value::Str(_) | Value::Int(_)) => 1,
@@ -608,7 +612,7 @@ impl Shell {
                     }
                 }
                 names.retain(|n| self.lookup(n).map_or(false, |v| !v.unset));
-                names.sort_unstable();
+                crate::applets::sort_strs(&mut names);
                 self.emit_list(names, u8::from(*star), dq, acc);
                 return Ok(());
             }
@@ -632,6 +636,7 @@ impl Shell {
                     }
                     ('A', Some(v)) => {
                         let flags = v.flags();
+                        let name = self.ref_name(&pe.name);
                         let body = match &v.val {
                             Value::Str(x) => quote_q(x),
                             Value::Int(n) => quote_q(&n.to_string()),
@@ -639,13 +644,16 @@ impl Shell {
                             Value::Assoc(m) => format!("({} )", m.iter().map(|(k, x)| format!("[{}]={}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")),
                         };
                         if flags.is_empty() {
-                            vec![format!("{}={}", pe.name, body)]
+                            vec![format!("{}={}", name, body)]
+                        } else if matches!(pe.sub, Subscript::At) {
+                            vec!["declare".into(), format!("-{}", flags), format!("{}={}", name, body)]
                         } else {
-                            vec![format!("declare -{} {}={}", flags, pe.name, body)]
+                            vec![format!("declare -{} {}={}", flags, name, body)]
                         }
                     }
                     (_, Some(v)) => {
                         // K / k: key value pairs
+                        let is_assoc = matches!(&v.val, Value::Assoc(m) if !m.is_empty());
                         let pairs: Vec<(String, String)> = match &v.val {
                             Value::Str(x) => vec![("0".into(), x.clone())],
                             Value::Int(n) => vec![("0".into(), n.to_string())],
@@ -653,7 +661,11 @@ impl Shell {
                             Value::Assoc(m) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
                         };
                         if *t == 'K' {
-                            vec![pairs.iter().map(|(k, x)| format!("{} {}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")]
+                            let mut s = pairs.iter().map(|(k, x)| format!("{} {}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ");
+                            if is_assoc {
+                                s.push(' ');
+                            }
+                            vec![s]
                         } else {
                             pairs.into_iter().flat_map(|(k, x)| [k, x]).collect()
                         }
@@ -759,11 +771,11 @@ impl Shell {
                         if missing {
                             let msg = self.expand_nosplit(w, io)?;
                             let msg = if msg.is_empty() {
-                                if is_unset { "parameter null or not set".to_string() } else { "parameter null or not set".to_string() }
+                                "parameter null or not set".to_string()
                             } else {
                                 msg
                             };
-                            self.errmsg(io, &format!("{}: {}", pe.name, msg));
+                            self.errf(io, format_args!("{}: {}", pe.name, msg));
                             return Err(Flow::Exit(self.fatal_status()));
                         }
                     }
@@ -858,7 +870,7 @@ impl Shell {
         let w = match crate::parser::parse_subscript(inner) {
             Ok(w) if inert_parts(&w.parts) => w,
             _ => {
-                self.errmsg(io, &format!("{}: bad array subscript", t));
+                self.errf(io, format_args!("{}: bad array subscript", t));
                 return Ok(Err(TargetErr::BadSub));
             }
         };
@@ -891,7 +903,7 @@ impl Shell {
             // an unset positional (`${!1}` with no arguments) expands to nothing, or
             // under `set -u` is "!1: unbound variable"
             PVal::Unset if crate::parser::is_name(&pe.name) => {
-                self.errmsg(io, &format!("{}: invalid indirect expansion", pe.name));
+                self.errf(io, format_args!("{}: invalid indirect expansion", pe.name));
                 return Err(Flow::Exit(1));
             }
             PVal::Unset => return Ok(Ind::Unbound),
@@ -902,7 +914,7 @@ impl Shell {
         match indirect_target(&target) {
             Some(t) => Ok(Ind::Param(t)),
             None => {
-                self.errmsg(io, &format!("{}: invalid variable name", target));
+                self.errf(io, format_args!("{}: invalid variable name", target));
                 Err(Flow::Exit(1))
             }
         }
@@ -946,7 +958,7 @@ impl Shell {
                         PVal::List(l, _) => l.join(" "),
                         PVal::Unset => String::new(),
                     };
-                    self.errmsg(io, &format!("{}: invalid variable name", shown_t));
+                    self.errf(io, format_args!("{}: invalid variable name", shown_t));
                     return Err(Flow::Exit(1));
                 }
                 let assoc = matches!(self.lookup(&target_pe.name).map(|v| &v.val), Some(Value::Assoc(_)));
@@ -997,13 +1009,13 @@ impl Shell {
                         return Ok(());
                     }
                     ParamOp::Assign(..) if missing => {
-                        self.errmsg(io, &format!("{}: cannot assign in this way", shown));
+                        self.errf(io, format_args!("{}: cannot assign in this way", shown));
                         return Err(Flow::Exit(1));
                     }
                     ParamOp::Error(..) if missing => {
                         let msg = self.expand_nosplit(w, io)?;
                         let msg = if msg.is_empty() { "parameter null or not set".to_string() } else { msg };
-                        self.errmsg(io, &format!("{}: {}", shown, msg));
+                        self.errf(io, format_args!("{}: {}", shown, msg));
                         return Err(Flow::Exit(self.fatal_status()));
                     }
                     _ => {}
@@ -1039,7 +1051,7 @@ impl Shell {
                 Subscript::Star => format!("!{}[*]", pe.name),
                 Subscript::Index(_) => format!("!{}[...]", pe.name),
             };
-            self.errmsg(io, &format!("{}: unbound variable", shown));
+            self.errf(io, format_args!("{}: unbound variable", shown));
             return Err(Flow::Exit(self.fatal_status()));
         }
         Ok(())
@@ -1051,7 +1063,7 @@ impl Shell {
                 Subscript::None => pe.name.clone(),
                 _ => format!("{}[...]", pe.name),
             };
-            self.errmsg(io, &format!("{}: unbound variable", shown));
+            self.errf(io, format_args!("{}: unbound variable", shown));
             return Err(Flow::Exit(self.fatal_status()));
         }
         Ok(())
@@ -1124,7 +1136,8 @@ impl Shell {
             ParamOp::Replace(mode, pw, rw) => {
                 let pat_chars = self.expand_tagged(pw, true, io)?;
                 let pat_empty = pat_chars.is_empty();
-                let pat = pattern::compile(&pat_chars);
+                let mut pat = pattern::compile(&pat_chars);
+                pat.nocase = self.opts.nocasematch;
                 let rep = self.expand_tagged(rw, true, io)?;
                 let expand_amp = rep.iter().any(|&(c, q)| !q && c == '&')
                     && !self.opts.misc_shopt.iter().any(|x| x == "patsub_replacement");
@@ -1143,7 +1156,7 @@ impl Shell {
                         let l = self.arith_word(lw, io)?;
                         if l < 0 {
                             if n + l < start {
-                                self.errmsg(io, &format!("{}: substring expression < 0", l));
+                                self.errf(io, format_args!("{}: substring expression < 0", l));
                                 return Err(Flow::Exit(1));
                             }
                             n + l
@@ -1290,7 +1303,7 @@ impl Shell {
                 }
                 let dot_ok = comp.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob || globignore_set;
                 let mut names = self.list_dir(base);
-                names.sort_unstable();
+                crate::applets::sort_strs(&mut names);
                 for name in names {
                     if name.starts_with('.') && !dot_ok {
                         continue;
@@ -1320,7 +1333,7 @@ impl Shell {
                 base != "." && base != ".." && !pats.iter().any(|p| p.matches(r))
             });
         }
-        results.sort_unstable();
+        crate::applets::sort_strs(&mut results);
         results.dedup();
         results
     }
@@ -1657,6 +1670,24 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
             Some('W') => o.push_str(sh.get_str("PWD").unwrap_or_default().rsplit('/').next().unwrap_or("")),
             Some('h') | Some('H') => o.push_str(&sh.get_str("HOSTNAME").or_else(|| sh.get_str("COMPUTERNAME")).unwrap_or_default()),
             Some('[') | Some(']') => {}
+            Some(d @ '0'..='7') => {
+                let mut v = (d as u32) - ('0' as u32);
+                for _ in 0..2 {
+                    match it.peek() {
+                        Some(&n @ '0'..='7') => {
+                            v = v * 8 + (n as u32) - ('0' as u32);
+                            it.next();
+                        }
+                        _ => break,
+                    }
+                }
+                let b = (v & 0xff) as u8;
+                if b < 0x80 {
+                    o.push(b as char);
+                } else {
+                    o.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+                }
+            }
             Some(x) => {
                 o.push('\\');
                 o.push(x);

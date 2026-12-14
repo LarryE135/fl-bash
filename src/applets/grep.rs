@@ -662,7 +662,7 @@ fn walk(dir: &str, o: &Opts, out: &mut Vec<String>) {
             return;
         }
     };
-    entries.sort_unstable_by(crate::applets::cmp_dir_entry);
+    crate::applets::sort_dir_entries(&mut entries);
     for e in entries {
         let name = e.file_name().to_string_lossy().to_string();
         let full = if dir == "." && false { name.clone() } else if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
