@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5+main.4e11255",
-  "commit": "4e112553b3016dcb36d0175a8ba89255c3c47811",
-  "binary_sha256": "b34311230e632f3c3cf5b5b621ddec87f92607d9ed50c68f7d0033f70df603fd",
+  "version": "1.0.5+main.ed28a48",
+  "commit": "ed28a4811e65dc8182b41358ef21a9985fdbc664",
+  "binary_sha256": "648e0d7f5f51ce36acd02d914c84d42d080c5f4b2d740921284a43c2bbbad2dc",
   "suite": "flash-sh winsuite",
   "mode": "out",
   "summary": {
@@ -240,7 +240,7 @@
       "category": "agent",
       "exit": "0",
       "got": "127",
-      "ms": 86,
+      "ms": 81,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-running with 2 args\r\n退出码：预期 0，实际 127\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\18\\case.sh: line 8: chmod: command not found\n",
       "refdiff": []
@@ -250,7 +250,7 @@
       "category": "cond",
       "exit": "0",
       "got": "0",
-      "ms": 80,
+      "ms": 67,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 3 行起 @@\r\n f\r\n d\r\n-L\r\n",
       "stderr": "ln: failed to create link 'l': 客户端没有所需的特权。\n",
       "refdiff": []
@@ -260,7 +260,7 @@
       "category": "cond",
       "exit": "0",
       "got": "1",
-      "ms": 110,
+      "ms": 103,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 4 行起 @@\r\n w\r\n nx\r\n-x\r\n退出码：预期 0，实际 1\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\237\\case.sh: line 4: chmod: command not found\n<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\237\\case.sh: line 4: chmod: command not found\n",
       "refdiff": []
@@ -270,7 +270,7 @@
       "category": "coreutils",
       "exit": "0",
       "got": "127",
-      "ms": 93,
+      "ms": 70,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 6 行起 @@\r\n efgh\r\n ij\r\n-cba\r\n退出码：预期 0，实际 127\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\272\\case.sh: line 4: rev: command not found\n",
       "refdiff": []
@@ -280,7 +280,7 @@
       "category": "coreutils",
       "exit": "0",
       "got": "0",
-      "ms": 53,
+      "ms": 145,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-link\r\n-r/s/f\r\n",
       "stderr": "ln: failed to create link 'lnk': 客户端没有所需的特权。\n<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\275\\case.sh: line 4: readlink: command not found\ncat: lnk: No such file or directory\n",
       "refdiff": []
@@ -290,7 +290,7 @@
       "category": "coreutils",
       "exit": "0",
       "got": "127",
-      "ms": 133,
+      "ms": 98,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 3 行起 @@\r\n 900150983cd24fb0d6963f7d28e17f72  -\r\n ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\r\n-a9993e364706816aba3e25717850c26c9cd0d89d  -\r\n退出码：预期 0，实际 127\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\277\\case.sh: line 4: sha1sum: command not found\n",
       "refdiff": []
@@ -300,7 +300,7 @@
       "category": "coreutils",
       "exit": "0",
       "got": "0",
-      "ms": 83,
+      "ms": 47,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 2 行起 @@\r\n 5\r\n-5\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\281\\case.sh: line 4: stat: command not found\n",
       "refdiff": []
@@ -310,7 +310,7 @@
       "category": "crlf",
       "exit": "0",
       "got": "0",
-      "ms": 61,
+      "ms": 46,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-3\r\n+2\r\n",
       "stderr": "",
       "refdiff": [
@@ -322,7 +322,7 @@
       "category": "crlf",
       "exit": "0",
       "got": "0",
-      "ms": 91,
+      "ms": 59,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-2\r\n+1\r\n",
       "stderr": "",
       "refdiff": []
@@ -332,7 +332,7 @@
       "category": "function",
       "exit": "0",
       "got": "1",
-      "ms": 45,
+      "ms": 66,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-bottom\r\n退出码：预期 0，实际 1\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\375\\case.sh: line 4: d: maximum function nesting level exceeded (200)\n",
       "refdiff": []
@@ -342,7 +342,7 @@
       "category": "read",
       "exit": "0",
       "got": "0",
-      "ms": 104,
+      "ms": 95,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-0000000   a   b  \\r\r\n+0000000   a   b\r\n",
       "stderr": "",
       "refdiff": []
@@ -352,7 +352,7 @@
       "category": "read",
       "exit": "0",
       "got": "0",
-      "ms": 2143,
+      "ms": 2078,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-rc=142\r\n+rc=1\r\n",
       "stderr": "",
       "refdiff": []
@@ -362,7 +362,7 @@
       "category": "scope",
       "exit": "0",
       "got": "2",
-      "ms": 83,
+      "ms": 84,
       "diff": "--- 预期 (.out, bash 5.2)\r\n+++ flash-sh\r\n@@ 第 1 行起 @@\r\n-got:hi\r\n退出码：预期 0，实际 2\r\n",
       "stderr": "<USERPROFILE>\\AppData\\Local\\Temp\\fsh-ws-<TMP>\\652\\case.sh: line 4: syntax error near unexpected token `};'\n",
       "refdiff": []

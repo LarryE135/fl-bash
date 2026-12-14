@@ -1,8 +1,8 @@
 {
   "schema": "fl-bash-compat-edge-baseline-v1",
-  "version": "1.0.5+main.4e11255",
-  "commit": "4e112553b3016dcb36d0175a8ba89255c3c47811",
-  "binary_sha256": "b34311230e632f3c3cf5b5b621ddec87f92607d9ed50c68f7d0033f70df603fd",
+  "version": "1.0.5+main.ed28a48",
+  "commit": "ed28a4811e65dc8182b41358ef21a9985fdbc664",
+  "binary_sha256": "648e0d7f5f51ce36acd02d914c84d42d080c5f4b2d740921284a43c2bbbad2dc",
   "platform": "win32",
   "bash": "GNU bash, version 5.3.15(1)-release (x86_64-pc-cygwin)",
   "flash": "flash-sh 1.0.5 (bash-compatible subset)",
@@ -9886,13 +9886,13 @@
           "bash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "case.sh: line 1: wait: pid 1922 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 1851 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "case.sh: line 1: wait: pid 4704000 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 4236000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -9903,13 +9903,13 @@
           "bash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "flash-sh: line 1: wait: pid 1931 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1857 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "flash-sh: line 1: wait: pid 4428000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4408000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -9920,13 +9920,13 @@
           "bash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "flash-sh: line 1: wait: pid 1931 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1857 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "0\n127\n",
-            "err": "flash-sh: line 1: wait: pid 4612000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4236000 is not a child of this shell\n",
             "files": {}
           }
         }
@@ -10060,13 +10060,13 @@
           "bash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "case.sh: line 1: wait: pid 1569 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 1635 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "case.sh: line 1: wait: pid 4692000 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 4904000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -10077,13 +10077,13 @@
           "bash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "flash-sh: line 1: wait: pid 23 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1652 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "flash-sh: line 1: wait: pid 4396000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4980000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -10094,13 +10094,13 @@
           "bash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "flash-sh: line 1: wait: pid 23 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1652 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "sub=127\nmain=3\n",
-            "err": "flash-sh: line 1: wait: pid 4036000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4892000 is not a child of this shell\n",
             "files": {}
           }
         }
@@ -10118,13 +10118,13 @@
           "bash": {
             "rc": 0,
             "out": "127\n",
-            "err": "case.sh: line 1: wait: pid 1568 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 1641 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "127\n",
-            "err": "case.sh: line 1: wait: pid 4712000 is not a child of this shell\n",
+            "err": "case.sh: line 1: wait: pid 4208000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -10135,13 +10135,13 @@
           "bash": {
             "rc": 0,
             "out": "127\n",
-            "err": "flash-sh: line 1: wait: pid 1577 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1648 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "127\n",
-            "err": "flash-sh: line 1: wait: pid 4564000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4980000 is not a child of this shell\n",
             "files": {}
           }
         },
@@ -10152,13 +10152,13 @@
           "bash": {
             "rc": 0,
             "out": "127\n",
-            "err": "flash-sh: line 1: wait: pid 1577 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 1648 is not a child of this shell\n",
             "files": {}
           },
           "flash": {
             "rc": 0,
             "out": "127\n",
-            "err": "flash-sh: line 1: wait: pid 4700000 is not a child of this shell\n",
+            "err": "flash-sh: line 1: wait: pid 4492000 is not a child of this shell\n",
             "files": {}
           }
         }

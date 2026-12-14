@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5+main.4e11255",
-  "commit": "4e112553b3016dcb36d0175a8ba89255c3c47811",
-  "binary_sha256": "b34311230e632f3c3cf5b5b621ddec87f92607d9ed50c68f7d0033f70df603fd",
+  "version": "1.0.5+main.ed28a48",
+  "commit": "ed28a4811e65dc8182b41358ef21a9985fdbc664",
+  "binary_sha256": "648e0d7f5f51ce36acd02d914c84d42d080c5f4b2d740921284a43c2bbbad2dc",
   "passed": 30,
   "total": 30,
   "results": [
@@ -68,7 +68,7 @@
     {
       "name": "job-timeout-124",
       "ok": true,
-      "detail": "rc=124 elapsed=2.02s err=flash-sh: timed out after 2s, process tree killed\n"
+      "detail": "rc=124 elapsed=2.01s err=flash-sh: timed out after 2s, process tree killed\n"
     },
     {
       "name": "job-timeout-tree-killed",
