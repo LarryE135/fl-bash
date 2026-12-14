@@ -1,8 +1,10 @@
 ================ META ================
-commit: ed28a4811e65dc8182b41358ef21a9985fdbc664
-flash-sh Dist (BUILD_STD=1): 1804288 bytes  sha256=648e0d7f5f51ce36acd02d914c84d42d080c5f4b2d740921284a43c2bbbad2dc
-flash-sh Stable Release    : 2255872 bytes  sha256=a8756901ba66d91eecfd167bcf4b225c7afbca00d5478f7c5d83d7a9b3be2cbc
+release: v1.0.6
+commit: dbc4fa28d0ecd61943d80632c95ce7bc6d2003ff
+flash-sh Dist (BUILD_STD=1): 1804288 bytes  sha256=dcd36207e32f0fda1b701c24dee946d5d071a976794266f4540526ec1fdd8051
+flash-sh Stable Release    : 2258432 bytes  sha256=5b1fdddded159d8ae3e43b6ec8446b84302435874b6c25c4686a6dc628ab0e89
 reference bash             : GNU bash, version 5.3.15(1)-release (x86_64-pc-cygwin)
+main CI                    : https://github.com/LarryE135/fl-bash/actions/runs/49324080693 (Linux + Windows success)
 
 ================ COMPAT-EDGE --suite all (908 IDs, 2680 runs) ================
 file: 886 tests, 8 differences (8 behavior, 0 stderr-presence), 31 stderr-text only
@@ -17,95 +19,46 @@ Dist vs Stable parity: 908/908 identical (0 regressions)
 ================ COMPAT-EDGE --suite all --modes c --no-inproc (886 runs) ================
 c: 886 tests, 9 differences, 31 stderr-text only (0 regressions vs baseline)
 
-================ DOWNSTREAM FOCUSED SUITES (Windows Git Bash file mode) ================
-incremental     : 48/48 exact (0 differences)
-saturation      : 13/14 exact (1 ref-env diff: sweep-tools/grep-binary-inversion vs MSYS2 grep; verified in Rust)
-stream-io       : 10/10 behavior match (0 behavior diffs, 3 stderr-text only)
-applet-data     : 13/14 exact (1 intentional skip TXT-07: applet-cut/gnu-9-7-character-option)
-module-grammar  : 9/9 exact (0 differences)
-module-arith    : 10/10 behavior match (0 behavior diffs, 2 stderr-text only)
-module-awk-sed  : 14/16 exact (2 intentional skips SED-03: longest-regular-expression-alternative)
-module-datetime : 15/20 exact (5 Linux-only zoneinfo DST / negative-mtime NTFS diffs; Linux retest pending)
-filesystem      : Linux-oriented suite (19 cases; FS-01..10 verified in Rust; Linux retest pending)
-launch-env      : Linux-oriented suite (20 cases; ENV-01..04 verified in Rust, ENV-05 intentional skip; Linux retest pending)
+================ DOWNSTREAM ROUND-2 (a1cdea4 10 MODULES) ================
+bytes focus        : 23/23 exact
+sed-address focus  : 30/30 exact
+uniq focus         : 22/22 exact
+paste focus        : 20/20 exact
+nl focus           : 20/20 exact
+ranges focus       : 24/24 exact (1 hardcoded /usr/bin/head control skipped on Windows)
+sums focus         : 12/12 exact (8 Windows-illegal filename chars verified via Rust unit + Linux CI #[cfg(unix)])
+find/ls/realpath   : 33/33 Windows subset exact (Unix symlink/ctime cases verified in Linux CI #[cfg(unix)])
+matrix dedup       : 396/396 previously-failing groups resolved (0 remaining diffs)
 
-================ STANDBY PROTOCOL (5/5) ================
-{"env-cwd": true, "empty-stdin": true, "streams-exit": true, "long-frame": true, "timeout": true}
-
-================ BUILT-IN JQ (181/181 + 24 focused edge + 19 cmp_num checks) ================
-jq: 181/181 passed (compared with expected.json)
-jq edge_cases.json: 24/24 verified (JQ-01..08; plus 19/19 cmp_num decimal fast-path assertions)
-
-================ WINDOWS SPECIAL TESTS (30/30) ================
-PASS path-cd-posix-drive
-PASS path-cd-native
-PASS path-test-f-posix
-PASS path-home-pwd-posix
-PASS path-native-arg-conversion
-PASS path-roundtrip
-PASS path-tmp-mapping
-PASS path-dev-null
-PASS pathext-cmd
-PASS pathext-bat-exitcode
-PASS pathext-command-v
-PASS native-exe-in-path
-PASS job-timeout-124
-PASS job-timeout-tree-killed
-PASS job-timeout-nested-shell
-PASS job-kill-on-close
-PASS ctrl-break-exit-130
-PASS ctrl-break-tree-killed
-PASS ctrl-c-exit-130
-PASS ctrl-c-tree-killed
-PASS shebang-script
-PASS crlf-script-file
-PASS utf8-names-and-content
-PASS big-pipe
-PASS native-output-pipe
-PASS streams-and-exit
-PASS not-found-127
-PASS child-cwd
-PASS child-env-temp-assign
-PASS git-from-path
-
-================ CONFORMANCE vs GIT BASH (460/490) ================
-conformance (file mode): 460/490 passed (93.9%), new_fail vs v1.0.5: 0
-failed_ids: b2-md5, sums-check, arith-nounset-127, arith-error-messages, arith-error-prefixes, arith-int-assign-fatal, p3-defer-external-child-pipe, p3-defer-file-break-head, p3-defer-crlf-lines, p4-defer-test-t-and-p, p4-defer-external-sh-read-pipe, p4-defer-external-sh-read-heredoc, p4-defer-external-head-file, p4-defer-external-cat-pipe-midstream, p4-defer-applets-consume-rest, p4-defer-background-file-fd, p4-defer-cmdsub-file, p4-defer-subshell-file, p4-defer-dup-fd-redirect, p4-defer-sed-r-stdin, p4-defer-sed-e, p4-defer-herestring-midstream, p4-defer-while-read-nested-consumers, p4-defer-read-n-N-d-mixed, p4-defer-long-lines-pipe, p4-defer-pipe-writer-slow, p5-cmp-basic, umask-subshell-applies, umask-cmdsubst-pipeline, umask-cp-new-and-existing
-
-================ WINSUITE (772/785) ================
-passed: 772/785 (98.3%), new_fail vs v1.0.5: 0
-failed_ids: agent/heredoc-script-run, cond/files, cond/r-w-x, coreutils/nl-fold-rev, coreutils/realpath-ln, coreutils/sha-md5, coreutils/stat-size, crlf/cmdsub-keeps-cr, crlf/read-keeps-cr, function/recursion-depth, read/read-crlf-linux, read/t-timeout, scope/coproc-basic
-
-================ RUST CARGO TEST --RELEASE (70/70) ================
-unit tests: 46 passed; 0 failed
-compat_regressions: 24 passed; 0 failed (includes deep_v105_compat_regressions and downstream_feedback_regressions)
+================ STANDBY / JQ / MCP / WINTEST / CONFORMANCE / WINSUITE ================
+standby.py         : 5/5 passed
+jq/run.py          : 181/181 passed (plus 24/24 focused edge)
+MCP test/mcp.mjs   : 38/38 passed (unpacked fl-bash-mcp-1.0.6-win32-x64.zip)
+wintest.py         : 30/30 passed (plus Windows CI 30/30)
+conformance        : 460/490 passed (93.9%, new_fail vs v1.0.5: 0)
+winsuite           : 772/785 passed (98.3%, new_fail vs v1.0.5: 0)
+cargo test --release: 72/72 passed (47 unit + 25 compat_regressions)
 
 ================ PAIRED A/B BENCHMARKS vs OFFICIAL v1.0.5 DIST ================
 --- long ---
-  arith_loop             n=24 v1.0.5=  60.722ms  main=  60.196ms  median= -0.87%  paired= -0.38%
-  echo_printf            n=24 v1.0.5=  83.864ms  main=  86.101ms  median= +2.67%  paired= +3.37%
-  string_ops             n=24 v1.0.5=  83.610ms  main=  84.785ms  median= +1.40%  paired= +1.26%
-  func_calls             n=24 v1.0.5= 102.884ms  main= 104.757ms  median= +1.82%  paired= +1.79%
-  redirect               n=24 v1.0.5=  77.507ms  main=  78.567ms  median= +1.37%  paired= +1.69%
-  read_lines             n=24 v1.0.5= 127.371ms  main= 129.392ms  median= +1.59%  paired= +1.82%
+  arith_loop             n=24 v1.0.5=  61.545ms  v1.0.6=  59.584ms  median= -3.19%  paired= -2.19%
+  echo_printf            n=24 v1.0.5=  83.128ms  v1.0.6=  82.873ms  median= -0.31%  paired= +0.42%
+  string_ops             n=24 v1.0.5=  82.662ms  v1.0.6=  82.480ms  median= -0.22%  paired= -1.32%
+  func_calls             n=24 v1.0.5= 102.450ms  v1.0.6= 101.567ms  median= -0.86%  paired= +0.41%
+  redirect               n=24 v1.0.5=  78.585ms  v1.0.6=  78.409ms  median= -0.22%  paired= +0.67%
+  read_lines             n=24 v1.0.5= 133.620ms  v1.0.6= 136.941ms  median= +2.49%  paired= +4.03%
 --- compare ---
-  startup                n=60 v1.0.5=  14.697ms  main=  14.761ms  median= +0.43%  paired= -0.54%
-  arith_loop             n=20 v1.0.5=  21.751ms  main=  21.197ms  median= -2.55%  paired= -4.40%
-  pipeline               n=20 v1.0.5=  16.565ms  main=  16.624ms  median= +0.36%  paired= +1.49%
-  echo_printf            n=20 v1.0.5=  27.079ms  main=  26.670ms  median= -1.51%  paired= -1.47%
-  extern_100             n=6  v1.0.5=2199.440ms  main=2198.849ms  median= -0.03%  paired= +2.45%
-  string_ops             n=20 v1.0.5=  25.237ms  main=  25.234ms  median= -0.01%  paired= +0.80%
-  func_calls             n=20 v1.0.5=  27.792ms  main=  28.209ms  median= +1.50%  paired= +1.71%
-  coreutil_200           n=20 v1.0.5=  14.648ms  main=  14.669ms  median= +0.14%  paired= +0.48%
-  agent_mix              n=20 v1.0.5=  41.293ms  main=  40.489ms  median= -1.95%  paired= -0.49%
-  redirect               n=16 v1.0.5=  24.026ms  main=  26.047ms  median= +8.41%  paired= +8.78%
-  read_lines             n=16 v1.0.5=  33.297ms  main=  33.833ms  median= +1.61%  paired= +1.04%
-  read_chars             n=16 v1.0.5=  14.025ms  main=  14.421ms  median= +2.82%  paired= +4.92%
-  standby                n=50 v1.0.5=   1.942ms  main=   1.873ms  median= -3.56%  paired= -1.84%
-  standby_mix            n=20 v1.0.5=  30.386ms  main=  29.349ms  median= -3.41%  paired= -2.86%
---- downstream_applets ---
-  awk_sum_200k           n=20 v1.0.5=  30.381ms  main=  30.780ms  median= +1.31%  paired= +2.20%
-  sed_subst_200k         n=20 v1.0.5=  25.849ms  main=  25.432ms  median= -1.62%  paired= -0.37%
-  wc_l_200k_x10          n=20 v1.0.5=  21.680ms  main=  21.479ms  median= -0.93%  paired= -1.16%
-  jq_20k                 n=20 v1.0.5=  50.240ms  main=  50.354ms  median= +0.23%  paired= -0.68%
-  date_1000              n=20 v1.0.5=  16.255ms  main=  16.237ms  median= -0.11%  paired= -1.01%
+  startup                n=60 v1.0.5=  12.804ms  v1.0.6=  12.928ms  median= +0.97%  paired= +2.51%
+  arith_loop             n=20 v1.0.5=  21.729ms  v1.0.6=  20.998ms  median= -3.36%  paired= -2.62%
+  pipeline               n=20 v1.0.5=  15.958ms  v1.0.6=  16.198ms  median= +1.50%  paired= +2.48%
+  echo_printf            n=20 v1.0.5=  25.418ms  v1.0.6=  26.920ms  median= +5.91%  paired= +3.89%
+  extern_100             n=6  v1.0.5=2033.098ms  v1.0.6=2032.867ms  median= -0.01%  paired= +0.36%
+  string_ops             n=20 v1.0.5=  26.608ms  v1.0.6=  26.027ms  median= -2.18%  paired= -1.69%
+  func_calls             n=20 v1.0.5=  29.286ms  v1.0.6=  29.643ms  median= +1.22%  paired= -1.79%
+  coreutil_200           n=20 v1.0.5=  14.415ms  v1.0.6=  14.941ms  median= +3.65%  paired= -2.86%
+  agent_mix              n=20 v1.0.5=  40.958ms  v1.0.6=  41.119ms  median= +0.39%  paired= +2.31%
+  redirect               n=16 v1.0.5=  25.627ms  v1.0.6=  24.058ms  median= -6.12%  paired= -5.96%
+  read_lines             n=16 v1.0.5=  33.239ms  v1.0.6=  34.373ms  median= +3.41%  paired= +3.75%
+  read_chars             n=16 v1.0.5=  15.130ms  v1.0.6=  13.956ms  median= -7.76%  paired= -4.50%
+  standby                n=50 v1.0.5=   2.029ms  v1.0.6=   2.014ms  median= -0.72%  paired= +1.97%
+  standby_mix            n=20 v1.0.5=  28.705ms  v1.0.6=  28.180ms  median= -1.83%  paired= -0.21%

@@ -1,8 +1,8 @@
 {
   "schema": "fl-bash-compat-edge-baseline-v1",
   "version": "1.0.5+main.ed28a48",
-  "commit": "ed28a4811e65dc8182b41358ef21a9985fdbc664",
-  "binary_sha256": "648e0d7f5f51ce36acd02d914c84d42d080c5f4b2d740921284a43c2bbbad2dc",
+  "commit": "dbc4fa28d0ecd61943d80632c95ce7bc6d2003ff",
+  "binary_sha256": "dcd36207e32f0fda1b701c24dee946d5d071a976794266f4540526ec1fdd8051",
   "platform": "win32",
   "bash": "GNU bash, version 5.3.15(1)-release (x86_64-pc-cygwin)",
   "flash": "flash-sh 1.0.5 (bash-compatible subset)",
@@ -7442,5 +7442,6 @@
         }
       }
     }
-  ]
+  ],
+  "flash_version": "flash-sh 1.0.6 (bash-compatible subset)"
 }
