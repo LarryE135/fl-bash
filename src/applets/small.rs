@@ -16,7 +16,7 @@ pub fn nproc(args: &[String], io: &Io) -> i32 {
             match v.parse() {
                 Ok(n) => ignore = n,
                 Err(_) => {
-                    io.err(&format!("nproc: invalid number: '{}'\n", v));
+                    io.errf(format_args!("nproc: invalid number: '{}'\n", v));
                     return 1;
                 }
             }
@@ -25,7 +25,7 @@ pub fn nproc(args: &[String], io: &Io) -> i32 {
             match args.get(i).and_then(|v| v.parse().ok()) {
                 Some(n) => ignore = n,
                 None => {
-                    io.err(&format!("nproc: invalid number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or("")));
+                    io.errf(format_args!("nproc: invalid number: '{}'\n", args.get(i).map(|s| s.as_str()).unwrap_or("")));
                     return 1;
                 }
             }
@@ -36,7 +36,7 @@ pub fn nproc(args: &[String], io: &Io) -> i32 {
             io.out("nproc (flash-sh)\n");
             return 0;
         } else {
-            io.err(&format!("nproc: extra operand '{}'\n", a));
+            io.errf(format_args!("nproc: extra operand '{}'\n", a));
             return 1;
         }
         i += 1;
@@ -52,7 +52,7 @@ pub fn nproc(args: &[String], io: &Io) -> i32 {
         }
     }
     let n = n.saturating_sub(ignore).max(1);
-    io.out(&format!("{}\n", n));
+    io.outf(format_args!("{}\n", n));
     0
 }
 
@@ -69,11 +69,37 @@ fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<Box<dyn Read>> {
 
 /// `cmp [-s|--silent|--quiet] [-l|--verbose] [-b|--print-bytes] [-n|--bytes=LIMIT] FILE1 [FILE2]` (GNU diffutils
 /// subset). Exit 0 same, 1 different, 2 trouble.
+fn parse_cmp_skip(s: &str) -> Option<(u64, u64)> {
+    let parse_one = |t: &str| -> Option<u64> {
+        let (num, mult) = if let Some(p) = t.strip_suffix("KiB").or_else(|| t.strip_suffix('K')) {
+            (p, 1024u64)
+        } else if let Some(p) = t.strip_suffix("KB") {
+            (p, 1000u64)
+        } else if let Some(p) = t.strip_suffix("MiB").or_else(|| t.strip_suffix('M')) {
+            (p, 1024 * 1024)
+        } else if let Some(p) = t.strip_suffix("MB") {
+            (p, 1_000_000)
+        } else {
+            (t, 1)
+        };
+        num.parse::<u64>().ok()?.checked_mul(mult)
+    };
+    if let Some((a, b)) = s.split_once(':') {
+        Some((parse_one(a)?, parse_one(b)?))
+    } else {
+        let n = parse_one(s)?;
+        Some((n, n))
+    }
+}
+
+#[inline(never)]
 pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut silent = false;
     let mut verbose = false;
     let mut bytes = false;
     let mut limit: Option<u64> = None;
+    let mut skip1: u64 = 0;
+    let mut skip2: u64 = 0;
     let mut files: Vec<String> = vec![];
     let mut opts_done = false;
     let mut it = args.iter();
@@ -87,10 +113,15 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 verbose = true;
             } else if a == "--print-bytes" {
                 bytes = true;
+            } else if let Some(v) = a.strip_prefix("--ignore-initial=").map(str::to_owned).or_else(|| (a == "--ignore-initial").then(|| it.next().cloned()).flatten()) {
+                match parse_cmp_skip(&v) {
+                    Some((s1, s2)) => { skip1 = s1; skip2 = s2; }
+                    None => { io.errf(format_args!("cmp: invalid --ignore-initial value '{}'\n", v)); return 2; }
+                }
             } else if let Some(v) = a.strip_prefix("--bytes=").map(str::to_owned).or_else(|| (a == "--bytes").then(|| it.next().cloned()).flatten()) {
                 match v.parse::<u64>() {
                     Ok(n) => limit = Some(n),
-                    Err(_) => { io.err(&format!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
+                    Err(_) => { io.errf(format_args!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
                 }
             } else if !a.starts_with("--") {
                 let bs = a.as_bytes();
@@ -100,6 +131,17 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b's' => silent = true,
                         b'l' => verbose = true,
                         b'b' => bytes = true,
+                        b'i' => {
+                            let Some(v) = (k + 1 < bs.len()).then(|| &a[k + 1..]).or_else(|| it.next().map(String::as_str)) else {
+                                io.err("cmp: option requires an argument -- 'i'\n");
+                                return 2;
+                            };
+                            match parse_cmp_skip(v) {
+                                Some((s1, s2)) => { skip1 = s1; skip2 = s2; }
+                                None => { io.errf(format_args!("cmp: invalid --ignore-initial value '{}'\n", v)); return 2; }
+                            }
+                            break;
+                        }
                         b'n' => {
                             let Some(v) = (k + 1 < bs.len()).then(|| &a[k + 1..]).or_else(|| it.next().map(String::as_str)) else {
                                 io.err("cmp: option requires an argument -- 'n'\n");
@@ -107,19 +149,19 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             };
                             match v.parse::<u64>() {
                                 Ok(n) => limit = Some(n),
-                                Err(_) => { io.err(&format!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
+                                Err(_) => { io.errf(format_args!("cmp: invalid --bytes value '{}'\n", v)); return 2; }
                             }
                             break;
                         }
                         _ => {
-                            io.err(&format!("cmp: unrecognized option '{}'\n", a));
+                            io.errf(format_args!("cmp: unrecognized option '{}'\n", a));
                             return 2;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.err(&format!("cmp: unrecognized option '{}'\n", a));
+                io.errf(format_args!("cmp: unrecognized option '{}'\n", a));
                 return 2;
             }
         } else {
@@ -127,7 +169,7 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     }
     if files.is_empty() || files.len() > 2 {
-        io.err(&format!("cmp: {}\n", if files.is_empty() { "missing operand" } else { "extra operand" }));
+        io.errf(format_args!("cmp: {}\n", if files.is_empty() { "missing operand" } else { "extra operand" }));
         return 2;
     }
     if files.len() == 1 {
@@ -137,17 +179,23 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut r1 = match open_in(&n1, io, cwd) {
         Ok(r) => BufReader::with_capacity(64 * 1024, r),
         Err(e) => {
-            if !silent { io.err(&format!("cmp: {}: {}\n", n1, crate::shell::io_err_text(&e))); }
+            if !silent { io.errf(format_args!("cmp: {}: {}\n", n1, crate::shell::io_err_text(&e))); }
             return 2;
         }
     };
     let mut r2 = match open_in(&n2, io, cwd) {
         Ok(r) => BufReader::with_capacity(64 * 1024, r),
         Err(e) => {
-            if !silent { io.err(&format!("cmp: {}: {}\n", n2, crate::shell::io_err_text(&e))); }
+            if !silent { io.errf(format_args!("cmp: {}: {}\n", n2, crate::shell::io_err_text(&e))); }
             return 2;
         }
     };
+    if skip1 > 0 {
+        let _ = std::io::copy(&mut (&mut r1).take(skip1), &mut std::io::sink());
+    }
+    if skip2 > 0 {
+        let _ = std::io::copy(&mut (&mut r2).take(skip2), &mut std::io::sink());
+    }
     let out_fd = match io.fds[1].as_deref() {
         Some(f) => f,
         None => return 2,
@@ -171,11 +219,11 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if !silent {
                 let short = if g1 == 0 { &n1 } else { &n2 };
                 if byte == 0 {
-                    io.err(&format!("cmp: EOF on {} which is empty\n", short));
+                    io.errf(format_args!("cmp: EOF on {} which is empty\n", short));
                 } else if last == b'\n' {
-                    io.err(&format!("cmp: EOF on {} after byte {}, line {}\n", short, byte, line - 1));
+                    io.errf(format_args!("cmp: EOF on {} after byte {}, line {}\n", short, byte, line - 1));
                 } else {
-                    io.err(&format!("cmp: EOF on {} after byte {}, in line {}\n", short, byte, line));
+                    io.errf(format_args!("cmp: EOF on {} after byte {}, in line {}\n", short, byte, line));
                 }
             }
             let _ = out.flush();

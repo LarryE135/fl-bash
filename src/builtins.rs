@@ -42,7 +42,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "pwd" => {
             let phys = args.iter().any(|a| a == "-P");
             let p = if phys { std::fs::canonicalize(&sh.cwd).unwrap_or(sh.cwd.clone()) } else { sh.cwd.clone() };
-            io.out(&format!("{}\n", path::to_posix(&p)));
+            io.outf(format_args!("{}\n", path::to_posix(&p)));
             0
         }
         "export" | "local" | "declare" | "typeset" | "readonly" => {
@@ -397,6 +397,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
     })
 }
 
+#[inline(never)]
 fn print_dirs(sh: &Shell, io: &Io) {
     let mut v = vec![path::to_posix(&sh.cwd)];
     if let Some(r) = sh.rare.as_deref() {
@@ -444,7 +445,7 @@ fn echo(sh: &Shell, args: &[String], io: &Io) -> i32 {
             out.push(b' ');
         }
         if esc {
-            let (bs, st) = interpret_escapes_bytes(a, true, true);
+            let (bs, st) = interpret_escapes_bytes(a, 1, true);
             out.extend_from_slice(&bs);
             if st {
                 stop = true;
@@ -472,7 +473,8 @@ fn push_char_raw(out: &mut Vec<u8>, c: char) {
 
 /// Byte-accurate backslash escapes for `echo -e`, `printf %b`, and `${v@E}`.
 /// `\xHH` and octal `\NNN` / `\0NNN` emit raw bytes; `\uXXXX` / `\UXXXXXXXX` emit UTF-8.
-pub fn interpret_escapes_bytes(s: &str, echo_style: bool, allow_stop_c: bool) -> (Vec<u8>, bool) {
+/// `oct_mode`: 0 = `$'...'`/`@E` (`\ddd`), 1 = `echo -e` (`\0ddd`), 2 = `printf %b` (`\0ddd` or `\ddd`).
+pub fn interpret_escapes_bytes(s: &str, oct_mode: u8, allow_stop_c: bool) -> (Vec<u8>, bool) {
     let cs: Vec<char> = s.chars().collect();
     let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -496,7 +498,7 @@ pub fn interpret_escapes_bytes(s: &str, echo_style: bool, allow_stop_c: bool) ->
             'e' | 'E' => out.push(0x1b),
             '\\' => out.push(b'\\'),
             'c' if allow_stop_c => return (out, true),
-            '0' if echo_style => {
+            '0' if oct_mode >= 1 => {
                 let mut v = 0u32;
                 let mut k = 0;
                 while k < 3 && i < cs.len() && cs[i].is_digit(8) {
@@ -506,7 +508,7 @@ pub fn interpret_escapes_bytes(s: &str, echo_style: bool, allow_stop_c: bool) ->
                 }
                 out.push((v & 0xff) as u8);
             }
-            '0'..='7' if !echo_style => {
+            '0'..='7' if oct_mode != 1 => {
                 let mut v = e.to_digit(8).unwrap();
                 let mut k = 1;
                 while k < 3 && i < cs.len() && cs[i].is_digit(8) {
@@ -557,10 +559,11 @@ pub fn interpret_escapes_bytes(s: &str, echo_style: bool, allow_stop_c: bool) ->
 
 /// Backslash escapes for `${v@E}`. Returns (encoded_text, saw \c).
 pub fn interpret_escapes(s: &str, echo_style: bool) -> (String, bool) {
-    let (bs, stop) = interpret_escapes_bytes(s, echo_style, echo_style);
+    let (bs, stop) = interpret_escapes_bytes(s, u8::from(echo_style), echo_style);
     (crate::shell::encode_raw_bytes(&bs), stop)
 }
 
+#[inline(never)]
 fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut symbolic = false;
     let mut reusable = false;
@@ -599,14 +602,14 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             let inv = (!m) & 0o777;
             let sym = format!("u={},g={},o={}", fmt_perm((inv >> 6) & 7), fmt_perm((inv >> 3) & 7), fmt_perm(inv & 7));
             if reusable {
-                io.out(&format!("umask -S {}\n", sym));
+                io.outf(format_args!("umask -S {}\n", sym));
             } else {
-                io.out(&format!("{}\n", sym));
+                io.outf(format_args!("{}\n", sym));
             }
         } else if reusable {
-            io.out(&format!("umask {:04o}\n", m));
+            io.outf(format_args!("umask {:04o}\n", m));
         } else {
-            io.out(&format!("{:04o}\n", m));
+            io.outf(format_args!("{:04o}\n", m));
         }
         return 0;
     }
@@ -634,6 +637,7 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
 }
 
+#[inline(never)]
 fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     // Setting resource limits is unsupported on Windows; queries still report unlimited.
     let mut has_val = false;
@@ -814,91 +818,109 @@ pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
     s
 }
 
-/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+#[cold]
+#[inline(never)]
+fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
+    let hex_digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let px = if upper { "0X" } else { "0x" };
+    let pp = if upper { 'P' } else { 'p' };
+    if v == 0.0 {
+        let mut s = String::from(px);
+        s.push('0');
+        if let Some(p) = prec {
+            if p > 0 || alt {
+                s.push('.');
+                for _ in 0..p { s.push('0'); }
+            }
+        } else if alt {
+            s.push('.');
+        }
+        s.push(pp);
+        s.push_str("+0");
+        return s;
+    }
+    let bits = v.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    #[allow(unused_mut)]
+    let (mut exp, mut sig) = if exp_bits == 0 {
+        let mut s = frac_bits;
+        let mut e = -1022i32;
+        while (s & (1u64 << 52)) == 0 {
+            s <<= 1;
+            e -= 1;
+        }
+        (e, s)
+    } else {
+        (exp_bits - 1023, (1u64 << 52) | frac_bits)
+    };
+    // On Linux x86_64, bash's printf uses 80-bit long double where the leading hex digit is 8..f.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        sig <<= 3;
+        exp -= 3;
+    }
+    // sig now has leading hex digit in bits 52..55 and 13 fractional hex nibbles in bits 0..51.
+    let mut lead = ((sig >> 52) & 0xf) as u8;
+    let mut frac = sig & ((1u64 << 52) - 1);
+    let mut nibs = [0u8; 13];
+    let mut nib_len = 13usize;
+    let mut extra_zeros = 0usize;
+    if let Some(p) = prec {
+        if p < 13 {
+            let rem_bits = (13 - p) * 4;
+            let mask = (1u64 << rem_bits) - 1;
+            let half = 1u64 << (rem_bits - 1);
+            let rem = frac & mask;
+            let kept = frac >> rem_bits;
+            let round_up = rem > half || (rem == half && ((kept & 1) == 1 || (p == 0 && (lead & 1) == 1)));
+            if round_up {
+                let inc = kept + 1;
+                if p == 0 || inc >= (1u64 << (p * 4)) {
+                    lead += 1;
+                    frac = 0;
+                } else {
+                    frac = inc << rem_bits;
+                }
+                if lead >= 16 {
+                    lead >>= 4;
+                    exp += 4;
+                }
+            }
+            nib_len = p;
+        } else {
+            extra_zeros = p - 13;
+        }
+    }
+    for (idx, slot) in nibs.iter_mut().enumerate() {
+        *slot = ((frac >> ((12 - idx) * 4)) & 0xf) as u8;
+    }
+    if prec.is_none() {
+        while nib_len > 0 && nibs[nib_len - 1] == 0 {
+            nib_len -= 1;
+        }
+    }
+    let mut s = String::with_capacity(24 + extra_zeros);
+    s.push_str(px);
+    s.push(hex_digits[lead as usize] as char);
+    if nib_len > 0 || extra_zeros > 0 || alt {
+        s.push('.');
+        for &n in &nibs[..nib_len] {
+            s.push(hex_digits[n as usize] as char);
+        }
+        for _ in 0..extra_zeros {
+            s.push('0');
+        }
+    }
+    s.push(pp);
+    s.push(if exp < 0 { '-' } else { '+' });
+    s.push_str(&exp.unsigned_abs().to_string());
+    s
 }
 
-/// strftime for printf `%(fmt)T`, in UTC (flash-sh does not read the time zone database).
+/// strftime for printf `%(fmt)T`, in UTC.
 pub fn strftime_utc(fmt: &str, t: i64) -> String {
-    const WD: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    const MN: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
-    ];
-    let days = t.div_euclid(86400);
-    let secs = t.rem_euclid(86400);
-    let (y, m, d) = civil(days);
-    let (hh, mm, ss) = (secs / 3600, secs / 60 % 60, secs % 60);
-    let wd = (days + 4).rem_euclid(7) as usize;
-    let jan1 = {
-        // days from 1970 to Jan 1 of year y
-        let mut lo = days - 366;
-        while civil(lo).0 < y {
-            lo += 1;
-        }
-        lo
-    };
-    let yday = days - jan1;
-    let mut o = String::new();
-    let c: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] != '%' || i + 1 >= c.len() {
-            o.push(c[i]);
-            i += 1;
-            continue;
-        }
-        let k = c[i + 1];
-        i += 2;
-        let piece = match k {
-            'Y' => y.to_string(),
-            'C' => format!("{:02}", y / 100),
-            'y' => format!("{:02}", y.rem_euclid(100)),
-            'm' => format!("{:02}", m),
-            'd' => format!("{:02}", d),
-            'e' => format!("{:2}", d),
-            'H' => format!("{:02}", hh),
-            'k' => format!("{:2}", hh),
-            'I' => format!("{:02}", if hh % 12 == 0 { 12 } else { hh % 12 }),
-            'l' => format!("{:2}", if hh % 12 == 0 { 12 } else { hh % 12 }),
-            'M' => format!("{:02}", mm),
-            'S' => format!("{:02}", ss),
-            'p' => (if hh < 12 { "AM" } else { "PM" }).to_string(),
-            'P' => (if hh < 12 { "am" } else { "pm" }).to_string(),
-            'j' => format!("{:03}", yday + 1),
-            'a' => WD[wd][..3].to_string(),
-            'A' => WD[wd].to_string(),
-            'b' | 'h' => MN[m as usize - 1][..3].to_string(),
-            'B' => MN[m as usize - 1].to_string(),
-            'u' => (if wd == 0 { 7 } else { wd }).to_string(),
-            'w' => wd.to_string(),
-            's' => t.to_string(),
-            'F' => format!("{}-{:02}-{:02}", y, m, d),
-            'T' => format!("{:02}:{:02}:{:02}", hh, mm, ss),
-            'R' => format!("{:02}:{:02}", hh, mm),
-            'D' => format!("{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)),
-            'c' => format!("{} {} {:2} {:02}:{:02}:{:02} {}", &WD[wd][..3], &MN[m as usize - 1][..3], d, hh, mm, ss, y),
-            'x' => format!("{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)),
-            'X' => format!("{:02}:{:02}:{:02}", hh, mm, ss),
-            'Z' => "UTC".to_string(),
-            'z' => "+0000".to_string(),
-            'n' => "\n".to_string(),
-            't' => "\t".to_string(),
-            '%' => "%".to_string(),
-            other => format!("%{}", other),
-        };
-        o.push_str(&piece);
-    }
-    o
+    crate::applets::sys_ops::format_date(fmt, t, 0, 0, "UTC")
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -999,7 +1021,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     }
                     _ => {
                         let seg: String = f[i..(i + 2).min(f.len())].iter().collect();
-                        let (bs, _) = interpret_escapes_bytes(&seg, false, false);
+                        let (bs, _) = interpret_escapes_bytes(&seg, 0, false);
                         out.extend_from_slice(&bs);
                         i += 2;
                         continue;
@@ -1057,7 +1079,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     let (p, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
                     ai += 1;
                     used_arg = true;
-                    prec = Some((p.max(0) as usize).min(MAX_PRINTF_PAD));
+                    prec = if p < 0 { None } else { Some((p as usize).min(MAX_PRINTF_PAD)) };
                     j += 1;
                 } else {
                     let ps = j;
@@ -1149,7 +1171,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     }
                 }
                 'b' => {
-                    let (bs, stop) = interpret_escapes_bytes(arg.unwrap_or_default(), true, true);
+                    let (bs, stop) = interpret_escapes_bytes(arg.unwrap_or_default(), 2, true);
                     if stop {
                         out.extend_from_slice(&bs);
                         return (out, st, errs);
@@ -1167,12 +1189,16 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     if !ok {
                         st = 1;
                     }
-                    let mut digits = match conv {
-                        'x' => format!("{:x}", v),
-                        'X' => format!("{:X}", v),
-                        'o' => format!("{:o}", v),
-                        'u' => (v as u64).to_string(),
-                        _ => v.unsigned_abs().to_string(),
+                    let mut digits = if v == 0 && prec == Some(0) {
+                        String::new()
+                    } else {
+                        match conv {
+                            'x' => format!("{:x}", v),
+                            'X' => format!("{:X}", v),
+                            'o' => format!("{:o}", v),
+                            'u' => (v as u64).to_string(),
+                            _ => v.unsigned_abs().to_string(),
+                        }
                     };
                     if let Some(p) = prec {
                         if digits.len() < p {
@@ -1181,14 +1207,18 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             digits = z;
                         }
                     }
-                    if flags.contains('#') && v != 0 {
-                        match conv {
-                            'x' => digits.insert_str(0, "0x"),
-                            'X' => digits.insert_str(0, "0X"),
-                            'o' => digits.insert(0, '0'),
-                            _ => {}
-                        }
+                    if flags.contains('#') && conv == 'o' && !digits.starts_with('0') {
+                        digits.insert(0, '0');
                     }
+                    let alt_prefix = if flags.contains('#') && v != 0 {
+                        match conv {
+                            'x' => "0x",
+                            'X' => "0X",
+                            _ => "",
+                        }
+                    } else {
+                        ""
+                    };
                     let sign = if matches!(conv, 'd' | 'i') {
                         if v < 0 {
                             "-"
@@ -1204,21 +1234,30 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     };
                     if zero && prec.is_none() {
                         let w = width.unwrap_or(0);
-                        if digits.len() + sign.len() < w {
-                            let mut z = "0".repeat(w - digits.len() - sign.len());
+                        let cur = sign.len() + alt_prefix.len() + digits.len();
+                        if cur < w {
+                            let mut z = "0".repeat(w - cur);
                             z.push_str(&digits);
                             digits = z;
                         }
                     }
-                    format!("{}{}", sign, digits).into_bytes()
+                    if sign.is_empty() && alt_prefix.is_empty() {
+                        digits.into_bytes()
+                    } else {
+                        let mut b = Vec::with_capacity(sign.len() + alt_prefix.len() + digits.len());
+                        b.extend_from_slice(sign.as_bytes());
+                        b.extend_from_slice(alt_prefix.as_bytes());
+                        b.extend_from_slice(digits.as_bytes());
+                        b
+                    }
                 }
-                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
                     let (v, ok) = parse_float_arg(arg.unwrap_or("0"), &mut errs);
                     if !ok {
                         st = 1;
                     }
                     let p = prec.unwrap_or(6).min(1024);
-                    let upper = matches!(conv, 'F' | 'E' | 'G');
+                    let upper = matches!(conv, 'F' | 'E' | 'G' | 'A');
                     let mut s = if v.is_nan() {
                         if upper { "NAN" } else { "nan" }.into()
                     } else if v.is_infinite() {
@@ -1228,10 +1267,11 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
                             'f' | 'F' => format!("{:.*}", p, v.abs()),
                             'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
+                            'a' | 'A' => c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', flags.contains('#')),
                             _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
                         }
                     };
-                    let sign = if v.is_sign_negative() && (v != 0.0 || v.is_infinite()) && !v.is_nan() {
+                    let sign = if v.is_sign_negative() && !v.is_nan() && (v != 0.0 || v.is_infinite() || matches!(conv, 'a' | 'A')) {
                         "-"
                     } else if flags.contains('+') {
                         "+"
@@ -1243,9 +1283,12 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     if zero && v.is_finite() {
                         let w = width.unwrap_or(0);
                         if s.len() + sign.len() < w {
-                            let mut z = "0".repeat(w - s.len() - sign.len());
-                            z.push_str(&s);
-                            s = z;
+                            let pad = "0".repeat(w - s.len() - sign.len());
+                            if matches!(conv, 'a' | 'A') && s.len() >= 2 {
+                                s.insert_str(2, &pad);
+                            } else {
+                                s = pad + &s;
+                            }
                         }
                     }
                     format!("{}{}", sign, s).into_bytes()
@@ -1280,6 +1323,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
 
 // -------------------------------------------------------------------- cd
 
+#[inline(never)]
 fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut args: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-L" | "-P" | "-e" | "-@")).collect();
     if args.first().map(|s| s.as_str()) == Some("--") {
@@ -1322,7 +1366,7 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     sh.set_cwd(p);
     if print {
-        io.out(&format!("{}\n", path::to_posix(&sh.cwd)));
+        io.outf(format_args!("{}\n", path::to_posix(&sh.cwd)));
     }
     0
 }
@@ -1390,16 +1434,16 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         let mut st = 0;
         if items.is_empty() {
             for n in names {
-                io.out(&format!("declare -f {}\n", n));
+                io.outf(format_args!("declare -f {}\n", n));
             }
         } else {
             for i in &items {
                 if let DeclArg::Word(w) = i {
                     if sh.funcs.contains_key(w) {
                         if flags_on.contains('F') {
-                            io.out(&format!("{}\n", w));
+                            io.outf(format_args!("{}\n", w));
                         } else {
-                            io.out(&format!("{} ()\n{{\n    ...\n}}\n", w));
+                            io.outf(format_args!("{} ()\n{{\n    ...\n}}\n", w));
                         }
                     } else {
                         st = 1;
@@ -1418,7 +1462,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             if readonly && !v.readonly {
                 continue;
             }
-            io.out(&format!("{}\n", describe_var(k, v)));
+            io.outf(format_args!("{}\n", describe_var(k, v)));
         }
         return Ok(0);
     }
@@ -1426,6 +1470,8 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
     impl<'a> AssignRef<'a> {
         fn get(&self) -> &Assign { match self { Self::Borrow(a) => a, Self::Owned(a) => a } }
     }
+    let temp_env = if sh.temp_frame { sh.locals.pop() } else { None };
+    let res: R<i32> = (|| {
     let mut st = 0;
     for it in items {
         let (name, assign): (String, Option<AssignRef<'_>>) = match it {
@@ -1463,9 +1509,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             continue;
         }
         if flags_on.contains('p') {
-            match sh.lookup_raw(&name) {
+            match temp_env.as_ref().and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)) {
                 Some(v) => {
-                    io.out(&format!("{}\n", describe_var(&name, v)));
+                    io.outf(format_args!("{}\n", describe_var(&name, v)));
                 }
                 None => {
                     sh.errf(io, format_args!("declare: {}: not found", name));
@@ -1560,6 +1606,24 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     continue;
                 }
             }
+        } else if let Some(tv) = temp_env.as_ref().and_then(|m| m.get(&name)) {
+            // Prefix assignment (`K=inner export K` / `readonly K` / `declare -x K` / `local K`):
+            // promote the temporary binding into the target scope (exported for non-local).
+            if sh.binding(&name, global).is_some_and(|v| v.readonly) {
+                sh.errf(io, format_args!("{}: readonly variable", name));
+                st = 1;
+                continue;
+            }
+            let promote_export = !is_local;
+            if let Some(v) = sh.binding_mut(&name, global) {
+                v.val = tv.val.clone();
+                v.unset = false;
+                if promote_export { v.exported = true; }
+            } else {
+                let mut nv = tv.clone();
+                nv.exported = promote_export;
+                sh.globals.insert(name.clone(), nv);
+            }
         } else if (export || readonly) && sh.binding(&name, global).is_none() {
             sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
         }
@@ -1571,8 +1635,14 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         }
     }
     Ok(st)
+    })();
+    if let Some(te) = temp_env {
+        sh.locals.push(te);
+    }
+    res
 }
 
+#[inline(never)]
 fn describe_var(name: &str, v: &Var) -> String {
     let fl = v.flags();
     let fl = if fl.is_empty() { "--".to_string() } else { format!("-{}", fl) };
@@ -1619,11 +1689,12 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
     true
 }
 
+#[inline(never)]
 fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     if args.is_empty() {
         for (k, v) in sorted_vars(sh) {
             if let Some(s) = v.scalar() {
-                io.out(&format!("{}={}\n", k, shell_quote(&s)));
+                io.outf(format_args!("{}={}\n", k, shell_quote(&s)));
             }
         }
         return Ok(0);
@@ -1668,7 +1739,7 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                                 ("posix", sh.opts.posix),
                                 ("xtrace", sh.opts.xtrace),
                             ] {
-                                io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+                                io.outf(format_args!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
                             }
                         }
                     }
@@ -1687,14 +1758,15 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     Ok(0)
 }
 
+#[inline(never)]
 pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     // Prefix '+' = default on, '-' = default off (packed into one &str to avoid static pointer/reloc tables).
     const MISC: &str = "-extglob -expand_aliases +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath -globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -xpg_echo -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation +progcomp_alias -restricted_shell";
     let print_opt = |n: &str, v: bool, reusable: bool| {
         if reusable {
-            io.out(&format!("shopt {} {}\n", if v { "-s" } else { "-u" }, n));
+            io.outf(format_args!("shopt {} {}\n", if v { "-s" } else { "-u" }, n));
         } else {
-            io.out(&format!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+            io.outf(format_args!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
         }
     };
     let mut on = None;
@@ -1712,7 +1784,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
     }
     if names.is_empty() {
-        let extglob = crate::parser::EXTGLOB.load(std::sync::atomic::Ordering::Relaxed);
+        let extglob = sh.opts.extglob();
         let list = [
             ("dotglob", sh.opts.dotglob),
             ("extglob", extglob),
@@ -1782,6 +1854,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
 // --------------------------------------------------------------- source
 
+#[inline(never)]
 fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let file = match args.first() {
         Some(f) => f,
@@ -1852,10 +1925,15 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 // ----------------------------------------------------------------- test
 
 pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
+    match op {
+        "-n" => return !a.is_empty(),
+        "-z" => return a.is_empty(),
+        "-t" | "-o" | "-v" | "-R" => {}
+        _ if a.is_empty() => return false,
+        _ => {}
+    }
     let p = || path::resolve(&sh.cwd, a);
     match op {
-        "-n" => !a.is_empty(),
-        "-z" => a.is_empty(),
         "-e" | "-a" => p().exists(),
         "-f" => p().is_file(),
         "-d" => p().is_dir(),
@@ -3163,7 +3241,14 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     }
                     b'n' | b'N' => {
                         exact = b == b'N';
-                        nchars = take(&mut i, k).and_then(|s| s.parse().ok());
+                        let v = take(&mut i, k).unwrap_or_default();
+                        match v.parse::<usize>() {
+                            Ok(n) => nchars = Some(n),
+                            Err(_) => {
+                                sh.errf(io, format_args!("read: {}: invalid number", v));
+                                return 1;
+                            }
+                        }
                         break;
                     }
                     b't' => {
@@ -3815,9 +3900,9 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             match describe_cmd(sh, a) {
                 Some((kind, p)) => {
                     if vv {
-                        io.out(&format!("{} is {}\n", a, if kind == "file" { p } else { format!("a shell {}", kind) }));
+                        io.outf(format_args!("{} is {}\n", a, if kind == "file" { p } else { format!("a shell {}", kind) }));
                     } else {
-                        io.out(&format!("{}\n", if kind == "file" { p } else { a.clone() }));
+                        io.outf(format_args!("{}\n", if kind == "file" { p } else { a.clone() }));
                     }
                 }
                 None => st = 1,
@@ -4226,7 +4311,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 let n = if n > 128 { n - 128 } else { n };
                 match jobs::sig_name(n) {
                     Some(name) => {
-                        io.out(&format!("{}\n", name));
+                        io.outf(format_args!("{}\n", name));
                     }
                     None => {
                         sh.errf(io, format_args!("kill: {}: invalid signal specification", t));
@@ -4236,7 +4321,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             } else {
                 match jobs::sig_num(t) {
                     Some(n) => {
-                        io.out(&format!("{}\n", n));
+                        io.outf(format_args!("{}\n", n));
                     }
                     None => {
                         sh.errf(io, format_args!("kill: {}: invalid signal specification", t));

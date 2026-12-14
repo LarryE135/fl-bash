@@ -9,16 +9,21 @@ thread_local! {
     static ERR: std::cell::RefCell<Option<crate::shell::Fd>> = const { std::cell::RefCell::new(None) };
 }
 
-fn err_line(s: String) {
+#[cold]
+#[inline(never)]
+fn err_fmt(args: std::fmt::Arguments<'_>) {
     ERR.with(|e| {
         if let Some(f) = e.borrow().as_ref() {
-            let _ = (&**f).write_all(format!("{}\n", s).as_bytes());
+            let mut s = String::new();
+            let _ = std::fmt::write(&mut s, args);
+            s.push('\n');
+            let _ = (&**f).write_all(s.as_bytes());
         }
     });
 }
 
 macro_rules! eprintln {
-    ($($t:tt)*) => { err_line(format!($($t)*)) };
+    ($($t:tt)*) => { err_fmt(format_args!($($t)*)) };
 }
 
 /// Resolve a path operand against the shell's current directory.
@@ -787,7 +792,8 @@ struct StreamState {
     count: usize,
     last_printed: Option<usize>,
     pending_after: usize,
-    before: std::collections::VecDeque<(usize, u64, Vec<u8>)>,
+    before: Vec<(usize, u64, Vec<u8>)>,
+    before_head: usize,
     ln: usize,
     offset: u64,
     stop_at: Option<u64>,
@@ -814,7 +820,11 @@ impl StreamState {
         let cur = self.ln;
         self.ln += 1;
         let line = if o.binary_raw || o.zero { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
-        let is_match = re.is_match_ascii(line, ascii_hint) != o.invert;
+        let is_match = if self.binary && !o.zero && memchr::memchr(0, line).is_some() {
+            line.split(|&b| b == 0).any(|seg| re.is_match_ascii(seg, ascii_hint) != o.invert)
+        } else {
+            re.is_match_ascii(line, ascii_hint) != o.invert
+        };
         // -m with -A emits only non-selected trailing records, never the next match.
         if self.stop_at.is_some() && is_match { return Ok(LineAct::Break); }
         if is_match {
@@ -841,13 +851,16 @@ impl StreamState {
                 if gap {
                     writeln!(out, "--").map_err(|_| ())?;
                 }
-                for (c, off, l) in self.before.iter() {
+                let blen = self.before.len();
+                for idx in 0..blen {
+                    let (c, off, l) = &self.before[(self.before_head + idx) % blen];
                     if *c >= start && self.last_printed.is_none_or(|lp| *c > lp) {
                         print_line(out, name, show_name, o, c + 1, *off, l, '-', None).map_err(|_| ())?;
                         *any_printed = true;
                     }
                 }
                 self.before.clear();
+                self.before_head = 0;
             }
             if o.only && !o.invert {
                 for m in re.find_iter(line) {
@@ -871,10 +884,12 @@ impl StreamState {
             self.last_printed = Some(cur);
             self.pending_after -= 1;
         } else if o.before > 0 {
-            if self.before.len() == o.before {
-                self.before.pop_front();
+            if self.before.len() < o.before {
+                self.before.push((cur, line_offset, raw.to_vec()));
+            } else {
+                self.before[self.before_head] = (cur, line_offset, raw.to_vec());
+                self.before_head = (self.before_head + 1) % o.before;
             }
-            self.before.push_back((cur, line_offset, raw.to_vec()));
         }
         Ok(if self.stop_at.is_some() && self.pending_after == 0 { LineAct::Break } else { LineAct::Continue })
     }
@@ -903,7 +918,8 @@ fn grep_stream(
         count: 0,
         last_printed: None,
         pending_after: 0,
-        before: std::collections::VecDeque::new(),
+        before: Vec::new(),
+        before_head: 0,
         ln: 0,
         offset: 0,
         stop_at: None,

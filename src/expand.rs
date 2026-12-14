@@ -318,6 +318,10 @@ impl Shell {
         Ok(pattern::compile(&self.expand_tagged(w, true, io)?))
     }
 
+    pub fn expand_pattern_ext(&mut self, w: &Word, extglob: bool, io: &Io) -> R<Pattern> {
+        Ok(pattern::compile_ext(&self.expand_tagged(w, true, io)?, extglob))
+    }
+
     /// RHS of =~ : quoted parts are matched literally.
     pub fn expand_regex(&mut self, w: &Word, io: &Io) -> R<String> {
         let mut s = String::new();
@@ -552,9 +556,24 @@ impl Shell {
         if let Subscript::Index(w) = &pe.sub {
             let value = if matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) {
                 let k = self.expand_nosplit(w, io)?;
+                if k.is_empty() {
+                    self.errf(io, format_args!("{}: bad array subscript", name));
+                    return Ok(PVal::Unset);
+                }
                 self.get_elem(name, &k, 0)
             } else {
                 let i = self.arith_word(w, io)?;
+                if i < 0 {
+                    let bound = match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
+                        Some(Value::Arr(m)) => m.keys().last().map_or(0, |k| *k as i64 + 1),
+                        Some(Value::Str(_) | Value::Int(_)) => 1,
+                        _ => 0,
+                    };
+                    if bound + i < 0 {
+                        self.errf(io, format_args!("{}: bad array subscript", name));
+                        return Ok(PVal::Unset);
+                    }
+                }
                 self.get_elem(name, &i.to_string(), i)
             };
             return Ok(value.map_or(PVal::Unset, PVal::Str));
@@ -1118,7 +1137,8 @@ impl Shell {
         Ok(match op {
             ParamOp::Plain => s,
             ParamOp::RemPrefix(longest, w) => {
-                let pat = self.expand_pattern(w, io)?;
+                let ext = self.opts.extglob();
+                let pat = self.expand_pattern_ext(w, ext, io)?;
                 let cs: Vec<char> = s.chars().collect();
                 match pat.match_prefix(&cs, *longest) {
                     Some(n) => cs[n..].iter().collect(),
@@ -1126,7 +1146,8 @@ impl Shell {
                 }
             }
             ParamOp::RemSuffix(longest, w) => {
-                let pat = self.expand_pattern(w, io)?;
+                let ext = self.opts.extglob();
+                let pat = self.expand_pattern_ext(w, ext, io)?;
                 let cs: Vec<char> = s.chars().collect();
                 match pat.match_suffix(&cs, *longest) {
                     Some(n) => cs[..n].iter().collect(),
@@ -1136,7 +1157,7 @@ impl Shell {
             ParamOp::Replace(mode, pw, rw) => {
                 let pat_chars = self.expand_tagged(pw, true, io)?;
                 let pat_empty = pat_chars.is_empty();
-                let mut pat = pattern::compile(&pat_chars);
+                let mut pat = pattern::compile_ext(&pat_chars, self.opts.extglob());
                 pat.nocase = self.opts.nocasematch;
                 let rep = self.expand_tagged(rw, true, io)?;
                 let expand_amp = rep.iter().any(|&(c, q)| !q && c == '&')
@@ -1147,10 +1168,10 @@ impl Shell {
                 let ascii = s.is_ascii();
                 let o = self.arith_word(off, io)?;
                 let n = if ascii { s.len() as i64 } else { s.chars().count() as i64 };
-                let start = if o < 0 { (n + o).max(0) } else { o.min(n) };
-                if o < 0 && n + o < 0 {
+                if (o < 0 && n + o < 0) || o > n {
                     return Ok(String::new());
                 }
+                let start = if o < 0 { n + o } else { o };
                 let end = match len {
                     Some(lw) => {
                         let l = self.arith_word(lw, io)?;
@@ -1174,7 +1195,10 @@ impl Shell {
             }
             ParamOp::Case(all, mode, pw) => {
                 let pat = match pw {
-                    Some(w) => Some(self.expand_pattern(w, io)?),
+                    Some(w) => {
+                        let ext = self.opts.extglob();
+                        Some(self.expand_pattern_ext(w, ext, io)?)
+                    }
                     None => None,
                 };
                 let mut out = String::new();
@@ -1267,10 +1291,10 @@ impl Shell {
                     if base.is_empty() {
                         acc = vec![String::new()];
                     }
-                    let mut visited = rustc_hash::FxHashSet::default();
+                    let mut visited: Vec<std::path::PathBuf> = Vec::new();
                     let root_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                     if let Ok(canon) = std::fs::canonicalize(&root_native) {
-                        visited.insert(canon);
+                        visited.push(canon);
                     }
                     let mut stack = vec![(base.clone(), 0usize)];
                     while let Some((d, depth)) = stack.pop() {
@@ -1286,7 +1310,13 @@ impl Shell {
                             if resolved.is_dir() {
                                 acc.push(full.clone());
                                 let ok_recurse = match std::fs::canonicalize(&resolved) {
-                                    Ok(canon) => visited.insert(canon),
+                                    Ok(canon) => match visited.binary_search(&canon) {
+                                        Ok(_) => false,
+                                        Err(pos) => {
+                                            visited.insert(pos, canon);
+                                            true
+                                        }
+                                    },
                                     Err(_) => !resolved.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false),
                                 };
                                 if ok_recurse {
@@ -1535,7 +1565,19 @@ fn find_brace(cs: &[BU]) -> Option<(&[BU], Vec<Vec<BU>>, &[BU])> {
                 }
                 let inner: Option<String> = cs[i + 1..c].iter().map(|u| if let BU::C(ch) = u { Some(*ch) } else { None }).collect();
                 if let Some(seq) = inner.as_deref().and_then(brace_seq) {
-                    return Some((&cs[..i], seq.into_iter().map(|t| t.chars().map(BU::C).collect()).collect(), &cs[c + 1..]));
+                    return Some((
+                        &cs[..i],
+                        seq.into_iter()
+                            .map(|t| {
+                                if t.is_empty() {
+                                    vec![BU::P(WordPart::SQ(String::new()))]
+                                } else {
+                                    t.chars().map(BU::C).collect()
+                                }
+                            })
+                            .collect(),
+                        &cs[c + 1..],
+                    ));
                 }
             }
         }
@@ -1584,7 +1626,9 @@ fn brace_seq(inner: &str) -> Option<Vec<String>> {
         let mut v = vec![];
         let mut x = a;
         loop {
-            v.push(((x as u8) as char).to_string());
+            let ch = (x as u8) as char;
+            // In unquoted brace expansion, a generated `\` undergoes quote removal.
+            v.push(if ch == '\\' { String::new() } else { ch.to_string() });
             if a <= b {
                 x += step;
                 if x > b {

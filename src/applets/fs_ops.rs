@@ -51,6 +51,81 @@ fn clear_readonly(p: &Path) {
     }
 }
 
+/// Return `(dev/volume, ino/file_index, nlink)` for `p` (`follow` = follow symlinks).
+fn file_id_nlink(p: &Path, follow: bool) -> Option<(u64, u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = if follow { fs::metadata(p) } else { fs::symlink_metadata(p) }.ok()?;
+        Some((m.dev(), m.ino(), m.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+        unsafe { CloseHandle(h) };
+        if ok == 0 {
+            return None;
+        }
+        let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber as u64, idx, info.nNumberOfLinks as u64))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (p, follow);
+        None
+    }
+}
+
+fn same_file_id(a: &Path, b: &Path, follow_a: bool, follow_b: bool) -> bool {
+    match (file_id_nlink(a, follow_a), file_id_nlink(b, follow_b)) {
+        (Some((d1, i1, _)), Some((d2, i2, _))) => d1 == d2 && i1 == i2,
+        _ => false,
+    }
+}
+
+fn same_dir_entry(a: &Path, b: &Path) -> bool {
+    let na = path::normalize(a);
+    let nb = path::normalize(b);
+    let (Some(fa), Some(fb)) = (na.file_name(), nb.file_name()) else {
+        return false;
+    };
+    let name_eq = if path::IS_WIN {
+        fa.to_string_lossy().eq_ignore_ascii_case(&fb.to_string_lossy())
+    } else {
+        fa == fb
+    };
+    if !name_eq {
+        return false;
+    }
+    let pa = na.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let pb = nb.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    same_file_id(pa, pb, true, true)
+}
+
 // ========================================================================= mkdir
 
 fn parse_octal_mode(s: &str) -> Option<u32> {
@@ -62,6 +137,7 @@ fn parse_octal_mode(s: &str) -> Option<u32> {
     }
 }
 
+#[inline(never)]
 pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut parents, mut verbose) = (false, false);
     let mut mode: Option<u32> = None;
@@ -110,14 +186,14 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             break;
                         }
                         c => {
-                            io.err(&format!("mkdir: invalid option -- '{}'\n", c as char));
+                            io.errf(format_args!("mkdir: invalid option -- '{}'\n", c as char));
                             return 1;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.err(&format!("mkdir: unrecognized option '{}'\n", a));
+                io.errf(format_args!("mkdir: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -155,11 +231,11 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 match fs::create_dir(&cur_p) {
                     Ok(()) => {
                         crate::umask::fix_new_path(&cur_p, true);
-                        io.out(&format!("mkdir: created directory '{}'\n", cur_disp));
+                        io.outf(format_args!("mkdir: created directory '{}'\n", cur_disp));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && cur_p.is_dir() => {}
                     Err(e) => {
-                        io.err(&format!("mkdir: cannot create directory '{}': {}\n", cur_disp, io_err(&e)));
+                        io.errf(format_args!("mkdir: cannot create directory '{}': {}\n", cur_disp, io_err(&e)));
                         st = 1;
                         failed = true;
                         break;
@@ -188,11 +264,11 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 #[cfg(not(unix))]
                 let _ = mode;
                 if verbose {
-                    io.out(&format!("mkdir: created directory '{}'\n", d));
+                    io.outf(format_args!("mkdir: created directory '{}'\n", d));
                 }
             }
             Err(e) => {
-                io.err(&format!("mkdir: cannot create directory '{}': {}\n", d, io_err(&e)));
+                io.errf(format_args!("mkdir: cannot create directory '{}': {}\n", d, io_err(&e)));
                 st = 1;
             }
         }
@@ -202,6 +278,7 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= rmdir
 
+#[inline(never)]
 pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut parents, mut ignore_non_empty, mut verbose) = (false, false, false);
     let mut dirs = Vec::new();
@@ -220,14 +297,14 @@ pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             'p' => parents = true,
                             'v' => verbose = true,
                             _ => {
-                                io.err(&format!("rmdir: invalid option -- '{}'\n", c));
+                                io.errf(format_args!("rmdir: invalid option -- '{}'\n", c));
                                 return 1;
                             }
                         }
                     }
                 }
                 _ => {
-                    io.err(&format!("rmdir: unrecognized option '{}'\n", a));
+                    io.errf(format_args!("rmdir: unrecognized option '{}'\n", a));
                     return 1;
                 }
             }
@@ -246,13 +323,13 @@ pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
             match fs::remove_dir(&p) {
                 Ok(()) => {
                     if verbose {
-                        io.out(&format!("rmdir: removing directory, '{}'\n", d));
+                        io.outf(format_args!("rmdir: removing directory, '{}'\n", d));
                     }
                 }
                 Err(e) => {
                     let non_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty || e.raw_os_error() == Some(145);
                     if !(ignore_non_empty && non_empty) {
-                        io.err(&format!("rmdir: failed to remove '{}': {}\n", d, io_err(&e)));
+                        io.errf(format_args!("rmdir: failed to remove '{}': {}\n", d, io_err(&e)));
                         st = 1;
                     }
                     break;
@@ -321,7 +398,7 @@ fn remove_tree_dev(p: &Path, disp: Option<&str>, force: bool, root_dev: Option<&
         if let Some(rdev) = root_dev {
             if rm_fs_dev(p, &meta) != *rdev {
                 if let (Some(io), Some(d)) = (io, disp) {
-                    io.err(&format!("rm: skipping '{}', since it's on a different device\n", d));
+                    io.errf(format_args!("rm: skipping '{}', since it's on a different device\n", d));
                 }
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "different file system"));
             }
@@ -366,14 +443,14 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
         #[cfg(not(windows))]
         let r = fs::remove_file(p);
         if r.is_ok() && verbose {
-            io.out(&format!("removed '{}'\n", disp));
+            io.outf(format_args!("removed '{}'\n", disp));
         }
         return r;
     }
     if ft.is_dir() {
         if let Some(rdev) = root_dev {
             if rm_fs_dev(p, &meta) != *rdev {
-                io.err(&format!("rm: skipping '{}', since it's on a different device\n", disp));
+                io.errf(format_args!("rm: skipping '{}', since it's on a different device\n", disp));
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "different file system"));
             }
         }
@@ -395,7 +472,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
         clear_readonly(p);
         let r = fs::remove_dir(p);
         if r.is_ok() && verbose {
-            io.out(&format!("removed directory '{}'\n", disp));
+            io.outf(format_args!("removed directory '{}'\n", disp));
         }
         r
     } else {
@@ -405,12 +482,13 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
         clear_readonly(p);
         let r = fs::remove_file(p);
         if r.is_ok() && verbose {
-            io.out(&format!("removed '{}'\n", disp));
+            io.outf(format_args!("removed '{}'\n", disp));
         }
         r
     }
 }
 
+#[inline(never)]
 pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut recursive, mut force, mut dir_ok, mut verbose) = (false, false, false, false);
     let mut interactive: u8 = 0; // 0=never, 1=-I (once), 2=-i (always)
@@ -437,7 +515,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         "once" => { interactive = 1; force = false; }
                         "never" | "no" | "none" => { interactive = 0; }
                         other => {
-                            io.err(&format!("rm: invalid argument '{}' for '--interactive'\n", other));
+                            io.errf(format_args!("rm: invalid argument '{}' for '--interactive'\n", other));
                             return 1;
                         }
                     }
@@ -452,14 +530,14 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             'i' => { interactive = 2; force = false; }
                             'I' => { interactive = 1; force = false; }
                             _ => {
-                                io.err(&format!("rm: invalid option -- '{}'\n", c));
+                                io.errf(format_args!("rm: invalid option -- '{}'\n", c));
                                 return 1;
                             }
                         }
                     }
                 }
                 _ => {
-                    io.err(&format!("rm: unrecognized option '{}'\n", a));
+                    io.errf(format_args!("rm: unrecognized option '{}'\n", a));
                     return 1;
                 }
             }
@@ -483,7 +561,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     for f in files {
         // GNU rm: never `.` or `..` (also `dir/.`, `../..`), and with -r never the root
         if is_dot_or_dotdot(&f) {
-            io.err(&format!("rm: refusing to remove '.' or '..' directory: skipping '{}'\n", f));
+            io.errf(format_args!("rm: refusing to remove '.' or '..' directory: skipping '{}'\n", f));
             st = 1;
             continue;
         }
@@ -492,7 +570,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if f == "/" {
                 io.err("rm: it is dangerous to operate recursively on '/'\n");
             } else {
-                io.err(&format!("rm: it is dangerous to operate recursively on '{}' (same as '/')\n", f));
+                io.errf(format_args!("rm: it is dangerous to operate recursively on '{}' (same as '/')\n", f));
             }
             io.err("rm: use --no-preserve-root to override this failsafe\n");
             st = 1;
@@ -502,7 +580,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Ok(m) => m,
             Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                io.err(&format!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
+                io.errf(format_args!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
                 st = 1;
                 continue;
             }
@@ -514,7 +592,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if recursive {
                     if let Err(e) = remove_tree_interactive(&p, &f, force, verbose, root_dev.as_ref(), io) {
                         if e.kind() != std::io::ErrorKind::Other {
-                            io.err(&format!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
+                            io.errf(format_args!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
                         }
                         st = 1;
                     }
@@ -524,7 +602,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         continue;
                     }
                 } else {
-                    io.err(&format!("rm: cannot remove '{}': Is a directory\n", f));
+                    io.errf(format_args!("rm: cannot remove '{}': Is a directory\n", f));
                     st = 1;
                     continue;
                 }
@@ -551,7 +629,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
             } else if dir_ok {
                 fs::remove_dir(&p)
             } else {
-                io.err(&format!("rm: cannot remove '{}': Is a directory\n", f));
+                io.errf(format_args!("rm: cannot remove '{}': Is a directory\n", f));
                 st = 1;
                 continue;
             }
@@ -564,12 +642,12 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
         match res {
             Ok(()) => {
                 if verbose {
-                    io.out(&format!("removed '{}'\n", f));
+                    io.outf(format_args!("removed '{}'\n", f));
                 }
             }
             Err(e) => {
                 if !(one_fs && e.kind() == std::io::ErrorKind::Other) {
-                    io.err(&format!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
+                    io.errf(format_args!("rm: cannot remove '{}': {}\n", f, io_err(&e)));
                 }
                 st = 1;
             }
@@ -588,6 +666,7 @@ struct CpOpts {
     no_clobber_fail: bool,
     interactive: bool,
     preserve: bool,
+    preserve_links: bool,
     update: bool,
     verbose: bool,
     deref: bool,
@@ -633,7 +712,15 @@ fn create_dir_all_masked(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts, io: &Io) -> Result<(), CopyErr> {
+#[cold]
+#[inline(never)]
+fn same_file_msg(a: &str, b: &str) -> String {
+    format!("'{}' and '{}' are the same file", a, b)
+}
+
+type HardlinkMap = Vec<((u64, u64), PathBuf)>;
+
+fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts, io: &Io, hlinks: &mut Option<HardlinkMap>) -> Result<(), CopyErr> {
     let smeta = if opts.deref {
         fs::metadata(src)
     } else {
@@ -642,21 +729,25 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
     .map_err(|e| CopyErr::Msg(format!("cannot stat '{}': {}", src_disp, io_err(&e))))?;
 
     if smeta.file_type().is_symlink() && !opts.deref {
-        if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if same_file_id(src, dst, false, false) {
+                return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
+            }
             if opts.no_clobber {
                 return if opts.no_clobber_fail { Err(CopyErr::SilentFail) } else { Ok(()) };
             }
             if opts.interactive && !confirm_prompt(io, &format!("cp: overwrite '{}'? ", dst_disp)) {
                 return Err(CopyErr::SilentFail);
             }
-            if opts.force {
+            if !dm.file_type().is_dir() {
+                clear_readonly(dst);
                 let _ = fs::remove_file(dst);
             }
         }
         let target = fs::read_link(src).map_err(|e| CopyErr::Msg(io_err(&e)))?;
         make_symlink(&target, dst).map_err(|e| CopyErr::Msg(io_err(&e)))?;
         if opts.verbose {
-            io.out(&format!("'{}' -> '{}'\n", src_disp, dst_disp));
+            io.outf(format_args!("'{}' -> '{}'\n", src_disp, dst_disp));
         }
         return Ok(());
     }
@@ -669,7 +760,7 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         if created {
             create_dir_all_masked(dst).map_err(|e| CopyErr::Msg(format!("cannot create directory '{}': {}", dst_disp, io_err(&e))))?;
             if opts.verbose {
-                io.out(&format!("'{}' -> '{}'\n", src_disp, dst_disp));
+                io.outf(format_args!("'{}' -> '{}'\n", src_disp, dst_disp));
             }
         }
         // following symlinks (-L, and cp's default here): a link back to an ancestor would copy
@@ -693,7 +784,7 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         let mut r = Ok(());
         for fname in names {
             let fstr = fname.to_string_lossy();
-            match copy_one(&src.join(&fname), &dst.join(&fname), &join_disp(src_disp, &fstr), &join_disp(dst_disp, &fstr), opts, io) {
+            match copy_one(&src.join(&fname), &dst.join(&fname), &join_disp(src_disp, &fstr), &join_disp(dst_disp, &fstr), opts, io, hlinks) {
                 Ok(()) => {}
                 Err(CopyErr::SilentFail) => {
                     if r.is_ok() {
@@ -712,7 +803,13 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         return r;
     }
 
-    if dst.exists() {
+    if let Ok(dm) = fs::symlink_metadata(dst) {
+        if dm.file_type().is_symlink() && fs::metadata(dst).is_err() {
+            return Err(CopyErr::Msg(format!("not writing through dangling symlink '{}'", dst_disp)));
+        }
+        if same_file_id(src, dst, opts.deref, true) {
+            return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
+        }
         if opts.no_clobber {
             return if opts.no_clobber_fail { Err(CopyErr::SilentFail) } else { Ok(()) };
         }
@@ -730,6 +827,32 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
             clear_readonly(dst);
         }
     }
+    let src_link_key = if let Some(map) = hlinks.as_mut() {
+        if let Some((dev, ino, nlink)) = file_id_nlink(src, opts.deref) {
+            if nlink > 1 {
+                if let Ok(idx) = map.binary_search_by_key(&(dev, ino), |&(k, _)| k) {
+                    let first_dst = &map[idx].1;
+                    if fs::symlink_metadata(dst).is_ok() {
+                        clear_readonly(dst);
+                        let _ = fs::remove_file(dst);
+                    }
+                    fs::hard_link(first_dst, dst)
+                        .map_err(|e| CopyErr::Msg(format!("cannot create hard link '{}' to '{}': {}", dst_disp, first_dst.display(), io_err(&e))))?;
+                    if opts.verbose {
+                        io.outf(format_args!("'{}' => '{}'\n", src_disp, dst_disp));
+                    }
+                    return Ok(());
+                }
+                Some((dev, ino))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // GNU cp: a new file gets the source's mode less the umask, an existing one keeps its own
     // (std's copy gives both the source's mode as is)
     #[cfg(unix)]
@@ -743,6 +866,11 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
             fs::copy(src, dst).map_err(|e2| CopyErr::Msg(format!("cannot create regular file '{}': {}", dst_disp, io_err(&e2))))?;
         } else {
             return Err(CopyErr::Msg(format!("cannot create regular file '{}': {}", dst_disp, io_err(&e))));
+        }
+    }
+    if let (Some(map), Some(key)) = (hlinks.as_mut(), src_link_key) {
+        if let Err(idx) = map.binary_search_by_key(&key, |&(k, _)| k) {
+            map.insert(idx, (key, dst.to_path_buf()));
         }
     }
     #[cfg(unix)]
@@ -763,15 +891,16 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: CpOpts
         }
     }
     if opts.verbose {
-        io.out(&format!("'{}' -> '{}'\n", src_disp, dst_disp));
+        io.outf(format_args!("'{}' -> '{}'\n", src_disp, dst_disp));
     }
     Ok(())
 }
 
+#[inline(never)]
 pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut opts = CpOpts {
         recursive: false, force: false, no_clobber: false, no_clobber_fail: false, interactive: false, preserve: false,
-        update: false, verbose: false, deref: true,
+        preserve_links: false, update: false, verbose: false, deref: true,
     };
     let mut target_dir: Option<String> = None;
     let mut no_target_dir = false;
@@ -786,7 +915,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             done = true;
         } else if !done && a.starts_with('-') && a.len() > 1 {
             if a == "--recursive" { opts.recursive = true; }
-            else if a == "--archive" { opts.recursive = true; opts.preserve = true; opts.deref = false; }
+            else if a == "--archive" { opts.recursive = true; opts.preserve = true; opts.preserve_links = true; opts.deref = false; }
             else if a == "--force" { opts.force = true; }
             else if a == "--no-clobber" { opts.no_clobber = true; opts.no_clobber_fail = false; opts.interactive = false; }
             else if a == "--interactive" { opts.interactive = true; opts.no_clobber = false; opts.no_clobber_fail = false; }
@@ -799,7 +928,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     "none-fail" => { opts.no_clobber = true; opts.no_clobber_fail = true; opts.update = false; }
                     "all" => { opts.update = false; opts.no_clobber = false; opts.no_clobber_fail = false; }
                     _ => {
-                        io.err(&format!("cp: invalid argument '{}' for '--update'\n", u));
+                        io.errf(format_args!("cp: invalid argument '{}' for '--update'\n", u));
                         return 1;
                     }
                 }
@@ -819,8 +948,9 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 while k < bs.len() {
                     match bs[k] {
                         b'r' | b'R' => opts.recursive = true,
-                        b'a' => { opts.recursive = true; opts.preserve = true; opts.deref = false; }
-                        b'd' | b'P' => { opts.deref = false; follow = false; }
+                        b'a' => { opts.recursive = true; opts.preserve = true; opts.preserve_links = true; opts.deref = false; }
+                        b'd' => { opts.deref = false; follow = false; opts.preserve_links = true; }
+                        b'P' => { opts.deref = false; follow = false; }
                         b'L' | b'H' => { opts.deref = true; follow = true; }
                         b'f' => opts.force = true,
                         b'n' => { opts.no_clobber = true; opts.interactive = false; }
@@ -839,14 +969,14 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             break;
                         }
                         c => {
-                            io.err(&format!("cp: invalid option -- '{}'\n", c as char));
+                            io.errf(format_args!("cp: invalid option -- '{}'\n", c as char));
                             return 1;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.err(&format!("cp: unrecognized option '{}'\n", a));
+                io.errf(format_args!("cp: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -879,10 +1009,11 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     let dst_base = path::resolve(cwd, &dst_str);
     if into_dir && !dst_base.is_dir() {
-        io.err(&format!("cp: target '{}' is not a directory\n", dst_str));
+        io.errf(format_args!("cp: target '{}' is not a directory\n", dst_str));
         return 1;
     }
     let mut st = 0;
+    let mut hlinks = if opts.preserve_links { Some(HardlinkMap::default()) } else { None };
     for s in sources {
         let sp = path::resolve(cwd, &s);
         let (dp, dst_disp) = if into_dir {
@@ -894,13 +1025,13 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             (dst_base.clone(), dst_str.clone())
         };
         if opts.recursive && (if opts.deref { fs::metadata(&sp) } else { fs::symlink_metadata(&sp) }).map_or(false, |m| m.is_dir()) && is_inside(&dp, &sp) {
-            io.err(&format!("cp: cannot copy a directory, '{}', into itself, '{}'\n", s, dst_disp));
+            io.errf(format_args!("cp: cannot copy a directory, '{}', into itself, '{}'\n", s, dst_disp));
             st = 1;
             continue;
         }
-        if let Err(e) = copy_one(&sp, &dp, &s, &dst_disp, opts, io) {
+        if let Err(e) = copy_one(&sp, &dp, &s, &dst_disp, opts, io, &mut hlinks) {
             if let CopyErr::Msg(msg) = e {
-                io.err(&format!("cp: {}\n", msg));
+                io.errf(format_args!("cp: {}\n", msg));
             }
             st = 1;
         }
@@ -952,6 +1083,7 @@ fn is_root_dir(p: &Path) -> bool {
 
 // ========================================================================= mv
 
+#[inline(never)]
 pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut force, mut no_clobber, mut no_clobber_fail, mut interactive, mut update, mut verbose, mut no_target_dir) = (false, false, false, false, false, false, false);
     let mut target_dir: Option<String> = None;
@@ -974,7 +1106,7 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     "none-fail" => { no_clobber = true; no_clobber_fail = true; update = false; }
                     "all" => { update = false; no_clobber = false; no_clobber_fail = false; }
                     _ => {
-                        io.err(&format!("mv: invalid argument '{}' for '--update'\n", u));
+                        io.errf(format_args!("mv: invalid argument '{}' for '--update'\n", u));
                         return 1;
                     }
                 }
@@ -1007,14 +1139,14 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             break;
                         }
                         c => {
-                            io.err(&format!("mv: invalid option -- '{}'\n", c as char));
+                            io.errf(format_args!("mv: invalid option -- '{}'\n", c as char));
                             return 1;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.err(&format!("mv: unrecognized option '{}'\n", a));
+                io.errf(format_args!("mv: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -1041,7 +1173,7 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
     let dst_base = path::resolve(cwd, &dst_str);
     if into_dir && !dst_base.is_dir() {
-        io.err(&format!("mv: target '{}' is not a directory\n", dst_str));
+        io.errf(format_args!("mv: target '{}' is not a directory\n", dst_str));
         return 1;
     }
     let _ = force;
@@ -1059,7 +1191,7 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let sp_meta = match fs::symlink_metadata(&sp) {
             Ok(m) => m,
             Err(e) => {
-                io.err(&format!("mv: cannot stat '{}': {}\n", s, io_err(&e)));
+                io.errf(format_args!("mv: cannot stat '{}': {}\n", s, io_err(&e)));
                 st = 1;
                 continue;
             }
@@ -1068,12 +1200,22 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
         // the copy fallback copied the directory into itself until paths grew too long.
         if sp_meta.is_dir() && is_inside(&dp, &sp) {
             if fs::canonicalize(&dp).ok() != fs::canonicalize(&sp).ok() || !into_dir {
-                io.err(&format!("mv: cannot move '{}' to a subdirectory of itself, '{}'\n", s, dst_disp));
+                io.errf(format_args!("mv: cannot move '{}' to a subdirectory of itself, '{}'\n", s, dst_disp));
                 st = 1;
                 continue;
             }
         }
         if let Ok(dp_meta) = fs::symlink_metadata(&dp) {
+            if same_file_id(&sp, &dp, false, false) {
+                let win_case_rename = path::IS_WIN
+                    && same_dir_entry(&sp, &dp)
+                    && path::normalize(&sp).file_name() != path::normalize(&dp).file_name();
+                if !win_case_rename {
+                    io.errf(format_args!("mv: '{}' and '{}' are the same file\n", s, dst_disp));
+                    st = 1;
+                    continue;
+                }
+            }
             if no_clobber {
                 if no_clobber_fail {
                     st = 1;
@@ -1097,21 +1239,21 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 // R7: Never silently merge into an existing non-empty directory!
                 let is_empty = fs::read_dir(&dp).map(|mut rd| rd.next().is_none()).unwrap_or(false);
                 if !is_empty {
-                    io.err(&format!("mv: cannot overwrite '{}': Directory not empty\n", dst_disp));
+                    io.errf(format_args!("mv: cannot overwrite '{}': Directory not empty\n", dst_disp));
                     st = 1;
                     continue;
                 }
                 if let Err(e) = fs::remove_dir(&dp) {
-                    io.err(&format!("mv: cannot overwrite '{}': {}\n", dst_disp, io_err(&e)));
+                    io.errf(format_args!("mv: cannot overwrite '{}': {}\n", dst_disp, io_err(&e)));
                     st = 1;
                     continue;
                 }
             } else if src_dir && !dst_dir {
-                io.err(&format!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", dst_disp, s));
+                io.errf(format_args!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", dst_disp, s));
                 st = 1;
                 continue;
             } else if !src_dir && dst_dir {
-                io.err(&format!("mv: cannot overwrite directory '{}' with non-directory\n", dst_disp));
+                io.errf(format_args!("mv: cannot overwrite directory '{}' with non-directory\n", dst_disp));
                 st = 1;
                 continue;
             }
@@ -1127,8 +1269,9 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             // Cross-device fallback only when target doesn't exist (never merge dirs)
             if fs::symlink_metadata(&dp).is_err() {
-                let cp_opts = CpOpts { recursive: true, force: true, no_clobber: false, no_clobber_fail: false, interactive: false, preserve: true, update: false, verbose: false, deref: false };
-                if copy_one(&sp, &dp, &s, &dst_disp, cp_opts, io).is_ok() {
+                let cp_opts = CpOpts { recursive: true, force: true, no_clobber: false, no_clobber_fail: false, interactive: false, preserve: true, preserve_links: true, update: false, verbose: false, deref: false };
+                let mut hlinks = Some(HardlinkMap::default());
+                if copy_one(&sp, &dp, &s, &dst_disp, cp_opts, io, &mut hlinks).is_ok() {
                     let _ = remove_tree(&sp, true);
                     return Ok(());
                 }
@@ -1138,11 +1281,11 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
         match r {
             Ok(()) => {
                 if verbose {
-                    io.out(&format!("renamed '{}' -> '{}'\n", s, dst_disp));
+                    io.outf(format_args!("renamed '{}' -> '{}'\n", s, dst_disp));
                 }
             }
             Err(e) => {
-                io.err(&format!("mv: cannot move '{}' to '{}': {}\n", s, dst_disp, io_err(&e)));
+                io.errf(format_args!("mv: cannot move '{}' to '{}': {}\n", s, dst_disp, io_err(&e)));
                 st = 1;
             }
         }
@@ -1187,6 +1330,19 @@ fn parse_touch_t(s: &str) -> Option<SystemTime> {
     }
 }
 
+fn epoch_to_systime(secs: i64, ns: u32) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, ns)
+    } else if ns == 0 {
+        UNIX_EPOCH.checked_sub(Duration::from_secs((-secs) as u64)).unwrap_or(UNIX_EPOCH)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::new((-(secs + 1)) as u64, 1_000_000_000 - ns))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+#[inline(never)]
 pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut no_create, mut only_a, mut only_m) = (false, false, false);
     let mut ts: Option<SystemTime> = None;
@@ -1205,30 +1361,18 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 i += 1;
                 if let Some(sp) = args.get(i) {
                     match sys_ops::parse_date_string(sp, 0) {
-                        Ok((secs, ns)) => {
-                            ts = Some(if secs >= 0 {
-                                UNIX_EPOCH + Duration::new(secs as u64, ns)
-                            } else {
-                                UNIX_EPOCH.checked_sub(Duration::from_secs((-secs) as u64)).unwrap_or(UNIX_EPOCH)
-                            });
-                        }
+                        Ok((secs, ns)) => ts = Some(epoch_to_systime(secs, ns)),
                         Err(e) => {
-                            io.err(&format!("touch: {}\n", e));
+                            io.errf(format_args!("touch: {}\n", e));
                             return 1;
                         }
                     }
                 }
             } else if let Some(sp) = a.strip_prefix("--date=").or_else(|| a.strip_prefix("-d")) {
                 match sys_ops::parse_date_string(sp, 0) {
-                    Ok((secs, ns)) => {
-                        ts = Some(if secs >= 0 {
-                            UNIX_EPOCH + Duration::new(secs as u64, ns)
-                        } else {
-                            UNIX_EPOCH.checked_sub(Duration::from_secs((-secs) as u64)).unwrap_or(UNIX_EPOCH)
-                        });
-                    }
+                    Ok((secs, ns)) => ts = Some(epoch_to_systime(secs, ns)),
                     Err(e) => {
-                        io.err(&format!("touch: {}\n", e));
+                        io.errf(format_args!("touch: {}\n", e));
                         return 1;
                     }
                 }
@@ -1239,7 +1383,7 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     match fs::metadata(&rp).and_then(|m| m.modified()) {
                         Ok(t) => ts = Some(t),
                         Err(e) => {
-                            io.err(&format!("touch: failed to get attributes of '{}': {}\n", rf, io_err(&e)));
+                            io.errf(format_args!("touch: failed to get attributes of '{}': {}\n", rf, io_err(&e)));
                             return 1;
                         }
                     }
@@ -1250,7 +1394,7 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     match parse_touch_t(sp) {
                         Some(t) => ts = Some(t),
                         None => {
-                            io.err(&format!("touch: invalid date format '{}'\n", sp));
+                            io.errf(format_args!("touch: invalid date format '{}'\n", sp));
                             return 1;
                         }
                     }
@@ -1267,13 +1411,13 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             return 1;
                         }
                         _ => {
-                            io.err(&format!("touch: invalid option -- '{}'\n", c));
+                            io.errf(format_args!("touch: invalid option -- '{}'\n", c));
                             return 1;
                         }
                     }
                 }
             } else {
-                io.err(&format!("touch: unrecognized option '{}'\n", a));
+                io.errf(format_args!("touch: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -1296,7 +1440,7 @@ pub fn touch(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 continue;
             }
             if let Err(e) = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true)) {
-                io.err(&format!("touch: cannot touch '{}': {}\n", f, io_err(&e)));
+                io.errf(format_args!("touch: cannot touch '{}': {}\n", f, io_err(&e)));
                 st = 1;
                 continue;
             }
@@ -1336,6 +1480,7 @@ fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+#[inline(never)]
 pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut sym, mut force, mut interactive, mut verbose, mut no_target_dir, mut no_deref, mut relative) = (false, false, false, false, false, false, false);
     let mut target_dir: Option<String> = None;
@@ -1367,13 +1512,13 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         'n' => no_deref = true,
                         'r' => relative = true,
                         _ => {
-                            io.err(&format!("ln: invalid option -- '{}'\n", c));
+                            io.errf(format_args!("ln: invalid option -- '{}'\n", c));
                             return 1;
                         }
                     }
                 }
             } else {
-                io.err(&format!("ln: unrecognized option '{}'\n", a));
+                io.errf(format_args!("ln: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -1388,6 +1533,16 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
     if relative && !sym {
         io.err("ln: cannot do --relative without --symbolic\n");
         return 1;
+    }
+    if no_target_dir {
+        if target_dir.is_some() {
+            io.err("ln: cannot combine --target-directory (-t) and --no-target-directory (-T)\n");
+            return 1;
+        }
+        if ops.len() > 2 {
+            io.errf(format_args!("ln: extra operand '{}'\n", ops[2]));
+            return 1;
+        }
     }
     let (targets, link_base, link_disp_base, into_dir) = if let Some(td) = target_dir {
         let p = path::resolve(cwd, &td);
@@ -1407,6 +1562,17 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let into = !no_target_dir && (ops.len() > 1 || dst_is_dir);
         (ops, dp, dst, into)
     };
+    if into_dir {
+        let ok_dir = if no_deref {
+            fs::symlink_metadata(&link_base).map(|m| m.file_type().is_dir()).unwrap_or(false)
+        } else {
+            link_base.is_dir()
+        };
+        if !ok_dir {
+            io.errf(format_args!("ln: target '{}': Not a directory\n", link_disp_base));
+            return 1;
+        }
+    }
     let mut st = 0;
     for t in targets {
         let (lp, lp_disp) = if into_dir {
@@ -1415,7 +1581,19 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
         } else {
             (link_base.clone(), link_disp_base.clone())
         };
-        if lp.exists() || fs::symlink_metadata(&lp).is_ok() {
+        let tp_opt = if !sym { Some(path::resolve(cwd, &t)) } else { None };
+        if let Ok(lp_meta) = fs::symlink_metadata(&lp) {
+            if let Some(ref tp) = tp_opt {
+                if same_file_id(tp, &lp, false, false) && same_dir_entry(tp, &lp) {
+                    io.errf(format_args!("ln: '{}' and '{}' are the same file\n", t, lp_disp));
+                    st = 1;
+                    continue;
+                }
+            } else if !lp_meta.file_type().is_symlink() && same_dir_entry(&path::resolve(cwd, &t), &lp) {
+                io.errf(format_args!("ln: '{}' and '{}' are the same file\n", t, lp_disp));
+                st = 1;
+                continue;
+            }
             if interactive {
                 if !confirm_prompt(io, &format!("ln: replace '{}'? ", lp_disp)) {
                     st = 1;
@@ -1443,18 +1621,17 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
             };
             make_symlink(Path::new(&targ_str), &lp)
         } else {
-            let tp = path::resolve(cwd, &t);
-            fs::hard_link(&tp, &lp)
+            fs::hard_link(tp_opt.as_ref().unwrap(), &lp)
         };
         match res {
             Ok(()) => {
                 if verbose {
                     let arrow = if sym { "->" } else { "=>" };
-                    io.out(&format!("'{}' {} '{}'\n", lp_disp, arrow, shown_target));
+                    io.outf(format_args!("'{}' {} '{}'\n", lp_disp, arrow, shown_target));
                 }
             }
             Err(e) => {
-                io.err(&format!("ln: failed to create link '{}': {}\n", lp_disp, io_err(&e)));
+                io.errf(format_args!("ln: failed to create link '{}': {}\n", lp_disp, io_err(&e)));
                 st = 1;
             }
         }
@@ -1599,9 +1776,9 @@ fn format_unix_perms(mode: u32) -> String {
 #[derive(Default)]
 struct LsIdCache {
     #[cfg(unix)]
-    users: crate::shell::HashMap<u32, String>,
+    users: Vec<(u32, String)>,
     #[cfg(unix)]
-    groups: crate::shell::HashMap<u32, String>,
+    groups: Vec<(u32, String)>,
 }
 
 #[cfg(unix)]
@@ -1610,7 +1787,7 @@ static UNIX_ID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(unix)]
 impl LsIdCache {
     fn user(&mut self, uid: u32) -> String {
-        if let Some(s) = self.users.get(&uid) {
+        if let Some((_, s)) = self.users.iter().find(|(k, _)| *k == uid) {
             return s.clone();
         }
         let name = {
@@ -1624,11 +1801,11 @@ impl LsIdCache {
                 }
             }
         };
-        self.users.insert(uid, name.clone());
+        self.users.push((uid, name.clone()));
         name
     }
     fn group(&mut self, gid: u32) -> String {
-        if let Some(s) = self.groups.get(&gid) {
+        if let Some((_, s)) = self.groups.iter().find(|(k, _)| *k == gid) {
             return s.clone();
         }
         let name = {
@@ -1642,7 +1819,7 @@ impl LsIdCache {
                 }
             }
         };
-        self.groups.insert(gid, name.clone());
+        self.groups.push((gid, name.clone()));
         name
     }
 }
@@ -1769,7 +1946,7 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
     let rd = match fs::read_dir(p) {
         Ok(r) => r,
         Err(e) => {
-            io.err(&format!("ls: cannot open directory '{}': {}\n", disp, io_err(&e)));
+            io.errf(format_args!("ls: cannot open directory '{}': {}\n", disp, io_err(&e)));
             return 2;
         }
     };
@@ -1844,6 +2021,7 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
     st
 }
 
+#[inline(never)]
 pub fn ls(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut opts = LsOpts {
         all: false, almost_all: false, long: false, omit_owner: false, omit_group: false,
@@ -1871,15 +2049,15 @@ pub fn ls(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 "--group-directories-first" => opts.group_dirs_first = true,
                 "--color=never" | "--color=auto" => {}
                 "--color" | "--color=always" => {
-                    io.err(&format!("ls: unsupported option '{}'\n", a));
+                    io.errf(format_args!("ls: unsupported option '{}'\n", a));
                     return 2;
                 }
                 s if s.starts_with("--color=") => {
-                    io.err(&format!("ls: invalid argument '{}' for '--color'\n", &s[8..]));
+                    io.errf(format_args!("ls: invalid argument '{}' for '--color'\n", &s[8..]));
                     return 2;
                 }
                 s if s.starts_with("--time-style") || s.starts_with("--quoting-style") || s == "--full-time" => {
-                    io.err(&format!("ls: unsupported option '{}'\n", s));
+                    io.errf(format_args!("ls: unsupported option '{}'\n", s));
                     return 2;
                 }
                 s if !s.starts_with("--") => {
@@ -1908,18 +2086,18 @@ pub fn ls(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             'F' => opts.classify = true,
                             'p' => opts.slash_dir = true,
                             'C' | 'x' | 'm' | 'q' | 'b' | 'i' | 's' | 'H' | 'k' => {
-                                io.err(&format!("ls: unsupported option '-{}'\n", c));
+                                io.errf(format_args!("ls: unsupported option '-{}'\n", c));
                                 return 2;
                             }
                             _ => {
-                                io.err(&format!("ls: invalid option -- '{}'\n", c));
+                                io.errf(format_args!("ls: invalid option -- '{}'\n", c));
                                 return 2;
                             }
                         }
                     }
                 }
                 _ => {
-                    io.err(&format!("ls: unrecognized option '{}'\n", a));
+                    io.errf(format_args!("ls: unrecognized option '{}'\n", a));
                     return 2;
                 }
             }
@@ -1945,7 +2123,7 @@ pub fn ls(args: &[String], io: &Io, cwd: &Path) -> i32 {
         };
         match mres {
             Err(e) => {
-                io.err(&format!("ls: cannot access '{}': {}\n", t, io_err(&e)));
+                io.errf(format_args!("ls: cannot access '{}': {}\n", t, io_err(&e)));
                 st = 2;
             }
             Ok(m) => {
@@ -2022,6 +2200,7 @@ fn rel_path(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(res)
 }
 
+#[inline(never)]
 pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut must_exist, mut no_symlinks, mut logical, mut quiet, mut zero) = (false, false, false, false, false);
     let mut rel_to: Option<String> = None;
@@ -2055,13 +2234,13 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         'P' => logical = false,
                         'L' => { logical = true; no_symlinks = false; }
                         _ => {
-                            io.err(&format!("realpath: invalid option -- '{}'\n", c));
+                            io.errf(format_args!("realpath: invalid option -- '{}'\n", c));
                             return 1;
                         }
                     }
                 }
             } else {
-                io.err(&format!("realpath: unrecognized option '{}'\n", a));
+                io.errf(format_args!("realpath: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {
@@ -2075,6 +2254,9 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     let sep = if zero { '\0' } else { '\n' };
     let resolve_one = |s: &str| -> Result<PathBuf, std::io::Error> {
+        if s.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
         let abs = path::resolve(cwd, s);
         if no_symlinks {
             return Ok(lexical_abs(&abs));
@@ -2088,24 +2270,69 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Ok(PathBuf::from(cs.strip_prefix(r"\\?\").unwrap_or(&cs)))
             }
             Err(_e) if !must_exist => {
-                // Canonicalize deepest existing ancestor + join tail
-                let mut cur = lexical_abs(&target);
-                let mut tail = Vec::new();
-                while let Some(name) = cur.file_name().map(|x| x.to_os_string()) {
-                    if let Ok(c) = fs::canonicalize(&cur) {
-                        let cs = c.to_string_lossy();
-                        let mut base = PathBuf::from(cs.strip_prefix(r"\\?\").unwrap_or(&cs));
-                        for t in tail.into_iter().rev() {
-                            base.push(t);
-                        }
-                        return Ok(base);
-                    }
-                    tail.push(name);
-                    if !cur.pop() {
-                        break;
+                // Resolve symlinks component-by-component (including dangling targets) using a Vec stack
+                let mut stack: Vec<std::ffi::OsString> = Vec::new();
+                let mut resolved = PathBuf::new();
+                for c in target.components() {
+                    match c {
+                        Component::Prefix(pr) => resolved.push(pr.as_os_str()),
+                        Component::RootDir => resolved.push(c.as_os_str()),
+                        Component::CurDir => {}
+                        Component::ParentDir => stack.push("..".into()),
+                        Component::Normal(n) => stack.push(n.to_os_string()),
                     }
                 }
-                Ok(lexical_abs(&target))
+                stack.reverse();
+                let mut hops = 0u32;
+                while let Some(part) = stack.pop() {
+                    if part == "." {
+                        continue;
+                    }
+                    if part == ".." {
+                        resolved.pop();
+                        continue;
+                    }
+                    resolved.push(&part);
+                    if let Ok(m) = fs::symlink_metadata(&resolved) {
+                        if m.file_type().is_symlink() {
+                            hops += 1;
+                            if hops > 40 {
+                                return Err(std::io::Error::new(std::io::ErrorKind::Other, "Too many levels of symbolic links"));
+                            }
+                            if let Ok(link_target) = fs::read_link(&resolved) {
+                                let base = stack.len();
+                                if link_target.is_absolute() {
+                                    resolved.clear();
+                                    for c in link_target.components() {
+                                        match c {
+                                            Component::Prefix(pr) => resolved.push(pr.as_os_str()),
+                                            Component::RootDir => resolved.push(c.as_os_str()),
+                                            Component::CurDir => {}
+                                            Component::ParentDir => stack.push("..".into()),
+                                            Component::Normal(n) => stack.push(n.to_os_string()),
+                                        }
+                                    }
+                                } else {
+                                    resolved.pop();
+                                    for c in link_target.components() {
+                                        match c {
+                                            Component::CurDir => {}
+                                            Component::ParentDir => stack.push("..".into()),
+                                            Component::Normal(n) => stack.push(n.to_os_string()),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                stack[base..].reverse();
+                            }
+                        }
+                    }
+                }
+                if let Ok(c) = fs::canonicalize(&resolved) {
+                    let cs = c.to_string_lossy();
+                    return Ok(PathBuf::from(cs.strip_prefix(r"\\?\").unwrap_or(&cs)));
+                }
+                Ok(resolved)
             }
             Err(e) => Err(e),
         }
@@ -2146,7 +2373,7 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             Err(e) => {
                 if !quiet {
-                    io.err(&format!("realpath: {}: {}\n", p, io_err(&e)));
+                    io.errf(format_args!("realpath: {}: {}\n", p, io_err(&e)));
                 }
                 st = 1;
             }
@@ -2160,6 +2387,7 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= mktemp
 
+#[inline(never)]
 pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut is_dir, mut dry_run, mut quiet) = (false, false, false);
     let mut tmpdir: Option<String> = None;
@@ -2189,7 +2417,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             i += 1;
             if let Some(v) = args.get(i) { suffix = v.clone(); }
         } else if !done && a.starts_with("--") {
-            io.err(&format!("mktemp: unrecognized option '{}'\n", a));
+            io.errf(format_args!("mktemp: unrecognized option '{}'\n", a));
             return 1;
         } else if !done && a.starts_with('-') && a.len() > 1 {
             for c in a[1..].chars() {
@@ -2199,7 +2427,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     'q' => quiet = true,
                     't' => if tmpdir.is_none() { tmpdir = Some(String::new()); },
                     _ => {
-                        io.err(&format!("mktemp: invalid option -- '{}'\n", c));
+                        io.errf(format_args!("mktemp: invalid option -- '{}'\n", c));
                         return 1;
                     }
                 }
@@ -2260,7 +2488,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     if end - start < 3 {
         if !quiet {
-            io.err(&format!("mktemp: too few X's in template '{}'\n", template));
+            io.errf(format_args!("mktemp: too few X's in template '{}'\n", template));
         }
         return 1;
     }
@@ -2278,7 +2506,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         };
         if dry_run {
             if !candidate.exists() {
-                io.out(&format!("{}\n", disp_out()));
+                io.outf(format_args!("{}\n", disp_out()));
                 return 0;
             }
             continue;
@@ -2290,13 +2518,13 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         };
         match res {
             Ok(()) => {
-                io.out(&format!("{}\n", disp_out()));
+                io.outf(format_args!("{}\n", disp_out()));
                 return 0;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 if !quiet {
-                    io.err(&format!("mktemp: failed to create via template '{}': {}\n", template, io_err(&e)));
+                    io.errf(format_args!("mktemp: failed to create via template '{}': {}\n", template, io_err(&e)));
                 }
                 return 1;
             }
@@ -2344,7 +2572,7 @@ fn du_walk(
     st: &mut i32,
 ) -> u64 {
     if depth >= 256 {
-        io.err(&format!("du: maximum directory nesting exceeded at '{}'\n", disp));
+        io.errf(format_args!("du: maximum directory nesting exceeded at '{}'\n", disp));
         *st = 1;
         return 0;
     }
@@ -2352,7 +2580,7 @@ fn du_walk(
     let meta = match meta {
         Ok(m) => m,
         Err(e) => {
-            io.err(&format!("du: cannot access '{}': {}\n", disp, io_err(&e)));
+            io.errf(format_args!("du: cannot access '{}': {}\n", disp, io_err(&e)));
             *st = 1;
             return 0;
         }
@@ -2377,7 +2605,7 @@ fn du_walk(
         let canon = if deref { fs::canonicalize(p).ok() } else { None };
         if let Some(ref c) = canon {
             if ancestors.contains(c) {
-                io.err(&format!("du: warning: circular directory structure at '{}'\n", disp));
+                io.errf(format_args!("du: warning: circular directory structure at '{}'\n", disp));
                 *st = 1;
                 return 0;
             }
@@ -2394,7 +2622,7 @@ fn du_walk(
                 }
             }
             Err(e) => {
-                io.err(&format!("du: cannot read directory '{}': {}\n", disp, io_err(&e)));
+                io.errf(format_args!("du: cannot read directory '{}': {}\n", disp, io_err(&e)));
                 *st = 1;
             }
         }
@@ -2417,6 +2645,7 @@ fn du_walk(
     total
 }
 
+#[inline(never)]
 pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut all, mut apparent, mut inodes, mut human, mut total_flag, mut deref, mut zero) = (false, false, false, false, false, false, false);
     let mut max_depth: Option<usize> = None;
@@ -2441,7 +2670,7 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 match v.parse::<usize>() {
                     Ok(n) => max_depth = Some(n),
                     Err(_) => {
-                        io.err(&format!("du: invalid maximum depth '{}'\n", v));
+                        io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
                         return 1;
                     }
                 }
@@ -2452,7 +2681,7 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 match v.parse::<usize>() {
                     Ok(n) => max_depth = Some(n),
                     Err(_) => {
-                        io.err(&format!("du: invalid maximum depth '{}'\n", v));
+                        io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
                         return 1;
                     }
                 }
@@ -2461,7 +2690,7 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 match parse_block_size(v) {
                     Some(bs) => block_size = bs,
                     None => {
-                        io.err(&format!("du: invalid --block-size argument '{}'\n", v));
+                        io.errf(format_args!("du: invalid --block-size argument '{}'\n", v));
                         return 1;
                     }
                 }
@@ -2471,7 +2700,7 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 match parse_block_size(v) {
                     Some(bs) => block_size = bs,
                     None => {
-                        io.err(&format!("du: invalid --block-size argument '{}'\n", v));
+                        io.errf(format_args!("du: invalid --block-size argument '{}'\n", v));
                         return 1;
                     }
                 }
@@ -2494,7 +2723,7 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             match v.parse::<usize>() {
                                 Ok(n) => max_depth = Some(n),
                                 Err(_) => {
-                                    io.err(&format!("du: invalid maximum depth '{}'\n", v));
+                                    io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
                                     return 1;
                                 }
                             }
@@ -2505,21 +2734,21 @@ pub fn du(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             match parse_block_size(v) {
                                 Some(b) => block_size = b,
                                 None => {
-                                    io.err(&format!("du: invalid -B argument '{}'\n", v));
+                                    io.errf(format_args!("du: invalid -B argument '{}'\n", v));
                                     return 1;
                                 }
                             }
                             break;
                         }
                         c => {
-                            io.err(&format!("du: invalid option -- '{}'\n", c as char));
+                            io.errf(format_args!("du: invalid option -- '{}'\n", c as char));
                             return 1;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.err(&format!("du: unrecognized option '{}'\n", a));
+                io.errf(format_args!("du: unrecognized option '{}'\n", a));
                 return 1;
             }
         } else {

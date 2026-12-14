@@ -82,7 +82,7 @@ pub fn run(args: Vec<String>) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let tz = if name == "date" {
         std::env::var("TZ").ok()
-    } else if name == "wc" && text::is_c_locale_env() {
+    } else if matches!(name, "wc" | "sed") && text::is_c_locale_env() {
         Some("C".to_string())
     } else {
         None

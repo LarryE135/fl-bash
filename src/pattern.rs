@@ -26,7 +26,11 @@ pub struct Pattern {
 
 /// Input: characters with a "quoted" flag. Quoted characters always match literally.
 pub fn compile(chars: &[(char, bool)]) -> Pattern {
-    let (toks, _) = compile_toks(chars, 0, false);
+    compile_ext(chars, true)
+}
+
+pub fn compile_ext(chars: &[(char, bool)], extglob: bool) -> Pattern {
+    let (toks, _) = compile_toks(chars, 0, false, extglob);
     Pattern { toks, nocase: false }
 }
 
@@ -54,7 +58,7 @@ fn ext_close(chars: &[(char, bool)], open: usize) -> Option<usize> {
     None
 }
 
-fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool) -> (Vec<P>, usize) {
+fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool, extglob: bool) -> (Vec<P>, usize) {
     let mut toks = vec![];
     let mut i = start;
     while i < chars.len() {
@@ -62,12 +66,12 @@ fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool) -> (Vec<P>, u
         if inner && !q && (c == '|' || c == ')') {
             return (toks, i);
         }
-        if !q && matches!(c, '?' | '*' | '+' | '@' | '!') && i + 1 < chars.len() && chars[i + 1] == ('(', false) {
+        if extglob && !q && matches!(c, '?' | '*' | '+' | '@' | '!') && i + 1 < chars.len() && chars[i + 1] == ('(', false) {
             if let Some(close) = ext_close(chars, i + 1) {
                 let mut alts = vec![];
                 let mut j = i + 2;
                 loop {
-                    let (t, nx) = compile_toks(&chars[..close], j, true);
+                    let (t, nx) = compile_toks(&chars[..close], j, true, extglob);
                     alts.push(t);
                     if nx < close && chars[nx].0 == '|' {
                         j = nx + 1;

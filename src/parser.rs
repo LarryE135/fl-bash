@@ -213,6 +213,7 @@ impl Parser {
         for h in pend {
             let mut body = String::new();
             let mut found = false;
+            let mut continued = false;
             while self.pos < self.s.len() {
                 let start = self.pos;
                 while self.pos < self.s.len() && self.s[self.pos] != '\n' {
@@ -223,13 +224,17 @@ impl Parser {
                 if had_nl {
                     self.pos += 1;
                 }
-                if h.strip_tabs {
+                if h.strip_tabs && !continued {
                     line = line.trim_start_matches('\t').to_string();
                 }
                 let cmp = line.strip_suffix('\r').unwrap_or(&line);
-                if cmp == h.delim {
+                if !continued && cmp == h.delim {
                     found = true;
                     break;
+                }
+                if !h.quoted {
+                    let bs = cmp.bytes().rev().take_while(|&b| b == b'\\').count();
+                    continued = bs % 2 == 1;
                 }
                 body.push_str(if crlf { cmp } else { &line });
                 body.push('\n');

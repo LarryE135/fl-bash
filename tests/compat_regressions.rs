@@ -786,3 +786,93 @@ fn deep_v105_compat_regressions() {
         "wB=0\nbB=0\nB=1\n",
     );
 }
+
+#[test]
+fn downstream_feedback_regressions() {
+    let w = Work::new();
+
+    // 1. Filesystem safety: cp/ln/mv same-file protection, cp -a hardlinks, ln -T, realpath ""
+    w.check(
+        &["-c", r#"printf 'keep\n' >f; ln f alias; cp f f 2>/dev/null; r1=$?; cp f alias 2>/dev/null; r2=$?; ln -f f f 2>/dev/null; r3=$?; mv f alias 2>/dev/null; r4=$?; ln -T f alias extra 2>/dev/null; r5=$?; realpath '' 2>/dev/null; r6=$?; printf '%s:%s:%s:%s:%s:%s:%s\n' "$r1" "$r2" "$r3" "$r4" "$r5" "$r6" "$(cat f)""#],
+        0,
+        "1:1:1:1:1:1:keep\n",
+    );
+
+    // 2. Shell core, IO, parser, expand, arith, env
+    w.check(
+        &["-c", r#"printf 'alpha\n' >rin; x=old; read -n -1 x <rin 2>/dev/null; r1=$?; read -N -1 x <rin 2>/dev/null; r2=$?; read -n nope x <rin 2>/dev/null; r3=$?; read y <rin; printf '%s:%s:%s:%s:%s\n' "$r1" "$r2" "$r3" "$x" "$y""#],
+        0,
+        "1:1:1:old:alpha\n",
+    );
+    w.check(
+        &["-c", r#"exec 3>fl 4>fr; { printf x >&3; } 3>&4-; printf y >&4; echo "after=$?:$(cat fl):$(cat fr)"; exec 3>&- 4>&-"#],
+        0,
+        "after=0::xy\n",
+    );
+    w.check(
+        &["-c", r#"v=abc; printf '<%s>|' "${v:4:-1}"; printf '<%s>' {Z..a}; echo; [ -e '' ]; echo "e=$?"; s=aaa; printf '%s:' "${s##+(a)}"; shopt -s extglob; printf '%s:%s\n' "${s#+(a)}" "${s##+(a)}""#],
+        0,
+        "<>|<Z><[><><]><^><_><`><a>\ne=1\naaa:aa:\n",
+    );
+    w.check(
+        &["-c", "cat <<-EOF\n\thello\\\n\tEOF\n\tEOF\n"],
+        0,
+        "hello\tEOF\n",
+    );
+    w.check(
+        &["-c", r#"set -u; a=([2]=5); echo "$((a[0] + 1))"; declare -A m=([k]=1); (m['']=1) 2>/dev/null; echo "set=$?""#],
+        0,
+        "1\nset=1\n",
+    );
+    w.check(
+        &["-c", r#"K=inner M=$K env | grep -E '^(K|M)=' | sort | tr '\n' ','; echo; K=p export K; echo "K=$K""#],
+        0,
+        "K=inner,M=inner,\nK=p\n",
+    );
+    w.check(&["-u", "-c", r#"echo "$UNSET_VAR""#], 127, "");
+    w.check(&["-eu", "-c", r#"echo "$UNSET_VAR""#], 1, "");
+
+    // 3. printf & jq
+    w.check(
+        &["-c", r#"printf '<%.*s><%#08x><%.0d><%#.0o><%b>\n' -2 abc 15 0 0 '\101\0102'"#],
+        0,
+        "<abc><0x00000f><><0><AB>\n",
+    );
+    w.check(
+        &["-c", r#"jq -nc '1000000000000000001 == 1000000000000000000, (1e309 * 0), (9223372036854775807 % 2), (null | has("a")), ([1,2,3] | (.[-1], .[2]) |= empty), ([{key:"k",Value:7}] | from_entries)'"#],
+        0,
+        "false\nnull\n0\nfalse\n[1,2]\n{\"k\":7}\n",
+    );
+    w.check(
+        &["-c", r#"printf '1\n' >jok; jq -c . jmissing jok 2>/dev/null; echo "rc=$?""#],
+        0,
+        "1\nrc=2\n",
+    );
+
+    // 4. Text tools, sed, awk, date
+    w.check(
+        &["-c", r#"printf 'ab\n' | tr -d a b 2>/dev/null; echo "tr=$?"; printf '中\n' | wc -m -L | tr -s ' '; printf 'ab' | od -j 3 2>/dev/null; echo "od=$?"; printf 'abx' >c1; printf 'aby' >c2; cmp -i 2 c1 c2 >/dev/null; echo "cmp=$?""#],
+        0,
+        "tr=1\n 2 2\nod=1\ncmp=1\n",
+    );
+    w.check(
+        &["-c", r#"printf 'b\na\n' >cm1; printf 'a\nb\n' >cm2; comm cm1 cm2 >/dev/null 2>&1; echo "comm=$?""#],
+        0,
+        "comm=1\n",
+    );
+    w.check(
+        &["-c", r#"printf a | sed G | wc -c; printf 'a\nb\n' | sed -nz 'p;D' | wc -c; printf 'é中 a\n' | sed -E 's/[[:alpha:]]/X/g'; printf 'a\nb\000' | sed -nz l | tr '\0' '!'"#],
+        0,
+        "3\n4\nXX X\na\\nb$!",
+    );
+    w.check(
+        &["-c", r#"printf 'ab\n' | awk '{match($0,/(a)(b)/,m); printf "%s:%s:%s\n",m[2],m[2,"start"],m[2,"length"]}'; printf 'a::b\n' | awk '{n=split($0,a,":",sep); printf "%d:%s:%s\n",n,a[3],sep[1]}'; printf 'a::b\n' | awk 'BEGIN{FPAT="[[:alpha:]]+"}{print NF,$1,$2}'; printf 'abc\n' | awk 'BEGIN{FIELDWIDTHS="1 2"}{print NF,$1,$2}'"#],
+        0,
+        "b:2:1\n3:b::\n2 a b\n2 a bc\n",
+    );
+    w.check(
+        &["-c", r#"TZ=UTC date -d '@-0.1' '+%s %N'; TZ=America/New_York date -d '2024-03-10 02:30:00' 2>/dev/null; echo "gap=$?"; TZ=America/New_York date -d '2024-03-09 12:00:00 24 hours' '+%F %T %z'; TZ=UTC date -d '2021-01-01' '+%G-%g-%V'; TZ=UTC date -d '2018-12-31' '+%U'; TZ=UTC date -d '2019-01-01' '+%W'; TZ=UTC date -d '@0.123456789' '+%3N %0e %c'; TZ=UTC date --rfc-3339=seconds -d '@0'"#],
+        0,
+        "-1 900000000\ngap=1\n2024-03-10 13:00:00 -0400\n2020-20-53\n52\n00\n123 01 Thu Jan  1 00:00:00 1970\n1970-01-01 00:00:00+00:00\n",
+    );
+}

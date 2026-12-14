@@ -55,6 +55,7 @@ impl FastRegex {
 enum SedRegex {
     Fast(Arc<FastRegex>),
     Backref(Arc<BackrefRegex>),
+    UnicodeCls(Arc<FastRegex>, Arc<BackrefRegex>),
 }
 
 impl SedRegex {
@@ -62,26 +63,42 @@ impl SedRegex {
         match self {
             SedRegex::Fast(f) => Ok(f.pick(hay).is_match(hay)),
             SedRegex::Backref(b) => Ok(b.find_at(hay, 0)?.is_some()),
+            SedRegex::UnicodeCls(f, b) => {
+                if !hay.is_ascii() && std::str::from_utf8(hay).is_ok() {
+                    Ok(b.find_at(hay, 0)?.is_some())
+                } else {
+                    Ok(f.pick(hay).is_match(hay))
+                }
+            }
         }
     }
 
     fn find_captures_at(&self, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
         match self {
-            SedRegex::Fast(f) => {
-                let re = f.pick(hay);
-                let mut locs = re.capture_locations();
-                if re.captures_read_at(&mut locs, hay, start).is_none() {
-                    return Ok(None);
-                }
-                let n = locs.len();
-                let mut out = Vec::with_capacity(n);
-                for g in 0..n {
-                    out.push(locs.get(g));
-                }
-                Ok(Some(out))
-            }
+            SedRegex::Fast(f) => Self::fast_caps(f, hay, start),
             SedRegex::Backref(b) => b.find_at(hay, start),
+            SedRegex::UnicodeCls(f, b) => {
+                if !hay.is_ascii() && std::str::from_utf8(hay).is_ok() {
+                    b.find_at(hay, start)
+                } else {
+                    Self::fast_caps(f, hay, start)
+                }
+            }
         }
+    }
+
+    fn fast_caps(f: &FastRegex, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
+        let re = f.pick(hay);
+        let mut locs = re.capture_locations();
+        if re.captures_read_at(&mut locs, hay, start).is_none() {
+            return Ok(None);
+        }
+        let n = locs.len();
+        let mut out = Vec::with_capacity(n);
+        for g in 0..n {
+            out.push(locs.get(g));
+        }
+        Ok(Some(out))
     }
 }
 
@@ -907,7 +924,15 @@ fn reset_cmds(cmds: &mut [Cmd]) {
     }
 }
 
-fn compile_sed_regex(pat: &str, ere: bool, icase: bool) -> Result<SedRegex, String> {
+fn has_unicode_posix_class(ere: &str) -> bool {
+    const CLS: [&str; 8] = [
+        "[:alpha:]", "[:alnum:]", "[:lower:]", "[:upper:]",
+        "[:space:]", "[:graph:]", "[:print:]", "[:cntrl:]",
+    ];
+    ere.contains("[:") && CLS.iter().any(|c| ere.contains(c))
+}
+
+fn compile_sed_regex(pat: &str, ere: bool, icase: bool, c_locale: bool) -> Result<SedRegex, String> {
     if pat.is_empty() {
         return Err("empty".into());
     }
@@ -919,6 +944,11 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool) -> Result<SedRegex, Stri
     }
     let r = ere_to_rust(&e);
     let fast = FastRegex::new(r, icase).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+    if !c_locale && has_unicode_posix_class(&e) {
+        if let Ok(br) = BrParser::parse(&e, icase) {
+            return Ok(SedRegex::UnicodeCls(Arc::new(fast), Arc::new(br)));
+        }
+    }
     Ok(SedRegex::Fast(Arc::new(fast)))
 }
 
@@ -1084,7 +1114,7 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
     Err("unterminated `s' command".into())
 }
 
-fn parse_addr(chars: &[char], pos: &mut usize, ere: bool) -> Result<Option<Addr>, String> {
+fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Result<Option<Addr>, String> {
     skip_spaces(chars, pos);
     if *pos >= chars.len() {
         return Ok(None);
@@ -1130,7 +1160,7 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool) -> Result<Option<Addr>
         let re = if pat.is_empty() {
             None
         } else {
-            Some(compile_sed_regex(&pat, ere, icase)?)
+            Some(compile_sed_regex(&pat, ere, icase, c_locale)?)
         };
         return Ok(Some(Addr::Regex(re)));
     }
@@ -1208,7 +1238,7 @@ fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
     s.trim_end().to_string()
 }
 
-fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
+fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
     if depth >= 128 {
         return Err("too many nested `{' blocks".into());
     }
@@ -1235,7 +1265,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
                 return Err("unexpected `}'".into());
             }
         }
-        let start = parse_addr(chars, pos, ere)?;
+        let start = parse_addr(chars, pos, ere, c_locale)?;
         skip_spaces(chars, pos);
         let end = if start.is_some() && *pos < chars.len() && chars[*pos] == ',' {
             *pos += 1;
@@ -1257,7 +1287,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
                 let n: usize = chars[s..*pos].iter().collect::<String>().parse().unwrap_or(1);
                 Some(AddrEnd::MultStep(n))
             } else {
-                Some(AddrEnd::Addr(parse_addr(chars, pos, ere)?.ok_or("missing second address")?))
+                Some(AddrEnd::Addr(parse_addr(chars, pos, ere, c_locale)?.ok_or("missing second address")?))
             }
         } else {
             None
@@ -1281,7 +1311,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
         let cmd_ch = chars[*pos];
         *pos += 1;
         let action = match cmd_ch {
-            '{' => Action::Block(parse_cmds(chars, pos, ere, true, depth + 1)?),
+            '{' => Action::Block(parse_cmds(chars, pos, ere, c_locale, true, depth + 1)?),
             'd' => Action::Delete,
             'D' => Action::DeleteFirst,
             'p' => Action::Print,
@@ -1364,7 +1394,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, in_block: bool, depth:
                 let re = if pat.is_empty() {
                     None
                 } else {
-                    Some(compile_sed_regex(&pat, ere, icase)?)
+                    Some(compile_sed_regex(&pat, ere, icase, c_locale)?)
                 };
                 Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, wfile })
             }
@@ -1814,7 +1844,7 @@ impl<'a> LineSource<'a> {
                         if self.abort_on_read_err {
                             return Err(msg);
                         }
-                        self.io.err(&format!("sed: {}\n", msg));
+                        self.io.errf(format_args!("sed: {}\n", msg));
                         self.had_read_err = true;
                         continue;
                     }
@@ -1876,6 +1906,7 @@ struct ExecState<'a> {
     had_sep: bool,
     unterminated_out: bool,
     hold: Vec<u8>,
+    hold_had_sep: bool,
     line_no: usize,
     is_last: bool,
     subst_made: bool,
@@ -2003,7 +2034,7 @@ impl<'a> ExecState<'a> {
                 }
                 Action::Delete => return Ok(Flow::DeleteCycle),
                 Action::DeleteFirst => {
-                    if let Some(nl) = self.pat.iter().position(|&b| b == b'\n') {
+                    if let Some(nl) = self.pat.iter().position(|&b| b == self.sep) {
                         self.pat.drain(..=nl);
                         return Ok(Flow::RestartCycle);
                     } else {
@@ -2016,9 +2047,11 @@ impl<'a> ExecState<'a> {
                     self.write_line(&p, hs).map_err(|e| e.to_string())?;
                 }
                 Action::PrintFirst => {
-                    let end = self.pat.iter().position(|&b| b == b'\n').unwrap_or(self.pat.len());
-                    let first = self.pat[..end].to_vec();
-                    self.write_line(&first, true).map_err(|e| e.to_string())?;
+                    let (first, add_sep) = match self.pat.iter().position(|&b| b == self.sep) {
+                        Some(end) => (self.pat[..end].to_vec(), true),
+                        None => (self.pat.clone(), self.had_sep),
+                    };
+                    self.write_line(&first, add_sep).map_err(|e| e.to_string())?;
                 }
                 Action::Append(t) => self.appends.push(PendingAppend::Line(t.clone())),
                 Action::Insert(t) => {
@@ -2065,7 +2098,7 @@ impl<'a> ExecState<'a> {
                             if self.pat.len().saturating_add(1).saturating_add(nl.len()) > MAX_SED_SPACE {
                                 return Err("pattern space size limit exceeded".into());
                             }
-                            self.pat.push(b'\n');
+                            self.pat.push(self.sep);
                             self.pat.extend_from_slice(&nl);
                             self.had_sep = hs;
                             self.is_last = last;
@@ -2081,25 +2114,36 @@ impl<'a> ExecState<'a> {
                         }
                     }
                 }
-                Action::HoldCopy => self.hold = self.pat.clone(),
+                Action::HoldCopy => {
+                    self.hold = self.pat.clone();
+                    self.hold_had_sep = self.had_sep;
+                }
                 Action::HoldAppend => {
                     const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
                     if self.hold.len().saturating_add(1).saturating_add(self.pat.len()) > MAX_SED_SPACE {
                         return Err("hold space size limit exceeded".into());
                     }
-                    self.hold.push(b'\n');
+                    self.hold.push(self.sep);
                     self.hold.extend_from_slice(&self.pat);
+                    self.hold_had_sep = self.had_sep;
                 }
-                Action::GetCopy => self.pat = self.hold.clone(),
+                Action::GetCopy => {
+                    self.pat = self.hold.clone();
+                    self.had_sep = self.hold_had_sep;
+                }
                 Action::GetAppend => {
                     const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
                     if self.pat.len().saturating_add(1).saturating_add(self.hold.len()) > MAX_SED_SPACE {
                         return Err("pattern space size limit exceeded".into());
                     }
-                    self.pat.push(b'\n');
+                    self.pat.push(self.sep);
                     self.pat.extend_from_slice(&self.hold);
+                    self.had_sep = self.hold_had_sep;
                 }
-                Action::Exchange => std::mem::swap(&mut self.pat, &mut self.hold),
+                Action::Exchange => {
+                    std::mem::swap(&mut self.pat, &mut self.hold);
+                    std::mem::swap(&mut self.had_sep, &mut self.hold_had_sep);
+                }
                 Action::Branch(lbl) => return Ok(Flow::Branch(lbl.clone())),
                 Action::BranchIf(lbl, on_subst) => {
                     let cond = if *on_subst { self.subst_made } else { !self.subst_made };
@@ -2123,6 +2167,7 @@ impl<'a> ExecState<'a> {
                     for &b in &self.pat {
                         match b {
                             b'\\' => s.push_str("\\\\"),
+                            b'\n' => s.push_str("\\n"),
                             b'\t' => s.push_str("\\t"),
                             b'\r' => s.push_str("\\r"),
                             0x07 => s.push_str("\\a"),
@@ -2161,6 +2206,7 @@ fn run_stream(
         had_sep: true,
         unterminated_out: false,
         hold: Vec::new(),
+        hold_had_sep: true,
         line_no: 0,
         is_last: false,
         subst_made: false,
@@ -2347,7 +2393,7 @@ fn try_fast_subst(
                                 if abort_on_read_err {
                                     return Some(Err(msg));
                                 }
-                                io.err(&format!("sed: {}\n", msg));
+                                io.errf(format_args!("sed: {}\n", msg));
                                 had_read_err = true;
                                 continue;
                             }
@@ -2567,7 +2613,7 @@ fn try_fast_subst(
                     if abort_on_read_err {
                         return Some(Err(msg));
                     }
-                    io.err(&format!("sed: {}\n", msg));
+                    io.errf(format_args!("sed: {}\n", msg));
                     had_read_err = true;
                     continue;
                 }
@@ -2588,7 +2634,7 @@ fn try_fast_subst(
             let any_hit = cmds.iter().any(|c| match &c.action {
                 Action::Subst(sc) => match sc.re.as_ref().unwrap() {
                     SedRegex::Fast(f) => f.pick(sb).is_match(sb),
-                    SedRegex::Backref(_) => false,
+                    SedRegex::Backref(_) | SedRegex::UnicodeCls(_, _) => false,
                 },
                 _ => false,
             });
@@ -2653,7 +2699,13 @@ fn try_fast_subst(
     })
 }
 
+#[allow(dead_code)]
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
+    run_with_locale(args, io, cwd, false)
+}
+
+#[inline(never)]
+pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut quiet = false;
     let mut ere = false;
     let mut separate = false;
@@ -2706,7 +2758,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 Some(f) => match read_script_file(&cwd, f) {
                     Ok(s) => scripts.push(s),
                     Err(e) => {
-                        io.err(&format!("sed: {}\n", e));
+                        io.errf(format_args!("sed: {}\n", e));
                         return 1;
                     }
                 },
@@ -2719,7 +2771,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             match read_script_file(&cwd, f) {
                 Ok(s) => scripts.push(s),
                 Err(e) => {
-                    io.err(&format!("sed: {}\n", e));
+                    io.errf(format_args!("sed: {}\n", e));
                     return 1;
                 }
             }
@@ -2774,21 +2826,21 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                         match read_script_file(&cwd, &f) {
                             Ok(s) => scripts.push(s),
                             Err(e) => {
-                                io.err(&format!("sed: {}\n", e));
+                                io.errf(format_args!("sed: {}\n", e));
                                 return 1;
                             }
                         }
                         break;
                     }
                     c => {
-                        io.err(&format!("sed: invalid option -- '{}'\n", c as char));
+                        io.errf(format_args!("sed: invalid option -- '{}'\n", c as char));
                         return 1;
                     }
                 }
                 k += 1;
             }
         } else {
-            io.err(&format!("sed: unrecognized option '{}'\n", a));
+            io.errf(format_args!("sed: unrecognized option '{}'\n", a));
             return 1;
         }
         i += 1;
@@ -2805,10 +2857,10 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let full_script = scripts.join("\n");
     let chars: Vec<char> = full_script.chars().collect();
     let mut pos = 0;
-    let mut cmds = match parse_cmds(&chars, &mut pos, ere, false, 0) {
+    let mut cmds = match parse_cmds(&chars, &mut pos, ere, c_locale, false, 0) {
         Ok(c) => c,
         Err(e) => {
-            io.err(&format!("sed: -e expression #1: {}\n", e));
+            io.errf(format_args!("sed: -e expression #1: {}\n", e));
             return 1;
         }
     };
@@ -2833,7 +2885,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     if !suf.is_empty() {
                         let bak = PathBuf::from(format!("{}{}", p.to_string_lossy(), suf));
                         if let Err(e) = std::fs::copy(&p, &bak) {
-                            io.err(&format!("sed: couldn't create backup {}: {}\n", bak.display(), crate::shell::io_err_text(&e)));
+                            io.errf(format_args!("sed: couldn't create backup {}: {}\n", bak.display(), crate::shell::io_err_text(&e)));
                             exit_code = 2;
                             continue;
                         }
@@ -2851,7 +2903,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                             Err(e) => {
-                                io.err(&format!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                                io.errf(format_args!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
                                 exit_code = 2;
                                 break;
                             }
@@ -2859,7 +2911,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     }
                     let (Some(tp), Some(mut tf)) = (tmp_path, tmp_file) else {
                         if exit_code == 0 {
-                            io.err(&format!("sed: couldn't create temp file for {}\n", fname));
+                            io.errf(format_args!("sed: couldn't create temp file for {}\n", fname));
                             exit_code = 2;
                         }
                         continue;
@@ -2868,7 +2920,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     drop(tf);
                     if let Err(e) = write_res {
                         let _ = std::fs::remove_file(&tp);
-                        io.err(&format!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                        io.errf(format_args!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
                         exit_code = 2;
                         continue;
                     }
@@ -2880,13 +2932,13 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     let _ = orig_perms;
                     if let Err(e) = std::fs::rename(&tp, &p) {
                         let _ = std::fs::remove_file(&tp);
-                        io.err(&format!("sed: couldn't replace {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                        io.errf(format_args!("sed: couldn't replace {}: {}\n", fname, crate::shell::io_err_text(&e)));
                         exit_code = 2;
                         continue;
                     }
                 }
                 Err(e) => {
-                    io.err(&format!("sed: {}\n", e));
+                    io.errf(format_args!("sed: {}\n", e));
                     exit_code = if e.starts_with("can't read ") { 2 } else { 1 };
                 }
             }
@@ -2926,7 +2978,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 Ok(c) if c != 0 => exit_code = c,
                 Ok(_) => {}
                 Err(e) => {
-                    io.err(&format!("sed: {}\n", e));
+                    io.errf(format_args!("sed: {}\n", e));
                     exit_code = if e.starts_with("can't read ") { 2 } else { 1 };
                 }
             }
@@ -2942,7 +2994,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     match r {
         Ok(code) => code,
         Err(e) => {
-            io.err(&format!("sed: {}\n", e));
+            io.errf(format_args!("sed: {}\n", e));
             if e.starts_with("can't read ") { 2 } else { 1 }
         }
     }

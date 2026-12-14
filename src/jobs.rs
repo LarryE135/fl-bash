@@ -136,7 +136,7 @@ impl Entry {
 pub struct Table {
     pub list: Vec<Entry>,
     // Only PID and status survive a wait, never handles, commands or controls.
-    done: std::collections::VecDeque<(u32, i32)>,
+    done: Vec<(u32, i32)>,
 }
 
 // A cloned shell (substitution, pipeline or background job) has no children
@@ -165,8 +165,8 @@ impl Table {
         let mut entry = self.list.remove(i);
         let result = (entry.pid, entry.finish());
         if matches!(entry.kind, Kind::Inherited) { return result; }
-        if self.done.len() == 4096 { self.done.pop_front(); }
-        self.done.push_back(result);
+        if self.done.len() == 4096 { self.done.remove(0); }
+        self.done.push(result);
         result
     }
 

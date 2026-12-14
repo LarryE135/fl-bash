@@ -185,6 +185,7 @@ mod tests {
 // ------------------------------------------------------------------ cygpath (r4)
 
 /// `cygpath [-u|-w|-m|-a] PATH...` like Git for Windows: -u -> /c/x, -w -> C:\x, -m -> C:/x.
+#[inline(never)]
 pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
     let mut mode = 'u';
     let mut abs = false;

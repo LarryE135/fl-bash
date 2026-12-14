@@ -124,8 +124,8 @@ fn allocated_kib(native: &str, m: &std::fs::Metadata) -> u64 {
 }
 
 struct Ctx<'a> {
-    out: std::io::BufWriter<Box<dyn Write + 'a>>,
-    io: Option<&'a crate::shell::Io>,
+    out: std::io::BufWriter<&'a std::fs::File>,
+    io: &'a crate::shell::Io,
     status: i32,
     quit: bool,
     plus_batches: Vec<(Vec<String>, Vec<String>, bool /* in_dir */)>,
@@ -138,11 +138,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn err(&self, msg: &str) {
-        if let Some(io) = self.io {
-            io.err(msg);
-        } else {
-            eprint!("{}", msg);
-        }
+        self.io.err(msg);
     }
     fn follow_at(&self, depth: usize) -> bool {
         match self.follow {
@@ -164,24 +160,9 @@ impl Ctx<'_> {
         self.err(prompt);
         let mut line = Vec::new();
         let mut b = [0u8; 1];
-        if let Some(io) = self.io {
-            if let Some(mut f) = io.fds[0].as_deref() {
-                loop {
-                    match f.read(&mut b) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            line.push(b[0]);
-                            if b[0] == b'\n' {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut stdin = std::io::stdin().lock();
+        if let Some(mut f) = self.io.fds[0].as_deref() {
             loop {
-                match stdin.read(&mut b) {
+                match f.read(&mut b) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         line.push(b[0]);
@@ -406,19 +387,18 @@ impl<'a> Parser<'a> {
 }
 
 pub fn main(args: Vec<String>) -> i32 {
+    let io = crate::shell::Io::from_std();
     let cwd = std::env::current_dir().unwrap_or_default();
-    run_common(args, Box::new(std::io::stdout()), None, &cwd)
+    run_inproc(args, &io, cwd)
 }
 
+#[inline(never)]
 pub fn run_inproc(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf) -> i32 {
-    let out_fd = match io.fds[1].as_deref().and_then(|f| f.try_clone().ok()) {
-        Some(f) => f,
-        None => return 1,
-    };
-    run_common(args, Box::new(out_fd), Some(io), &cwd)
+    let Some(out_fd) = io.fds[1].as_deref() else { return 1 };
+    run_common(args, out_fd, io, &cwd)
 }
 
-fn run_common<'a>(args: Vec<String>, out_w: Box<dyn Write + 'a>, io: Option<&'a crate::shell::Io>, cwd: &Path) -> i32 {
+fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::shell::Io, cwd: &Path) -> i32 {
     let mut i = 0;
     let mut follow = FollowMode::Never;
     while i < args.len() {
@@ -450,22 +430,20 @@ fn run_common<'a>(args: Vec<String>, out_w: Box<dyn Write + 'a>, io: Option<&'a 
         match p.or() {
             Ok(e) => e,
             Err(m) => {
-                let msg = format!("find: {}\n", m);
-                if let Some(io) = io { io.err(&msg); } else { eprint!("{}", msg); }
+                io.errf(format_args!("find: {}\n", m));
                 return 1;
             }
         }
     };
     if p.i < rest.len() {
-        let msg = format!("find: paths must precede expression: `{}'\n", rest[p.i]);
-        if let Some(io) = io { io.err(&msg); } else { eprint!("{}", msg); }
+        io.errf(format_args!("find: paths must precede expression: `{}'\n", rest[p.i]));
         return 1;
     }
     if !p.has_action {
         expr = E::And(Box::new(expr), Box::new(E::Print(false)));
     }
     let mut ctx = Ctx {
-        out: std::io::BufWriter::with_capacity(64 * 1024, out_w),
+        out: std::io::BufWriter::with_capacity(64 * 1024, out_fd),
         io,
         status: 0,
         quit: false,

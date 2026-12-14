@@ -19,6 +19,7 @@ struct Opts {
     ignore_blank: bool,
 }
 
+#[inline(never)]
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let mut o = Opts {
         unified: None,
@@ -46,7 +47,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         } else if a == "--label" || a == "-L" {
             i += 1;
             let Some(v) = args.get(i) else {
-                io.err(&format!("diff: option '{}' requires an argument\n", a));
+                io.errf(format_args!("diff: option '{}' requires an argument\n", a));
                 return 2;
             };
             o.labels.push(v.clone());
@@ -56,7 +57,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             match n.parse::<usize>() {
                 Ok(v) => o.unified = Some(v),
                 Err(_) => {
-                    io.err(&format!("diff: invalid context length '{}'\n", n));
+                    io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
                 }
             }
@@ -66,7 +67,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 Some(n) => match n.parse::<usize>() {
                     Ok(v) => o.unified = Some(v),
                     Err(_) => {
-                        io.err(&format!("diff: invalid context length '{}'\n", n));
+                        io.errf(format_args!("diff: invalid context length '{}'\n", n));
                         return 2;
                     }
                 },
@@ -80,7 +81,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             match n.parse::<usize>() {
                 Ok(v) => o.unified = Some(v),
                 Err(_) => {
-                    io.err(&format!("diff: invalid context length '{}'\n", n));
+                    io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
                 }
             }
@@ -118,7 +119,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 }
             }
         } else if a.starts_with('-') && a != "-" {
-            io.err(&format!("diff: unrecognized option '{}'\n", a));
+            io.errf(format_args!("diff: unrecognized option '{}'\n", a));
             return 2;
         } else {
             files.push(a.clone());
@@ -156,7 +157,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
         Ok(t) => (t, false),
         Err((true, _)) if o.new_file => (Vec::new(), true),
         Err((_, e)) => {
-            io.err(&format!("diff: {}: {}\n", a, e));
+            io.errf(format_args!("diff: {}: {}\n", a, e));
             return 2;
         }
     };
@@ -165,9 +166,9 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
         Err((true, _)) if o.new_file && !a_missing => (Vec::new(), true),
         Err((_, e)) => {
             if a_missing {
-                io.err(&format!("diff: {}: No such file or directory\n", a));
+                io.errf(format_args!("diff: {}: No such file or directory\n", a));
             }
-            io.err(&format!("diff: {}: {}\n", b, e));
+            io.errf(format_args!("diff: {}: {}\n", b, e));
             return 2;
         }
     };

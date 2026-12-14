@@ -98,7 +98,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "uname" => Some(sys_ops::uname(args, io)),
         "whoami" => Some(sys_ops::whoami(args, io)),
         // Specialized applets
-        "sed" => Some(crate::applets::sed::run(args.to_vec(), io, cwd.to_path_buf())),
+        "sed" => Some(crate::applets::sed::run_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "grep" | "egrep" | "fgrep" => {
             let mut a: Vec<String> = args.to_vec();
             match argv[0].as_str() {
@@ -148,7 +148,7 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
             try_run_stateless(argv, &sh.cwd, tz.as_deref(), io)
         }
-        "wc" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
+        "wc" | "sed" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
                 Some(merged_env(sh, temps))

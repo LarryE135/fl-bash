@@ -141,6 +141,7 @@ fn main() {
         src
     } else if from_stdin || arg.is_none() {
         use std::io::Read;
+        shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
         sh.pos.extend(arg);
         let mut b = vec![];
         let _ = std::io::stdin().read_to_end(&mut b);

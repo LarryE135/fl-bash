@@ -165,8 +165,21 @@ impl Io {
     pub fn out(&self, s: &str) -> bool {
         self.write(1, &decode_raw_bytes(s))
     }
+    #[inline(never)]
+    pub fn outf(&self, args: std::fmt::Arguments<'_>) -> bool {
+        let mut s = String::new();
+        let _ = std::fmt::write(&mut s, args);
+        self.out(&s)
+    }
     pub fn err(&self, s: &str) {
         self.write(2, &decode_raw_bytes(s));
+    }
+    #[cold]
+    #[inline(never)]
+    pub fn errf(&self, args: std::fmt::Arguments<'_>) {
+        let mut s = String::new();
+        let _ = std::fmt::write(&mut s, args);
+        self.err(&s);
     }
 }
 
@@ -496,6 +509,11 @@ impl std::ops::Deref for Opts {
 impl std::ops::DerefMut for Opts {
     fn deref_mut(&mut self) -> &mut SetOpts { &mut self.set }
 }
+impl Opts {
+    pub fn extglob(&self) -> bool {
+        self.misc_shopt.iter().any(|x| x == "extglob")
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RareShell {
@@ -565,6 +583,8 @@ pub struct Shell {
     pub io_dirty: u8,
     /// Recursion guard for subscripted nameref resolution (separate from `${!x}` read-only `arith_ro`).
     pub nref_depth: u8,
+    /// True while top of `self.locals` is a temporary prefix-assignment frame (`K=v cmd`).
+    pub temp_frame: bool,
     /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
     pub rare: Option<Box<RareShell>>,
 }
@@ -649,6 +669,7 @@ impl Shell {
             persist_ver: 0,
             io_dirty: 0,
             nref_depth: 0,
+            temp_frame: false,
             rare: None,
         };
         for (k, v) in std::env::vars_os() {
@@ -977,12 +998,15 @@ impl Shell {
         if self.has_nref && name.contains('[') {
             return Err(format!("{}: bad array subscript", name));
         }
-        let (is_ro, is_int) = match self.lookup_raw(name) {
-            Some(v) => (v.readonly, v.integer),
-            None => (false, false),
+        let (is_ro, is_int, is_assoc) = match self.lookup_raw(name) {
+            Some(v) => (v.readonly, v.integer, matches!(v.val, Value::Assoc(_))),
+            None => (false, false, false),
         };
         if is_ro {
             return Err(format!("{}: readonly variable", name));
+        }
+        if is_assoc && key.is_empty() {
+            return Err(format!("{}[]: bad array subscript", name));
         }
         let val = if is_int {
             let old = if append { self.get_elem(name, key, idx) } else { None };
@@ -1045,7 +1069,10 @@ impl Shell {
     }
 
     pub fn set_array(&mut self, name: &str, vals: Vec<String>) -> Result<(), String> {
-        let mut m: BTreeMap<usize, String> = vals.into_iter().enumerate().collect();
+        let mut m = BTreeMap::new();
+        for (i, v) in vals.into_iter().enumerate() {
+            m.insert(i, v);
+        }
         if let Some(v) = self.lookup_mut(name) {
             if v.readonly {
                 return Err(format!("{}: readonly variable", name));
@@ -1628,7 +1655,7 @@ impl Shell {
         }
         let tz = if name == "date" {
             self.get_str("TZ")
-        } else if name == "wc" && self.is_c_locale(&[]) {
+        } else if matches!(name.as_str(), "wc" | "sed") && self.is_c_locale(&[]) {
             Some("C".to_string())
         } else {
             None
@@ -2443,7 +2470,8 @@ impl Shell {
                     if self.opts.xtrace {
                         self.trace(io, &format!("{} ...", name));
                     }
-                    return builtins::declare(self, &name, dargs, &io2);
+                    let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
+                    return self.with_temps(temps, |s| builtins::declare(s, &name, dargs, &io2));
                 }
             }
         }
@@ -2500,15 +2528,8 @@ impl Shell {
         // reuse the buffer instead of a new String per command
         self.last_arg.clear();
         self.last_arg.push_str(argv.last().map_or("", |s| s.as_str()));
-        // temporary assignments
-        let mut temps: Vec<(String, String)> = vec![];
-        for a in &sc.assigns {
-            let v = match &a.value {
-                AssignValue::Scalar(w) => self.expand_nosplit(w, io)?,
-                AssignValue::Array(ws) => self.expand_words(ws, io)?.join(" "),
-            };
-            temps.push((a.name.clone(), v));
-        }
+        // temporary assignments (evaluated left-to-right so `K=1 M=$K cmd` sees `K=1`)
+        let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
         let func_body = if self.funcs.is_empty() { None } else { self.funcs.get(name).cloned() };
         let is_bi = func_body.is_none() && builtins::is_builtin(name);
         let redir_res = if func_body.is_none() && !is_bi && !sc.redirs.is_empty() && redirs_may_mutate(&sc.redirs) {
@@ -2570,8 +2591,88 @@ impl Shell {
         self.run_external(&argv, &temps, &io2)
     }
 
+    fn eval_prefix_assigns(&mut self, assigns: &[Assign], io: &Io) -> R<Vec<(String, String)>> {
+        if assigns.is_empty() {
+            return Ok(vec![]);
+        }
+        if assigns.len() == 1 {
+            let a = &assigns[0];
+            let v = match &a.value {
+                AssignValue::Scalar(w) => self.expand_nosplit(w, io)?,
+                AssignValue::Array(ws) => self.expand_words(ws, io)?.join(" "),
+            };
+            return Ok(vec![(a.name.clone(), v)]);
+        }
+        let frame = FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        self.locals.push(frame);
+        let mut temps = Vec::with_capacity(assigns.len());
+        let res: R<()> = (|| {
+            for a in assigns {
+                let v = match &a.value {
+                    AssignValue::Scalar(w) => self.expand_nosplit(w, io)?,
+                    AssignValue::Array(ws) => self.expand_words(ws, io)?.join(" "),
+                };
+                if let Some(f) = self.locals.last_mut() {
+                    let mut var = Var::new(v.clone());
+                    var.exported = true;
+                    f.insert(a.name.clone(), var);
+                }
+                temps.push((a.name.clone(), v));
+            }
+            Ok(())
+        })();
+        self.release_frame();
+        res?;
+        Ok(temps)
+    }
+
     pub fn exec_builtin(&mut self, argv: &[String], temps: Vec<(String, String)>, io2: &Io) -> R<i32> {
-        if argv.len() == 1 {
+        let mut clear_env = false;
+        let mut login_dash = false;
+        let mut arg0_override: Option<String> = None;
+        let mut idx = 1usize;
+        while idx < argv.len() {
+            let a = argv[idx].as_str();
+            if a == "--" {
+                idx += 1;
+                break;
+            }
+            if !a.starts_with('-') || a.len() == 1 {
+                break;
+            }
+            let bs = a.as_bytes();
+            let mut k = 1;
+            while k < bs.len() {
+                match bs[k] {
+                    b'c' => clear_env = true,
+                    b'l' => login_dash = true,
+                    b'a' => {
+                        let name = if k + 1 < bs.len() {
+                            a[k + 1..].to_string()
+                        } else {
+                            idx += 1;
+                            match argv.get(idx) {
+                                Some(s) => s.clone(),
+                                None => {
+                                    self.errmsg(io2, "exec: -a: option requires an argument");
+                                    return Ok(2);
+                                }
+                            }
+                        };
+                        arg0_override = Some(name);
+                        break;
+                    }
+                    c => {
+                        self.errf(io2, format_args!("exec: -{}: invalid option", c as char));
+                        return Ok(2);
+                    }
+                }
+                k += 1;
+            }
+            idx += 1;
+        }
+        let rest = &argv[idx..];
+        if rest.is_empty() {
             // `exec >file` : redirections become permanent. We cannot change the caller's Io
             // from here, so the top level handles this through self.exec_io.
             if let Some(r) = self.rare.as_deref_mut() {
@@ -2584,11 +2685,19 @@ impl Shell {
             self.io_dirty |= 1;
             return Ok(0);
         }
-        if builtins::is_builtin(&argv[1]) && matches!(self.resolve_command(&argv[1]), Resolved::NotFound) {
-            let st = self.with_temps(temps, |s| builtins::run(s, &argv[1..], io2))?;
+        if !clear_env && arg0_override.is_none() && !login_dash
+            && builtins::is_builtin(&rest[0]) && matches!(self.resolve_command(&rest[0]), Resolved::NotFound)
+        {
+            let st = self.with_temps(temps, |s| builtins::run(s, rest, io2))?;
             return Err(Flow::Exit(st));
         }
-        let st = self.run_external(&argv[1..], &temps, io2)?;
+        let eff_arg0 = match (arg0_override, login_dash) {
+            (Some(a0), true) => Some(format!("-{}", a0)),
+            (Some(a0), false) => Some(a0),
+            (None, true) => Some(format!("-{}", rest[0])),
+            (None, false) => None,
+        };
+        let st = self.run_external_opts(rest, &temps, io2, clear_env, eff_arg0.as_deref())?;
         Err(Flow::Exit(st))
     }
 
@@ -2603,7 +2712,9 @@ impl Shell {
             frame.insert(k, var);
         }
         self.locals.push(frame);
+        let prev_tf = std::mem::replace(&mut self.temp_frame, true);
         let r = f(self);
+        self.temp_frame = prev_tf;
         self.release_frame();
         r
     }
@@ -2799,6 +2910,17 @@ impl Shell {
     }
 
     fn build_resolved(&self, argv: &[String], temps: &[(String, String)], resolved: Resolved) -> Result<std::process::Command, (i32, String)> {
+        self.build_resolved_opts(argv, temps, resolved, false, None)
+    }
+
+    fn build_resolved_opts(
+        &self,
+        argv: &[String],
+        temps: &[(String, String)],
+        resolved: Resolved,
+        clear_env: bool,
+        arg0_override: Option<&str>,
+    ) -> Result<std::process::Command, (i32, String)> {
         let name = &argv[0];
         let is_applet = matches!(resolved, Resolved::Applet);
         let mut cmd = match resolved {
@@ -2858,11 +2980,22 @@ impl Shell {
                 c
             }
         };
+        #[cfg(unix)]
+        if let Some(a0) = arg0_override {
+            if !is_applet {
+                use std::os::unix::process::CommandExt;
+                cmd.arg0(a0);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = arg0_override;
         cmd.current_dir(&self.cwd);
         crate::umask::apply_to_command(&mut cmd);
         cmd.env_clear();
-        for (k, v) in self.export_env() {
-            cmd.env(k, v);
+        if !clear_env {
+            for (k, v) in self.export_env() {
+                cmd.env(k, v);
+            }
         }
         for (k, v) in temps {
             cmd.env(k, v);
@@ -2876,7 +3009,18 @@ impl Shell {
     }
 
     pub fn run_external(&mut self, argv: &[String], temps: &[(String, String)], io: &Io) -> R<i32> {
-        let mut cmd = match self.build_command(argv, temps) {
+        self.run_external_opts(argv, temps, io, false, None)
+    }
+
+    fn run_external_opts(
+        &mut self,
+        argv: &[String],
+        temps: &[(String, String)],
+        io: &Io,
+        clear_env: bool,
+        arg0_override: Option<&str>,
+    ) -> R<i32> {
+        let mut cmd = match self.build_resolved_opts(argv, temps, self.resolve_command(&argv[0]), clear_env, arg0_override) {
             Ok(c) => c,
             Err((code, msg)) => {
                 self.errmsg(io, &msg);
@@ -2982,10 +3126,11 @@ impl Shell {
                         let Some(f) = out.get_fd(n).cloned() else {
                             return Err(format!("{}: Bad file descriptor", target));
                         };
+                        let dst_was_open = out.get_fd(fd).is_some();
                         out.set_fd(fd, Some(f));
                         if target.ends_with('-') {
                             out.set_fd(n, None);
-                            if n < 64 {
+                            if !dst_was_open && n < 64 {
                                 self.moved_closed |= 1u64 << n;
                                 self.io_dirty |= 4;
                             }
@@ -3330,7 +3475,7 @@ impl Shell {
 
     /// Exit status for a fatal expansion error here (see `paren_sub`).
     pub fn fatal_status(&self) -> i32 {
-        if self.paren_sub {
+        if self.paren_sub || self.opts.errexit {
             1
         } else {
             fatal_expansion_status()
@@ -3642,7 +3787,7 @@ pub fn spawn_with_io(cmd: &mut std::process::Command, io: &Io) -> std::io::Resul
 struct CmdCache {
     path: String,
     cwd: PathBuf,
-    map: HashMap<String, PathBuf>,
+    map: Vec<(String, PathBuf)>,
 }
 
 static CMD_CACHE: Mutex<Option<CmdCache>> = Mutex::new(None);
@@ -3657,7 +3802,7 @@ fn cmd_cache_get(pathv: &str, cwd: &std::path::Path, name: &str) -> Option<PathB
     if c.path != pathv || (c.cwd != cwd && path_has_relative(pathv)) {
         return None;
     }
-    let p = c.map.get(name)?;
+    let (_, p) = c.map.iter().find(|(k, _)| k == name)?;
     if p.is_file() {
         Some(p.clone())
     } else {
@@ -3672,10 +3817,14 @@ fn cmd_cache_put(pathv: &str, cwd: &std::path::Path, name: &str, p: &std::path::
             None => true,
         };
         if fresh {
-            *g = Some(CmdCache { path: pathv.to_string(), cwd: cwd.to_path_buf(), map: Default::default() });
+            *g = Some(CmdCache { path: pathv.to_string(), cwd: cwd.to_path_buf(), map: Vec::new() });
         }
         if let Some(c) = g.as_mut() {
-            c.map.insert(name.to_string(), p.to_path_buf());
+            if let Some(slot) = c.map.iter_mut().find(|(k, _)| k == name) {
+                slot.1 = p.to_path_buf();
+            } else {
+                c.map.push((name.to_string(), p.to_path_buf()));
+            }
         }
     }
 }
@@ -3861,7 +4010,13 @@ impl crate::arith::ArithEnv for Shell {
     fn get_var(&mut self, name: &str, idx: Option<i64>) -> Result<Option<String>, String> {
         Ok(match idx {
             None => return self.scalar_value(name),
-            Some(i) => self.get_elem(name, &i.to_string(), i),
+            Some(i) => match self.get_elem(name, &i.to_string(), i) {
+                Some(v) => Some(v),
+                None if self.lookup(name).is_some_and(|v| !v.unset && matches!(v.val, Value::Arr(_) | Value::Assoc(_))) => {
+                    Some(String::new())
+                }
+                None => None,
+            },
         })
     }
     fn set_var(&mut self, name: &str, idx: Option<i64>, v: i64) -> Result<(), String> {
