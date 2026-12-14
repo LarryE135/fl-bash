@@ -4,7 +4,7 @@
 >
 > 本文档及 [logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
-**续测与修复更新**：在发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)，当前 `--suite all` 为 **908 项 / 2,680 次比较**。`v1.0.5` 正式版上检出的 **61 条**双参照确认行为差异（[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json)）**已在 `main` 分支（未发布）全部修复（`61 → 0`）**：908 项现为 **860 全同 · 37 仅 stderr 文本 · 1 仅 stderr 有无 · 10 原有/参照分歧差异**（0 回归），Rust 回归增至 **69/69**，Windows 精简版体积降至 **`1,804,288 B`（`-1,024 B`）**，配对 A/B 性能与 `v1.0.5` 持平或更优。发布时的原始日志与增量基线均保留不变。
+**续测与修复更新**：在发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)，当前 `--suite all` 为 **908 项 / 2,680 次比较**。`v1.0.5` 正式版上检出的 **61 条**双参照确认行为差异（[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json)）**已在 `main` 分支（提交 `4e11255`，未发布）全部修复（`61 → 0`）**：908 项现为 **860 全同 · 37 仅 stderr 文本 · 1 仅 stderr 有无 · 10 原有/参照分歧差异**（0 回归），Rust 回归增至 **69/69**，Windows 精简版体积降至 **`1,804,288 B`（`-1,024 B`）**，配对 A/B 性能与 `v1.0.5` 持平或更优。最新脱敏日志已归档在 [logs/main/](logs/main/)（含 [908 项基线](logs/main/compat-edge-all-diffs.json)、[禁用加速对照](logs/main/compat-edge-noinproc-diffs.json)、[conformance](logs/main/conformance-win.json)、[wintest](logs/main/wintest-win.json)、[winsuite](logs/main/winsuite-win.json)、[配对 A/B 性能](logs/main/ab-bench-vs-v1.0.5.json) 与 [suite-runs.log](logs/main/suite-runs.log)）；`v1.0.5` 原始日志与增量基线均保留不变。
 
 ## 1. v1.0.5 发布时全套件实测总览
 
@@ -72,7 +72,8 @@ $ref = 'C:/Program Files/Git/bin/bash.exe'
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --modes c --no-inproc --json target/edge-new-noinproc.json
 
-# 3. 分别对照发布基线与增量基线；第一个命令会把新增 200 项单列为 NEW IDS
+# 3. 与当前 main 908 项基线直接对比（也可与 v1.0.5 历史基线对比）
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite extended --only deep- --json target/edge-deep.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
@@ -94,8 +95,9 @@ cargo build --release --locked
 cargo test --release --locked
 exe=./target/release/flash-sh
 
-# 2. 跑 908 项边界差分并与 Windows v1.0.5 基线对照（关注跨平台/参照差异）
+# 2. 跑 908 项边界差分并与当前 Windows main 基线对照（关注跨平台/参照差异）
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite all --json target/edge-linux.json
+python3 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite extended --only deep- --json target/edge-deep.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json

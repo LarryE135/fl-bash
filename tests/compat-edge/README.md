@@ -13,9 +13,10 @@ python -X utf8 tests/compat-edge/run.py $exe --suite extended --json target/edge
 python -X utf8 tests/compat-edge/run.py $exe --suite all --json target/edge-all.json
 # 单项复测：仅运行命令模式和预热模式
 python -X utf8 tests/compat-edge/run.py $exe --only io/redirect-protect --modes c standby --json target/one.json
-# 与发布时的 708 项基线对照，新增 ID 单列，不会被算作回归
+# 与当前 main 908 项最新基线对照（检测回归）
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-all.json
+# 或与 v1.0.5 发布基线 / 200 条深度增量基线对照
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-all.json
-# 另测 200 条深度组合，使用对应的增量基线
 python -X utf8 tests/compat-edge/run.py $exe --suite extended --only deep- --json target/edge-deep.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
 ```
