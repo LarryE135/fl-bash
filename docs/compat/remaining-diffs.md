@@ -119,16 +119,16 @@ python3 tests/compat-edge/run.py <path-to-flash-sh> --suite all --only <CASE_ID>
 
 ---
 
-## 2. `compat-edge` 扩展集（302 项）：0 项确认差异、2 项参照分歧、1 项诊断有无
+## 2. `compat-edge` 原扩展集（302 项）：0 项确认差异、2 项参照分歧、1 项诊断有无
 
-在 `v1.0.4` 发现并经双参照确认的 **85 项扩展差异已在 `v1.0.5` 全部清零**。目前扩展集相对 Git Bash 5.3 仅剩以下 3 条非 `stderr-text` 项：
+在 `v1.0.4` 发现并经双参照确认的 **85 项扩展差异已在 `v1.0.5` 全部清零**。这 302 条中相对 Git Bash 5.3 仅剩以下 3 条非 `stderr-text` 项。新增 200 条及其 61 条行为差异另见 [深度组合续测](deep-v1.0.5.md)。
 
 ### 2.1 两套 GNU Bash 参照自身分歧（不计入确认缺陷）
 
 | 用例 ID | 入口 | Git Bash 5.3.15 | Ubuntu Bash 5.2.21 | flash-sh 1.0.5 | 说明 |
 |---|---|---|---|---|---|
 | `vars/readonly-read` | `file`/`c`/`standby` | `out="2:old:prev\n"` | `out="1:old:prev\n"` | `out="1:old:prev\n"` | Bash 5.3 把 `read` 写只读变量的返回码从 1 改为 2；flash-sh 与 Bash 5.2 一致 |
-| `reader/read-N-backslash` | `c`/`standby`（`file` 全同） | `c`: `0:<anb>\nc\d`；`file`: `0:<abc>\n\d` | `0:<abc>\n\d` | `0:<abc>\n\d` | Git Bash 5.3 仅在 `-c` 下出现异样，其 `file` 模式与 Ubuntu 5.2、flash-sh 均一致 |
+| `reader/read-N-backslash` | `c`/`standby`（`file` 全同） | `c`: `0:<anb>\nc\d`；`file`: `0:<abc>\n\d` | `0:<abc>\n\d` | `0:<abc>\n\d` | 续测用 `BASH_EXECUTION_STRING` 证实 Windows Git Bash 的 `-c` 收到的连续反斜杠比原文少；不是 `read` 行为差异 |
 
 另有 3 条参照分歧用例，flash-sh 与 Git Bash 5.3 一致而与 Ubuntu 5.2 不同（在 Linux 续测时预计会作为差异浮现，属正常版本差异）：
 - `reader/sed-quit`、`reader/sed-limited`（`sed` 提前退出后是否消费后续输入缓冲区）
@@ -187,7 +187,7 @@ python3 tests/compat-edge/run.py <path-to-flash-sh> --suite all --only <CASE_ID>
 
 ---
 
-## 5. MCP 层已知边界（v1.0.4 实测，v1.0.5 适配层未改）
+## 5. MCP 层已知边界（v1.0.4 实测，[v1.0.5 复测](deep-v1.0.5.md#mcp)）
 
 在第三轮对 Codex / Antigravity 安装的 Node stdio MCP 适配层进行的专项测试中：
 

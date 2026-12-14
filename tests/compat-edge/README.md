@@ -13,8 +13,11 @@ python -X utf8 tests/compat-edge/run.py $exe --suite extended --json target/edge
 python -X utf8 tests/compat-edge/run.py $exe --suite all --json target/edge-all.json
 # 单项复测：仅运行命令模式和预热模式
 python -X utf8 tests/compat-edge/run.py $exe --only io/redirect-protect --modes c standby --json target/one.json
-# 与仓库内 v1.0.5 基线自动对比（检测新增回归与已修复项）
+# 与发布时的 708 项基线对照，新增 ID 单列，不会被算作回归
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-all.json
+# 另测 200 条深度组合，使用对应的增量基线
+python -X utf8 tests/compat-edge/run.py $exe --suite extended --only deep- --json target/edge-deep.json
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
 ```
 
 最新版本的完整兼容性实测状态、脱敏基线日志、剩余差异清单及跨设备续测指引见 [docs/compat/README.md](../../docs/compat/README.md)。
@@ -29,7 +32,8 @@ python3 tests/compat-edge/standby.py target/release/flash-sh
 ## 选择用例
 
 - 不传 `--suite` 等同于 `--suite base`，保留 v1.0.4 发布时的 `cases.txt` 基线。
-- `--suite extended` 只运行 `extended.txt` 的 302 条组合测试：294 条各跑文件、`-c`、预热三种模式，另有 8 条 CLI 语法检查，共 890 次比较。`--suite all` 合并两套，共 708 个 ID、2,084 次比较。各套件可叠加 `--only`、`--modes` 和 `--no-inproc`。
+- `--suite extended` 运行 `extended.txt` 的 502 条组合测试：492 条各跑文件、`-c`、预热三种模式，另有 8 条 CLI 语法检查和 2 条指定 `case.sh` 的 CLI 测试，共 1,486 次比较。`--suite all` 合并两套，共 908 个 ID、2,680 次比较。各套件可叠加 `--only`、`--modes` 和 `--no-inproc`。
+- [新增 200 条的结果与复现](../../docs/compat/deep-v1.0.5.md)：`--suite extended --only deep-effects/` 专测写盘与求值副作用。两条涉及连续反斜杠的脚本指定 `case.sh`，避免 Git Bash 在 Windows 的 `-c` 传参中改变原文；仅选 `--modes file` 不会包括这些 CLI 用例。
 - 例如，`--suite extended --only protect/` 对照 `set -C` 下的普通、合并、强制和追加重定向；`--only laststage/` 和 `--only writer/` 检查 `lastpipe` 末段是否跳过后续命令；`--only bindings/assoc-` 检查关联数组赋值。写入标记和输出文件由运行器在各自的临时目录内比较，不要在工作目录直接执行用例正文。
 - 参照端需要 GNU 工具（包括 `awk` 对应的 gawk、grep、sed、coreutils、findutils 和 diffutils）。`read` 的返回值、`sed` 提前退出时保留的输入、`mv -n` 等随版本或平台而异。不能仅根据一组差分计数推算总体兼容率。
 

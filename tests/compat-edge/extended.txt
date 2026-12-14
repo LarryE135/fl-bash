@@ -628,3 +628,403 @@ printf 'YWJjZ' | base64 -d >decoded; echo "status=$?"; cat decoded
 printf 'YQ==\r\n' | base64 -d >decoded; echo "status=$?"; cat decoded
 ### decode/base64-ignore
 printf 'Y!Q?==\r\n' | base64 -di >decoded; echo "status=$?"; cat decoded
+### deep-fd/allocate-two
+exec {a}>one {b}>two; ((a >= 10 && b >= 10 && a != b)); echo "$?"; printf A >&"$a"; printf B >&"$b"; exec {b}>&- {a}>&-
+### deep-fd/dup-input
+printf 'a\nb\nc\n' >in; exec 3<in {r}<&3; read -r -u "$r" a; read -r -u 3 b; exec 3<&-; read -r -u "$r" c; echo "$a:$b:$c"; exec {r}<&-
+### deep-fd/dup-output
+exec 3>out {w}>&3; printf A >&3; printf B >&"$w"; exec 3>&-; printf C >&"$w"; exec {w}>&-
+### deep-fd/dup-from-variable
+exec {w}>out; exec {copy}>&"$w"; exec {w}>&-; echo copied >&"$copy"; exec {copy}>&-
+### deep-fd/close-twice
+exec {w}>out; exec {w}>&-; echo "$?:${w+set}"; exec {w}>&-; echo "$?:${w+set}"
+### deep-fd/reuse
+exec {a}>a; exec {a}>&-; exec {b}>b; [[ $a == "$b" ]]; echo "$?"; printf B >&"$b"; exec {b}>&-
+### deep-fd/nonexec
+: {w}>out; printf kept >&"$w"; echo "$?"; exec {w}>&-
+### deep-fd/varredir-close
+shopt -s varredir_close; : {w}>out; printf late >&"$w"; echo "write=$?"
+### deep-fd/varredir-exec
+shopt -s varredir_close; exec {w}>out; printf alive >&"$w"; echo "write=$?"; exec {w}>&-
+### deep-fd/readonly
+readonly w=unused; printf old >out; : {w}>out; echo "$?:$w"
+### deep-fd/function
+f(){ local w; exec {w}>log; printf A >&"$w"; g; exec {w}>&-; }; g(){ printf B >&"$w"; }; w=outer; f; echo "$w"
+### deep-fd/subshell
+exec {w}>out; (printf sub >&"$w"; exec {w}>&-); printf parent >&"$w"; exec {w}>&-
+### deep-fd/command-substitution
+exec {w}>out; x=$(echo first >&"$w"; printf answer); echo "$x"; echo second >&"$w"; exec {w}>&-
+### deep-fd/pipeline
+exec {w}>out; printf 'pipe\n' | { read -r x; echo "$x" >&"$w"; }; echo "${PIPESTATUS[*]}"; exec {w}>&-
+### deep-fd/group-redirection
+exec {w}>out; { echo first; echo err >&2; } >&"$w" 2>&1; echo second; exec {w}>&-
+### deep-fd/readwrite
+printf abcdef >data; exec {r}<>data; read -r -N 2 -u "$r" x; printf Z >&"$r"; read -r -N 2 -u "$r" y; echo "$x:$y"; exec {r}>&-
+### deep-fd/here-string
+exec {r}<<< $'first\nsecond'; read -r -u "$r" a; read -r -u "$r" b; exec {r}<&-; echo "$a:$b"
+### deep-fd/mapfile
+printf 'a\nb\nc\n' >in; exec {r}<in; mapfile -t -u "$r" -n 2 a; read -r -u "$r" b; printf '%s|%s\n' "${a[*]}" "$b"; exec {r}<&-
+### deep-fd/closed-read
+printf old >in; exec {r}<in; exec {r}<&-; v=before; read -r -u "$r" v; echo "$?:$v"
+### deep-fd/noclobber
+printf original >out; set -C; : {w}>out; echo "$?:${w-unset}"; : {x}>|out; echo after >&"$x"; exec {x}>&-
+### deep-hook/debug-count
+n=0; trap '((++n))' DEBUG; :; :; trap - DEBUG; echo "$n"
+### deep-hook/debug-command
+trap 'printf "<%s>\n" "$BASH_COMMAND"' DEBUG; echo hi; false || :; trap - DEBUG
+### deep-hook/debug-function
+f(){ :; :; }; n=0; trap '((++n))' DEBUG; f; trap - DEBUG; echo "$n"
+### deep-hook/functrace
+set -T; f(){ :; :; }; n=0; trap '((++n))' DEBUG; f; trap - DEBUG; echo "$n"
+### deep-hook/debug-subshell
+set -T; trap 'echo debug:$BASH_SUBSHELL' DEBUG; (:); trap - DEBUG
+### deep-hook/debug-subst
+set -T; trap 'echo debug:$BASH_SUBSHELL' DEBUG; x=$(echo value); trap - DEBUG; printf '[%s]\n' "$x"
+### deep-hook/debug-restore
+f(){ trap 'echo inner' DEBUG; :; }; trap 'echo outer' DEBUG; f; :; trap - DEBUG
+### deep-hook/return-default
+trap 'echo return' RETURN; f(){ echo body; return 4; }; f; echo "$?"
+### deep-hook/return-traced
+set -T; trap 'echo "ret:${FUNCNAME[0]}:$1"' RETURN; f(){ echo body; return 4; }; f arg; echo "$?"
+### deep-hook/return-nested
+set -o functrace; trap 'echo "ret:${FUNCNAME[0]}"' RETURN; f(){ g; }; g(){ :; }; f
+### deep-hook/return-sourced
+printf '%s\n' 'echo sourced' 'return 6' >lib; trap 'echo return' RETURN; source ./lib; echo "rc=$?"
+### deep-hook/return-local
+f(){ local v=inside; trap 'echo "return:$v"' RETURN; return 3; }; v=outside; f; echo "$?:$v"; g(){ :; }; g
+### deep-hook/err-subshell
+set -E; trap 'echo "err:$BASH_SUBSHELL:$?"' ERR; (exit 7); (false); echo "rc=$?"
+### deep-hook/err-pipe-subshell
+set -Eo pipefail; trap 'echo "err:$BASH_SUBSHELL:$?:${PIPESTATUS[*]}"' ERR; (false) | cat; echo "rc=$?"
+### deep-hook/err-subst-fail
+set -E; trap 'echo "err:$BASH_SUBSHELL:$?"' ERR; v=$(false); printf '%s:<%s>\n' "$?" "$v"
+### deep-hook/err-unset
+set -E; trap 'echo "caught:$?"' ERR; (trap - ERR; false; echo sub); false; echo parent
+### deep-hook/err-nested-return
+set -E; trap 'echo "E:${FUNCNAME[0]-top}:$?"' ERR; inner(){ return 3; }; outer(){ inner; echo "seen:$?"; }; outer
+### deep-hook/exit-subshell
+trap 'echo "parent:$?"' EXIT; (trap 'echo "child:$?"' EXIT; exit 5); echo "$?"
+### deep-hook/exit-return
+f(){ trap 'echo "exit:$?"' EXIT; return 6; }; f
+### deep-hook/exit-lastpipe
+shopt -s lastpipe; trap 'echo "exit:$?"' EXIT; echo hello | { read -r a; echo "$a"; exit 5; }; echo wrong >marker
+### deep-offset/static
+printf abcdef >data; exec 3<>data; read -r -N2 -u3 x; printf Z >&3; read -r -N2 -u3 y; echo "$x:$y"; exec 3>&-
+### deep-offset/write-first
+printf abcdef >data; exec 3<>data; printf Z >&3; read -r -N2 -u3 x; echo "$?:$x"; exec 3>&-
+### deep-offset/write-read-write
+printf abcdef >data; exec 3<>data; printf A >&3; read -r -N1 -u3 x; printf B >&3; echo "$x"; exec 3>&-
+### deep-offset/read-write-read-write
+printf abcdef >data; exec 3<>data; read -r -N1 -u3 x; printf X >&3; read -r -N1 -u3 y; printf Y >&3; echo "$x:$y"; exec 3>&-
+### deep-offset/dup
+printf abcdef >data; exec 3<>data 4<&3; read -r -N2 -u3 x; printf Z >&4; read -r -N2 -u3 y; echo "$x:$y"; exec 3>&- 4>&-
+### deep-offset/write-twice
+printf abcdef >data; exec 3<>data; read -r -N1 -u3 x; printf X >&3; printf Y >&3; read -r -N1 -u3 y; echo "$x:$y"; exec 3>&-
+### deep-offset/read-line
+printf 'abc\ndef\nghi\n' >data; exec 3<>data; read -r -u3 x; printf X >&3; read -r -u3 y; echo "$x:$y"; exec 3>&-
+### deep-offset/read-rest
+printf abcdef >data; exec 3<>data; read -r -N2 -u3 x; printf Z >&3; cat <&3; exec 3>&-
+### deep-offset/subshell
+printf abcdef >data; exec 3<>data; (read -r -N2 -u3 x; echo "$x"; printf Z >&3); read -r -N2 -u3 y; echo "$y"; exec 3>&-
+### deep-offset/independent
+printf abcdef >data; exec 3<>data 4<data; read -r -N1 -u3 x; printf Z >&3; read -r -N3 -u4 y; echo "$x:$y"; exec 3>&- 4<&-
+### deep-offset/closed-numeric
+exec 3<&-; x=keep; read -r -u3 x; echo "$?:$x"
+### deep-offset/closed-mapfile
+exec 3<&-; a=(old); mapfile -t -u3 a; echo "$?:${#a[@]}:${a[*]}"
+### deep-offset/closed-array
+exec 3<&-; a=(old); read -r -u3 -a a; echo "$?:${#a[@]}:${a[*]}"
+### deep-offset/closed-stdin
+x=keep; read -r x <&-; echo "$?:$x"
+### deep-offset/nonexec-input
+printf 'line\n' >input; : {r}<input; read -r -u "$r" x; echo "$?:$x"; exec {r}<&-
+### deep-offset/nonexec-close
+exec {w}>out; : {w}>&-; printf closed >&"$w"; echo "$?"
+### deep-offset/compound
+{ echo inside >&"$w"; } {w}>out; echo after >&"$w"; echo "$?"; exec {w}>&-
+### deep-offset/forced
+printf original >out; set -C; exec {w}>|out; printf kept >&"$w"; exec {w}>&-
+### deep-offset/nonexec-append
+printf before >out; : {w}>>out; printf after >&"$w"; echo "$?"; exec {w}>&-
+### deep-offset/failure-gate
+set -e; : {w}>out; printf ok >&"$w"; echo after >marker; exec {w}>&-
+### deep-math/min-div
+n=-9223372036854775808; printf '%s\n' "$((n / -1))"
+### deep-math/min-mod
+n=-9223372036854775808; printf '%s\n' "$((n % -1))"
+### deep-math/min-assign
+n=-9223372036854775808; ((n /= -1)); echo "$?:$n"; ((n %= -1)); echo "$?:$n"
+### deep-math/overflow
+echo "$((18446744073709551615)):$((18446744073709551616)):$((0xffffffffffffffff)):$((16#ffffffffffffffff))"
+### deep-math/shift
+echo "$((1 << -1)):$((4 >> 65)):$((-9 >> 1)):$((7 << 64))"
+### deep-math/high-bases
+echo "$((64#@_)):$((63#@)):$((37#A)):$((36#A)):$((2#00101)):$((10#08))"
+### deep-math/invalid-octal
+((v=08)); echo "rc=$?:${v-unset}"
+### deep-math/invalid-base
+((v=65#0)); echo "rc=$?:${v-unset}"
+### deep-math/lazy-index
+a=(3 4); i=0; echo "$((1 || a[i++]++)):$((0 && ++a[i++])):$i:${a[*]}"
+### deep-math/nested-ternary
+i=0; echo "$((1 ? 0 ? i++ : ++i : i++)):$i"; echo "$((0 ? ++i : 0 ? ++i : i++)):$i"
+### deep-math/comma-ternary
+i=0; echo "$((1 ? i=3, ++i : 0)):$i"; echo "$((0 ? 1/0 : (i+=3, i*2))):$i"
+### deep-math/compound-order
+a=(2 3 4); i=0; echo "$((a[i++] += a[i++])):$i:${a[*]}"
+### deep-math/assignment-order
+a=(2 3 4); i=0; echo "$((a[i++] = a[i++])):$i:${a[*]}"
+### deep-math/double-index
+a=(10 20); i=0; j=(1 0); echo "$((a[j[i++]]++)):$i:${a[*]}"
+### deep-math/indirect-index
+a=(1 2); i=0; k='a[i++]'; echo "$((k+k)):$i:${a[*]}"
+### deep-math/nameref-increment
+a=(10 20 30); i=0; declare -n r='a[i++]'; echo "$((r++)):$i:${a[*]}"
+### deep-math/lazy-nounset
+set -u; echo "$((1 ? 3 : missing[0])):$((0 && missing[0]))"
+### deep-math/assoc-increment
+declare -A m=([x]=8); k=x; echo "$((m[$k]++)):$((m[$k]+=4)):${m[x]}"
+### deep-math/negative-exp
+((n=2**-1)); echo "$?:${n-unset}"
+### deep-math/assign-failure
+a=(9 8); i=0; ((a[i++] /= 0)); echo "$?:$i:${a[*]}"
+### deep-expand/scalar-declaration
+v='two words'; printf '<%s>\n' "${v@A}" "${v@a}" "${v@Q}"
+### deep-expand/attributes
+declare -ix n=1+2; declare -ru u=ab; printf '<%s>\n' "${n@a}" "${n@A}" "${u@a}" "${u@A}"
+### deep-expand/array-declaration
+a=([2]='two words' [5]='' [7]=x); printf '<%s>\n' "${a[@]@A}" "${a[*]@A}"
+### deep-expand/array-keys
+a=([2]='two words' [5]='' [7]=x); printf '<%s>\n' "${a[@]@K}" "${a[@]@k}"
+### deep-expand/assoc-keys
+declare -A m=(['a b']='one two'); printf '<%s>\n' "${m[@]@K}" "${m[@]@k}"
+### deep-expand/assoc-declaration
+declare -A m=(['a b']='one two'); printf '<%s>\n' "${m[@]@A}" "${m[@]@a}"
+### deep-expand/array-quote
+a=('a b' '' $'x\ny' "can't"); printf '[%s]\n' "${a[@]@Q}"
+### deep-expand/quote-positional
+set -- a 'b c' '' $'x\ty'; IFS=:; printf '<%s>\n' "${@@Q}" "${*@Q}"
+### deep-expand/array-escape
+a=('a\nb' '\x41' '\u4e2d'); printf '<%s>\n' "${a[@]@E}"
+### deep-expand/prompt
+v='L\nR:\101'; printf '<%s>\n' "${v@P}"
+### deep-expand/indirect-quote
+v='a b'; r=v; printf '<%s>\n' "${!r@Q}" "${!r@U}"
+### deep-expand/sparse-indirect
+a=([3]='hello world' [7]=''); r='a[3]'; printf '[%s]\n' "${!r}" "${!r@Q}" "${!r:1:3}"
+### deep-expand/indirect-slice
+a=([2]=foo [5]=bar); r='a[@]'; printf '[%s]\n' "${!r}" "${!r:1:1}"
+### deep-expand/empty-prefix
+unset zzt_no_key; set -- "${!zzt_no_@}"; echo "$#"; set -- "${!zzt_no_*}"; echo "$#"
+### deep-expand/prefix-affix
+zzt_z=last; zzt_a=first; zzt_m=middle; IFS=:; printf '<%s>\n' L"${!zzt_@}"R "${!zzt_*}"
+### deep-expand/key-affix
+a=([2]=x [5]=y [11]=z); IFS=:; printf '<%s>\n' L"${!a[@]}"R "${!a[*]}"
+### deep-expand/sparse-attributes
+declare -ai a=([2]=4 [5]=5); printf '<%s>\n' "${a[@]@a}" "${a[2]@a}" "${a@a}"
+### deep-expand/empty-quote
+a=(); set -- "${a[@]@Q}"; echo "$#"; set -- "${a[@]@U}"; echo "$#"
+### deep-expand/nameref
+x='hello world'; declare -n r=x; printf '<%s>\n' "${r@a}" "${r@A}" "${r@Q}" "${!r}"
+### deep-expand/printf-q-roundtrip
+a=($'a\nb' "it's" '' 'x y' '*'); printf -v s '%q ' "${a[@]}"; eval "set -- $s"; echo "$#"; printf '<%s>\n' "$@"
+### deep-pattern/quoted-amp case.sh
+v=aba; printf '<%s>\n' "${v//a/"&"}" "${v//a/\&}" "${v//a/\\&}" "${v//a/\\\&}"
+### deep-pattern/replacement-quoted
+s=axa; r='[\&]&'; printf '<%s>\n' "${s//a/$r}" "${s//a/"$r"}"; shopt -u patsub_replacement; printf '<%s>\n' "${s//a/$r}"
+### deep-pattern/multiline
+v=$'a\nb\na'; r=$'&\n'; printf '<%s>\n' "${v//a/$r}" "${v//$'\n'/|}"
+### deep-pattern/replacement-subst
+s=abc; printf '<%s>\n' "${s//?/$(printf '<&>')}" "${s//?/"$(printf '<&>')"}"
+### deep-pattern/replacement-lazy
+n=0; s=abc; printf '%s:%s\n' "${s//z/$((++n))}" "$n"; printf '%s:%s\n' "${s//?/$((++n))}" "$n"
+### deep-pattern/nocase-match
+shopt -s nocasematch; s=AbBa; printf '[%s]\n' "${s//b/<&>}" "${s#a}" "${s%A}"
+### deep-pattern/nocase-case
+shopt -s nocasematch; s=AbBa; case $s in abba) echo matched;; esac; [[ $s == a*bA ]]; echo "$?"
+### deep-pattern/extglob
+shopt -s extglob; s=ab12cd345; printf '[%s]\n' "${s//+([[:digit:]])/<&>}" "${s##+([[:alpha:]])}" "${s%%+([[:digit:]])}"
+### deep-pattern/extglob-alternatives
+shopt -s extglob; s=ababa; printf '[%s]\n' "${s//@(a|ab)/[&]}" "${s#@(a|ab)}" "${s##@(a|ab)}"
+### deep-pattern/array
+a=(ab '' 'ba a'); r='[&]'; printf '<%s>\n' "${a[@]//a/$r}" "${a[@]/%a/end}" "${a[@]/#a/start}"
+### deep-pattern/quote-wildcard
+a='a*b*c'; pat='*'; printf '<%s>\n' "${a//"$pat"/<&>}" "${a//$pat/<&>}" "${a//\*/x}"
+### deep-pattern/escaped-slash case.sh
+a='root/a/b'; printf '<%s>\n' "${a//\//\/&}" "${a//\//\\}" "${a//\//&/}"
+### deep-pattern/nested-default
+unset r; v=aa; printf '<%s>\n' "${v//a/${r:-[&]}}" "${v//a/"${r:-[&]}"}"
+### deep-pattern/newline-ifs
+IFS=$'\n'; v=$'a\nb\n\nc'; set -- ${v//b/ B }; printf '[%s]\n' "$@"
+### deep-pattern/posix-class
+v='123abc_'; printf '<%s>\n' "${v//[[:digit:]]/#}" "${v^^[[:lower:]]}" "${v//[![:alpha:]]/_}"
+### deep-pattern/glob-ignore
+: >one.txt; : >two.txt; : >.three.txt; GLOBIGNORE='one.txt'; printf '[%s]\n' *.txt; unset GLOBIGNORE; printf '[%s]\n' *.txt
+### deep-pattern/glob-sort
+: >'ab cd'; : >'ab-1'; : >'ab_2'; IFS=' -'; printf '[%s]\n' ab*
+### deep-pattern/globstar
+mkdir -p tree/sub; : >tree/a.txt; : >tree/sub/b.txt; : >tree/sub/.hidden.txt; shopt -s globstar; printf '[%s]\n' tree/**/*.txt
+### deep-pattern/failglob
+shopt -s failglob; (echo miss-*.txt >marker); echo "$?"
+### deep-pattern/nullglob-array
+: >'a b.txt'; shopt -s nullglob; a=(miss.* *.txt 'miss.*'); echo "${#a[@]}"; printf '[%s]\n' "${a[@]}"
+### deep-sed/sliding-pair
+printf 'a\nb\nc\nd\n' | sed -n 'N;s/\n/:/;p;s/:/\n/;D'
+### deep-sed/multiline-delete
+printf 'one\ntwo\nthree\nfour\n' | sed -n 'N;P;D'
+### deep-sed/hold-reverse
+printf 'a\nb\nc\n' | sed -n '1!G;h;$p'
+### deep-sed/multiline-loop
+printf 'a\nb\nc\n' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/,/g'
+### deep-sed/test-branch
+printf 'aaaa\nba\ncc\n' | sed -n -e ':a' -e 's/aa/a/' -e 'ta' -e 'p'
+### deep-sed/nonmatch-branch
+printf 'aa\nba\ncc\n' | sed -n 's/^a/A/;T end;p;:end'
+### deep-sed/null-sliding
+printf 'a\0b\0c\0' | sed -z -n 'N;P;D'
+### deep-sed/number-global
+printf 'ab ab ab ab\n' | sed 's/ab/X/2g'
+### deep-sed/nth-per-file
+printf 'A\nB\n' >a; printf 'C\nD\n' >b; sed -s -n '1p;$=' a b
+### deep-sed/read-file
+printf 'left\nright\n' >more; printf 'a\nb\n' | sed '1r more'
+### deep-awk/subsep
+awk 'BEGIN{SUBSEP=":"; m["x",3]=7; print (("x",3) in m),m["x:3"]; delete m["x",3]; print (("x",3) in m)}'
+### deep-awk/subsep-change
+awk 'BEGIN{SUBSEP=":"; m["x",1]="a"; SUBSEP="@"; m["x",1]="b"; print m["x:1"],m["x@1"],length(m)}'
+### deep-awk/getline-reopen
+printf 'a\nb\n' >in; awk 'BEGIN{p="in"; print (getline x < p),x,NR; print (getline y < p),y,NR; print close(p); print (getline z < p),z,NR}'
+### deep-awk/getline-eof
+printf 'a\nlast' >in; awk 'BEGIN{for(i=0;i<3;i++){r=(getline x < "in");print r,"["x"]"};close("in")}'
+### deep-awk/getline-state
+printf 'a b\nc d\ne f\n' | awk '{r=getline x; print r,NR,FNR,NF,$1,x}'
+### deep-awk/recursive
+awk 'function fact(n){if(n<=1)return 1;return n*fact(n-1)} BEGIN{print fact(6),fact(0)}'
+### deep-awk/local-array
+awk 'function inc(m,k,    t){t=m[k]+1;return m[k]=t} BEGIN{t=42; inc(a,"x"); inc(a,"x"); print t,a["x"]}'
+### deep-awk/separators
+printf 'a:b\nc:d\n' | awk 'BEGIN{FS=":";OFS="|";ORS=";"} {$2=$2 NR;print $0,$1} END{print NR}'
+### deep-awk/redirect-close
+awk 'BEGIN{print "first" >"out"; close("out"); print "second" >"out"; close("out"); print "end" >>"out"}'
+### deep-awk/recursive-local
+awk 'function visit(n,    v){v=n; if(n>0)visit(n-1); print v} BEGIN{visit(3)}'
+### deep-tools/sort-zero
+printf 'a:2\0b:1\0a:10\0' | sort -z -t: -k1,1 -k2,2nr
+### deep-tools/sort-version
+printf '7 v10\n7 v2\n20 v1\n7 v11\n' | sort -k1,1nr -k2,2V
+### deep-tools/sort-reverse-key
+printf 'b:10\na:3\nb:4\na:20\n' | sort -r -t: -k1,1 -k2,2n
+### deep-tools/sort-key-stable
+printf 'a 02\nb 2\nc 01\nd 1\n' | sort -s -k2,2n
+### deep-tools/sort-unique-zero
+printf 'b\0A\0a\0B\0x' | sort -zfu
+### deep-tools/cut-complement
+printf '1:2:3:4:5\nsingle\n' | cut -d: -f2,4 --complement
+### deep-tools/cut-zero
+printf 'a:b::d\0one\0' | cut -z -d: -f1,3,4 --output-delimiter='<>'
+### deep-tools/cut-suppress
+printf 'single\n1:2:3\n4::6\n' | cut -s -d: -f2,3 --output-delimiter=,
+### deep-tools/diff-blank
+printf 'x\ny\n' >a; printf 'x\n  \ny\n' >b; diff -wB a b; echo "rc=$?"
+### deep-tools/diff-tree
+mkdir a b; printf 'a  b\n' >a/f; printf 'a b\n' >b/f; : >a/only; diff -rwB a b; echo "rc=$?"
+### deep-tools/find-prune
+mkdir -p d/keep d/drop; : >d/keep/f; : >d/drop/g; find d -name drop -prune -o -type f -print | sort
+### deep-tools/find-depth
+mkdir -p d/a/b; : >d/a/b/f; find d -depth -print
+### deep-tools/find-exec
+mkdir d; : >'d/a b'; : >d/c; find d -type f -exec printf '<%s>\n' {} + | sort
+### deep-tools/find-exec-status
+mkdir d; : >d/f; find d -type f -exec false {} +; echo "$?"; find d -type f -exec false {} \;; echo "$?"
+### deep-tools/find-null
+mkdir d; : >'d/a b'; : >d/c; find d -type f -print0 | sort -z | xargs -0 -n1 printf '<%s>\n'
+### deep-tools/xargs-zero-replace
+printf 'a b\0c\nd\0' | xargs -0 -I{} printf '<%s>\n' 'pre{}post'
+### deep-tools/xargs-max-lines
+printf 'one two\nthree\nfour five\n' | xargs -L2 echo prefix
+### deep-tools/xargs-quoted-empty
+printf '%s\n' '"" a "b c"' | xargs -n1 printf '[%s]\n'
+### deep-tools/xargs-parallel
+printf 'one\0two\0three\0four\0' | xargs -0 -n1 -P2 echo | sort
+### deep-tools/xargs-status
+printf 'one\ntwo\n' | xargs -n1 false; echo "$?"
+### deep-effects/dup-out-index
+exec 3>left 4>right; a=(3 4); i=0; exec {w}>&"${a[i++]}"; echo "$i"; printf data >&"$w"; exec {w}>&- 3>&- 4>&-
+### deep-effects/dup-in-index
+printf 'left\n' >left; printf 'right\n' >right; exec 3<left 4<right; i=3; exec {r}<&$((i++)); read -r -u "$r" x; echo "$i:$x"; exec {r}<&- 3<&- 4<&-
+### deep-effects/dup-out-subst
+exec 3>out; exec {w}>&$(printf x >>count; echo 3); printf data >&"$w"; exec {w}>&- 3>&-
+### deep-effects/dup-in-subst
+printf 'hi\n' >in; exec 3<in; exec {r}<&$(printf x >>count; echo 3); read -r -u "$r" x; echo "$x"; exec {r}<&- 3<&-
+### deep-effects/dup-simple
+exec 3>left 4>right; i=3; exec 5>&$((i++)); echo "$i"; printf data >&5; exec 5>&- 3>&- 4>&-
+### deep-effects/dup-out-arithmetic
+exec 3>left 4>right; i=3; exec {w}>&$((i++)); echo "$i"; printf data >&"$w"; exec {w}>&- 3>&- 4>&-
+### deep-effects/dup-close-subst
+exec {w}>out; exec {w}>&$(printf x >>count; echo -); echo "$?"
+### deep-effects/dynamic-path
+a=(left right); i=0; exec {w}>"${a[i++]}"; echo "$i"; printf data >&"$w"; exec {w}>&-
+### deep-effects/readonly-subst
+readonly w=old; : {w}>$(printf x >>count; echo out); echo "$?:$w"
+### deep-effects/varredir-restore
+shopt -s varredir_close; : {x}>one; printf a >&"$x"; echo "$?"; shopt -u varredir_close; : {y}>two; printf b >&"$y"; echo "$?"
+### deep-effects/read-write-copy
+printf abcdef >data; exec 3<>data; read -r -N2 -u3 x; printf Z >&3; read -r -N2 -u3 y; printf '%s' "$y" >copy; exec 3>&-
+### deep-effects/read-eof
+printf ab >data; exec 3<>data; read -r -N1 -u3 x; printf Z >&3; read -r -N1 -u3 y && echo seen >marker; echo "$?:$x:$y"; exec 3>&-
+### deep-effects/read-write-gate
+printf ab >data; exec 3<>data; read -r -N1 -u3 x; printf Z >&3; if read -r -N1 -u3 y; then printf '%s' "$y" >&3; fi; exec 3>&-
+### deep-effects/read-write-map
+printf 'a\nb\nc\n' >data; exec 3<>data; read -r -u3 x; printf Z >&3; mapfile -t -u3 a; printf '<%s>\n' "${a[@]}"; exec 3>&-
+### deep-effects/read-write-echo
+printf 'abc\ndef\nghi\n' >data; exec 3<>data; read -r -u3 x; echo XYZ >&3; read -r -u3 y; printf '%s' "$y" >copy; exec 3>&-
+### deep-effects/read-write-cat
+printf abcdef >data; exec 3<>data; read -r -N2 -u3 x; printf Z >&3; cat <&3 >copy; read -r -N2 -u3 y; echo "$?:$y"; exec 3>&-
+### deep-effects/independent-rewrite
+printf abcdef >data; exec 3<data; read -r -N1 -u3 x; printf XYZ >data; read -r -N2 -u3 y; echo "$?:$x:$y"; exec 3<&-
+### deep-effects/dup-closed-source
+exec 3<&-; x=keep; read -r x <&3; echo "$?:$x"
+### deep-effects/read-closed-fallback
+exec 3<&-; x=keep; read -r -u3 x || printf '%s' "$x" >copy
+### deep-effects/read-empty-file
+: >empty; exec 3<empty; x=keep; read -r -u3 x; echo "$?:$x"; exec 3<&-
+### deep-effects/array-order-store
+i=0; b=(2 3); ((b[i++] = b[i++])); printf '%s' "${b[*]}" >state
+### deep-effects/math-lhs
+i=0; a=(1 2 3); ((a[i++] = ++i)); echo "$i:${a[*]}"
+### deep-effects/math-rhs
+i=0; a=(1 2 3); ((a[i++] = i++)); echo "$i:${a[*]}"
+### deep-effects/math-chain
+i=0; a=(1 2 3); b=(4 5 6); ((a[i++] = b[i++] = i++)); echo "$i:${a[*]}:${b[*]}"
+### deep-effects/math-compound
+i=0; a=(1 2 3); ((a[i++] += ++i)); echo "$i:${a[*]}"
+### deep-effects/math-string
+i=0; a=(1 2 3); a[i++]=$((++i)); echo "$i:${a[*]}"
+### deep-effects/math-declare
+i=0; declare -ai a=(1 2 3); a[i++]='++i'; echo "$i:${a[*]}"
+### deep-effects/nameref-static
+a=(10 20); declare -n r='a[1]'; ((r++)); echo "$?:${a[*]}"
+### deep-effects/nameref-index
+a=(10 20); i=1; declare -n r='a[i]'; ((++r)); echo "$?:${a[*]}"
+### deep-effects/nameref-append
+a=(10 20 30); i=0; declare -n r='a[i++]'; ((r+=2)); echo "$?:$i:${a[*]}"
+### deep-effects/diff-space-guard
+printf 'x\ny\n' >a; printf 'x\n   \ny\n' >b; diff -qwB a b || printf changed >marker
+### deep-effects/diff-tab-guard
+printf 'x\ny\n' >a; printf 'x\n\t\ny\n' >b; diff -qbB a b || printf changed >marker
+### deep-effects/diff-empty-guard
+printf 'x\ny\n' >a; printf 'x\n\ny\n' >b; diff -qB a b || printf changed >marker
+### deep-effects/diff-blank-only
+printf 'x\ny\n' >a; printf 'x\n   \ny\n' >b; diff -qB a b || printf changed >marker
+### deep-effects/diff-mixed
+printf 'x\ny\n' >a; printf 'x\n   \nz\n' >b; diff -qwB a b || printf changed >marker
+### deep-effects/nocase-first
+s='Foo foo'; shopt -s nocasematch; printf '%s\n' "${s/foo/X}" "${s/#foo/Y}" "${s/%FOO/Z}"
+### deep-effects/nocase-array
+a=('A' 'a' 'Ab'); shopt -s nocasematch; printf '%s\n' "${a[@]//a/x}" >result
+### deep-effects/nocase-pattern
+s='X12x23'; shopt -s nocasematch; printf '%s\n' "${s//x[0-9]/<&>}"
+### deep-effects/debug-side
+trap 'echo tick >>trace' DEBUG; f(){ :; :; }; f; trap - DEBUG
+### deep-effects/return-side
+trap 'echo done >>trace' RETURN; f(){ return 3; }; f; echo "$?"

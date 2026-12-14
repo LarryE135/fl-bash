@@ -4,7 +4,9 @@
 >
 > 本文档及 [logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
-## 1. v1.0.5 全套件实测总览
+**续测更新**：在发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)。当前 `--suite all` 为 **908 项 / 2,680 次比较**。新增 61 条双参照确认的行为差异，其中 23 条涉及文件末态；原 708 项差异分类逐入口不变。[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json) 与发布时的原始日志分开保留。
+
+## 1. v1.0.5 发布时全套件实测总览
 
 参照环境：Windows x64、Git for Windows Bash `5.3.15(1)-release (x86_64-pc-cygwin)`（`C.UTF-8`、UTC）。原始脱敏控制台输出见 [suite-runs.log](logs/v1.0.5/suite-runs.log)。
 
@@ -65,12 +67,14 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target
 $exe = 'target/gnu/release/flash-sh.exe'
 $ref = 'C:/Program Files/Git/bin/bash.exe'
 
-# 2. 跑 708 项边界差分（all）与禁用进程内加速对照
+# 2. 跑 908 项边界差分（all）与禁用进程内加速对照
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --modes c --no-inproc --json target/edge-new-noinproc.json
 
-# 3. 与仓库内 v1.0.5 基线自动 diff（检测新增回归 / 新修复项 / 参照变化）
+# 3. 分别对照发布基线与增量基线；第一个命令会把新增 200 项单列为 NEW IDS
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-new.json
+python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite extended --only deep- --json target/edge-deep.json
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
 
 # 4. 其余套件
 python -X utf8 tests/compat-edge/standby.py $exe
@@ -89,9 +93,11 @@ cargo build --release --locked
 cargo test --release --locked
 exe=./target/release/flash-sh
 
-# 2. 跑 708 项边界差分并与 Windows v1.0.5 基线对照（关注跨平台/参照差异）
+# 2. 跑 908 项边界差分并与 Windows v1.0.5 基线对照（关注跨平台/参照差异）
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite all --json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-linux.json
+python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite extended --only deep- --json target/edge-deep.json
+python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
 python3 tests/compat-edge/standby.py "$exe"
 
 # 3. Linux 专项套件（Windows 未覆盖的 POSIX 专项）
@@ -111,7 +117,7 @@ python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-increme
 ```
 
 新增用例时请遵循 [tests/compat-edge/README.md](../../tests/compat-edge/README.md) 规范：
-1. 保持 `tests/compat-edge/cases.txt`（406 项）不动作为历史基线，把新用例追加到 `tests/compat-edge/extended.txt`（格式 `### group/case-name` + 脚本正文；CLI 用例写成 `### group/case-name | -n case.sh`）。
+1. 保持 `tests/compat-edge/cases.txt`（406 项）不动作为历史基线，把新用例追加到 `tests/compat-edge/extended.txt`（格式 `### group/case-name` + 脚本正文；CLI 用例写成 `### group/case-name -n case.sh`）。
 2. 所有写盘用例只能操作当前临时工作目录的相对路径，切勿写入工作目录之外或直接把整份 `.txt` 当脚本运行。
 3. 发现新差异后，建议在 Linux GNU Bash 5.2/5.3 与 Git Bash 5.3 双参照下复核，排除单端平台/工具版本差异，再将最小复现固化为 [tests/compat_regressions.rs](../../tests/compat_regressions.rs) 黑盒回归断言。
 
@@ -122,7 +128,7 @@ python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-increme
 按优先级整理，方便在另一台设备直接切入：
 
 1. **Linux / WSL 原生 `v1.0.5` 全量跑分（尚未在本地完成）**
-   - 跑完 `compat-edge --suite all`（708 项）+ `--no-inproc` + `conformance` + `process` + `awk-gawk` + `read-fuzz` + `arith-errors`，核对 v1.0.5 相对 v1.0.3 Linux 档案的改进，并把 Linux 脱敏基线补入 `docs/compat/logs/v1.0.5/`。
+   - 跑完 `compat-edge --suite all`（908 项）+ `--no-inproc` + `conformance` + `process` + `awk-gawk` + `read-fuzz` + `arith-errors`，核对 v1.0.5 相对 v1.0.3 Linux 档案的改进，并把 Linux 脱敏基线补入 `docs/compat/logs/v1.0.5/`。
 2. **MCP 适配层冷启动超长命令限制**
    - 详见 [remaining-diffs.md#5-mcp-层已知边界](remaining-diffs.md#5-mcp-层已知边界)：未命中 standby 预热进程时，>32 KiB 命令因走 Windows `-c` 命令行触发 `spawn ENAMETOOLONG`。可排查在冷启动/并发耗尽待命池时改用 stdin `-s` 或临时脚本文件传递。
 3. **剩余 8 项基础差异中的可评估项**
@@ -132,7 +138,7 @@ python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-increme
    - `test/regex-longest` 与 `tools/grep-leftmost`（POSIX ERE 最左最长匹配，当前 `regex` crate 为 NFA 首分支优先）
    - `io/read-raw-crlf`（Windows 文本换行 CR 剥离策略的取舍）
    - `cli/stdin-read`（`-s` 从 stdin 读脚本时与内部 `read` 共享输入流）
-4. **新一轮偏门语法与内置工具深水区探索（尚未系统覆盖）**
+4. **偏门语法与内置工具组合（部分已覆盖，先查 [deep- 续测记录](deep-v1.0.5.md)）**
    - **Trap 与调试钩子**：`DEBUG` / `RETURN` trap、`set -T`（`functrace`）、`set -E` 叠加管道/子 shell/命令替换时的 trap 继承与复位。
    - **高级参数展开与引用变换**：`${var@A}` / `${var@Q}` / `${var@P}` / `${var@K}` / `${var@k}` 在标量、稀疏数组、关联数组上的输出；`${var//pat/rep}` 中 `&`、`\`、换行与 `shopt -s patsub_replacement` / `extglob` 交互；`${!prefix@}` 与 `${!arr[@]}` 边界。
    - **算术溢出与进制边界**：`base#num`（2–64 进制）、八进制前导零（`08` 报错）、`i64::MIN / -1` 与 `i64::MIN % -1`、逗号运算符、嵌套三元表达式、动态数组下标的副作用求值。
