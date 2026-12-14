@@ -2,6 +2,34 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.6] - 2026-12-14
+
+### Fixed
+- **Deep shell & expansion compatibility (`src/shell.rs`, `src/parser.rs`, `src/expand.rs`, `src/arith.rs`, `src/builtins.rs`)**:
+  - Resolved all **61/61** double-reference-confirmed diffs from the 200 new deep edge cases (`deep-*`), covering dynamic/moved fd propagation (`>&-`/`{fd}>&-`), `set -u` exit semantics (`-u` 127 vs `-eu` 1), `trap RETURN`/`ERR` across `source`/subshells/pipelines, RHS-before-LHS arithmetic assignment & nameref subscript side effects, `${v@A}`/`${v@K}`/`${v@P}`, `shopt -s nocasematch` parameter substitutions, `read` negative/invalid `-n`/`-N` validation, `extglob` stripping, `<<-` heredoc tab-stripping with line continuations, and prefix temporary assignments (`K=v M=$K env`, `K=v export K`).
+  - Fixed `printf` precision/format edge cases (`%.*s` with negative precision, `%#08x`, `%.0d`, `%#.0o`, `%b` octal escapes), `diff -wB`/`-bB` blank-line whitespace handling, and `test -e ''`.
+- **Built-in `jq`, `awk`, `date`, `tr`/`wc`/`od`/`cmp`/`comm` (`src/applets/*`)**:
+  - `jq`: exact decimal comparison for large integer literals (`1000000000000000001 == 1000000000000000000`), `1e309 * 0 -> null`, `i128` modulo precision, `null | has(...)`, multi-target `|= empty`, `from_entries` `Value` key, and multi-file error continuation.
+  - `awk` / `date`: 3-arg `match(..., arr)` start/length, 4-arg `split(..., sep)`, `FPAT`, `FIELDWIDTHS`; GNU `date` negative fractional `@` epochs, DST spring-forward gap rejection, IANA `TZ` transitions, ISO `%G/%g/%V`, `%U`/`%W`, `%3N`/`%0e`/`%c`, and `--rfc-3339`.
+  - `tr` extra-operand validation, `wc -m -L` UTF-8 display width, `od -j` past-EOF rejection, `cmp -i` skip offsets, and `comm` unsorted-input status.
+- **10-module downstream applet compatibility sweep (`src/applets/{text,sed,sums,find,fs_ops}.rs`, `src/pattern.rs`, `src/fast.rs`)**:
+  - `head` / `tail`: exact bounded fd reads for `head -c` (no pipe over-read), saturating oversized counts to `u64::MAX`, obsolete `-2q`/`-2c` count forms.
+  - `cat` / `tac` / `fold`: unified cross-file `cat` state (`-n`/`-b`/`-s`/`-E` showing CRLF as `^M$` even without `-v`); `tac -s ''` (NUL separator), right-to-left overlapping separator search, and missing `-s` arg rejection; `fold -b` control handling and `-w 1` column wrap.
+  - `uniq`: GNU 3-boolean output model (`-du`/`-Du`/`-cD`), `--all-repeated[=none|prepend|separate]`, `--group[=separate|prepend|append|both]`, UTF-8 char stepping for `-w`/`-s` vs `LC_ALL=C`, `-z -f` newline field separator, long-option and extra-operand validation.
+  - `paste` / `nl`: `paste -d` `\r`/`\b`/`\f`/`\v` escapes, trailing-`\` rejection, and `-s` missing-file continuation; `nl` logical page sections (`\:\:\:`/`\:\:`/`\:`, `-p`, `-h`/`-f`/`-d`/`-l`) and strict option validation.
+  - `sed`: reject 2-address `q`/`Q`, fix `Addr::Last` EOF range closing (`1,$c`/`$,$c` vs unclosed `/a/,/b/c`), `N` skipping range bounds, `q` trailing separator, and `-s` cross-file unterminated state.
+  - `md5sum` / `sha256sum`: reject conflicting check/generate flags, `\`, `\n`, `\r` filename escaping/unescaping, BSD `--tag` `-c` verification, blank & `#` comment lines under `--strict`, and stderr open errors under `--status`.
+  - `find` / `ls` / `realpath`: real Unix `ctime`, signed future ages (`-mmin -0`/`-mtime 0`), strict `-size`/`-type`/`-xtype`, default Emacs `-regex` + `-regextype`, `LC_ALL=C` POSIX classes, gnulib `%f`; `ls` last-sort-wins (`-tS`/`-St`), order-independent `-ul`/`-lu`, `-v` version sort, `--group-directories-first` with `-r`, `-F dirlink`, `-L`/`-lL` broken symlinks, `POSIXLY_CORRECT` 512-byte blocks; `realpath` 3-way canonicalization (`AllButLast`/`Existing`/`Missing`), `-se`, and strict `--relative-to`/`--relative-base` validation.
+
+### Performance & Binary Size
+- Deduplicated cold error/formatting paths across shell core and applets, unified `head`/`tail` option parsing, added fast slice copy in `cat` and single-syscall `canonicalize` fast path in `realpath`.
+- Zero new dependencies (17 Windows crates / 18 total in `Cargo.lock`). Windows x64 Dist (`BUILD_STD=1`) is **1,804,288 B** (−1,024 B vs v1.0.5); Stable Release is **2,258,432 B** (−8,704 B vs v1.0.5).
+- Paired A/B benchmarks vs v1.0.5 Dist are neutral to faster across core shell and touched applets (`tac` −27.1%, `nl` −5.0%, `cat` −5.4%, `arith_loop` −3.2%, `redirect` −6.1%, `read_chars` −7.8%, `realpath` −1.4%).
+
+### Verification
+- Expanded [tests/compat-edge](tests/compat-edge/README.md) to **908 cases / 2,680 runs** (`+200` deep cases + 10 downstream focused suites + 24 focused `jq` cases): 0 confirmed diffs on all 502 extended cases (`61 → 0`), 58/61 resolved in first downstream round, 10/10 modules verified in second downstream round (396/396 matrix groups, 0 regressions).
+- 72/72 Rust unit & black-box tests (`cargo test --release --locked`), 5/5 standby, 181/181 jq, 30/30 Windows special, 460/490 Conformance, 772/785 WinSuite, 38/38 unpacked MCP self-tests.
+
 ## [1.0.5] - 2026-12-13
 
 ### Fixed
