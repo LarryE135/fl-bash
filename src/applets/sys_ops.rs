@@ -582,16 +582,17 @@ fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, u
         return Ok((wall - off, 0));
     }
 
+    let bad_date = || format!("invalid date '{}'", spec);
     if let Some(rest) = s.strip_prefix('@') {
         if let Some((sec_s, frac_s)) = rest.split_once('.') {
             let is_neg = sec_s.starts_with('-');
             let sec: i64 = if sec_s == "-" && !frac_s.is_empty() {
                 0
             } else {
-                sec_s.parse().map_err(|_| format!("invalid date '{}'", spec))?
+                sec_s.parse().map_err(|_| bad_date())?
             };
             if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("invalid date '{}'", spec));
+                return Err(bad_date());
             }
             let mut f = frac_s.chars().take(9).collect::<String>();
             while f.len() < 9 { f.push('0'); }
@@ -601,13 +602,13 @@ fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, u
             }
             return Ok((sec, ns));
         }
-        let sec: i64 = rest.parse().map_err(|_| format!("invalid date '{}'", spec))?;
+        let sec: i64 = rest.parse().map_err(|_| bad_date())?;
         return Ok((sec, 0));
     }
 
     let toks = tokenize_date_spec(s);
     if toks.is_empty() {
-        return Err(format!("invalid date '{}'", spec));
+        return Err(bad_date());
     }
 
     // Current local civil date/time (base for relative-only specs)
@@ -754,7 +755,7 @@ fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, u
                 idx += 2;
                 continue;
             }
-            return Err(format!("invalid date '{}'", spec));
+            return Err(bad_date());
         }
         // Standalone weekday name (e.g. "monday")
         if let Some(wd) = parse_weekday_name(&low) {
@@ -789,7 +790,7 @@ fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, u
             }
         }
         // Anything unrecognized is an error (never silently discard!)
-        return Err(format!("invalid date '{}'", spec));
+        return Err(bad_date());
     }
 
     // Apply calendar years & months first (GNU mktime semantics: day overflows into following month)
@@ -828,7 +829,7 @@ fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, u
                 break;
             }
         }
-        resolved.ok_or_else(|| format!("invalid date '{}'", spec))?
+        resolved.ok_or_else(bad_date)?
     };
     Ok((base_epoch + add_secs, ns))
 }
@@ -1033,7 +1034,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 match args.get(i) {
                     Some(s) => s.as_str(),
                     None => {
-                        io.err("date: option '--rfc-3339' requires an argument\n");
+                        crate::applets::err_opt_arg(io, "date", "--rfc-3339");
                         return 1;
                     }
                 }
@@ -1068,7 +1069,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
             io.out("date (flash-sh)\n");
             return 0;
         } else {
-            io.errf(format_args!("date: unrecognized option '{}'\n", a));
+            crate::applets::err_unrec_opt(io, "date", a);
             return 1;
         }
         i += 1;
@@ -1173,7 +1174,7 @@ fn printenv_common(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 
         } else if !done && (a == "-0" || a == "--null") {
             nul = true;
         } else if !done && a.starts_with('-') && a.len() > 1 {
-            io.errf(format_args!("printenv: invalid option '{}'\n", a));
+            crate::applets::err_invalid_opt_str(io, "printenv", a);
             return 2;
         } else {
             names.push(a.as_str());
@@ -1260,7 +1261,7 @@ fn parse_env_args(args: &[String], io: &Io, allow_chdir: bool) -> Result<EnvSpec
             break;
         } else if a.starts_with('-') {
             if allow_chdir {
-                io.errf(format_args!("env: unrecognized option '{}'\n", a));
+                crate::applets::err_unrec_opt(io, "env", a);
             }
             return Err(125);
         } else if let Some((k, v)) = a.split_once('=') {
@@ -1401,7 +1402,7 @@ pub fn uname(args: &[String], io: &Io) -> i32 {
                         'm' | 'p' | 'i' => m = true,
                         'o' => o = true,
                         _ => {
-                            io.errf(format_args!("uname: invalid option -- '{}'\n", c));
+                            crate::applets::err_invalid_opt(io, "uname", c);
                             return 1;
                         }
                     }

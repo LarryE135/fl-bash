@@ -137,8 +137,8 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn err(&self, msg: &str) {
-        self.io.err(msg);
+    fn errf(&self, args: std::fmt::Arguments<'_>) {
+        self.io.errf(args);
     }
     fn follow_at(&self, depth: usize) -> bool {
         match self.follow {
@@ -154,10 +154,10 @@ impl Ctx<'_> {
             std::fs::symlink_metadata(native)
         }
     }
-    fn confirm(&mut self, prompt: &str) -> bool {
+    fn confirm(&mut self, prompt: std::fmt::Arguments<'_>) -> bool {
         let _ = self.out.flush();
         crate::shell::flush_out();
-        self.err(prompt);
+        self.io.errf(prompt);
         let mut line = Vec::new();
         let mut b = [0u8; 1];
         if let Some(mut f) = self.io.fds[0].as_deref() {
@@ -177,6 +177,134 @@ impl Ctx<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegexType {
+    Emacs,
+    Bre,
+    Ere,
+}
+
+fn emacs_to_ere(pat: &str) -> String {
+    let bs = pat.as_bytes();
+    let mut out = Vec::with_capacity(bs.len() + 8);
+    let mut i = 0;
+    let mut in_bracket = false;
+    let mut bracket_start = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        if in_bracket {
+            if c == b'[' && bs.get(i + 1) == Some(&b':') {
+                out.extend_from_slice(b"[:");
+                i += 2;
+                while i + 1 < bs.len() && !(bs[i] == b':' && bs[i + 1] == b']') {
+                    out.push(bs[i]);
+                    i += 1;
+                }
+                if i + 1 < bs.len() {
+                    out.extend_from_slice(b":]");
+                    i += 2;
+                }
+                continue;
+            }
+            out.push(c);
+            if c == b']' && i > bracket_start && !(i == bracket_start + 1 && bs[bracket_start] == b'^') {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'[' {
+            in_bracket = true;
+            bracket_start = i + 1;
+            out.push(b'[');
+            i += 1;
+        } else if c == b'\\' && i + 1 < bs.len() {
+            let nx = bs[i + 1];
+            if !matches!(nx, b'|' | b'(' | b')' | b'{' | b'}') {
+                out.push(b'\\');
+            }
+            out.push(nx);
+            i += 2;
+        } else {
+            if matches!(c, b'|' | b'(' | b')' | b'{' | b'}') {
+                out.push(b'\\');
+            }
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| pat.to_string())
+}
+
+fn parse_find_types(v: &str, opt: &str) -> Result<Vec<char>, String> {
+    if v.is_empty() {
+        return Err(format!("missing argument to {}", opt));
+    }
+    let mut out = Vec::new();
+    for part in v.split(',') {
+        let mut cs = part.chars();
+        let Some(ch) = cs.next() else {
+            return Err(format!("invalid argument to {}", opt));
+        };
+        if cs.next().is_some() || !matches!(ch, 'b' | 'c' | 'd' | 'p' | 'f' | 'l' | 's' | 'D') {
+            return Err(format!("invalid argument `{}' to {}", v, opt));
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+fn parse_size_cmp(v: &str) -> Result<(Cmp, u64), String> {
+    let (num, unit) = match v.as_bytes().last().copied() {
+        Some(c) if c.is_ascii_alphabetic() => (&v[..v.len() - 1], c),
+        _ => (v, b'b'),
+    };
+    let u = match unit {
+        b'b' => 512,
+        b'c' => 1,
+        b'w' => 2,
+        b'k' => 1024,
+        b'M' => 1024 * 1024,
+        b'G' => 1024 * 1024 * 1024,
+        _ => return Err(format!("invalid -size type `{}'", unit as char)),
+    };
+    let (kind, digits) = if let Some(r) = num.strip_prefix('+') {
+        (1u8, r)
+    } else if let Some(r) = num.strip_prefix('-') {
+        (2u8, r)
+    } else {
+        (0u8, num)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid argument `{}' to -size", v));
+    }
+    let n = digits.parse::<u64>().map_err(|_| format!("Invalid argument `{}' to -size", v))? as f64;
+    Ok((match kind { 1 => Cmp::Gt(n), 2 => Cmp::Lt(n), _ => Cmp::Eq(n) }, u))
+}
+
+fn ctime_of(m: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = m.ctime();
+        let nsec = m.ctime_nsec().clamp(0, 999_999_999) as u32;
+        if secs >= 0 {
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(secs as u64, nsec))
+        } else {
+            let abs = secs.unsigned_abs();
+            if nsec == 0 {
+                SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::new(abs, 0))
+            } else {
+                SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::new(abs - 1, 1_000_000_000 - nsec))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        m.modified().ok()
+    }
+}
+
 struct Parser<'a> {
     a: &'a [String],
     i: usize,
@@ -186,6 +314,8 @@ struct Parser<'a> {
     has_action: bool,
     follow: FollowMode,
     xdev: bool,
+    regextype: RegexType,
+    c_locale: bool,
     depth: usize,
 }
 
@@ -254,43 +384,55 @@ impl<'a> Parser<'a> {
                 let v = self.arg(&t)?;
                 let mut p = pattern::compile_str(&v);
                 p.nocase = t == "-iname";
+                p.c_locale = self.c_locale;
                 E::Name(p, false)
             }
             "-path" | "-ipath" | "-wholename" | "-iwholename" => {
                 let v = self.arg(&t)?;
                 let mut p = pattern::compile_str(&v);
                 p.nocase = t.starts_with("-i");
+                p.c_locale = self.c_locale;
                 E::Path(p, false)
+            }
+            "-regextype" => {
+                let v = self.arg(&t)?;
+                self.regextype = match v.as_str() {
+                    "emacs" | "findutils-default" => RegexType::Emacs,
+                    "posix-basic" | "sed" | "ed" => RegexType::Bre,
+                    "posix-extended" | "posix-egrep" | "egrep" | "posix-awk" | "gnu-awk" | "awk" => RegexType::Ere,
+                    _ => return Err(format!("Unknown regular expression type {}; valid types are 'emacs', 'posix-basic', 'posix-extended'.", v)),
+                };
+                E::True
             }
             "-regex" | "-iregex" => {
                 let v = self.arg(&t)?;
-                let src = format!("^(?:{})$", crate::applets::grep::ere_to_rust(&v));
-                let src = if t == "-iregex" { format!("(?i){}", src) } else { src };
+                let ere = match self.regextype {
+                    RegexType::Emacs => emacs_to_ere(&v),
+                    RegexType::Bre => crate::applets::grep::bre_to_ere(&v),
+                    RegexType::Ere => v,
+                };
+                let body = crate::applets::grep::ere_to_rust(&ere);
+                let flags = match (t == "-iregex", self.c_locale) {
+                    (true, true) => "(?i-u)",
+                    (true, false) => "(?i)",
+                    (false, true) => "(?-u)",
+                    (false, false) => "",
+                };
+                let src = format!("{}^(?:{})$", flags, body);
                 E::Regex(regex::Regex::new(&src).map_err(|e| e.to_string())?)
             }
             "-type" => {
                 let v = self.arg(&t)?;
-                E::Type(v.chars().filter(|c| *c != ',').collect())
+                E::Type(parse_find_types(&v, "-type")?)
             }
             "-xtype" => {
                 let v = self.arg(&t)?;
-                E::XType(v.chars().filter(|c| *c != ',').collect())
+                E::XType(parse_find_types(&v, "-xtype")?)
             }
             "-size" => {
                 let v = self.arg(&t)?;
-                let (num, unit) = match v.chars().last() {
-                    Some(c) if c.is_ascii_alphabetic() => (&v[..v.len() - 1], c),
-                    _ => (v.as_str(), 'b'),
-                };
-                let u = match unit {
-                    'c' => 1,
-                    'w' => 2,
-                    'k' => 1024,
-                    'M' => 1024 * 1024,
-                    'G' => 1024 * 1024 * 1024,
-                    _ => 512,
-                };
-                E::Size(Cmp::parse(num).ok_or_else(|| format!("invalid -size argument `{}'", v))?, u)
+                let (cmp, u) = parse_size_cmp(&v)?;
+                E::Size(cmp, u)
             }
             "-mtime" | "-atime" | "-ctime" | "-mmin" | "-amin" | "-cmin" => {
                 let v = self.arg(&t)?;
@@ -389,16 +531,16 @@ impl<'a> Parser<'a> {
 pub fn main(args: Vec<String>) -> i32 {
     let io = crate::shell::Io::from_std();
     let cwd = std::env::current_dir().unwrap_or_default();
-    run_inproc(args, &io, cwd)
+    run_inproc_with_locale(args, &io, cwd, crate::applets::text::is_c_locale_env())
 }
 
 #[inline(never)]
-pub fn run_inproc(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf) -> i32 {
+pub fn run_inproc_with_locale(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf, c_locale: bool) -> i32 {
     let Some(out_fd) = io.fds[1].as_deref() else { return 1 };
-    run_common(args, out_fd, io, &cwd)
+    run_common(args, out_fd, io, &cwd, c_locale)
 }
 
-fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::shell::Io, cwd: &Path) -> i32 {
+fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::shell::Io, cwd: &Path, c_locale: bool) -> i32 {
     let mut i = 0;
     let mut follow = FollowMode::Never;
     while i < args.len() {
@@ -423,7 +565,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         paths.push(".".into());
     }
     let rest = &args[i..];
-    let mut p = Parser { a: rest, i: 0, maxdepth: None, mindepth: 0, depth_first: false, has_action: false, follow, xdev: false, depth: 0 };
+    let mut p = Parser { a: rest, i: 0, maxdepth: None, mindepth: 0, depth_first: false, has_action: false, follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
     let mut expr = if rest.is_empty() {
         E::True
     } else {
@@ -459,7 +601,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         let root_meta = match ctx.meta(&native, 0) {
             Ok(m) => m,
             Err(_) => {
-                ctx.err(&format!("find: ‘{}’: No such file or directory\n", root));
+                ctx.errf(format_args!("find: ‘{}’: No such file or directory\n", root));
                 ctx.status = 1;
                 continue;
             }
@@ -510,7 +652,7 @@ fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, 
         let canon = if ctx.follow != FollowMode::Never { std::fs::canonicalize(native).ok() } else { None };
         let cycle = canon.as_ref().is_some_and(|c| ctx.ancestors.contains(c));
         if cycle {
-            ctx.err(&format!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp));
+            ctx.errf(format_args!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp));
             ctx.status = 1;
         } else {
             if let Some(c) = canon.clone() {
@@ -519,14 +661,17 @@ fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, 
             let mut names: Vec<String> = match std::fs::read_dir(native) {
                 Ok(rd) => rd.filter_map(|x| x.ok()).map(|x| x.file_name().to_string_lossy().to_string()).collect(),
                 Err(err) => {
-                    ctx.err(&format!("find: ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));
+                    ctx.errf(format_args!("find: ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));
                     ctx.status = 1;
                     vec![]
                 }
             };
             crate::applets::sort_strs(&mut names);
             for n in names {
-                let d = if disp.ends_with('/') { format!("{}{}", disp, n) } else { format!("{}/{}", disp, n) };
+                let mut d = String::with_capacity(disp.len() + n.len() + 1);
+                d.push_str(disp);
+                if !disp.ends_with('/') { d.push('/'); }
+                d.push_str(&n);
                 let nat = Path::new(native).join(&n).to_string_lossy().to_string();
                 visit(root, &d, &nat, depth + 1, e, p, ctx);
                 if ctx.quit {
@@ -540,6 +685,18 @@ fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, 
     }
     if p.depth_first && in_range && !ctx.quit {
         eval(e, root, disp, native, depth, ctx);
+    }
+}
+
+fn printf_basename(disp: &str) -> &str {
+    // GNU find %f uses gnulib last_component: keep trailing slashes on non-root names (e.g. "tree/" -> "tree/").
+    let trimmed = disp.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/";
+    }
+    match trimmed.rfind('/') {
+        Some(pos) => &disp[pos + 1..],
+        None => disp,
     }
 }
 
@@ -615,17 +772,20 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
                 Err(_) => return (false, false),
             };
             let t = match kind {
-                'a' => m.accessed(),
-                _ => m.modified(),
+                'a' => m.accessed().ok(),
+                'c' => ctime_of(&m),
+                _ => m.modified().ok(),
             };
-            let t = match t {
-                Ok(t) => t,
-                Err(_) => return (false, false),
+            let Some(t) = t else {
+                return (false, false);
             };
-            let age = ctx.now.duration_since(t).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let age = match ctx.now.duration_since(t) {
+                Ok(d) => d.as_secs_f64(),
+                Err(e) => -e.duration().as_secs_f64(),
+            };
             let v = if *unit == 60 {
-                // -mmin: GNU compares rounded-up minutes
-                (age / 60.0).ceil()
+                // -mmin/-amin/-cmin: GNU rounds positive ages up, negative (future) ages strictly < 0.
+                if age < 0.0 { (age / 60.0).floor() } else { (age / 60.0).ceil() }
             } else {
                 (age / 86400.0).floor()
             };
@@ -670,7 +830,7 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
             };
             if let Err(err) = r {
                 if disp != "." {
-                    ctx.err(&format!("find: cannot delete ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));
+                    ctx.errf(format_args!("find: cannot delete ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));
                     ctx.status = 1;
                 }
                 return (false, false);
@@ -679,8 +839,7 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
         }
         E::Exec { cmd, plus, confirm, in_dir } => {
             if *confirm {
-                let prompt = format!("< {} ... {} > ? ", cmd.first().map(|s| s.as_str()).unwrap_or(""), disp);
-                if !ctx.confirm(&prompt) {
+                if !ctx.confirm(format_args!("< {} ... {} > ? ", cmd.first().map(|s| s.as_str()).unwrap_or(""), disp)) {
                     return (false, false);
                 }
             }
@@ -775,7 +934,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ct
             let m = ctx.meta(native, depth).ok();
             match cs[i + 1] {
                 'p' => o.push_str(disp),
-                'f' => o.push_str(&basename(disp)),
+                'f' => o.push_str(printf_basename(disp)),
                 'P' => o.push_str(disp.strip_prefix(root).map(|s| s.trim_start_matches('/')).unwrap_or(disp)),
                 'h' => {
                     let t = disp.trim_end_matches('/');

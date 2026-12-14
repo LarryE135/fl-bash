@@ -494,7 +494,8 @@ fn fmt_num(x: f64) -> String {
         out.push('e');
         let ex = decpt - 1;
         out.push(if ex < 0 { '-' } else { '+' });
-        out.push_str(&format!("{:02}", ex.unsigned_abs()));
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:02}", ex.unsigned_abs());
     } else if decpt <= 0 {
         out.push_str("0.");
         for _ in 0..(-decpt) {
@@ -527,7 +528,7 @@ fn put_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => { use std::fmt::Write as _; let _ = write!(out, "\\u{:04x}", c as u32); }
             c => out.push(c),
         }
     }
@@ -648,8 +649,20 @@ impl std::fmt::Display for Tok {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn unsupported_err(what: &str) -> String {
+    format!("unsupported: {}", what)
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_tok(what: &str) -> String {
+    format!("unsupported: `{}`", what)
+}
+
 fn unsupported<T>(what: &str) -> Result<T, String> {
-    Err(format!("unsupported: {}", what))
+    Err(unsupported_err(what))
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -784,7 +797,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         match OPS.iter().find(|o| rest.starts_with(**o)) {
             Some(o) => {
                 if matches!(*o, ";" | "@" | "?//") {
-                    return unsupported(&format!("`{}`", o));
+                    return Err(unsupported_tok(o));
                 }
                 out.push(Tok::Op(o));
                 i += o.chars().count();
@@ -826,7 +839,7 @@ impl P {
         loop {
             if self.is_ident("def") || self.is_ident("reduce") || self.is_ident("foreach") || self.is_ident("if") || self.is_ident("try") || self.is_ident("label") || self.is_ident("import") || self.is_ident("include") {
                 if let Some(Tok::Ident(x)) = self.peek() {
-                    return unsupported(&format!("`{}`", x));
+                    return Err(unsupported_tok(x));
                 }
             }
             let l = self.comma()?;
@@ -1113,7 +1126,7 @@ impl P {
                 "null" => F::Lit(J::Null),
                 "keys" | "keys_unsorted" | "length" | "not" | "empty" | "type" | "add" | "to_entries" | "from_entries" => {
                     if self.is_op("(") {
-                        return unsupported(&format!("`{}` with arguments", name));
+                        return Err(format!("unsupported: `{}` with arguments", name));
                     }
                     F::Call(o_static(&name), vec![])
                 }
@@ -1126,7 +1139,7 @@ impl P {
                     self.expect(")")?;
                     F::Call(o_static(&name), vec![a])
                 }
-                other => return unsupported(&format!("`{}`", other)),
+                other => return Err(unsupported_tok(other)),
             },
             Tok::Op(o) => return Err(format!("syntax error: unexpected `{}`", o)),
         })
@@ -1191,9 +1204,6 @@ fn index(v: &J, k: &J) -> Result<J, String> {
                 Ok(a[i as usize].clone())
             }
         }
-        (J::Obj(_), _) => Err(format!("Cannot index object with {}", k.kind())),
-        (J::Arr(_), J::Str(s)) => Err(format!("Cannot index array with string \"{}\"", s)),
-        (J::Arr(_), _) => Err(format!("Cannot index array with {}", k.kind())),
         (_, J::Str(s)) => Err(format!("Cannot index {} with string \"{}\"", v.kind(), s)),
         _ => Err(format!("Cannot index {} with {}", v.kind(), k.kind())),
     }
@@ -1207,7 +1217,12 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
         "+" => match (a, b) {
             (J::Null, x) | (x, J::Null) => Ok(x.clone()),
             (J::Num(x, _), J::Num(y, _)) => Ok(J::num(x + y)),
-            (J::Str(x), J::Str(y)) => Ok(J::Str(format!("{}{}", x, y).into())),
+            (J::Str(x), J::Str(y)) => {
+                let mut s = String::with_capacity(x.len() + y.len());
+                s.push_str(x);
+                s.push_str(y);
+                Ok(J::Str(s.into()))
+            }
             (J::Arr(x), J::Arr(y)) => Ok(J::Arr(Rc::new(x.iter().chain(y.iter()).cloned().collect()))),
             (J::Obj(x), J::Obj(y)) => {
                 let mut m: Vec<(Rc<str>, J)> = (**x).clone();
@@ -1248,7 +1263,7 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
         "/" => match (a, b) {
             (J::Num(x, _), J::Num(y, _)) => {
                 if *y == 0.0 {
-                    return Err(format!("{} ({}) and {} ({}) cannot be divided because the divisor is zero", a.kind(), short(a), b.kind(), short(b)));
+                    return bad("divided because the divisor is zero");
                 }
                 Ok(J::num(x / y))
             }
@@ -1269,7 +1284,7 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
                 }
                 let yi = y.trunc();
                 if yi == 0.0 {
-                    return Err(format!("{} ({}) and {} ({}) cannot be divided because the divisor is zero", a.kind(), short(a), b.kind(), short(b)));
+                    return bad("divided because the divisor is zero");
                 }
                 let xi = x.trunc();
                 let r = if xi.is_finite() && yi.is_finite() && xi.abs() < 1e38 && yi.abs() < 1e38 {

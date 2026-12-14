@@ -1644,24 +1644,66 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
 
 #[inline(never)]
 fn describe_var(name: &str, v: &Var) -> String {
+    use std::fmt::Write as _;
     let fl = v.flags();
-    let fl = if fl.is_empty() { "--".to_string() } else { format!("-{}", fl) };
-    if v.unset {
-        return format!("declare {} {}", fl, name);
+    let mut out = String::with_capacity(name.len() + 24);
+    out.push_str("declare ");
+    if fl.is_empty() {
+        out.push_str("--");
+    } else {
+        out.push('-');
+        out.push_str(&fl);
     }
-    let val = match &v.val {
-        Value::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")),
-        Value::Int(n) => format!("\"{}\"", n),
+    out.push(' ');
+    out.push_str(name);
+    if v.unset {
+        return out;
+    }
+    out.push('=');
+    match &v.val {
+        Value::Str(s) => {
+            out.push('"');
+            for c in s.chars() {
+                if matches!(c, '\\' | '"' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+        Value::Int(n) => {
+            let _ = write!(out, "\"{}\"", n);
+        }
         Value::Arr(m) => {
-            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]=\"{}\"", k, v.replace('"', "\\\""))).collect();
-            format!("({})", items.join(" "))
+            out.push('(');
+            for (idx, (k, v)) in m.iter().enumerate() {
+                if idx > 0 { out.push(' '); }
+                let _ = write!(out, "[{}]=\"", k);
+                for c in v.chars() {
+                    if c == '"' { out.push('\\'); }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+            out.push(')');
         }
         Value::Assoc(m) => {
-            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]=\"{}\"", k, v.replace('"', "\\\""))).collect();
-            format!("({} )", items.join(" "))
+            out.push('(');
+            for (idx, (k, v)) in m.iter().enumerate() {
+                if idx > 0 { out.push(' '); }
+                out.push('[');
+                out.push_str(k);
+                out.push_str("]=\"");
+                for c in v.chars() {
+                    if c == '"' { out.push('\\'); }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+            out.push_str(" )");
         }
-    };
-    format!("declare {} {}={}", fl, name, val)
+    }
+    out
 }
 
 // ------------------------------------------------------------------ set
@@ -3959,21 +4001,14 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         crate::applets::sort_cold(&mut v, |a, b| trap_sort_key(a.0).cmp(&trap_sort_key(b.0)));
         let mut out = String::new();
         for (sig, cmd) in v {
-            out.push_str(&format!("trap -- '{}' {}\n", cmd.replace('\'', "'\\''"), trap_display(sig)));
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "trap -- '{}' {}", cmd.replace('\'', "'\\''"), trap_display(sig));
         }
         io.out(&out);
         return 0;
     }
     if args[0] == "-l" {
-        let mut s = String::new();
-        for (k, (n, name)) in crate::jobs::SIGNALS.iter().enumerate() {
-            s.push_str(&format!("{:>2}) SIG{}", n, name));
-            s.push(if k % 5 == 4 { '\n' } else { '\t' });
-        }
-        if !s.ends_with('\n') {
-            s.push('\n');
-        }
-        io.out(&s);
+        list_signals(io);
         return 0;
     }
     // `trap N...` with a number first means "reset these"
@@ -4221,7 +4256,8 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             continue;
         }
         if only_pid {
-            out.push_str(&format!("{}\n", e.pid));
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "{}", e.pid);
             continue;
         }
         let mark = if i + 1 == n { '+' } else if i + 2 == n { '-' } else { ' ' };
@@ -4238,10 +4274,11 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             Some(s) => format!("Exit {}", s),
         };
         let cmd = if finished { e.cmd.trim_end_matches(" &").to_string() } else { e.cmd.clone() };
+        use std::fmt::Write as _;
         if long {
-            out.push_str(&format!("[{}]{} {:>5} {:<24}{}\n", e.num, mark, e.pid, state, cmd));
+            let _ = writeln!(out, "[{}]{} {:>5} {:<24}{}", e.num, mark, e.pid, state, cmd);
         } else {
-            out.push_str(&format!("[{}]{}  {:<24}{}\n", e.num, mark, state, cmd));
+            let _ = writeln!(out, "[{}]{}  {:<24}{}", e.num, mark, state, cmd);
         }
         if finished {
             done.push(i);
@@ -4253,6 +4290,20 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     io.out(&out);
     0
+}
+
+#[inline(never)]
+fn list_signals(io: &Io) {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (k, (n, name)) in crate::jobs::SIGNALS.iter().enumerate() {
+        let _ = write!(s, "{:>2}) SIG{}", n, name);
+        s.push(if k % 5 == 4 { '\n' } else { '\t' });
+    }
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    io.out(&s);
 }
 
 fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
@@ -4295,15 +4346,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     if list {
         if targets.is_empty() {
-            let mut s = String::new();
-            for (k, (n, name)) in jobs::SIGNALS.iter().enumerate() {
-                s.push_str(&format!("{:>2}) SIG{}", n, name));
-                s.push(if k % 5 == 4 { '\n' } else { '\t' });
-            }
-            if !s.ends_with('\n') {
-                s.push('\n');
-            }
-            io.out(&s);
+            list_signals(io);
             return 0;
         }
         for t in &targets {

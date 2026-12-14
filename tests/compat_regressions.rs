@@ -877,3 +877,118 @@ fn downstream_feedback_regressions() {
         "-1 900000000\ngap=1\n2024-03-10 13:00:00 -0400\n2020-20-53\n52\n00\n123 01 Thu Jan  1 00:00:00 1970\n1970-01-01 00:00:00+00:00\n",
     );
 }
+
+#[test]
+fn downstream_a1cdea4_regressions() {
+    let w = Work::new();
+
+    // 1. head/tail: exact pipe -c read, saturated oversized counts, obsolete count flags
+    w.check(
+        &["-c", r#"printf 'abcdef' | { head -c 2; cat; }; echo; printf 'abc\n' | head -q -c 1 - -; echo; printf '1\n2\n3\n' | head -n 18446744073709551616 | wc -l; printf '1\n2\n3\n' | tail -n 18446744073709551616 | wc -l; printf 'a\nb\nc\n' >ht; head -2q ht ht | tr '\n' ','; echo; printf 'abc' | head -2c; echo"#],
+        0,
+        "abcdef\nab\n3\n3\na,b,a,b,\nab\n",
+    );
+
+    // 2. cat / tac / fold: cross-file state & CRLF ^M$, tac overlapping & NUL sep, fold -b & control width
+    w.check(
+        &["-c", r#"printf 'a' >c1; printf 'b\n\n\n' >c2; printf '\nc\r' >c3; printf '\nd\re\n' >c4; cat -nsE c1 c2 c3 c4"#],
+        0,
+        "     1\tab$\n     2\t$\n     3\tc^M$\n     4\td\re$\n",
+    );
+    w.check(
+        &["-c", r#"printf 'a***b' | tac -s '**'; echo; printf 'xababay' | tac -s aba; echo; printf 'a\0b\0' | tac -s '' | od -An -tx1 | tr -s ' '; tac -s 2>/dev/null; echo "rc=$?""#],
+        0,
+        "ba***\nyxababa\n 62 00 61 00\nrc=1\n",
+    );
+    w.check(
+        &["-c", r#"printf 'a\rb\n' | fold -b -w 2 | od -An -tx1 | tr -s ' '; printf '\007\010\t' | fold -w 1 | od -An -tx1 | tr -s ' '"#],
+        0,
+        " 61 0d 0a 62 0a\n 07 08 0a 09\n",
+    );
+
+    // 3. uniq: flag combos (-du/-Du/-cD), --all-repeated/--group, UTF-8 -w/-s, -z -f, strict args
+    w.check(
+        &["-c", r#"printf 'a\na\na\nb\n' | uniq -du | wc -c; printf 'a\na\na\nb\n' | uniq -Du | tr '\n' ','; echo; printf 'a\n' | uniq -cD 2>/dev/null; echo "cD=$?"; printf 'a\na\nb\nb\n' | uniq --all-repeated=separate | tr '\n' '|'; echo; printf 'a\na\nb\n' | uniq --group=both | tr '\n' '|'; echo"#],
+        0,
+        "0\na,a,\ncD=1\na|a||b|b|\n|a|a||b||\n",
+    );
+    w.check(
+        &["-c", r#"printf 'éx\nèx\n' | uniq -w 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -w 1 | wc -l; printf 'éx\nèx\n' | uniq -s 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -s 1 | wc -l; printf 'a\nx\0b\nx\0' | uniq -z -f 1 | tr '\0' '|'; echo; printf 'x 1\ny 1\n' | uniq --skip-fields=1 | wc -l; uniq a b c 2>/dev/null; echo "extra=$?""#],
+        0,
+        "2\n1\n1\n2\na\nx|\n1\nextra=1\n",
+    );
+
+    // 4. paste: escapes (\r\b\f\v), trailing backslash error, missing -d arg, -s missing file continuation
+    w.check(
+        &["-c", r#"printf 'a\n' >p1; printf 'b\n' >p2; paste -d '\r\b\f\v' p1 p2 p1 p2 p1 | od -An -tx1 | tr -s ' '; paste -d '\' p1 2>/dev/null; echo "bs=$?"; paste -d 2>/dev/null; echo "noarg=$?"; paste -s missing_paste_file p1 2>/dev/null; echo "s=$?""#],
+        0,
+        " 61 0d 62 08 61 0c 62 0b 61 0a\nbs=1\nnoarg=1\na\ns=1\n",
+    );
+
+    // 5. nl: logical page sections, -p, -h/-f/-d/-l, strict option validation
+    w.check(
+        &["-c", r#"printf '\\:\\:\\:\nhdr\n\\:\\:\nb1\n\n\nb2\n\\:\nft\n\\:\\:\nb3\n' | nl -b a -h a -f a -l 2 -s ':' -w 1"#],
+        0,
+        "\n1:hdr\n\n1:b1\n  \n2:\n3:b2\n\n1:ft\n\n1:b3\n",
+    );
+    w.check(
+        &["-c", r#"printf 'a\n#:#:\nb\n' | nl -p -d '#' -s ':' -w 1; printf 'x\n' | nl -d '' -s ':' -w 1; nl -b bad </dev/null 2>/dev/null; echo "b=$?"; nl -n bad </dev/null 2>/dev/null; echo "n=$?""#],
+        0,
+        "1:a\n\n2:b\n1:x\nb=1\nn=1\n",
+    );
+
+    // 6. sed: 1,$c / $,$c vs /a/,/b/c at EOF, 2-addr q/Q error, q trailing newline, -s boundary, N skipping range
+    w.check(
+        &["-c", r#"printf 'only\n' | sed '1,$c X'; printf 'only\n' | sed '$,$c X'; printf 'start\nmid\n' | sed '/start/,/end/c X' | wc -c; printf 'a\nb\n' | sed '1,2q' 2>/dev/null; echo "q2=$?"; printf 'a\nb\n' | sed '1,2Q 7' 2>/dev/null; echo "Q2=$?"; printf 'noeol' | sed '1q' | wc -c"#],
+        0,
+        "X\nX\n0\nq2=1\nQ2=1\n6\n",
+    );
+    w.check(
+        &["-c", r#"printf 'a' >s1; printf 'b' >s2; sed -s '' s1 s2 | od -An -tx1 | tr -s ' '; printf '1\n2\n3\n4\n' | sed -n 'N;1,2p' | tr '\n' ','; echo; printf '1\n2\n3\n4\n' | sed -n '1,2{N;p;}' | tr '\n' ','; echo"#],
+        0,
+        " 61 0a 62\n1,2,\n1,2,\n",
+    );
+
+    // 7. md5sum / sha256sum: --tag roundtrip, comments/blanks with --strict, invalid flag combos
+    w.check(
+        &["-c", r#"printf 'hi\n' >sm.txt; md5sum --tag sm.txt >sm.tag; printf '\n# comment\n' >>sm.tag; md5sum -c --strict sm.tag; echo "m=$?"; sha256sum --tag sm.txt | sha256sum -c --quiet; echo "s=$?"; md5sum --quiet sm.txt 2>/dev/null; echo "q=$?"; md5sum -c -z sm.tag 2>/dev/null; echo "cz=$?"; printf '# only comment\n' | md5sum -c 2>/dev/null; echo "empty=$?""#],
+        0,
+        "sm.txt: OK\nm=0\ns=0\nq=1\ncz=1\nempty=1\n",
+    );
+
+    // 8. find: signed negative age on future file, strict -size/-type, Emacs -regex + -regextype, LC_ALL=C class, %f trailing slash
+    w.check(
+        &["-c", r#"mkdir -p ftree; printf 'x' >ftree/a.txt; printf 'x' >ftree/b.txt; printf 'x' >ftree/é.txt; touch -d '2099-01-01 00:00:00 UTC' ftree/future.txt; find ftree/future.txt -mmin -0; find ftree/future.txt -mtime 0 | wc -l; find ftree -size 1Q 2>/dev/null; echo "sz=$?"; find ftree -type fd 2>/dev/null; echo "ty=$?"; find ftree -regex '.*\(a\|b\)\.txt' | sort | tr '\n' ','; echo; LC_ALL=C find ftree -name '[[:alpha:]]*.txt' | sort | tr '\n' ','; echo; find ftree/ -maxdepth 0 -printf '<%f>\n'"#],
+        0,
+        "ftree/future.txt\n0\nsz=1\nty=1\nftree/a.txt,ftree/b.txt,\nftree/a.txt,ftree/b.txt,ftree/future.txt,\n<ftree/>\n",
+    );
+
+    // 9. ls: last sort flag wins (-tS/-St), -v version sort, --group-directories-first with -r, -ul vs -lu, POSIXLY_CORRECT
+    w.check(
+        &["-c", r#"mkdir -p lsd/sub; printf 'small' >lsd/v1~rc1; printf 'much_bigger_payload' >lsd/v1; touch -d '2020-01-01 00:00:00 UTC' lsd/v1; touch -d '2025-01-01 00:00:00 UTC' lsd/v1~rc1; ls -v lsd | tr '\n' ','; echo; ls -tS lsd/v1 lsd/v1~rc1 | tr '\n' ','; echo; ls -St lsd/v1 lsd/v1~rc1 | tr '\n' ','; echo; ls --group-directories-first -r lsd | tr '\n' ','; echo; ls -ul lsd | awk 'NR>1{print $NF}' | tr '\n' ','; echo; ls -lu lsd | awk 'NR>1{print $NF}' | tr '\n' ','; echo"#],
+        0,
+        "sub,v1~rc1,v1,\nlsd/v1,lsd/v1~rc1,\nlsd/v1~rc1,lsd/v1,\nsub,v1~rc1,v1,\nsub,v1,v1~rc1,\nsub,v1,v1~rc1,\n",
+    );
+
+    // 10. realpath: default AllButLast vs -m/-e/-se, trailing slash on file, --relative-to/--relative-base validation
+    w.check(
+        &["-c", r#"mkdir -p rpdir; printf 'x' >rpdir/plain; realpath rpdir/new >/dev/null; echo "ok=$?"; realpath rpdir/new/sub 2>/dev/null; echo "miss=$?"; realpath rpdir/plain/ 2>/dev/null; echo "fslash=$?"; realpath -se rpdir/new 2>/dev/null; echo "se=$?"; realpath -s rpdir/new/sub >/dev/null; echo "s=$?"; realpath --relative-to=rpdir/missing/sub rpdir/plain 2>/dev/null; echo "rt=$?"; realpath --relative-to= rpdir/plain 2>/dev/null; echo "rte=$?""#],
+        0,
+        "ok=0\nmiss=1\nfslash=1\nse=1\ns=0\nrt=1\nrte=1\n",
+    );
+
+    #[cfg(unix)]
+    {
+        // Unix-only verification: filenames with backslash/newline in md5sum, symlinks in ls & realpath
+        w.check(
+            &["-c", r#"mkdir -p udir/real; ln -s real udir/dlink; ln -s nowhere udir/broken; ls -F udir/dlink; ls -L udir/broken 2>/dev/null; echo "lL=$?"; ls -lL udir 2>/dev/null | grep -c '^l?????????'; realpath udir/broken >/dev/null; echo "rp_dang=$?"; realpath udir/broken/child 2>/dev/null; echo "rp_nest=$?""#],
+            0,
+            "udir/dlink@\nlL=2\n1\nrp_dang=0\nrp_nest=1\n",
+        );
+        w.check(
+            &["-c", r#"f=$'u\\a\nb'; printf 'data' >"$f"; md5sum "$f" | md5sum -c --quiet; echo "m=$?"; md5sum --tag "$f" | md5sum -c --quiet; echo "t=$?""#],
+            0,
+            "m=0\nt=0\n",
+        );
+    }
+}

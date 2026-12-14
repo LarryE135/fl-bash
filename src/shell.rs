@@ -171,6 +171,8 @@ impl Io {
         let _ = std::fmt::write(&mut s, args);
         self.out(&s)
     }
+    #[cold]
+    #[inline(never)]
     pub fn err(&self, s: &str) {
         self.write(2, &decode_raw_bytes(s));
     }
@@ -627,6 +629,33 @@ pub fn self_shell(name: &str) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn err_readonly(name: &str) -> String {
+    format!("{}: readonly variable", name)
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_sub(name: &str, idx: Option<i64>) -> String {
+    match idx {
+        Some(i) => format!("{}[{}]: bad array subscript", name, i),
+        None => format!("{}: bad array subscript", name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_fd(target: &str) -> String {
+    format!("{}: Bad file descriptor", target)
+}
+
+#[cold]
+#[inline(never)]
+fn err_target_io(target: &str, e: &std::io::Error) -> String {
+    format!("{}: {}", target, io_err_text(e))
+}
+
 impl Shell {
     pub fn new(arg0: &str, args: Vec<String>) -> Shell {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -816,7 +845,7 @@ impl Shell {
                 return Ok((n, k, i));
             }
         }
-        Err(format!("{}: bad array subscript", target))
+        Err(err_bad_sub(target, None))
     }
 
     pub fn scalar_value(&mut self, name: &str) -> Result<Option<String>, String> {
@@ -874,7 +903,7 @@ impl Shell {
         if !append {
             if let Some(v) = self.binding_mut(name, global) {
                 if v.readonly {
-                    return Err(format!("{}: readonly variable", name));
+                    return Err(err_readonly(name));
                 }
                 if !v.integer {
                     v.unset = false;
@@ -904,7 +933,7 @@ impl Shell {
             None => (false, false),
         };
         if is_ro {
-            return Err(format!("{}: readonly variable", name));
+            return Err(err_readonly(name));
         }
         let val = if is_int {
             let old = if append { self.binding(name, global).and_then(Var::scalar) } else { None };
@@ -921,7 +950,7 @@ impl Shell {
         };
         if let Some(v) = self.binding_mut(name, global) {
             if v.readonly {
-                return Err(format!("{}: readonly variable", name));
+                return Err(err_readonly(name));
             }
             v.unset = false;
             let val = v.convert(val);
@@ -968,7 +997,7 @@ impl Shell {
             let allexport = self.opts.allexport;
             if let Some(var) = self.binding_mut(name, global) {
                 if var.readonly {
-                    return Err(format!("{}: readonly variable", name));
+                    return Err(err_readonly(name));
                 }
                 if matches!(var.val, Value::Str(_) | Value::Int(_)) && !var.nref {
                     var.unset = false;
@@ -996,14 +1025,14 @@ impl Shell {
         let resolved = if self.has_nref { Some(self.resolve_ref(name).into_owned()) } else { None };
         let name = resolved.as_deref().unwrap_or(name);
         if self.has_nref && name.contains('[') {
-            return Err(format!("{}: bad array subscript", name));
+            return Err(err_bad_sub(name, None));
         }
         let (is_ro, is_int, is_assoc) = match self.lookup_raw(name) {
             Some(v) => (v.readonly, v.integer, matches!(v.val, Value::Assoc(_))),
             None => (false, false, false),
         };
         if is_ro {
-            return Err(format!("{}: readonly variable", name));
+            return Err(err_readonly(name));
         }
         if is_assoc && key.is_empty() {
             return Err(format!("{}[]: bad array subscript", name));
@@ -1025,7 +1054,7 @@ impl Shell {
             })
         };
         if v.readonly {
-            return Err(format!("{}: readonly variable", name));
+            return Err(err_readonly(name));
         }
         let was_set = !v.unset;
         let val = v.convert(val);
@@ -1038,7 +1067,7 @@ impl Shell {
                 // error (bash: "a[-9]: bad array subscript"), never a write to element 0
                 let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
                 if i < 0 {
-                    return Err(format!("{}[{}]: bad array subscript", name, idx));
+                    return Err(err_bad_sub(name, Some(idx)));
                 }
                 m.insert(i as usize, val);
             }
@@ -1046,7 +1075,7 @@ impl Shell {
                 // a scalar is element 0 of a one-element array
                 let i = if idx < 0 { i64::from(was_set) + idx } else { idx };
                 if i < 0 {
-                    return Err(format!("{}[{}]: bad array subscript", name, idx));
+                    return Err(err_bad_sub(name, Some(idx)));
                 }
                 let mut m = BTreeMap::new();
                 if was_set { m.insert(0usize, std::mem::take(s)); }
@@ -1056,7 +1085,7 @@ impl Shell {
             Value::Int(n) => {
                 let i = if idx < 0 { i64::from(was_set) + idx } else { idx };
                 if i < 0 {
-                    return Err(format!("{}[{}]: bad array subscript", name, idx));
+                    return Err(err_bad_sub(name, Some(idx)));
                 }
                 let mut m = BTreeMap::new();
                 if was_set { m.insert(0usize, n.to_string()); }
@@ -1075,7 +1104,7 @@ impl Shell {
         }
         if let Some(v) = self.lookup_mut(name) {
             if v.readonly {
-                return Err(format!("{}: readonly variable", name));
+                return Err(err_readonly(name));
             }
             v.unset = false;
             if v.case != 0 {
@@ -1231,9 +1260,9 @@ impl Shell {
     pub fn errmsg(&self, io: &Io, msg: &str) {
         let name = if self.arg0.is_empty() { "flash-sh" } else { &self.arg0 };
         if self.line > 0 {
-            io.err(&format!("{}: line {}: {}\n", name, self.line, msg));
+            io.errf(format_args!("{}: line {}: {}\n", name, self.line, msg));
         } else {
-            io.err(&format!("{}: {}\n", name, msg));
+            io.errf(format_args!("{}: {}\n", name, msg));
         }
     }
 
@@ -1655,8 +1684,10 @@ impl Shell {
         }
         let tz = if name == "date" {
             self.get_str("TZ")
-        } else if matches!(name.as_str(), "wc" | "sed") && self.is_c_locale(&[]) {
+        } else if matches!(name.as_str(), "wc" | "sed" | "uniq" | "find") && self.is_c_locale(&[]) {
             Some("C".to_string())
+        } else if name == "ls" && self.get_str("POSIXLY_CORRECT").is_some() {
+            Some("P".to_string())
         } else {
             None
         };
@@ -3111,7 +3142,7 @@ impl Shell {
             if let Some(var) = &r.fd_var {
                 if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) && target == "-" {
                     let Some(n) = self.get_str(var).and_then(|s| s.parse::<usize>().ok()) else {
-                        return Err(format!("{}: Bad file descriptor", var));
+                        return Err(err_bad_fd(var));
                     };
                     out.set_fd(n, None);
                     continue;
@@ -3124,7 +3155,7 @@ impl Shell {
                         out.set_fd(fd, None);
                     } else if let Ok(n) = target.trim_end_matches('-').parse::<usize>() {
                         let Some(f) = out.get_fd(n).cloned() else {
-                            return Err(format!("{}: Bad file descriptor", target));
+                            return Err(err_bad_fd(&target));
                         };
                         let dst_was_open = out.get_fd(fd).is_some();
                         out.set_fd(fd, Some(f));
@@ -3154,12 +3185,12 @@ impl Shell {
                     let n = dev_std_fd(&target).unwrap();
                     match out.get_fd(n).cloned() {
                         Some(f) => out.set_fd(fd, Some(f)),
-                        None => return Err(format!("{}: Bad file descriptor", target)),
+                        None => return Err(err_bad_fd(&target)),
                     }
                 }
                 RedirOp::In => {
                     let p = path::resolve(&self.cwd, &target);
-                    let f = File::open(&p).map_err(|e| format!("{}: {}", target, io_err_text(&e)))?;
+                    let f = File::open(&p).map_err(|e| err_target_io(&target, &e))?;
                     let f = Arc::new(f);
                     builtins::register_owned(&f);
                     out.set_fd(fd, Some(f));
@@ -3170,7 +3201,7 @@ impl Shell {
                     let mut oo = std::fs::OpenOptions::new();
                     oo.read(true).write(true).create(true).truncate(false);
                     let f = crate::umask::open_create(&p, &oo)
-                        .map_err(|e| format!("{}: {}", target, io_err_text(&e)))?;
+                        .map_err(|e| err_target_io(&target, &e))?;
                     out.set_fd(fd, Some(Arc::new(f)));
                 }
                 RedirOp::Out | RedirOp::Clobber | RedirOp::Append => {
@@ -3203,7 +3234,7 @@ impl Shell {
     fn open_out(&self, target: &str, append: bool, clobber: bool, cur: &Io) -> Result<Fd, String> {
         builtins::note_write_open();
         if let Some(n) = dev_std_fd(target) {
-            return cur.get_fd(n).cloned().ok_or_else(|| format!("{}: Bad file descriptor", target));
+            return cur.get_fd(n).cloned().ok_or_else(|| err_bad_fd(target));
         }
         let p = path::resolve(&self.cwd, target);
         if self.opts.noclobber && !append && !clobber && p.is_file() {
@@ -3216,7 +3247,7 @@ impl Shell {
         } else {
             oo.truncate(true);
         }
-        crate::umask::open_create(&p, &oo).map(Arc::new).map_err(|e| format!("{}: {}", target, io_err_text(&e)))
+        crate::umask::open_create(&p, &oo).map(Arc::new).map_err(|e| err_target_io(target, &e))
     }
 
     // ------------------------------------------------------------ assignments
@@ -3274,7 +3305,7 @@ impl Shell {
                         Some(v) => (v.readonly, v.integer, v.case),
                         None => return Ok(Ok(())),
                     };
-                    if is_ro { return Ok(Err(format!("{}: readonly variable", a.name))); }
+                    if is_ro { return Ok(Err(err_readonly(&a.name))); }
                     if let Some(var) = self.binding_mut(&a.name, global) {
                         if let Value::Assoc(map) = &mut var.val {
                             if !a.append { *map = AMap::default(); }
@@ -3333,7 +3364,7 @@ impl Shell {
                 let mut m = BTreeMap::new();
                 if let Some(var) = self.binding_mut(&a.name, global) {
                     if var.readonly {
-                        return Ok(Err(format!("{}: readonly variable", a.name)));
+                        return Ok(Err(err_readonly(&a.name)));
                     }
                     is_int = var.integer;
                     case = var.case;
@@ -4105,8 +4136,9 @@ pub fn format_times(fmt: &str, real: f64, user: f64, sys: f64) -> String {
             continue;
         }
         if cs[i] == 'P' {
+            use std::fmt::Write as _;
             let p = if real > 0.0 { (user + sys) / real * 100.0 } else { 0.0 };
-            out.push_str(&format!("{:.2}", p));
+            let _ = write!(out, "{:.2}", p);
             i += 1;
             continue;
         }
@@ -4133,12 +4165,13 @@ pub fn format_times(fmt: &str, real: f64, user: f64, sys: f64) -> String {
         // truncate (bash does not round)
         let scale = 10f64.powi(prec as i32);
         let v = (v * scale).floor() / scale;
+        use std::fmt::Write as _;
         if long {
             let m = (v / 60.0).floor();
             let sec = v - m * 60.0;
-            out.push_str(&format!("{}m{:.*}s", m as u64, prec, sec));
+            let _ = write!(out, "{}m{:.*}s", m as u64, prec, sec);
         } else {
-            out.push_str(&format!("{:.*}", prec, v));
+            let _ = write!(out, "{:.*}", prec, v);
         }
     }
     out

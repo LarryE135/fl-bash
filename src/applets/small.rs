@@ -154,14 +154,14 @@ pub fn cmp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             break;
                         }
                         _ => {
-                            io.errf(format_args!("cmp: unrecognized option '{}'\n", a));
+                            crate::applets::err_unrec_opt(io, "cmp", a);
                             return 2;
                         }
                     }
                     k += 1;
                 }
             } else {
-                io.errf(format_args!("cmp: unrecognized option '{}'\n", a));
+                crate::applets::err_unrec_opt(io, "cmp", a);
                 return 2;
             }
         } else {

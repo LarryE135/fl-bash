@@ -1080,10 +1080,11 @@ fn upstream_and_downstream_compat_regressions() {
         io.fds[0] = Some(std::sync::Arc::new(devnull));
         io.fds[1] = Some(std::sync::Arc::new(out_f));
         io.fds[2] = Some(std::sync::Arc::new(err_f));
-        let rc = crate::applets::find::run_inproc(
+        let rc = crate::applets::find::run_inproc_with_locale(
             vec!["fdir".into(), "-name".into(), "keep.txt".into(), "-ok".into(), "echo".into(), "RAN".into(), "{}".into(), ";".into()],
             &io,
             td.clone(),
+            false,
         );
         drop(io);
         assert_eq!(rc, 0);

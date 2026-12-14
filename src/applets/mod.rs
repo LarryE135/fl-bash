@@ -75,6 +75,36 @@ pub fn cmp_dir_entry(a: &std::fs::DirEntry, b: &std::fs::DirEntry) -> std::cmp::
     a.file_name().cmp(&b.file_name())
 }
 
+#[cold]
+#[inline(never)]
+pub fn err_invalid_opt(io: &crate::shell::Io, cmd: &str, c: char) {
+    io.errf(format_args!("{}: invalid option -- '{}'\n", cmd, c));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_invalid_opt_str(io: &crate::shell::Io, cmd: &str, opt: &str) {
+    io.errf(format_args!("{}: invalid option '{}'\n", cmd, opt));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_unrec_opt(io: &crate::shell::Io, cmd: &str, opt: &str) {
+    io.errf(format_args!("{}: unrecognized option '{}'\n", cmd, opt));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_opt_arg(io: &crate::shell::Io, cmd: &str, opt: &str) {
+    io.errf(format_args!("{}: option '{}' requires an argument\n", cmd, opt));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_io(io: &crate::shell::Io, cmd: &str, path: &str, e: &std::io::Error) {
+    io.errf(format_args!("{}: {}: {}\n", cmd, path, crate::shell::io_err_text(e)));
+}
+
 /// Entry point in the applet process. `args[0]` is the applet name.
 pub fn run(args: Vec<String>) -> i32 {
     let name = args[0].as_str();
@@ -82,8 +112,10 @@ pub fn run(args: Vec<String>) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let tz = if name == "date" {
         std::env::var("TZ").ok()
-    } else if matches!(name, "wc" | "sed") && text::is_c_locale_env() {
+    } else if matches!(name, "wc" | "sed" | "uniq" | "find") && text::is_c_locale_env() {
         Some("C".to_string())
+    } else if name == "ls" && std::env::var_os("POSIXLY_CORRECT").is_some() {
+        Some("P".to_string())
     } else {
         None
     };

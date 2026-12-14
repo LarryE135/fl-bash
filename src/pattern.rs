@@ -22,6 +22,7 @@ enum P {
 pub struct Pattern {
     toks: Vec<P>,
     pub nocase: bool,
+    pub c_locale: bool,
 }
 
 /// Input: characters with a "quoted" flag. Quoted characters always match literally.
@@ -31,7 +32,7 @@ pub fn compile(chars: &[(char, bool)]) -> Pattern {
 
 pub fn compile_ext(chars: &[(char, bool)], extglob: bool) -> Pattern {
     let (toks, _) = compile_toks(chars, 0, false, extglob);
-    Pattern { toks, nocase: false }
+    Pattern { toks, nocase: false, c_locale: false }
 }
 
 /// Find the `)` closing an extglob group that opens at `open` (the `(`), or None.
@@ -173,25 +174,25 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
     None
 }
 
-fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool) -> bool {
+fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: bool) -> bool {
     let test = |c: char| {
         items.iter().any(|it| match it {
             ClassItem::Ch(x) => *x == c,
             ClassItem::Range(a, b) => *a <= c && c <= *b,
             ClassItem::Named(n) => match n.as_str() {
-                "alpha" => c.is_alphabetic(),
+                "alpha" => if c_locale { c.is_ascii_alphabetic() } else { c.is_alphabetic() },
                 "digit" => c.is_ascii_digit(),
-                "alnum" => c.is_alphanumeric(),
-                "upper" => c.is_uppercase(),
-                "lower" => c.is_lowercase(),
-                "space" => c.is_whitespace(),
+                "alnum" => if c_locale { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() },
+                "upper" => if c_locale { c.is_ascii_uppercase() } else { c.is_uppercase() },
+                "lower" => if c_locale { c.is_ascii_lowercase() } else { c.is_lowercase() },
+                "space" => if c_locale { c.is_ascii_whitespace() } else { c.is_whitespace() },
                 "blank" => c == ' ' || c == '\t',
                 "punct" => c.is_ascii_punctuation(),
                 "xdigit" => c.is_ascii_hexdigit(),
-                "cntrl" => c.is_control(),
-                "print" => !c.is_control(),
-                "graph" => !c.is_control() && c != ' ',
-                "word" => c.is_alphanumeric() || c == '_',
+                "cntrl" => if c_locale { c.is_ascii_control() } else { c.is_control() },
+                "print" => if c_locale { matches!(c, '\x20'..='\x7e') } else { !c.is_control() },
+                "graph" => if c_locale { matches!(c, '\x21'..='\x7e') } else { !c.is_control() && c != ' ' },
+                "word" => if c_locale { c.is_ascii_alphanumeric() || c == '_' } else { c.is_alphanumeric() || c == '_' },
                 _ => false,
             },
         })
@@ -227,7 +228,7 @@ impl Pattern {
 
     pub fn match_chars(&self, s: &[char]) -> bool {
         if self.toks.iter().any(|t| matches!(t, P::Ext(..))) {
-            return rmatch(&self.toks, s, self.nocase);
+            return rmatch(&self.toks, s, self.nocase, self.c_locale);
         }
         let p = &self.toks;
         let (mut pi, mut si) = (0usize, 0usize);
@@ -239,7 +240,7 @@ impl Pattern {
                         *c == s[si] || (self.nocase && c.to_lowercase().eq(s[si].to_lowercase()))
                     }
                     P::Any => true,
-                    P::Class(neg, items) => class_match(*neg, items, s[si], self.nocase),
+                    P::Class(neg, items) => class_match(*neg, items, s[si], self.nocase, self.c_locale),
                     P::Ext(..) => false,
                     P::Star => {
                         star = Some((pi, si));
@@ -286,49 +287,49 @@ impl Pattern {
     }
 }
 
-fn one(t: &P, c: char, nocase: bool) -> bool {
+fn one(t: &P, c: char, nocase: bool, c_locale: bool) -> bool {
     match t {
         P::Lit(x) => *x == c || (nocase && x.to_lowercase().eq(c.to_lowercase())),
         P::Any => true,
-        P::Class(neg, items) => class_match(*neg, items, c, nocase),
+        P::Class(neg, items) => class_match(*neg, items, c, nocase, c_locale),
         _ => false,
     }
 }
 
-fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool) -> bool {
-    alts.iter().any(|a| rmatch(a, s, nocase))
+fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool) -> bool {
+    alts.iter().any(|a| rmatch(a, s, nocase, c_locale))
 }
 
 /// Backtracking matcher used when the pattern has extglob groups.
-fn rmatch(p: &[P], s: &[char], nocase: bool) -> bool {
+fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool) -> bool {
     match p.first() {
         None => s.is_empty(),
-        Some(P::Star) => (0..=s.len()).any(|k| rmatch(&p[1..], &s[k..], nocase)),
+        Some(P::Star) => (0..=s.len()).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale)),
         Some(P::Ext(kind, alts)) => {
             let rest = &p[1..];
             match kind {
-                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase) && rmatch(rest, &s[k..], nocase)),
+                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale)),
                 '?' => {
-                    rmatch(rest, s, nocase)
-                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase) && rmatch(rest, &s[k..], nocase))
+                    rmatch(rest, s, nocase, c_locale)
+                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale))
                 }
-                '!' => (0..=s.len()).any(|k| !any_alt(alts, &s[..k], nocase) && rmatch(rest, &s[k..], nocase)),
+                '!' => (0..=s.len()).any(|k| !any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale)),
                 _ => {
                     // '*' zero or more, '+' one or more
-                    if *kind == '*' && rmatch(rest, s, nocase) {
+                    if *kind == '*' && rmatch(rest, s, nocase, c_locale) {
                         return true;
                     }
                     (1..=s.len()).any(|k| {
-                        any_alt(alts, &s[..k], nocase) && {
+                        any_alt(alts, &s[..k], nocase, c_locale) && {
                             let mut again = vec![P::Ext('*', alts.clone())];
                             again.extend_from_slice(rest);
-                            rmatch(&again, &s[k..], nocase)
+                            rmatch(&again, &s[k..], nocase, c_locale)
                         }
                     })
                 }
             }
         }
-        Some(t) => !s.is_empty() && one(t, s[0], nocase) && rmatch(&p[1..], &s[1..], nocase),
+        Some(t) => !s.is_empty() && one(t, s[0], nocase, c_locale) && rmatch(&p[1..], &s[1..], nocase, c_locale),
     }
 }
 

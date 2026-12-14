@@ -2,8 +2,19 @@
 //! `-r` for directories, `-` for stdin, "\ No newline at end of file". Line diff with Myers'
 //! O(ND) algorithm. Exit status like GNU diff: 0 same, 1 different, 2 trouble.
 use crate::shell::Io;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[inline(never)]
+fn join_slash(a: &str, b: &str) -> String {
+    let t = a.trim_end_matches('/');
+    let mut s = String::with_capacity(t.len() + b.len() + 1);
+    s.push_str(t);
+    s.push('/');
+    s.push_str(b);
+    s
+}
 
 struct Opts {
     unified: Option<usize>,
@@ -47,7 +58,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         } else if a == "--label" || a == "-L" {
             i += 1;
             let Some(v) = args.get(i) else {
-                io.errf(format_args!("diff: option '{}' requires an argument\n", a));
+                crate::applets::err_opt_arg(io, "diff", a);
                 return 2;
             };
             o.labels.push(v.clone());
@@ -119,7 +130,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 }
             }
         } else if a.starts_with('-') && a != "-" {
-            io.errf(format_args!("diff: unrecognized option '{}'\n", a));
+            crate::applets::err_unrec_opt(io, "diff", a);
             return 2;
         } else {
             files.push(a.clone());
@@ -146,10 +157,10 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
     // `diff file dir` compares with dir/file
     let (a, b) = if da && !db {
         let base = Path::new(b).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        (format!("{}/{}", a.trim_end_matches('/'), base), b.to_string())
+        (join_slash(a, &base), b.to_string())
     } else if db && !da {
         let base = Path::new(a).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        (a.to_string(), format!("{}/{}", b.trim_end_matches('/'), base))
+        (a.to_string(), join_slash(b, &base))
     } else {
         (a.to_string(), b.to_string())
     };
@@ -177,7 +188,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
     }
     let is_bin = !o.text && (ta[..ta.len().min(8192)].contains(&0) || tb[..tb.len().min(8192)].contains(&0));
     if is_bin {
-        out.push_str(&format!("Binary files {} and {} differ\n", a, b));
+        let _ = writeln!(out, "Binary files {} and {} differ", a, b);
         return 1;
     }
     let la = split_lines(&ta, o.strip_trailing_cr);
@@ -190,34 +201,22 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
         return 0;
     }
     if o.brief {
-        out.push_str(&format!("Files {} and {} differ\n", a, b));
+        let _ = writeln!(out, "Files {} and {} differ", a, b);
         return 1;
     }
     if !top {
-        out.push_str(&format!(
-            "diff -r{}{} {} {}\n",
+        let _ = writeln!(
+            out,
+            "diff -r{}{} {} {}",
             if o.unified.is_some() { "u" } else { "" },
             if o.new_file { "N" } else { "" },
             a,
             b
-        ));
+        );
     }
     if let Some(ctx) = o.unified {
-        let la_label = o.labels.first().cloned().unwrap_or_else(|| {
-            if a_missing {
-                format!("{}\t1970-01-01 00:00:00.000000000 +0000", a)
-            } else {
-                format!("{}\t{}", a, mtime(&a, cwd))
-            }
-        });
-        let lb_label = o.labels.get(1).cloned().unwrap_or_else(|| {
-            if b_missing {
-                format!("{}\t1970-01-01 00:00:00.000000000 +0000", b)
-            } else {
-                format!("{}\t{}", b, mtime(&b, cwd))
-            }
-        });
-        out.push_str(&format!("--- {}\n+++ {}\n", la_label, lb_label));
+        write_u_header(out, "--- ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
+        write_u_header(out, "+++ ", o.labels.get(1).map(|s| s.as_str()), &b, b_missing, cwd);
         unified(&script, &ignored, &la, &lb, ctx, out);
     } else {
         normal(&script, &ignored, &la, &lb, out);
@@ -225,6 +224,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
     1
 }
 
+#[inline(never)]
 fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
     let mut entries: Vec<String> = std::fs::read_dir(dir_path)
         .map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -232,8 +232,8 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
     crate::applets::sort_strs(&mut entries);
     let mut st = 0;
     for n in entries {
-        let sa = format!("{}/{}", a.trim_end_matches('/'), n);
-        let sb = format!("{}/{}", b.trim_end_matches('/'), n);
+        let sa = join_slash(a, &n);
+        let sb = join_slash(b, &n);
         let sub = dir_path.join(&n);
         if sub.is_dir() {
             if o.recursive {
@@ -246,6 +246,7 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
     st
 }
 
+#[inline(never)]
 fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
     let names = |p: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
@@ -261,8 +262,8 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
     for n in all {
         let ia = na.contains(&n);
         let ib = nb.contains(&n);
-        let sa = format!("{}/{}", a.trim_end_matches('/'), n);
-        let sb = format!("{}/{}", b.trim_end_matches('/'), n);
+        let sa = join_slash(a, &n);
+        let sb = join_slash(b, &n);
         if ia && !ib {
             if o.new_file {
                 let sub = pa.join(&n);
@@ -270,14 +271,14 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                     if o.recursive {
                         st = st.max(diff_dir_one_side(&sa, &sb, &sub, o, io, cwd, out));
                     } else {
-                        out.push_str(&format!("Only in {}: {}\n", a.trim_end_matches('/'), n));
+                        let _ = writeln!(out, "Only in {}: {}", a.trim_end_matches('/'), n);
                         st = st.max(1);
                     }
                 } else {
                     st = st.max(diff_paths(&sa, &sb, o, io, cwd, out, false));
                 }
             } else {
-                out.push_str(&format!("Only in {}: {}\n", a.trim_end_matches('/'), n));
+                let _ = writeln!(out, "Only in {}: {}", a.trim_end_matches('/'), n);
                 st = st.max(1);
             }
             continue;
@@ -289,14 +290,14 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                     if o.recursive {
                         st = st.max(diff_dir_one_side(&sa, &sb, &sub, o, io, cwd, out));
                     } else {
-                        out.push_str(&format!("Only in {}: {}\n", b.trim_end_matches('/'), n));
+                        let _ = writeln!(out, "Only in {}: {}", b.trim_end_matches('/'), n);
                         st = st.max(1);
                     }
                 } else {
                     st = st.max(diff_paths(&sa, &sb, o, io, cwd, out, false));
                 }
             } else {
-                out.push_str(&format!("Only in {}: {}\n", b.trim_end_matches('/'), n));
+                let _ = writeln!(out, "Only in {}: {}", b.trim_end_matches('/'), n);
                 st = st.max(1);
             }
             continue;
@@ -306,10 +307,10 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
             if o.recursive {
                 st = st.max(diff_dirs(&sa, &sb, &pa.join(&n), &pb.join(&n), o, io, cwd, out));
             } else {
-                out.push_str(&format!("Common subdirectories: {} and {}\n", sa, sb));
+                let _ = writeln!(out, "Common subdirectories: {} and {}", sa, sb);
             }
         } else if xa != xb {
-            out.push_str(&format!("File {} is a {} while file {} is a {}\n", sa, if xa { "directory" } else { "regular file" }, sb, if xb { "directory" } else { "regular file" }));
+            let _ = writeln!(out, "File {} is a {} while file {} is a {}", sa, if xa { "directory" } else { "regular file" }, sb, if xb { "directory" } else { "regular file" });
             st = st.max(1);
         } else {
             st = st.max(diff_paths(&sa, &sb, o, io, cwd, out, false));
@@ -318,31 +319,28 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
     st
 }
 
-fn mtime(p: &str, cwd: &Path) -> String {
+#[inline(never)]
+fn write_u_header(out: &mut String, pfx: &str, label: Option<&str>, p: &str, missing: bool, cwd: &Path) {
+    out.push_str(pfx);
+    if let Some(lbl) = label {
+        out.push_str(lbl);
+        out.push('\n');
+        return;
+    }
+    if missing {
+        let _ = writeln!(out, "{}\t1970-01-01 00:00:00.000000000 +0000", p);
+        return;
+    }
     let t = if p == "-" {
         std::time::SystemTime::now()
     } else {
-        std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::now())
+        std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now())
     };
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs() as i64;
-    let (y, mo, da) = civil(secs.div_euclid(86400));
+    let (y, mo, da) = crate::applets::sys_ops::civil_from_days(secs.div_euclid(86400));
     let r = secs.rem_euclid(86400);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000", y, mo, da, r / 3600, r % 3600 / 60, r % 60, d.subsec_nanos())
-}
-
-/// days since 1970-01-01 -> (year, month, day)
-fn civil(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    let _ = writeln!(out, "{}\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000", p, y, mo, da, r / 3600, r % 3600 / 60, r % 60, d.subsec_nanos());
 }
 
 fn read_input(p: &str, io: &Io, cwd: &Path) -> Result<Vec<u8>, (bool, String)> {
@@ -594,8 +592,11 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], ctx: usize
             Some(y) => y + 1,
             None => prev_b(script, start),
         };
-        let range = |s: usize, c: usize| if c == 1 { format!("{}", s) } else { format!("{},{}", if c == 0 { s } else { s }, c) };
-        out.push_str(&format!("@@ -{} +{} @@\n", range(a_start, ac), range(b_start, bc)));
+        out.push_str("@@ -");
+        if ac == 1 { let _ = write!(out, "{}", a_start); } else { let _ = write!(out, "{},{}", a_start, ac); }
+        out.push_str(" +");
+        if bc == 1 { let _ = write!(out, "{}", b_start); } else { let _ = write!(out, "{},{}", b_start, bc); }
+        out.push_str(" @@\n");
         for e in hunk {
             match *e {
                 Edit::Eq(x, _) => push_line(out, " ", &a[x]),
@@ -657,15 +658,20 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], out: &mut S
                     nb += ins.len();
                     continue;
                 }
-                let r = |s: usize, c: usize| if c <= 1 { format!("{}", s) } else { format!("{},{}", s, s + c - 1) };
-                let cmd = if !dels.is_empty() && !ins.is_empty() {
-                    format!("{}c{}", r(na + 1, dels.len()), r(nb + 1, ins.len()))
-                } else if !dels.is_empty() {
-                    format!("{}d{}", r(na + 1, dels.len()), nb)
-                } else {
-                    format!("{}a{}", na, r(nb + 1, ins.len()))
+                let wr = |out: &mut String, s: usize, c: usize| {
+                    if c <= 1 { let _ = write!(out, "{}", s); } else { let _ = write!(out, "{},{}", s, s + c - 1); }
                 };
-                out.push_str(&cmd);
+                if !dels.is_empty() && !ins.is_empty() {
+                    wr(out, na + 1, dels.len());
+                    out.push('c');
+                    wr(out, nb + 1, ins.len());
+                } else if !dels.is_empty() {
+                    wr(out, na + 1, dels.len());
+                    let _ = write!(out, "d{}", nb);
+                } else {
+                    let _ = write!(out, "{}a", na);
+                    wr(out, nb + 1, ins.len());
+                }
                 out.push('\n');
                 for &x in &dels {
                     push_line(out, "< ", &a[x]);

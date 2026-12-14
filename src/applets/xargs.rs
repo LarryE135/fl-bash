@@ -69,13 +69,12 @@ pub fn main(args: Vec<String>) -> i32 {
                 args.get(*i).cloned()
             }
         };
+            let req_arg = |c: char| eprintln!("xargs: option requires an argument -- '{}'", c);
+            let bad_num = |c: char, v: &str| eprintln!("xargs: invalid number '{}' for -{} option", v, c);
         if a == "-0" || a == "--null" {
             delim = Some('\0');
         } else if a.starts_with("-d") {
-            let Some(v) = val(&mut i, "-d") else {
-                eprintln!("xargs: option requires an argument -- 'd'");
-                return 1;
-            };
+            let Some(v) = val(&mut i, "-d") else { req_arg('d'); return 1; };
             delim = Some(match v.as_str() {
                 "\\n" => '\n',
                 "\\t" => '\t',
@@ -86,37 +85,22 @@ pub fn main(args: Vec<String>) -> i32 {
             match val(&mut i, "-n") {
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => maxn = Some(n),
-                    _ => {
-                        eprintln!("xargs: invalid number '{}' for -n option", v);
-                        return 1;
-                    }
+                    _ => { bad_num('n', &v); return 1; }
                 },
-                None => {
-                    eprintln!("xargs: option requires an argument -- 'n'");
-                    return 1;
-                }
+                None => { req_arg('n'); return 1; }
             }
         } else if a.starts_with("-L") {
             match val(&mut i, "-L") {
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => maxl = Some(n),
-                    _ => {
-                        eprintln!("xargs: invalid number '{}' for -L option", v);
-                        return 1;
-                    }
+                    _ => { bad_num('L', &v); return 1; }
                 },
-                None => {
-                    eprintln!("xargs: option requires an argument -- 'L'");
-                    return 1;
-                }
+                None => { req_arg('L'); return 1; }
             }
         } else if a.starts_with("-I") {
             match val(&mut i, "-I") {
                 Some(v) => repl = Some(v),
-                None => {
-                    eprintln!("xargs: option requires an argument -- 'I'");
-                    return 1;
-                }
+                None => { req_arg('I'); return 1; }
             }
         } else if a == "-i" {
             repl = Some("{}".into());
@@ -128,36 +112,21 @@ pub fn main(args: Vec<String>) -> i32 {
             match val(&mut i, "-s") {
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => maxs = Some(n),
-                    _ => {
-                        eprintln!("xargs: invalid number '{}' for -s option", v);
-                        return 1;
-                    }
+                    _ => { bad_num('s', &v); return 1; }
                 },
-                None => {
-                    eprintln!("xargs: option requires an argument -- 's'");
-                    return 1;
-                }
+                None => { req_arg('s'); return 1; }
             }
         } else if a.starts_with("-P") {
             match val(&mut i, "-P") {
                 Some(v) => {
-                    if v.parse::<usize>().is_err() {
-                        eprintln!("xargs: invalid number '{}' for -P option", v);
-                        return 1;
-                    }
+                    if v.parse::<usize>().is_err() { bad_num('P', &v); return 1; }
                 }
-                None => {
-                    eprintln!("xargs: option requires an argument -- 'P'");
-                    return 1;
-                }
+                None => { req_arg('P'); return 1; }
             }
         } else if a.starts_with("-E") {
             match val(&mut i, "-E") {
                 Some(v) => eof_str = if v.is_empty() { None } else { Some(v) },
-                None => {
-                    eprintln!("xargs: option requires an argument -- 'E'");
-                    return 1;
-                }
+                None => { req_arg('E'); return 1; }
             }
         } else if let Some(v) = a.strip_prefix("--eof=") {
             eof_str = if v.is_empty() { None } else { Some(v.to_string()) };

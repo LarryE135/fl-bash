@@ -1327,6 +1327,9 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
             'l' => Action::List,
             'z' => Action::Zap,
             'q' | 'Q' => {
+                if end.is_some() {
+                    return Err("command only uses one address".into());
+                }
                 let arg = read_word_arg(chars, pos);
                 let code = if arg.is_empty() { 0 } else { arg.parse::<i32>().unwrap_or(0) };
                 Action::Quit(code, cmd_ch == 'q')
@@ -1460,31 +1463,59 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
         (Some(st), None) => addr_matches(st, line_no, is_last, pat, last_re)?,
         (Some(st), Some(end)) => {
             if !spec.in_range {
-                if addr_matches(st, line_no, is_last, pat, last_re)? {
-                    spec.in_range = true;
-                    spec.start_line = line_no;
-                    if let AddrEnd::Addr(Addr::Line(en)) = end {
-                        if line_no >= *en {
-                            spec.in_range = false;
+                let mut entered = addr_matches(st, line_no, is_last, pat, last_re)?;
+                let mut start_ln = line_no;
+                if !entered {
+                    if let Addr::Line(sn) = st {
+                        if line_no > *sn {
+                            let within = match end {
+                                AddrEnd::Addr(Addr::Line(en)) => line_no <= *en,
+                                AddrEnd::RelLines(n) => line_no <= sn.saturating_add(*n),
+                                _ => false,
+                            };
+                            if within {
+                                entered = true;
+                                start_ln = *sn;
+                            }
                         }
-                    } else if let AddrEnd::RelLines(0) = end {
-                        spec.in_range = false;
+                    }
+                }
+                if entered {
+                    spec.in_range = true;
+                    spec.start_line = start_ln;
+                    match end {
+                        AddrEnd::Addr(Addr::Line(en)) if line_no >= *en => spec.in_range = false,
+                        AddrEnd::RelLines(n) if line_no >= start_ln.saturating_add(*n) => spec.in_range = false,
+                        AddrEnd::Addr(Addr::Last) if is_last => spec.in_range = false,
+                        _ => {}
                     }
                     true
                 } else {
                     false
                 }
             } else {
-                let done = match end {
-                    AddrEnd::Addr(Addr::Line(en)) => line_no >= *en,
-                    AddrEnd::Addr(ea) => addr_matches(ea, line_no, is_last, pat, last_re)?,
-                    AddrEnd::RelLines(n) => line_no >= spec.start_line.saturating_add(*n),
-                    AddrEnd::MultStep(m) => *m == 0 || line_no % *m == 0,
-                };
-                if done {
-                    spec.in_range = false;
+                match end {
+                    AddrEnd::Addr(Addr::Line(en)) if line_no > *en => {
+                        spec.in_range = false;
+                        false
+                    }
+                    AddrEnd::RelLines(n) if line_no > spec.start_line.saturating_add(*n) => {
+                        spec.in_range = false;
+                        false
+                    }
+                    _ => {
+                        let done = match end {
+                            AddrEnd::Addr(Addr::Line(en)) => line_no >= *en,
+                            AddrEnd::Addr(ea) => addr_matches(ea, line_no, is_last, pat, last_re)?,
+                            AddrEnd::RelLines(n) => line_no >= spec.start_line.saturating_add(*n),
+                            AddrEnd::MultStep(m) => *m == 0 || line_no % *m == 0,
+                        };
+                        if done {
+                            spec.in_range = false;
+                        }
+                        true
+                    }
                 }
-                true
             }
         }
     };
@@ -1840,7 +1871,7 @@ impl<'a> LineSource<'a> {
                         return Ok(true);
                     }
                     Err(e) => {
-                        let msg = format!("can't read {}: {}", p.display(), crate::shell::io_err_text(&e));
+                        let msg = sed_cant_read(&p, &e);
                         if self.abort_on_read_err {
                             return Err(msg);
                         }
@@ -2175,7 +2206,7 @@ impl<'a> ExecState<'a> {
                             0x0c => s.push_str("\\f"),
                             0x0b => s.push_str("\\v"),
                             0x20..=0x7e => s.push(b as char),
-                            _ => s.push_str(&format!("\\{:03o}", b)),
+                            _ => { use std::fmt::Write as _; let _ = write!(s, "\\{:03o}", b); }
                         }
                     }
                     s.push('$');
@@ -2199,12 +2230,13 @@ fn run_stream(
     cwd: PathBuf,
     io: &Io,
     abort_on_read_err: bool,
+    unterminated_out: &mut bool,
 ) -> Result<i32, String> {
     let mut src = LineSource::new(files, sep, stdin, io, abort_on_read_err)?;
     let mut st = ExecState {
         pat: Vec::new(),
         had_sep: true,
-        unterminated_out: false,
+        unterminated_out: *unterminated_out,
         hold: Vec::new(),
         hold_had_sep: true,
         line_no: 0,
@@ -2276,10 +2308,10 @@ fn run_stream(
                 Flow::Quit(code, print_pat) => {
                     if print_pat && !st.quiet {
                         let p = st.pat.clone();
-                        let hs = st.had_sep;
-                        let _ = st.write_line(&p, hs);
+                        let _ = st.write_line(&p, true);
                     }
                     let _ = st.flush_appends();
+                    *unterminated_out = st.unterminated_out;
                     for (_, mut wf) in st.wfiles.drain(..) {
                         let _ = wf.flush();
                     }
@@ -2289,6 +2321,7 @@ fn run_stream(
             }
         }
     }
+    *unterminated_out = st.unterminated_out;
     for (_, mut wf) in st.wfiles.drain(..) {
         let _ = wf.flush();
     }
@@ -2389,7 +2422,7 @@ fn try_fast_subst(
                         Some(p) => match File::open(p) {
                             Ok(f) => f,
                             Err(e) => {
-                                let msg = format!("can't read {}: {}", p.display(), crate::shell::io_err_text(&e));
+                                let msg = sed_cant_read(p, &e);
                                 if abort_on_read_err {
                                     return Some(Err(msg));
                                 }
@@ -2609,7 +2642,7 @@ fn try_fast_subst(
             Some(p) => match File::open(p) {
                 Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
                 Err(e) => {
-                    let msg = format!("can't read {}: {}", p.display(), crate::shell::io_err_text(&e));
+                    let msg = sed_cant_read(p, &e);
                     if abort_on_read_err {
                         return Some(Err(msg));
                     }
@@ -2833,14 +2866,14 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
                         break;
                     }
                     c => {
-                        io.errf(format_args!("sed: invalid option -- '{}'\n", c as char));
+                        crate::applets::err_invalid_opt(io, "sed", c as char);
                         return 1;
                     }
                 }
                 k += 1;
             }
         } else {
-            io.errf(format_args!("sed: unrecognized option '{}'\n", a));
+            crate::applets::err_unrec_opt(io, "sed", a);
             return 1;
         }
         i += 1;
@@ -2876,9 +2909,10 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
             let orig_perms = std::fs::symlink_metadata(&p).ok().map(|m| m.permissions());
             let mut out_buf: Vec<u8> = Vec::new();
             reset_cmds(&mut cmds);
+            let mut unterminated = false;
             let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true) {
                 Some(res) => res,
-                None => run_stream(&mut cmds, quiet, sep, vec![Some(p.clone())], None, &mut out_buf, cwd.clone(), io, true),
+                None => run_stream(&mut cmds, quiet, sep, vec![Some(p.clone())], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated),
             };
             match r {
                 Ok(_) => {
@@ -2966,13 +3000,11 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
     if separate && inputs.len() > 1 {
         let mut stdin_opt = stdin_f;
         let mut exit_code = 0;
+        let mut unterminated_out = false;
         for inp in inputs {
             reset_cmds(&mut cmds);
             let this_stdin = if inp.is_none() { stdin_opt.take() } else { None };
-            let r = match try_fast_subst(&cmds, quiet, sep, std::slice::from_ref(&inp), this_stdin.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false) {
-                Some(res) => res,
-                None => run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false),
-            };
+            let r = run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false, &mut unterminated_out);
             match r {
                 Ok(141) => return 141,
                 Ok(c) if c != 0 => exit_code = c,
@@ -2987,9 +3019,10 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
         return exit_code;
     }
 
+    let mut unterminated_out = false;
     let r = match try_fast_subst(&cmds, quiet, sep, &inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false) {
         Some(res) => res,
-        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false),
+        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out),
     };
     match r {
         Ok(code) => code,
@@ -2998,6 +3031,12 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
             if e.starts_with("can't read ") { 2 } else { 1 }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn sed_cant_read(p: &std::path::Path, e: &std::io::Error) -> String {
+    format!("can't read {}: {}", p.display(), crate::shell::io_err_text(e))
 }
 
 fn read_script_file(cwd: &PathBuf, f: &str) -> Result<String, String> {

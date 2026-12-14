@@ -946,12 +946,7 @@ impl Shell {
     /// are expanded normally, only when OP needs them.
     fn expand_indirect_op(&mut self, pe: &ParamExp, inner: &ParamOp, dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
         let defaultish = matches!(inner, ParamOp::Default(..) | ParamOp::Alt(..) | ParamOp::Assign(..) | ParamOp::Error(..));
-        let shown = match &pe.sub {
-            Subscript::None => format!("!{}", pe.name),
-            Subscript::At => format!("!{}[@]", pe.name),
-            Subscript::Star => format!("!{}[*]", pe.name),
-            Subscript::Index(_) => format!("!{}[...]", pe.name),
-        };
+        let shown = indirect_shown(pe);
         let target_pe = match self.indirect_resolve(pe, io)? {
             Ind::Param(t) => t,
             other => {
@@ -1064,12 +1059,7 @@ impl Shell {
     /// (named by the indirect expansion itself, not by its target) and the fatal status.
     fn indirect_unbound(&mut self, pe: &ParamExp, io: &Io) -> R<()> {
         if self.opts.nounset {
-            let shown = match &pe.sub {
-                Subscript::None => format!("!{}", pe.name),
-                Subscript::At => format!("!{}[@]", pe.name),
-                Subscript::Star => format!("!{}[*]", pe.name),
-                Subscript::Index(_) => format!("!{}[...]", pe.name),
-            };
+            let shown = indirect_shown(pe);
             self.errf(io, format_args!("{}: unbound variable", shown));
             return Err(Flow::Exit(self.fatal_status()));
         }
@@ -1377,13 +1367,28 @@ impl Shell {
     }
 }
 
+fn indirect_shown(pe: &ParamExp) -> String {
+    let mut s = String::with_capacity(pe.name.len() + 6);
+    s.push('!');
+    s.push_str(&pe.name);
+    match &pe.sub {
+        Subscript::None => {}
+        Subscript::At => s.push_str("[@]"),
+        Subscript::Star => s.push_str("[*]"),
+        Subscript::Index(_) => s.push_str("[...]"),
+    }
+    s
+}
+
 fn join_glob(base: &str, name: &str) -> String {
     if base.is_empty() {
         name.to_string()
-    } else if base.ends_with('/') {
-        format!("{}{}", base, name)
     } else {
-        format!("{}/{}", base, name)
+        let mut s = String::with_capacity(base.len() + name.len() + 1);
+        s.push_str(base);
+        if !base.ends_with('/') { s.push('/'); }
+        s.push_str(name);
+        s
     }
 }
 
@@ -1663,7 +1668,7 @@ pub fn quote_q(s: &str) -> String {
                 '\x0b' => o.push_str("\\v"),
                 '\\' => o.push_str("\\\\"),
                 '\'' => o.push_str("\\'"),
-                c if c.is_control() => o.push_str(&format!("\\{:03o}", c as u32)),
+                c if c.is_control() => { use std::fmt::Write as _; let _ = write!(o, "\\{:03o}", c as u32); }
                 c => o.push(c),
             }
         }

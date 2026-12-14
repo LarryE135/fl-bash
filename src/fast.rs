@@ -62,7 +62,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "tail" => Some(text::tail(args, io, cwd)),
         "wc" => Some(text::wc_with_locale(args, io, cwd, tz == Some("C"))),
         "sort" => Some(text::sort(args, io, cwd)),
-        "uniq" => Some(text::uniq(args, io, cwd)),
+        "uniq" => Some(text::uniq_with_locale(args, io, cwd, tz == Some("C"))),
         "cut" => Some(text::cut(args, io, cwd)),
         "tr" => Some(text::tr(args, io)),
         "tee" => Some(text::tee(args, io, cwd)),
@@ -88,7 +88,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "cp" => Some(fs_ops::cp(args, io, cwd)),
         "mv" => Some(fs_ops::mv(args, io, cwd)),
         "touch" => Some(fs_ops::touch(args, io, cwd)),
-        "ls" => Some(fs_ops::ls(args, io, cwd)),
+        "ls" => Some(fs_ops::ls_with_posix(args, io, cwd, tz == Some("P"))),
         "ln" => Some(fs_ops::ln(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
         "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
@@ -117,7 +117,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "nproc" => Some(small::nproc(args, io)),
         "cmp" => Some(small::cmp(args, io, cwd)),
         "find" if !find_needs_subprocess(args) => {
-            Some(crate::applets::find::run_inproc(args.to_vec(), io, cwd.to_path_buf()))
+            Some(crate::applets::find::run_inproc_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C")))
         }
         _ => None,
     }
@@ -148,7 +148,11 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
             try_run_stateless(argv, &sh.cwd, tz.as_deref(), io)
         }
-        "wc" | "sed" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
+        "wc" | "sed" | "uniq" | "find" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
+        "ls" => {
+            let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
+            try_run_stateless(argv, &sh.cwd, if posix { Some("P") } else { None }, io)
+        }
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
                 Some(merged_env(sh, temps))
