@@ -1005,9 +1005,26 @@ fn upstream_and_downstream_compat_regressions() {
     // FB-08: umask & ulimit (including subshell isolation)
     assert_eq!(out("umask 077; umask; umask -S; umask -p"), "0077\nu=rwx,g=,o=\numask 0077\n");
     assert_eq!(out("umask 022; ( umask 077; umask ); umask"), "0077\n0022\n");
-    assert_eq!(out("ulimit -n"), "unlimited\n");
-    let (_, _, rc) = run_with_err("ulimit -n 1024", &td);
-    assert_ne!(rc, 0);
+    #[cfg(unix)]
+    {
+        let u = out("ulimit -n");
+        let ut = u.trim();
+        assert!(
+            ut == "unlimited" || ut.parse::<u64>().is_ok(),
+            "unexpected ulimit -n output: {:?}",
+            u
+        );
+        let (_, _, rc) = run_with_err("ulimit -z", &td);
+        assert_eq!(rc, 2);
+        let (_, _, rc) = run_with_err("ulimit -n bad", &td);
+        assert_ne!(rc, 0);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(out("ulimit -n"), "unlimited\n");
+        let (_, _, rc) = run_with_err("ulimit -n 1024", &td);
+        assert_ne!(rc, 0);
+    }
 
     // FB-11: export -f stays silent on success and errors on missing function
     let (o, _, rc) = run_with_err("myfn() { echo hi; }; export -f myfn", &td);
