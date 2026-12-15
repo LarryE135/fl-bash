@@ -2,6 +2,42 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.7] - 2026-12-15
+
+### Performance
+- **Directory enumeration fast paths (`src/applets/fs_ops.rs`, `src/applets/find.rs`)**:
+  - `ls`: added plain-listing fast path (zero `PathBuf` allocations and zero `symlink_metadata` syscalls); reused `DirEntry::file_type()` and Windows `DirEntry::metadata()` (`WIN32_FIND_DATAW`) cached in `LsEntry` across long formatting and block totals.
+  - `find`: reused `DirEntry::file_type()` for `-type` and directory traversal, conditionally cached Windows `DirEntry::metadata()` only when `expr_needs_meta()` requires attributes (`-size`/`-mtime`/`-printf`), and reused DFS path buffers.
+  - `du`: cached Windows `DirEntry::metadata()` during walk and inline-accumulated hidden leaf entries without sorting when `depth >= max_depth`.
+  - Added reproducible benchmark script [bench/dir_enum_bench.py](bench/dir_enum_bench.py).
+  - Paired A/B benchmarks on 3,000-file trees (`v1.0.7` Dist vs `v1.0.6` Dist & Git Bash): `ls` **9.09×** (289.9 → 31.9 ms, 0.20× of Git Bash), `ls -l` **8.37×** (301.1 → 36.0 ms, 0.05×), `ls -F` **10.37×** (314.0 → 30.3 ms, 0.05×), `ls -lt` **8.48×** (242.3 → 28.6 ms), `ls -R` **7.99×** (251.6 → 31.5 ms), `find -type f` **9.28×** (224.3 → 24.2 ms, 0.16×), `find -type f -size +0c` **12.91×** (317.2 → 24.6 ms, 0.05×), `du -s` **6.83×** (144.3 → 21.1 ms, 0.05×).
+
+### Fixed
+- **`7e49830` regression (`src/applets/find.rs`)**:
+  - Switched `find -regex` matching to `regex::bytes::Regex` so `LC_ALL=C find ... -regex '.*'` no longer fails regex compilation under `(?-u)`.
+- **Shell & builtins (`src/builtins.rs`, `src/expand.rs`, `src/shell.rs`)**:
+  - `cd` / `pushd` / `popd` / `dirs` (FL-01): added `-L`/`-P`/`-e`/`-@`/`--`, `CDPATH`, `OLDPWD` guard when `PWD` is unset, and full Bash stack semantics (`-n`, `+N`/`-N`, literal `-n` push, swap-before-cd, `~` shortening).
+  - `IFS` word splitting (FL-07): fixed splitting of unquoted literals inside `${v:-...}`/`${v:+...}` while preserving quoted/escaped segments, and aligned unquoted `$@`/`$*`/`${a[@]}`/`${a[*]}` `IFS[0]` joining and leading-whitespace absorption with Bash.
+  - `read` (FL-08): bypassed whitespace fast path when `IFS` contains non-whitespace delimiters, stripped a single trailing non-whitespace `IFS` delimiter on the last variable when no surplus fields exist, and preserved backslash escapes for `read -a`.
+  - Parameter `@` transforms (FL-09): returned unset state for unset vars, emitted per-byte UTF-8 octal for control chars in `@Q`, honored `C` locale in `@U`/`@L`/`@u`/case-mod, restricted `@k`/`@K` key-value formatting to whole arrays, and aligned `@A`/`@a` on positional params, empty assoc arrays, and declared-unset arrays.
+  - `printf` (FL-11): strict option parsing (`-v`/`--` only, unknown options return 2), separated signed/unsigned/float/hex-float parsing (`strtoimax`/`strtoumax`/`strtod`) with partial output + exit status 1, preserved `-0.0`, C-locale char constants, and missing hex/unicode digit warnings.
+  - POSIX special builtins & `umask`/`ulimit`: persisted prefix assignments on special builtins under `set -o posix` (including `export`/`readonly` decl-assigns) and aborted on missing `.` targets; added symbolic `umask` (`u=rwx,g=rx,o=`) and real Unix `getrlimit`/`setrlimit` for `ulimit`.
+- **Built-in applets (`src/applets/{text,fs_ops,grep,sys_ops,diff,small,mod}.rs`, `src/fast.rs`)**:
+  - `shuf` (FL-02), `tr` (FL-03, incl. `[=c=]` and octal overflow), `cut` (FL-04, NUL `-d ''`/`--output-delimiter=''` and strict validation), `grep` (FL-05, strip `\r` only on Windows text mode), `mktemp` (FL-06), `env` / `printenv` (FL-10, `--` assignments, bundled flags, `-C`/`-0` validation, temp-assign passthrough).
+  - `seq` (FL-12): exact scaled `i128` decimal path (values beyond `i64::MAX` / `2^53`, scientific notation, exact endpoints), hex floats, `-w` width calculation, strict `-f` validation.
+  - `expr` (FL-13): arbitrary-precision integer arithmetic, `00`/`-00` falsiness, short-circuit `|`/`&` with syntax-checked skipped RHS, locale-aware string ops, and a dedicated POSIX BRE leftmost-longest matcher with `\1`..`\9` backreferences.
+  - `wc` (FL-14): control/NUL word characters, chunk-safe GNU Unicode whitespace classification, `--total=auto|always|only|never`, `--files0-from=F`.
+  - `basename` / `dirname` (FL-15): strict option stop (`+as:z`), bundled `-zs.txt`, `POSIXLY_CORRECT` handling.
+  - Prior `f938ce1` sweep: raw-byte `diff`, directory-safe `cmp` with hex/repeated `-i`/`-n` and dual-stdin `- -`, validated symbolic/octal `mkdir -m` and `rmdir -pv`, directory/`TZ`/`-r`/`-t` `touch`, Unix sparse-block & inode-dedup `du` with `DU_BLOCK_SIZE`/`BLOCK_SIZE`/`BLOCKSIZE`, `tee` write/flush & `-p`/SIGPIPE handling, `base64 -d` non-zero padding rejection, `comm` NUL/conflicting `--output-delimiter`, and `od` `-tf4`/`-tf8`/`-a`/`z`/LCM width/hex `-j`.
+
+### Binary Size & Dependencies
+- Zero new crate dependencies (17 Windows crates / 18 total in `Cargo.lock`).
+- Windows x64 Dist (`BUILD_STD=1`, nightly `995a63205`): **1,882,624 B** (1.80 MiB, +78.3 KB vs `v1.0.6`); Windows x64 Stable MSVC Release: **2,215,936 B** (2.11 MiB).
+
+### Verification
+- Added `v106_f938ce1_compat_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **73/73** Rust unit & black-box tests (`cargo test --release --locked`, 47 unit + 26 integration), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **908/908** `compat-edge --suite all` & **886/886** `--no-inproc` (**0 regressions** vs `main` baseline), **460/490** Windows Conformance, **485/490 (99.0%)** Linux Conformance vs GNU Bash, and **38/38** unpacked MCP self-tests.
+
 ## [1.0.6] - 2026-12-14
 
 ### Fixed

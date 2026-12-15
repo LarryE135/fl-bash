@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.0.6`**（提交 [`dbc4fa2`](../../CHANGELOG.md)，Windows x64 正式版 `flash-sh.exe` SHA-256：`dcd36207e32f0fda1b701c24dee946d5d071a976794266f4540526ec1fdd8051`，`1,804,288 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)。
+> 当前最新版本：**`v1.0.7`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`86968af2cb58f14aafae5915322c883df82a052b5c8c2f7b9bd347f93120272d`，`1,882,624 B`）；历史基线 **`v1.0.5`** 与 **`v1.0.6`** 日志分别保留于 [logs/v1.0.5/](logs/v1.0.5/) 与 [logs/main/](logs/main/)。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -8,6 +8,7 @@
 1. 在 `v1.0.5` 发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)，`--suite all` 固定为 **908 项 / 2,680 次比较**。`v1.0.5` 正式版上检出的 **61 条**双参照确认行为差异（[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json)）已在 `4e11255` 全部清零（`61 → 0`）。
 2. 首轮下游 Linux x86_64 反馈的 **10 套定向边界套件 + `jq` 24 项定向集**（共 61 项问题），[已在 `ed28a48` 修复 58/61 项](downstream-0e52f2f.md)（保留 `ENV-05`、`TXT-07`、`SED-03` 3 项既有/版本边界）。
 3. 第二轮下游 Linux x86_64 反馈的 **10 个内置工具模块**（`head`/`tail`、`cat`/`tac`/`fold`、`uniq`、`paste`、`nl`、`sed`、`md5sum`/`sha256sum`、`find`、`ls`、`realpath`）已在 `7e49830` 全部修复并随 **`v1.0.6`**（提交 `dbc4fa2`）正式发布：聚焦集与 396/396 矩阵历史失败去重组 0 残留差异，`compat-edge --suite all` 908 项保持 **860 全同 · 37 仅 stderr 文本 · 1 仅 stderr 有无 · 10 原有/参照分歧差异**（0 回归），Rust 回归增至 **72/72**，`jq` 181/181 + 定向 24/24，解压后 MCP 自测 **38/38**，Linux/Windows CI 全绿，Windows 精简版体积维持 **`1,804,288 B`（`-1,024 B` vs `v1.0.5`）**、Stable **`2,258,432 B`（`-8,704 B`）**，配对 A/B 性能与 `v1.0.5` 持平或更优。最新脱敏日志归档在 [logs/main/](logs/main/)（含 [908 项基线](logs/main/compat-edge-all-diffs.json)、[禁用加速对照](logs/main/compat-edge-noinproc-diffs.json)、[conformance](logs/main/conformance-win.json)、[wintest](logs/main/wintest-win.json)、[winsuite](logs/main/winsuite-win.json)、[配对 A/B 性能](logs/main/ab-bench-vs-v1.0.5.json) 与 [suite-runs.log](logs/main/suite-runs.log)）。
+4. **`v1.0.7`** 针对上游反馈完成 **`ls`/`find`/`du` 目录遍历性能弱侧优化**（Windows 复用 `WIN32_FIND_DATAW` / `DirEntry::file_type()` 消除逐项重复 `stat`，3,000 文件目录较 `v1.0.6` Dist 全面提速 **4.66×–12.91×**、为 Git Bash 耗时的 **0.05×–0.24×**，并新增 [bench/dir_enum_bench.py](../../bench/dir_enum_bench.py)），同时修复 `7e49830` `LC_ALL=C find -regex` 回归、下游 **FL-01 ~ FL-15** 全部 15 组问题与 `f938ce1` 历史 11 组问题；`compat-edge --suite all` 908 项与 `--no-inproc` 886 项相对 `v1.0.6` 基线均为 **0 回归**，Rust 回归增至 **73/73**，Linux Conformance 达 **485/490（99.0%）**，Windows 精简版体积为 **`1,882,624 B`（1.80 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 
@@ -47,7 +48,8 @@
 | `v1.0.3`（官方基线） | 179 | 112（297 有效项中） | 771 / 785 | 46 / 46 | 1,814,016 B |
 | `v1.0.4` | 9 | 85（原 302 项） | 772 / 785 | 63 / 63 | 1,805,824 B |
 | `v1.0.5` | 8（修复动态 FD `exec {fd}>file`） | 0（原 302 项）/ 61（深度 200 项） | 772 / 785 | 68 / 68 | 1,805,312 B |
-| **`v1.0.6`** | **8** | **0（全部 502 项，深度 61 → 0；两轮下游 58/61 + 10 模块全修复）** | **772 / 785** | **72 / 72** | **`1,804,288 B`** |
+| `v1.0.6` | 8 | 0（全部 502 项，深度 61 → 0；两轮下游 58/61 + 10 模块全修复） | 772 / 785 | 72 / 72 | `1,804,288 B` |
+| **`v1.0.7`** | **8** | **0（908 项与 `--no-inproc` 0 回归；`ls`/`find`/`du` 4.66×–12.91× 提速 + FL-01..FL-15 与 11 组历史问题修复）** | **—（Windows Conformance 460/490 · Linux 485/490）** | **73 / 73** | **`1,882,624 B`** |
 
 详细历轮排查过程见 [history.md](history.md)；v1.0.5 所有剩余差异的脚本、两端原始输出与根因分析见 [remaining-diffs.md](remaining-diffs.md)。
 
