@@ -2026,10 +2026,10 @@ fn fmt_ls_entry(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let m = cached_meta.or(fetched_meta.as_ref()).or_else(|| {
+                    if cached_meta.is_none() && fetched_meta.is_none() {
                         fetched_meta = if opts.deref { fs::metadata(p).ok() } else { fs::symlink_metadata(p).ok() };
-                        fetched_meta.as_ref()
-                    });
+                    }
+                    let m = cached_meta.or(fetched_meta.as_ref());
                     if m.is_some_and(|x| x.permissions().mode() & 0o111 != 0) { "*" } else { "" }
                 }
                 #[cfg(not(unix))]
