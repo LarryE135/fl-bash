@@ -992,3 +992,102 @@ fn downstream_a1cdea4_regressions() {
         );
     }
 }
+
+#[test]
+fn v106_f938ce1_compat_regressions() {
+    let w = Work::new();
+
+    // 7e49830 regression: LC_ALL=C find -regex '.*'
+    w.check(
+        &["-c", r#"touch f_creg; LC_ALL=C find f_creg -regex '.*'"#],
+        0,
+        "f_creg\n",
+    );
+
+    // FL-01: cd/OLDPWD, pushd/popd/dirs
+    w.check(
+        &["-c", r#"mkdir -p d1 d2; unset PWD OLDPWD; cd d1; printf "%s|%s\n" "${PWD:+set}" "${OLDPWD+set}"; cd ..; pushd d1 >/dev/null; pushd -n +1; pushd -n missing >/dev/null; printf "n=%s\n" "$(dirs -p | wc -l)""#],
+        0,
+        "set|\nn=3\n",
+    );
+
+    // FL-02/03/04/06: shuf, tr, cut, mktemp
+    w.check(
+        &["-c", r#"shuf -r -n0 -o empty.shuf; wc -c < empty.shuf; shuf -e a -i 1-2 2>/dev/null; echo "se=$?"; printf 'ab' | tr '[=a=]' X; echo; printf ' 0' | tr '\400' XY; echo; printf 'ab' | tr '[a*]' X 2>/dev/null; echo "tr=$?"; printf 'a\0b\0c\n' | cut -d '' -f2; printf 'a:b:c\n' | cut -d: -f1,3 --output-delimiter='' | od -An -tx1 | tr -s ' '; cut -b1 -f1 </dev/null 2>/dev/null; echo "cut=$?"; mkdir -p mbox; p=$(mktemp -p mbox t.XXXXXX); case "$p" in mbox/t.*) echo "mk=ok";; esac; mktemp a.XXX b.XXX 2>/dev/null; echo "mke=$?""#],
+        0,
+        "0\nse=1\nXb\nXY\ntr=1\nb\n 61 00 63 0a\ncut=1\nmk=ok\nmke=1\n",
+    );
+
+    // FL-07: IFS splitting on unquoted default/alt literals and unquoted $@/$*/arrays
+    w.check(
+        &["-c", r#"set -f; IFS=,; unset v; set -- ${v:-a,"b,c",d}; printf "d=%s:" "$#"; printf "<%s>" "$@"; echo; set -- ${v:-a\,b,c}; printf "e=%s:" "$#"; printf "<%s>" "$@"; echo; set -- A "" B; set -- $@; printf "at=%s:" "$#"; printf "<%s>" "$@"; echo; set -- A, B; set -- $@; printf "ts=%s:" "$#"; printf "<%s>" "$@"; echo; IFS=" ,"; set -- "" " " ", b"; set -- $@; printf "sp=%s:" "$#"; printf "<%s>" "$@"; echo"#],
+        0,
+        "d=3:<a><b,c><d>\ne=2:<a,b><c>\nat=3:<A><><B>\nts=3:<A><><B>\nsp=1:<b>\n",
+    );
+
+    // FL-08: read trailing non-ws IFS delimiter & escaped -a array
+    w.check(
+        &["-c", r#"IFS=,; printf 'a,\n' | { read -r a; printf '<%s>\n' "$a"; }; printf 'a,b,\n' | { read -r a b; printf '<%s><%s>\n' "$a" "$b"; }; printf 'a\,b,c\n' | { read -a arr; printf '%s:<%s><%s>\n' "${#arr[@]}" "${arr[0]}" "${arr[1]}"; }"#],
+        0,
+        "<a>\n<a><b>\n2:<a,b><c>\n",
+    );
+
+    // FL-09: parameter @ transforms
+    w.check(
+        &["-c", r#"unset x; show(){ printf "%s:" "$#"; for a; do printf "<%s>" "$a"; done; echo; }; show "${x@Q}"; show ${x@Q}; x="a b"; show "${x@k}"; show "${x@K}"; declare -a y=([2]=focused); show "${y@A}"; show "${y[2]@k}"; set -- "a b" "" c; show "${@@k}"; LC_ALL=C; z=é; show "${z@U}"; u=$'a\u0085b'; show "${u@Q}""#],
+        0,
+        "1:<>\n0:\n1:<'a b'>\n1:<'a b'>\n1:<declare -a y>\n1:<'focused'>\n3:<'a b'><''><'c'>\n1:<é>\n1:<$'a\\302\\205b'>\n",
+    );
+
+    // FL-10: env & printenv
+    w.check(
+        &["-c", r#"env -i -- FL_A=demo; env -i0 FL_A=demo | od -An -tx1 | tr -s ' '; env -i -C . 2>/dev/null; echo "c=$?"; env -i FL_A=demo -u FL_A 2>/dev/null; echo "u=$?"; export FL_A=demo; printenv -00 FL_A | wc -c; printenv FL_A -0; echo "pe=$?""#],
+        0,
+        "FL_A=demo\n 46 4c 5f 41 3d 64 65 6d 6f 00\nc=125\nu=127\n5\ndemo\npe=1\n",
+    );
+
+    // FL-11: printf numeric parsing, -0.0, escape warnings, invalid option
+    w.check(
+        &["-c", r#"printf -- '%u\n' 18446744073709551615; printf -- '%x\n' 0xffffffffffffffff; printf -- '%d\n' -0x8000000000000000; printf -- '%.2f\n' 0x1p2; printf -- '%f\n' -0.0; out=$(printf -- '%d' 0019 2>/dev/null); echo "o=$out:$?"; out=$(printf -- '%.2f' 3.5rest 2>/dev/null); echo "f=$out:$?"; printf -Q hello 2>/dev/null; echo "q=$?""#],
+        0,
+        "18446744073709551615\nffffffffffffffff\n-9223372036854775808\n4.00\n-0.000000\no=1:1\nf=3.50:1\nq=2\n",
+    );
+
+    // FL-12: seq precision, i128, hex float, -f validation, -w
+    w.check(
+        &["-c", r#"seq 1e-2 1e-2 3e-2 | tr '\n' ','; echo; seq 0 0.1 0.29999999999 | tr '\n' ','; echo; seq 9223372036854775808 9223372036854775809 | tr '\n' ','; echo; seq 9007199254740992.0 1 9007199254740994.0 | wc -l; seq 0x1p-1 0x1p-1 0x1p0 | tr '\n' ','; echo; seq -w 8 3 10; seq -f '%+.1f' 1 1; seq -f '%d' 1 2 2>/dev/null; echo "fd=$?"; seq -w -f '%.1f' 1 2 2>/dev/null; echo "wf=$?""#],
+        0,
+        "0.01,0.02,0.03,\n0.0,0.1,0.2,\n9223372036854775808,9223372036854775809,\n3\n0.5,1,\n08\n+1.0\nfd=1\nwf=1\n",
+    );
+
+    // FL-13: expr BigInt, short-circuit, 00/-00, BRE longest/backref, C/UTF-8 locale
+    w.check(
+        &["-c", r#"expr -- 9223372036854775807 + 1; expr -- 4294967296 '*' 4294967296; expr -- 1 '|' 1 / 0; expr -- 0 '&' 1 / 0; echo "and=$?"; expr -- 00 >/dev/null; echo "z00=$?"; expr -- aaa : 'a\|aaa'; expr -- abab : '\(ab\)\1'; LC_ALL=C expr -- length 'é中'; LC_ALL=C.UTF-8 expr -- 'é' : '[[:alpha:]]'; expr -- +7 + 0 2>/dev/null; echo "p7=$?""#],
+        0,
+        "9223372036854775808\n18446744073709551616\n1\n0\nand=1\nz00=1\n3\nab\n5\n1\np7=2\n",
+    );
+
+    // FL-14 & FL-15: wc Unicode/NUL/--total/--files0-from & basename/dirname
+    w.check(
+        &["-c", r#"printf 'a\u2003b\n' | LC_ALL=C.UTF-8 wc -w; printf '\0\n' | wc -w; printf 'a\n' >w1; printf 'b\nc\n' >w2; wc -l --total=only w1 w2; printf 'w1\0w2\0' | wc -c --files0-from=- | tr '\n' '|'; echo; basename -zs.txt a.txt | tr '\0' '\n'; basename dir/a -s; basename a b c 2>/dev/null; echo "be=$?"; dirname -zz a/b c/d | tr '\0' ','; echo; POSIXLY_CORRECT=1 dirname a/b -z | tr '\n' ','; echo"#],
+        0,
+        "2\n1\n3\n2 w1|4 w2|6 total|\na\na\nbe=1\na,c,\na,.,\n",
+    );
+
+    // Prior f938ce1 groups: POSIX special builtins, umask/ulimit, diff/cmp, mkdir/rmdir, touch, du, base64, comm, od
+    w.check(
+        &["-c", r#"set -o posix; v=old; v=new :; echo "c=$v"; v=old; v=new export pinned=1; echo "e=$v/$pinned"; ( . ./no_such_file_xyz 2>/dev/null; echo bad ); echo "dot=$?""#],
+        0,
+        "c=new\ne=new/1\ndot=1\n",
+    );
+    w.check(
+        &["-c", r#"umask 022; umask u=rwx,g=rx,o=; umask; ulimit -z 2>/dev/null; echo "ul=$?""#],
+        0,
+        "0027\nul=2\n",
+    );
+    w.check(
+        &["-c", r#"printf '\351\n' >dL; printf '\350\n' >dR; diff -q dL dR >/dev/null; echo "dq=$?"; printf 'x\0\n' >nL; printf 'x' >nR; diff -aq nL nR >/dev/null; echo "daq=$?"; mkdir -p cD cE; cmp -s cD cE 2>/dev/null; echo "cd=$?"; printf abc | cmp - -; echo "css=$?"; mkdir --mode=bad bdir 2>/dev/null; echo "mk=$?"; mkdir -p r1/r2 && rmdir -pv r1/r2; printf 'AB==YQ==' | base64 -d 2>/dev/null | wc -c; printf 'a\nc\n' >cmL; printf 'b\nc\n' >cmR; comm --output-delimiter '|' cmL cmR | tr '\n' ','; echo; printf abcd | od -An -j0x2 -tx1 | tr -s ' '; mkdir -p duD; du -as duD 2>/dev/null; echo "du=$?""#],
+        0,
+        "dq=1\ndaq=1\ncd=2\ncss=0\nmk=1\nrmdir: removing directory, 'r1/r2'\nrmdir: removing directory, 'r1'\n1\na,|b,||c,\n 63 64\ndu=1\n",
+    );
+}

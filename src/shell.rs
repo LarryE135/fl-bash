@@ -1246,11 +1246,16 @@ impl Shell {
     }
 
     pub fn set_cwd(&mut self, p: PathBuf) {
-        let old = path::to_posix(&self.cwd);
+        let old_pwd = self.get_str("PWD");
         self.cwd = p;
-        let _ = self.set_var("OLDPWD", old);
+        if let Some(old) = old_pwd {
+            let _ = self.set_var("OLDPWD", old);
+            if let Some(v) = self.globals.get_mut("OLDPWD") {
+                v.exported = true;
+            }
+        }
         let _ = self.set_var("PWD", path::to_posix(&self.cwd));
-        if let Some(v) = self.globals.get_mut("OLDPWD") {
+        if let Some(v) = self.globals.get_mut("PWD") {
             v.exported = true;
         }
     }
@@ -1682,11 +1687,13 @@ impl Shell {
         if !crate::fast::is_stateless_applet(name, &argv[1..]) {
             return Ok(None);
         }
-        let tz = if name == "date" {
+        let tz = if matches!(name.as_str(), "date" | "touch") {
             self.get_str("TZ")
-        } else if matches!(name.as_str(), "wc" | "sed" | "uniq" | "find") && self.is_c_locale(&[]) {
+        } else if name == "du" {
+            ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| self.get_str(k))
+        } else if matches!(name.as_str(), "wc" | "sed" | "uniq" | "find" | "expr") && self.is_c_locale(&[]) {
             Some("C".to_string())
-        } else if name == "ls" && self.get_str("POSIXLY_CORRECT").is_some() {
+        } else if matches!(name.as_str(), "ls" | "basename" | "dirname") && self.get_str("POSIXLY_CORRECT").is_some() {
             Some("P".to_string())
         } else {
             None
@@ -2502,6 +2509,15 @@ impl Shell {
                         self.trace(io, &format!("{} ...", name));
                     }
                     let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
+                    if self.opts.posix && builtins::is_special_builtin(&name) {
+                        for (k, v) in temps {
+                            if let Err(e) = self.set_var(&k, v) {
+                                self.errmsg(&io2, &e);
+                                return Err(Flow::Exit(1));
+                            }
+                        }
+                        return builtins::declare(self, &name, dargs, &io2);
+                    }
                     return self.with_temps(temps, |s| builtins::declare(s, &name, dargs, &io2));
                 }
             }
@@ -2585,7 +2601,17 @@ impl Shell {
             if name == "exec" {
                 return self.exec_builtin(&argv, temps, &io2);
             }
-            let r = self.with_temps(temps, |s| builtins::run(s, &argv, &io2));
+            let r = if self.opts.posix && builtins::is_special_builtin(name) {
+                for (k, v) in temps {
+                    if let Err(e) = self.set_var(&k, v) {
+                        self.errmsg(&io2, &e);
+                        return Err(Flow::Exit(1));
+                    }
+                }
+                builtins::run(self, &argv, &io2)
+            } else {
+                self.with_temps(temps, |s| builtins::run(s, &argv, &io2))
+            };
             self.after_builtin(&io2)?;
             return r;
         }
@@ -2612,7 +2638,13 @@ impl Shell {
             return Ok(crate::timeout::run(self, &argv, &temps, &io2));
         }
         if applet && crate::fast::enabled()
-            && temps.iter().all(|(k, _)| k.starts_with("LC_") || k == "LANG" || (name == "date" && k == "TZ"))
+            && temps.iter().all(|(k, _)| {
+                k.starts_with("LC_")
+                    || k == "LANG"
+                    || (matches!(name, "date" | "touch") && k == "TZ")
+                    || (name == "du" && matches!(k.as_str(), "DU_BLOCK_SIZE" | "BLOCK_SIZE" | "BLOCKSIZE"))
+                    || (matches!(name, "ls" | "basename" | "dirname") && k == "POSIXLY_CORRECT")
+            })
         {
             flush_out();
             if let Some(st) = crate::fast::try_run(self, &argv, &temps, &io2) {

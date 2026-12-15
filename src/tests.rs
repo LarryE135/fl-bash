@@ -290,7 +290,7 @@ fn bugfix_regressions() {
         ("[[:word:]]+", "!a_1!", "a_1\n"),
     ] {
         assert_eq!(
-            out(&format!("printf '{}' | grep -Eo '{}'", input, pat)),
+            out(&format!("printf -- '{}' | grep -Eo '{}'", input, pat)),
             expect,
             "POSIX class failed: {}",
             pat

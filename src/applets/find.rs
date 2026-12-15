@@ -40,7 +40,7 @@ enum E {
     False,
     Name(pattern::Pattern, bool),
     Path(pattern::Pattern, bool),
-    Regex(regex::Regex),
+    Regex(regex::bytes::Regex),
     Type(Vec<char>),
     XType(Vec<char>),
     Size(Cmp, u64),
@@ -134,6 +134,69 @@ struct Ctx<'a> {
     xdev: bool,
     root_dev: Option<FsDev>,
     ancestors: Vec<PathBuf>,
+    #[cfg(windows)]
+    want_win_meta: bool,
+}
+
+struct EntryMeta {
+    ft: Option<std::fs::FileType>,
+    meta: Option<std::io::Result<std::fs::Metadata>>,
+}
+
+impl EntryMeta {
+    fn from_meta(m: std::fs::Metadata) -> Self {
+        let ft = Some(m.file_type());
+        Self { ft, meta: Some(Ok(m)) }
+    }
+    fn file_type(&mut self, native: &str, depth: usize, ctx: &Ctx<'_>) -> Option<std::fs::FileType> {
+        if let Some(ft) = self.ft {
+            if !ctx.follow_at(depth) || !ft.is_symlink() {
+                return Some(ft);
+            }
+        }
+        self.meta(native, depth, ctx).ok().map(|m| m.file_type())
+    }
+    fn meta(&mut self, native: &str, depth: usize, ctx: &Ctx<'_>) -> Result<&std::fs::Metadata, &std::io::Error> {
+        if self.meta.is_none() {
+            self.meta = Some(ctx.meta(native, depth));
+        }
+        self.meta.as_ref().unwrap().as_ref()
+    }
+    fn is_dir(&mut self, native: &str, depth: usize, ctx: &Ctx<'_>) -> bool {
+        self.file_type(native, depth, ctx).is_some_and(|ft| ft.is_dir())
+    }
+}
+
+#[cfg(windows)]
+fn printf_needs_meta(fmt: &str) -> bool {
+    let b = fmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'%' && i + 1 < b.len() {
+            if matches!(b[i + 1], b's' | b'k' | b'T' | b't') {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn expr_needs_meta(e: &E) -> bool {
+    match e {
+        E::And(a, b) | E::Or(a, b) => expr_needs_meta(a) || expr_needs_meta(b),
+        E::Not(a) => expr_needs_meta(a),
+        E::Size(..) | E::Time(..) | E::Newer(_) | E::Empty => true,
+        E::Printf(fmt) => printf_needs_meta(fmt),
+        _ => false,
+    }
 }
 
 impl Ctx<'_> {
@@ -419,7 +482,7 @@ impl<'a> Parser<'a> {
                     (false, false) => "",
                 };
                 let src = format!("{}^(?:{})$", flags, body);
-                E::Regex(regex::Regex::new(&src).map_err(|e| e.to_string())?)
+                E::Regex(regex::bytes::Regex::new(&src).map_err(|e| e.to_string())?)
             }
             "-type" => {
                 let v = self.arg(&t)?;
@@ -595,7 +658,11 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         xdev: p.xdev,
         root_dev: None,
         ancestors: vec![],
+        #[cfg(windows)]
+        want_win_meta: expr_needs_meta(&expr),
     };
+    let mut disp_buf = String::with_capacity(256);
+    let mut nat_buf = String::with_capacity(256);
     for root in &paths {
         let native = crate::path::resolve(cwd, root).to_string_lossy().to_string();
         let root_meta = match ctx.meta(&native, 0) {
@@ -607,7 +674,12 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
             }
         };
         ctx.root_dev = if ctx.xdev { Some(fs_dev_of(&native, &root_meta)) } else { None };
-        visit(root, root, &native, 0, &expr, &p, &mut ctx);
+        disp_buf.clear();
+        disp_buf.push_str(root);
+        nat_buf.clear();
+        nat_buf.push_str(&native);
+        let mut info = EntryMeta::from_meta(root_meta);
+        visit(root, &mut disp_buf, &mut nat_buf, 0, &mut info, &expr, &p, &mut ctx);
         if ctx.quit {
             break;
         }
@@ -633,47 +705,89 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
     ctx.status
 }
 
-fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, ctx: &mut Ctx<'_>) {
+struct ChildEnt {
+    name: String,
+    ft: Option<std::fs::FileType>,
+    meta: Option<std::io::Result<std::fs::Metadata>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit(
+    root: &str,
+    disp_buf: &mut String,
+    nat_buf: &mut String,
+    depth: usize,
+    info: &mut EntryMeta,
+    e: &E,
+    p: &Parser,
+    ctx: &mut Ctx<'_>,
+) {
     if ctx.quit {
         return;
     }
-    let meta = ctx.meta(native, depth);
-    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
     let mut pruned = false;
     let in_range = depth >= p.mindepth;
     if !p.depth_first && in_range {
-        let (_, pr) = eval(e, root, disp, native, depth, ctx);
+        let (_, pr) = eval(e, root, disp_buf.as_str(), nat_buf.as_str(), depth, info, ctx);
         pruned = pr;
     }
-    let cross_dev = ctx.xdev
+    let can_descend = !pruned && !ctx.quit && p.maxdepth.is_none_or(|m| depth < m);
+    let is_dir = can_descend && info.is_dir(nat_buf.as_str(), depth, ctx);
+    let cross_dev = is_dir
+        && ctx.xdev
         && depth > 0
-        && ctx.root_dev.as_ref().is_some_and(|rd| meta.as_ref().is_ok_and(|m| fs_dev_of(native, m) != *rd));
-    if is_dir && !pruned && !cross_dev && p.maxdepth.map_or(true, |m| depth < m) {
-        let canon = if ctx.follow != FollowMode::Never { std::fs::canonicalize(native).ok() } else { None };
+        && ctx.root_dev.as_ref().is_some_and(|rd| info.meta(nat_buf.as_str(), depth, ctx).is_ok_and(|m| fs_dev_of(nat_buf.as_str(), m) != *rd));
+    if is_dir && !cross_dev {
+        let canon = if ctx.follow != FollowMode::Never { std::fs::canonicalize(nat_buf.as_str()).ok() } else { None };
         let cycle = canon.as_ref().is_some_and(|c| ctx.ancestors.contains(c));
         if cycle {
-            ctx.errf(format_args!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp));
+            ctx.errf(format_args!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp_buf));
             ctx.status = 1;
         } else {
             if let Some(c) = canon.clone() {
                 ctx.ancestors.push(c);
             }
-            let mut names: Vec<String> = match std::fs::read_dir(native) {
-                Ok(rd) => rd.filter_map(|x| x.ok()).map(|x| x.file_name().to_string_lossy().to_string()).collect(),
+            let mut children: Vec<ChildEnt> = match std::fs::read_dir(nat_buf.as_str()) {
+                Ok(rd) => rd
+                    .flatten()
+                    .map(|x| {
+                        let name = x.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
+                        let ft = x.file_type().ok();
+                        #[cfg(windows)]
+                        let meta = if ctx.want_win_meta && ft.is_some_and(|t| !t.is_symlink()) {
+                            Some(x.metadata())
+                        } else {
+                            None
+                        };
+                        #[cfg(not(windows))]
+                        let meta = None;
+                        ChildEnt { name, ft, meta }
+                    })
+                    .collect(),
                 Err(err) => {
-                    ctx.errf(format_args!("find: ‘{}’: {}\n", disp, crate::shell::io_err_text(&err)));
+                    ctx.errf(format_args!("find: ‘{}’: {}\n", disp_buf, crate::shell::io_err_text(&err)));
                     ctx.status = 1;
                     vec![]
                 }
             };
-            crate::applets::sort_strs(&mut names);
-            for n in names {
-                let mut d = String::with_capacity(disp.len() + n.len() + 1);
-                d.push_str(disp);
-                if !disp.ends_with('/') { d.push('/'); }
-                d.push_str(&n);
-                let nat = Path::new(native).join(&n).to_string_lossy().to_string();
-                visit(root, &d, &nat, depth + 1, e, p, ctx);
+            children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let dlen = disp_buf.len();
+            let d_need_sep = !disp_buf.ends_with('/');
+            let nlen = nat_buf.len();
+            let n_need_sep = !nat_buf.ends_with('/') && !(cfg!(windows) && nat_buf.ends_with('\\'));
+            for ch in children {
+                if d_need_sep {
+                    disp_buf.push('/');
+                }
+                disp_buf.push_str(&ch.name);
+                if n_need_sep {
+                    nat_buf.push(std::path::MAIN_SEPARATOR);
+                }
+                nat_buf.push_str(&ch.name);
+                let mut child_info = EntryMeta { ft: ch.ft, meta: ch.meta };
+                visit(root, disp_buf, nat_buf, depth + 1, &mut child_info, e, p, ctx);
+                disp_buf.truncate(dlen);
+                nat_buf.truncate(nlen);
                 if ctx.quit {
                     break;
                 }
@@ -684,7 +798,7 @@ fn visit(root: &str, disp: &str, native: &str, depth: usize, e: &E, p: &Parser, 
         }
     }
     if p.depth_first && in_range && !ctx.quit {
-        eval(e, root, disp, native, depth, ctx);
+        eval(e, root, disp_buf.as_str(), nat_buf.as_str(), depth, info, ctx);
     }
 }
 
@@ -709,26 +823,26 @@ fn basename(disp: &str) -> String {
 }
 
 /// Returns (result, prune)
-fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx<'_>) -> (bool, bool) {
+fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut EntryMeta, ctx: &mut Ctx<'_>) -> (bool, bool) {
     match e {
         E::And(a, b) => {
-            let (r, p1) = eval(a, root, disp, native, depth, ctx);
+            let (r, p1) = eval(a, root, disp, native, depth, info, ctx);
             if !r || ctx.quit {
                 return (false, p1);
             }
-            let (r2, p2) = eval(b, root, disp, native, depth, ctx);
+            let (r2, p2) = eval(b, root, disp, native, depth, info, ctx);
             (r2, p1 || p2)
         }
         E::Or(a, b) => {
-            let (r, p1) = eval(a, root, disp, native, depth, ctx);
+            let (r, p1) = eval(a, root, disp, native, depth, info, ctx);
             if r || ctx.quit {
                 return (true, p1);
             }
-            let (r2, p2) = eval(b, root, disp, native, depth, ctx);
+            let (r2, p2) = eval(b, root, disp, native, depth, info, ctx);
             (r2, p1 || p2)
         }
         E::Not(a) => {
-            let (r, p) = eval(a, root, disp, native, depth, ctx);
+            let (r, p) = eval(a, root, disp, native, depth, info, ctx);
             (!r, p)
         }
         E::True => (true, false),
@@ -740,16 +854,20 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
         }
         E::Name(p, _) => (p.matches(&basename(disp)), false),
         E::Path(p, _) => (p.matches(disp), false),
-        E::Regex(r) => (r.is_match(disp), false),
+        E::Regex(r) => (r.is_match(disp.as_bytes()), false),
         E::Type(ts) => {
-            let m = match ctx.meta(native, depth) {
-                Ok(m) => m,
-                Err(_) => return (false, false),
+            let Some(ft) = info.file_type(native, depth, ctx) else {
+                return (false, false);
             };
-            (ts.contains(&ftype_char(&m)), false)
+            (ts.contains(&ftype_char_ft(ft)), false)
         }
         E::XType(ts) => {
-            // Opposite of -type regarding symlink dereferencing
+            // Opposite of -type regarding symlink dereferencing; for non-symlinks both are identical.
+            if let Some(ft) = info.ft {
+                if !ft.is_symlink() {
+                    return (ts.contains(&ftype_char_ft(ft)), false);
+                }
+            }
             let m = if ctx.follow_at(depth) {
                 std::fs::symlink_metadata(native)
             } else {
@@ -762,18 +880,18 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
             (ts.contains(&ftype_char(&m)), false)
         }
         E::Size(cmp, unit) => {
-            let len = ctx.meta(native, depth).map(|m| m.len()).unwrap_or(0);
+            let len = info.meta(native, depth, ctx).map(|m| m.len()).unwrap_or(0);
             let v = (len + unit - 1) / unit;
             (cmp.test(v as f64), false)
         }
         E::Time(cmp, unit, kind) => {
-            let m = match ctx.meta(native, depth) {
+            let m = match info.meta(native, depth, ctx) {
                 Ok(m) => m,
                 Err(_) => return (false, false),
             };
             let t = match kind {
                 'a' => m.accessed().ok(),
-                'c' => ctime_of(&m),
+                'c' => ctime_of(m),
                 _ => m.modified().ok(),
             };
             let Some(t) = t else {
@@ -791,16 +909,31 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
             };
             (cmp.test(v), false)
         }
-        E::Newer(t) => (std::fs::symlink_metadata(native).and_then(|m| m.modified()).map(|m| m > *t).unwrap_or(false), false),
-        E::Empty => {
-            let m = match std::fs::symlink_metadata(native) {
-                Ok(m) => m,
-                Err(_) => return (false, false),
+        E::Newer(t) => {
+            let mod_t = if !ctx.follow_at(depth) || info.ft.is_some_and(|ft| !ft.is_symlink()) {
+                info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok())
+            } else {
+                std::fs::symlink_metadata(native).ok().and_then(|m| m.modified().ok())
             };
-            if m.is_dir() {
+            (mod_t.is_some_and(|m| m > *t), false)
+        }
+        E::Empty => {
+            let sym_ok = !ctx.follow_at(depth) || info.ft.is_some_and(|ft| !ft.is_symlink());
+            let (is_dir, is_empty_file) = if sym_ok {
+                match info.meta(native, depth, ctx) {
+                    Ok(m) => (m.is_dir(), m.is_file() && m.len() == 0),
+                    Err(_) => return (false, false),
+                }
+            } else {
+                match std::fs::symlink_metadata(native) {
+                    Ok(m) => (m.is_dir(), m.is_file() && m.len() == 0),
+                    Err(_) => return (false, false),
+                }
+            };
+            if is_dir {
                 (std::fs::read_dir(native).map(|mut r| r.next().is_none()).unwrap_or(false), false)
             } else {
-                (m.is_file() && m.len() == 0, false)
+                (is_empty_file, false)
             }
         }
         E::Print(zero) => {
@@ -809,19 +942,24 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
             (true, false)
         }
         E::Printf(fmt) => {
-            let s = find_printf(fmt, root, disp, native, depth, ctx);
+            let s = find_printf(fmt, root, disp, native, depth, info, ctx);
             let _ = ctx.out.write_all(s.as_bytes());
             (true, false)
         }
         E::Delete => {
-            let meta = std::fs::symlink_metadata(native);
-            let is_real_dir = meta.as_ref().map(|m| m.file_type().is_dir()).unwrap_or(false);
+            let (is_real_dir, is_sym) = match info.ft {
+                Some(ft) => (ft.is_dir(), ft.is_symlink()),
+                None => match std::fs::symlink_metadata(native) {
+                    Ok(m) => (m.file_type().is_dir(), m.file_type().is_symlink()),
+                    Err(_) => (false, false),
+                },
+            };
             let r = if is_real_dir {
                 std::fs::remove_dir(native)
             } else {
                 std::fs::remove_file(native).or_else(|e| {
                     // On Windows, a directory symlink / junction is removed via remove_dir (removes the link only).
-                    if cfg!(windows) && meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    if cfg!(windows) && is_sym {
                         std::fs::remove_dir(native)
                     } else {
                         Err(e)
@@ -865,8 +1003,7 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, ctx: &mut Ctx
     }
 }
 
-fn ftype_char(m: &std::fs::Metadata) -> char {
-    let ft = m.file_type();
+fn ftype_char_ft(ft: std::fs::FileType) -> char {
     if ft.is_symlink() {
         'l'
     } else if ft.is_dir() {
@@ -876,6 +1013,10 @@ fn ftype_char(m: &std::fs::Metadata) -> char {
     } else {
         'p'
     }
+}
+
+fn ftype_char(m: &std::fs::Metadata) -> char {
+    ftype_char_ft(m.file_type())
 }
 
 fn validate_find_printf(fmt: &str) -> Result<(), String> {
@@ -910,7 +1051,7 @@ fn validate_find_printf(fmt: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ctx: &Ctx<'_>) -> String {
+fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, info: &mut EntryMeta, ctx: &Ctx<'_>) -> String {
     let cs: Vec<char> = fmt.chars().collect();
     let mut o = String::new();
     let mut i = 0;
@@ -931,7 +1072,6 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ct
             continue;
         }
         if c == '%' && i + 1 < cs.len() {
-            let m = ctx.meta(native, depth).ok();
             match cs[i + 1] {
                 'p' => o.push_str(disp),
                 'f' => o.push_str(printf_basename(disp)),
@@ -944,9 +1084,12 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ct
                         None => ".",
                     })
                 }
-                's' => o.push_str(&m.as_ref().map(|m| m.len()).unwrap_or(0).to_string()),
+                's' => {
+                    let len = info.meta(native, depth, ctx).map(|m| m.len()).unwrap_or(0);
+                    o.push_str(&len.to_string());
+                }
                 'k' => {
-                    let kb = m.as_ref().map(|m| allocated_kib(native, m)).unwrap_or(0);
+                    let kb = info.meta(native, depth, ctx).map(|m| allocated_kib(native, m)).unwrap_or(0);
                     o.push_str(&kb.to_string());
                 }
                 'l' => {
@@ -955,9 +1098,9 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ct
                     }
                 }
                 'd' => o.push_str(&depth.to_string()),
-                'y' => o.push(m.as_ref().map(ftype_char).unwrap_or('U')),
+                'y' => o.push(info.file_type(native, depth, ctx).map(ftype_char_ft).unwrap_or('U')),
                 'T' => {
-                    let secs = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    let secs = info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
                     if i + 2 < cs.len() {
                         let sub = cs[i + 2];
                         if sub == '@' {
@@ -970,7 +1113,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, ct
                     }
                 }
                 't' => {
-                    let secs = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    let secs = info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
                     let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(None, false, secs);
                     o.push_str(&crate::applets::sys_ops::format_date("%c", secs, 0, off, &tz_name));
                 }

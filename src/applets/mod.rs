@@ -110,11 +110,13 @@ pub fn run(args: Vec<String>) -> i32 {
     let name = args[0].as_str();
     let io = crate::shell::Io::from_std();
     let cwd = std::env::current_dir().unwrap_or_default();
-    let tz = if name == "date" {
+    let tz = if matches!(name, "date" | "touch") {
         std::env::var("TZ").ok()
-    } else if matches!(name, "wc" | "sed" | "uniq" | "find") && text::is_c_locale_env() {
+    } else if name == "du" {
+        ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
+    } else if matches!(name, "wc" | "sed" | "uniq" | "find" | "expr") && text::is_c_locale_env() {
         Some("C".to_string())
-    } else if name == "ls" && std::env::var_os("POSIXLY_CORRECT").is_some() {
+    } else if matches!(name, "ls" | "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())
     } else {
         None

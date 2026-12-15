@@ -602,11 +602,42 @@ fn char_display_width(ch: char) -> u64 {
     1
 }
 
-/// Process a byte slice for `wc -m` (valid UTF-8 chars) and/or `wc -L` (display width).
+fn is_wc_utf8_ws(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{2060}'
+            | '\u{3000}'
+    )
+}
+
+/// Process a byte slice for `wc -m` (valid UTF-8 chars), `wc -L` (display width), and/or UTF-8 `wc -w`.
 /// Maintains up to 3 trailing incomplete UTF-8 bytes in `carry` across chunks.
 #[cold]
 #[inline(never)]
-fn wc_utf8_chunk(chunk: &[u8], carry: &mut [u8; 4], carry_len: &mut usize, c_locale: bool, fm: bool, f_l: bool, m: &mut u64, cur_l: &mut u64, max_l: &mut u64, eof: bool) {
+#[allow(clippy::too_many_arguments)]
+fn wc_utf8_chunk(
+    chunk: &[u8],
+    carry: &mut [u8; 4],
+    carry_len: &mut usize,
+    c_locale: bool,
+    fw: bool,
+    fm: bool,
+    f_l: bool,
+    w: &mut u64,
+    in_word: &mut bool,
+    m: &mut u64,
+    cur_l: &mut u64,
+    max_l: &mut u64,
+    eof: bool,
+) {
     let step_ascii = |b: u8, cur_l: &mut u64, max_l: &mut u64| {
         if matches!(b, b'\n' | b'\r' | 0x0c) {
             if *cur_l > *max_l { *max_l = *cur_l; }
@@ -626,14 +657,24 @@ fn wc_utf8_chunk(chunk: &[u8], carry: &mut [u8; 4], carry_len: &mut usize, c_loc
         }
         return;
     }
-    let feed_valid = |valid: &str, m: &mut u64, cur_l: &mut u64, max_l: &mut u64| {
+    let feed_valid = |valid: &str, w: &mut u64, in_word: &mut bool, m: &mut u64, cur_l: &mut u64, max_l: &mut u64| {
         if fm { *m += valid.chars().count() as u64; }
-        if f_l {
+        if fw || f_l {
             for ch in valid.chars() {
-                if ch.is_ascii() {
-                    step_ascii(ch as u8, cur_l, max_l);
-                } else {
-                    *cur_l += char_display_width(ch);
+                if fw {
+                    if is_wc_utf8_ws(ch) {
+                        *in_word = false;
+                    } else if !*in_word {
+                        *in_word = true;
+                        *w += 1;
+                    }
+                }
+                if f_l {
+                    if ch.is_ascii() {
+                        step_ascii(ch as u8, cur_l, max_l);
+                    } else {
+                        *cur_l += char_display_width(ch);
+                    }
                 }
             }
         }
@@ -652,23 +693,32 @@ fn wc_utf8_chunk(chunk: &[u8], carry: &mut [u8; 4], carry_len: &mut usize, c_loc
     while pos < data.len() {
         match std::str::from_utf8(&data[pos..]) {
             Ok(valid) => {
-                feed_valid(valid, m, cur_l, max_l);
+                feed_valid(valid, w, in_word, m, cur_l, max_l);
                 break;
             }
             Err(e) => {
                 let good = e.valid_up_to();
                 if good > 0 {
                     let valid = unsafe { std::str::from_utf8_unchecked(&data[pos..pos + good]) };
-                    feed_valid(valid, m, cur_l, max_l);
+                    feed_valid(valid, w, in_word, m, cur_l, max_l);
                     pos += good;
                 }
                 match e.error_len() {
                     Some(bad_len) => {
-                        // Invalid UTF-8 sequence: ignored by GNU `wc -m` and `wc -L`
+                        // Invalid UTF-8 sequence: ignored by GNU `wc -m` and `wc -L`,
+                        // treated as non-whitespace word bytes by `wc -w`.
+                        if fw && !*in_word {
+                            *in_word = true;
+                            *w += 1;
+                        }
                         pos += bad_len;
                     }
                     None => {
                         if eof {
+                            if fw && pos < data.len() && !*in_word {
+                                *in_word = true;
+                                *w += 1;
+                            }
                             break;
                         }
                         let rem = data.len() - pos;
@@ -682,57 +732,139 @@ fn wc_utf8_chunk(chunk: &[u8], carry: &mut [u8; 4], carry_len: &mut usize, c_loc
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WcTotal {
+    Auto,
+    Always,
+    Only,
+    Never,
+}
+
 #[inline(never)]
 pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
     let (mut fl, mut fw, mut fc, mut fm, mut f_l) = (false, false, false, false, false);
-    let mut files = Vec::new();
+    let mut total_mode = WcTotal::Auto;
+    let mut files0_from: Option<String> = None;
+    let mut pos_files: Vec<String> = Vec::new();
     let mut done = false;
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
-            match a.as_str() {
-                "--lines" => fl = true,
-                "--words" => fw = true,
-                "--bytes" => fc = true,
-                "--chars" => fm = true,
-                "--max-line-length" => f_l = true,
-                s if !s.starts_with("--") => {
-                    for c in s[1..].chars() {
-                        match c {
-                            'l' => fl = true,
-                            'w' => fw = true,
-                            'c' => fc = true,
-                            'm' => fm = true,
-                            'L' => f_l = true,
-                            _ => { crate::applets::err_invalid_opt(io, "wc", c); return 1; }
-                        }
+            if a == "--lines" { fl = true; }
+            else if a == "--words" { fw = true; }
+            else if a == "--bytes" { fc = true; }
+            else if a == "--chars" { fm = true; }
+            else if a == "--max-line-length" { f_l = true; }
+            else if a == "--total" || a.starts_with("--total=") {
+                let v = if let Some(v) = a.strip_prefix("--total=") {
+                    v
+                } else {
+                    i += 1;
+                    match args.get(i) {
+                        Some(v) => v.as_str(),
+                        None => { io.err("wc: option '--total' requires an argument\n"); return 1; }
+                    }
+                };
+                total_mode = match v {
+                    "auto" => WcTotal::Auto,
+                    "always" => WcTotal::Always,
+                    "only" => WcTotal::Only,
+                    "never" => WcTotal::Never,
+                    _ => { io.errf(format_args!("wc: invalid argument '{}' for '--total'\n", v)); return 1; }
+                };
+            } else if a == "--files0-from" || a.starts_with("--files0-from=") {
+                let v = if let Some(v) = a.strip_prefix("--files0-from=") {
+                    v.to_string()
+                } else {
+                    i += 1;
+                    match args.get(i) {
+                        Some(v) => v.clone(),
+                        None => { io.err("wc: option '--files0-from' requires an argument\n"); return 1; }
+                    }
+                };
+                files0_from = Some(v);
+            } else if !a.starts_with("--") {
+                for c in a[1..].chars() {
+                    match c {
+                        'l' => fl = true,
+                        'w' => fw = true,
+                        'c' => fc = true,
+                        'm' => fm = true,
+                        'L' => f_l = true,
+                        _ => { crate::applets::err_invalid_opt(io, "wc", c); return 1; }
                     }
                 }
-                _ => { crate::applets::err_unrec_opt(io, "wc", a); return 1; }
+            } else {
+                crate::applets::err_unrec_opt(io, "wc", a);
+                return 1;
             }
         } else {
-            files.push(a.as_str());
+            pos_files.push(a.to_string());
         }
+        i += 1;
     }
     if !(fl || fw || fc || fm || f_l) {
         fl = true; fw = true; fc = true;
     }
-    let no_args = files.is_empty();
-    if no_args { files.push("-"); }
+
+    let mut st = 0;
+    let mut from_files0 = false;
+    let files: Vec<String> = if let Some(ref src) = files0_from {
+        if !pos_files.is_empty() {
+            io.errf(format_args!(
+                "wc: extra operand '{}'\nfile operands cannot be combined with --files0-from\n",
+                pos_files[0]
+            ));
+            return 1;
+        }
+        from_files0 = true;
+        let mut rd = match open_reader(src, io, cwd, "wc") {
+            Ok(r) => r,
+            Err(_) => return 1,
+        };
+        let mut raw = Vec::new();
+        if let Err(e) = rd.read_to_end(&mut raw) {
+            crate::applets::err_io(io, "wc", src, &e);
+            return 1;
+        }
+        let mut list = Vec::new();
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(&raw);
+        if !raw.is_empty() {
+            for (idx, part) in trimmed.split(|&b| b == 0).enumerate() {
+                if part.is_empty() {
+                    io.errf(format_args!("wc: {}:{}: invalid zero-length file name\n", src, idx + 1));
+                    st = 1;
+                } else {
+                    list.push(String::from_utf8_lossy(part).into_owned());
+                }
+            }
+        }
+        list
+    } else {
+        pos_files
+    };
+
+    let no_args = !from_files0 && files.is_empty();
+    let files_to_read: Vec<&str> = if no_args {
+        vec!["-"]
+    } else {
+        files.iter().map(|s| s.as_str()).collect()
+    };
     let num_cols = fl as usize + fw as usize + fc as usize + fm as usize + f_l as usize;
 
     #[derive(Default)]
     struct Counts<'a> { l: u64, w: u64, c: u64, m: u64, max_l: u64, name: Option<&'a str> }
     let mut rows: Vec<Counts> = Vec::new();
-    let mut st = 0;
     let mut tot = Counts { name: Some("total"), ..Counts::default() };
-    let single = num_cols == 1 && files.len() == 1;
+    let single = num_cols == 1 && files_to_read.len() == 1 && total_mode == WcTotal::Auto;
     let mut nonregular = false;
 
     let mut stack_buf = [0u8; 4096];
     let mut heap_buf: Vec<u8> = Vec::new();
     let bytes_only = fc && !(fl || fw || fm || f_l);
-    for &f in &files {
+    for &f in &files_to_read {
         let mut rd = match open_reader(f, io, cwd, "wc") {
             Ok(r) => r,
             Err(e) => {
@@ -761,7 +893,7 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
         let mut in_word = false;
         let mut utf8_carry = [0u8; 4];
         let mut utf8_carry_len = 0usize;
-        let need_utf8 = f_l || (fm && !c_locale);
+        let need_utf8_base = f_l || (fm && !c_locale);
         loop {
             let slice: &mut [u8] = if heap_buf.is_empty() { &mut stack_buf } else { &mut heap_buf };
             let n = match rd.read(slice) {
@@ -775,37 +907,112 @@ pub fn wc_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
             if fl {
                 l += memchr::memchr_iter(b'\n', chunk).count() as u64;
             }
-            if need_utf8 {
-                wc_utf8_chunk(chunk, &mut utf8_carry, &mut utf8_carry_len, c_locale, fm, f_l, &mut m, &mut cur_l, &mut max_l, false);
-            } else if fm {
-                m += n as u64;
-            }
-            if fw {
-                for &b in chunk {
-                    let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
-                    if ws { in_word = false; }
-                    else if !in_word && (b >= 0x21 || b >= 0x80) { in_word = true; w += 1; }
+            if c_locale {
+                if fm {
+                    m += n as u64;
+                }
+                if f_l {
+                    wc_utf8_chunk(
+                        chunk,
+                        &mut utf8_carry,
+                        &mut utf8_carry_len,
+                        true,
+                        false,
+                        false,
+                        true,
+                        &mut w,
+                        &mut in_word,
+                        &mut m,
+                        &mut cur_l,
+                        &mut max_l,
+                        false,
+                    );
+                }
+                if fw {
+                    for &b in chunk {
+                        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | 0xa0);
+                        if ws { in_word = false; }
+                        else if !in_word { in_word = true; w += 1; }
+                    }
+                }
+            } else {
+                let use_utf8_words = fw && (utf8_carry_len > 0 || !chunk.is_ascii());
+                if need_utf8_base || use_utf8_words {
+                    wc_utf8_chunk(
+                        chunk,
+                        &mut utf8_carry,
+                        &mut utf8_carry_len,
+                        false,
+                        fw,
+                        fm,
+                        f_l,
+                        &mut w,
+                        &mut in_word,
+                        &mut m,
+                        &mut cur_l,
+                        &mut max_l,
+                        false,
+                    );
+                } else {
+                    if fm {
+                        m += n as u64;
+                    }
+                    if fw {
+                        for &b in chunk {
+                            let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+                            if ws { in_word = false; }
+                            else if !in_word { in_word = true; w += 1; }
+                        }
+                    }
                 }
             }
             if heap_buf.is_empty() && n == stack_buf.len() {
                 heap_buf.resize(256 * 1024, 0);
             }
         }
-        if need_utf8 && utf8_carry_len > 0 {
-            wc_utf8_chunk(&[], &mut utf8_carry, &mut utf8_carry_len, c_locale, fm, f_l, &mut m, &mut cur_l, &mut max_l, true);
+        if utf8_carry_len > 0 {
+            wc_utf8_chunk(
+                &[],
+                &mut utf8_carry,
+                &mut utf8_carry_len,
+                c_locale,
+                fw && !c_locale,
+                fm,
+                f_l,
+                &mut w,
+                &mut in_word,
+                &mut m,
+                &mut cur_l,
+                &mut max_l,
+                true,
+            );
         }
         if cur_l > max_l { max_l = cur_l; }
         tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
         rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
     }
     let tot_c = tot.c;
-    // R12: print `total` whenever >= 2 file arguments were specified (even if one failed to open)
-    if files.len() > 1 {
-        rows.push(tot);
+    match total_mode {
+        WcTotal::Auto => {
+            if files_to_read.len() > 1 {
+                rows.push(tot);
+            }
+        }
+        WcTotal::Always => {
+            rows.push(tot);
+        }
+        WcTotal::Only => {
+            tot.name = None;
+            rows.clear();
+            rows.push(tot);
+        }
+        WcTotal::Never => {}
     }
     // A stream or directory sets a minimum width of seven, except for a
-    // single count on one input. A single-column pipeline needs no stat.
-    let width = if single {
+    // single count on one input, --total=only, or --files0-from.
+    let width = if single || total_mode == WcTotal::Only {
+        1usize
+    } else if from_files0 {
         1usize
     } else {
         let mut max_v = tot_c;
@@ -2052,39 +2259,127 @@ fn in_ranges(idx1: usize, ranges: &[(usize, Option<usize>)]) -> bool {
 pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut mode: Option<char> = None;
     let mut spec = String::new();
-    let mut delim = "\t".to_string();
-    let mut out_delim: Option<String> = None;
+    let mut delim_set = false;
+    let mut delim: u8 = b'\t';
+    let mut out_delim: Option<Vec<u8>> = None;
     let mut only_delim = false;
     let mut complement = false;
     let mut zero = false;
     let mut files = Vec::new();
     let mut done = false;
     let mut i = 0;
+
+    let set_mode = |mode: &mut Option<char>, spec: &mut String, m: char, val: String| -> Result<(), &'static str> {
+        if mode.is_some() {
+            return Err("only one list may be specified");
+        }
+        *mode = Some(m);
+        *spec = val;
+        Ok(())
+    };
+    let parse_delim = |v: &str| -> Result<u8, &'static str> {
+        let bs = v.as_bytes();
+        if bs.is_empty() {
+            Ok(0u8)
+        } else if bs.len() == 1 {
+            Ok(bs[0])
+        } else {
+            Err("the delimiter must be a single character")
+        }
+    };
+    let parse_out_delim = |v: &str| -> Vec<u8> {
+        if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() }
+    };
+
     while i < args.len() {
         let a = args[i].as_str();
-        if !done && a == "--" { done = true; }
-        else if !done && a.starts_with('-') && a != "-" {
-            if a == "--complement" { complement = true; }
-            else if a == "--only-delimited" { only_delim = true; }
-            else if a == "--zero-terminated" { zero = true; }
-            else if let Some(v) = a.strip_prefix("--output-delimiter=") { out_delim = Some(v.to_string()); }
-            else if a == "--output-delimiter" { i += 1; out_delim = args.get(i).cloned(); }
-            else if let Some(v) = a.strip_prefix("--delimiter=") { delim = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--fields=") { mode = Some('f'); spec = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--bytes=") { mode = Some('b'); spec = v.to_string(); }
-            else if let Some(v) = a.strip_prefix("--characters=") { mode = Some('c'); spec = v.to_string(); }
-            else if !a.starts_with("--") {
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "--complement" {
+                complement = true;
+            } else if a == "--only-delimited" {
+                only_delim = true;
+            } else if a == "--zero-terminated" {
+                zero = true;
+            } else if let Some(v) = a.strip_prefix("--output-delimiter=") {
+                out_delim = Some(parse_out_delim(v));
+            } else if a == "--output-delimiter" {
+                if i + 1 >= args.len() {
+                    io.err("cut: option '--output-delimiter' requires an argument\n");
+                    return 1;
+                }
+                i += 1;
+                out_delim = Some(parse_out_delim(&args[i]));
+            } else if let Some(v) = a.strip_prefix("--delimiter=") {
+                match parse_delim(v) {
+                    Ok(b) => { delim = b; delim_set = true; }
+                    Err(e) => { io.errf(format_args!("cut: {}\n", e)); return 1; }
+                }
+            } else if a == "--delimiter" {
+                if i + 1 >= args.len() {
+                    io.err("cut: option '--delimiter' requires an argument\n");
+                    return 1;
+                }
+                i += 1;
+                match parse_delim(&args[i]) {
+                    Ok(b) => { delim = b; delim_set = true; }
+                    Err(e) => { io.errf(format_args!("cut: {}\n", e)); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--fields=") {
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'f', v.to_string()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if a == "--fields" {
+                if i + 1 >= args.len() { io.err("cut: option '--fields' requires an argument\n"); return 1; }
+                i += 1;
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'f', args[i].clone()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if let Some(v) = a.strip_prefix("--bytes=") {
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'b', v.to_string()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if a == "--bytes" {
+                if i + 1 >= args.len() { io.err("cut: option '--bytes' requires an argument\n"); return 1; }
+                i += 1;
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'b', args[i].clone()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if let Some(v) = a.strip_prefix("--characters=") {
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'c', v.to_string()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if a == "--characters" {
+                if i + 1 >= args.len() { io.err("cut: option '--characters' requires an argument\n"); return 1; }
+                i += 1;
+                if let Err(e) = set_mode(&mut mode, &mut spec, 'c', args[i].clone()) { io.errf(format_args!("cut: {}\n", e)); return 1; }
+            } else if !a.starts_with("--") {
                 let bs = a.as_bytes();
                 let mut k = 1;
                 while k < bs.len() {
                     match bs[k] {
                         b'b' | b'c' | b'f' => {
-                            mode = Some(bs[k] as char);
-                            spec = if k + 1 < bs.len() { a[k + 1..].to_string() } else { i += 1; args.get(i).cloned().unwrap_or_default() };
+                            let m = bs[k] as char;
+                            let val = if k + 1 < bs.len() {
+                                a[k + 1..].to_string()
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].clone()
+                            } else {
+                                io.errf(format_args!("cut: option requires an argument -- '{}'\n", m));
+                                return 1;
+                            };
+                            if let Err(e) = set_mode(&mut mode, &mut spec, m, val) {
+                                io.errf(format_args!("cut: {}\n", e));
+                                return 1;
+                            }
                             break;
                         }
                         b'd' => {
-                            delim = if k + 1 < bs.len() { a[k + 1..].to_string() } else { i += 1; args.get(i).cloned().unwrap_or_default() };
+                            let val = if k + 1 < bs.len() {
+                                a[k + 1..].to_string()
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].clone()
+                            } else {
+                                io.err("cut: option requires an argument -- 'd'\n");
+                                return 1;
+                            };
+                            match parse_delim(&val) {
+                                Ok(b) => { delim = b; delim_set = true; }
+                                Err(e) => { io.errf(format_args!("cut: {}\n", e)); return 1; }
+                            }
                             break;
                         }
                         b's' => only_delim = true,
@@ -2094,20 +2389,38 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     k += 1;
                 }
-            } else { crate::applets::err_unrec_opt(io, "cut", a); return 1; }
+            } else {
+                crate::applets::err_unrec_opt(io, "cut", a);
+                return 1;
+            }
         } else {
             files.push(a.to_string());
         }
         i += 1;
     }
     let mode = match mode { Some(m) => m, None => { io.err("cut: you must specify a list of bytes, characters, or fields\n"); return 1; } };
+    if mode != 'f' {
+        if delim_set {
+            io.err("cut: an input delimiter may be specified only when operating on fields\n");
+            return 1;
+        }
+        if only_delim {
+            io.err("cut: suppressing non-delimited lines makes sense only when operating on fields\n");
+            return 1;
+        }
+    }
     let ranges = match parse_ranges(&spec) {
         Ok(r) => normalize_ranges(r, complement),
         Err(e) => { io.errf(format_args!("cut: invalid range '{}'\n", e)); return 1; }
     };
     if files.is_empty() { files.push("-".into()); }
     let sep = if zero { 0u8 } else { b'\n' };
-    let odel = out_delim.as_deref().unwrap_or(if mode == 'f' { delim.as_str() } else { "" });
+    let default_f_odel = [delim];
+    let odel: &[u8] = match out_delim.as_deref() {
+        Some(v) => v,
+        None if mode == 'f' => &default_f_odel,
+        None => &[],
+    };
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut st = 0;
 
@@ -2126,7 +2439,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
             let r = (|| -> std::io::Result<()> {
                 match mode {
                     'b' => {
-                        write_byte_ranges(&buf, &ranges, odel.as_bytes(), &mut out)?;
+                        write_byte_ranges(&buf, &ranges, odel, &mut out)?;
                         out.write_all(&[sep])
                     }
                     'c' => {
@@ -2145,7 +2458,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                     if ri >= ranges.len() { break; }
                                     if pos >= ranges[ri].0 {
                                         if !in_cur && !first && !odel.is_empty() {
-                                            out.write_all(odel.as_bytes())?;
+                                            out.write_all(odel)?;
                                         }
                                         out.write_all(ch.encode_utf8(&mut cbuf).as_bytes())?;
                                         first = false;
@@ -2153,62 +2466,27 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                     }
                                 }
                             }
-                            Err(_) => write_byte_ranges(&buf, &ranges, odel.as_bytes(), &mut out)?,
+                            Err(_) => write_byte_ranges(&buf, &ranges, odel, &mut out)?,
                         }
                         out.write_all(&[sep])
                     }
                     _ => {
-                        let dbytes = delim.as_bytes();
-                        if dbytes.len() == 1 {
-                            let db = dbytes[0];
-                            if !buf.contains(&db) {
-                                if !only_delim {
-                                    out.write_all(&buf)?;
-                                    out.write_all(&[sep])?;
-                                }
-                                return Ok(());
-                            }
-                            let mut first = true;
-                            for (idx, field) in buf.split(|&b| b == db).enumerate() {
-                                if in_ranges(idx + 1, &ranges) {
-                                    if !first { out.write_all(odel.as_bytes())?; }
-                                    out.write_all(field)?;
-                                    first = false;
-                                }
-                            }
-                            out.write_all(&[sep])
-                        } else if !dbytes.is_empty() {
-                            // Byte-safe multi-byte delimiter splitting
-                            let mut fields: Vec<&[u8]> = Vec::new();
-                            let mut pos = 0usize;
-                            while let Some(rel) = buf[pos..].windows(dbytes.len()).position(|w| w == dbytes) {
-                                fields.push(&buf[pos..pos + rel]);
-                                pos += rel + dbytes.len();
-                            }
-                            if fields.is_empty() {
-                                if !only_delim {
-                                    out.write_all(&buf)?;
-                                    out.write_all(&[sep])?;
-                                }
-                                return Ok(());
-                            }
-                            fields.push(&buf[pos..]);
-                            let mut first = true;
-                            for (idx, field) in fields.into_iter().enumerate() {
-                                if in_ranges(idx + 1, &ranges) {
-                                    if !first { out.write_all(odel.as_bytes())?; }
-                                    out.write_all(field)?;
-                                    first = false;
-                                }
-                            }
-                            out.write_all(&[sep])
-                        } else {
+                        if memchr::memchr(delim, &buf).is_none() {
                             if !only_delim {
                                 out.write_all(&buf)?;
                                 out.write_all(&[sep])?;
                             }
-                            Ok(())
+                            return Ok(());
                         }
+                        let mut first = true;
+                        for (idx, field) in buf.split(|&b| b == delim).enumerate() {
+                            if in_ranges(idx + 1, &ranges) {
+                                if !first { out.write_all(odel)?; }
+                                out.write_all(field)?;
+                                first = false;
+                            }
+                        }
+                        out.write_all(&[sep])
                     }
                 }
             })();
@@ -2220,7 +2498,7 @@ pub fn cut(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= tr
 
-fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
+fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating: bool) -> Result<Vec<u8>, String> {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
@@ -2238,14 +2516,19 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
                 b'v' => { *i += 1; 0x0b }
                 b'\\' => { *i += 1; b'\\' }
                 b'0'..=b'7' => {
-                    let mut v = 0u32;
-                    let mut cnt = 0;
-                    while *i < b.len() && cnt < 3 && (b'0'..=b'7').contains(&b[*i]) {
-                        v = v * 8 + (b[*i] - b'0') as u32;
-                        *i += 1;
-                        cnt += 1;
+                    // GNU tr: if 3-digit octal exceeds 0377 (first digit >= '4'), consume only 2 octal digits.
+                    let mut v = (b[*i] - b'0') as u32;
+                    *i += 1;
+                    let max_extra = if v >= 4 { 1 } else { 2 };
+                    for _ in 0..max_extra {
+                        if *i < b.len() && (b'0'..=b'7').contains(&b[*i]) {
+                            v = v * 8 + (b[*i] - b'0') as u32;
+                            *i += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    (v & 0xff) as u8
+                    v as u8
                 }
                 other => { *i += 1; other }
             }
@@ -2257,9 +2540,13 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
     };
     let mut star_pos: Option<(usize, u8)> = None;
     while i < b.len() {
+        // [:class:]
         if b[i] == b'[' && i + 2 < b.len() && b[i + 1] == b':' {
             if let Some(rel) = s[i + 2..].find(":]") {
                 let cls = &s[i + 2..i + 2 + rel];
+                if is_set2 && translating && !matches!(cls, "upper" | "lower") {
+                    return Err("when translating, the only character classes that may appear in string2 are 'upper' and 'lower'".into());
+                }
                 match cls {
                     "alnum" => { out.extend(b'0'..=b'9'); out.extend(b'A'..=b'Z'); out.extend(b'a'..=b'z'); }
                     "alpha" => { out.extend(b'A'..=b'Z'); out.extend(b'a'..=b'z'); }
@@ -2277,9 +2564,22 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
                     "space" => out.extend([b'\t', b'\n', 0x0b, 0x0c, b'\r', b' ']),
                     "upper" => out.extend(b'A'..=b'Z'),
                     "xdigit" => { out.extend(b'0'..=b'9'); out.extend(b'A'..=b'F'); out.extend(b'a'..=b'f'); }
-                    _ => {}
+                    _ => return Err(format!("invalid character class '{}'", cls)),
                 }
                 i += 2 + rel + 2;
+                continue;
+            }
+        }
+        // [=c=] equivalence class
+        if b[i] == b'[' && i + 4 < b.len() && b[i + 1] == b'=' {
+            let mut j = i + 2;
+            let ch = parse_atom(b, &mut j);
+            if j + 1 < b.len() && b[j] == b'=' && b[j + 1] == b']' {
+                if is_set2 && translating {
+                    return Err("[=c=] expressions may not appear in string2 when translating".into());
+                }
+                out.push(ch);
+                i = j + 2;
                 continue;
             }
         }
@@ -2290,10 +2590,26 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
             if j < b.len() && b[j] == b'*' {
                 if let Some(rel) = b[j + 1..].iter().position(|&x| x == b']') {
                     let num_s = std::str::from_utf8(&b[j + 1..j + 1 + rel]).unwrap_or("");
-                    if num_s.is_empty() || num_s == "0" {
+                    if num_s.is_empty() || num_s.bytes().all(|c| c == b'0') {
+                        if !is_set2 {
+                            return Err("the [c*] repeat construct may not appear in string1".into());
+                        }
+                        if star_pos.is_some() {
+                            return Err("only one [c*] repeat construct may appear in string2".into());
+                        }
                         star_pos = Some((out.len(), ch));
-                    } else if let Ok(n) = if num_s.starts_with('0') { usize::from_str_radix(num_s, 8) } else { num_s.parse::<usize>() } {
-                        for _ in 0..n { out.push(ch); }
+                    } else {
+                        let parsed = if num_s.starts_with('0') {
+                            usize::from_str_radix(num_s, 8)
+                        } else {
+                            num_s.parse::<usize>()
+                        };
+                        match parsed {
+                            Ok(n) => {
+                                for _ in 0..n { out.push(ch); }
+                            }
+                            Err(_) => return Err(format!("invalid repeat count '{}' in [c*n] construct", num_s)),
+                        }
                     }
                     i = j + 1 + rel + 1;
                     continue;
@@ -2304,9 +2620,10 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
         if i + 1 < b.len() && b[i] == b'-' {
             i += 1;
             let c2 = parse_atom(b, &mut i);
-            if c1 <= c2 {
-                for c in c1..=c2 { out.push(c); }
+            if c1 > c2 {
+                return Err(format!("range-endpoints of '{}-{}' are in reverse collating sequence order", c1 as char, c2 as char));
             }
+            for c in c1..=c2 { out.push(c); }
         } else {
             out.push(c1);
         }
@@ -2317,7 +2634,7 @@ fn expand_tr_set(s: &str, target_len: Option<usize>) -> Vec<u8> {
             out.splice(pos..pos, std::iter::repeat(ch).take(pad));
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline(never)]
@@ -2363,13 +2680,28 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
         io.errf(format_args!("tr: missing operand after '{}'\n", sets[0]));
         return 1;
     }
-    let mut s1 = expand_tr_set(&sets[0], None);
+    let translating = !delete && sets.len() >= 2;
+    let mut s1 = match expand_tr_set(&sets[0], None, false, translating) {
+        Ok(v) => v,
+        Err(e) => { io.errf(format_args!("tr: {}\n", e)); return 1; }
+    };
     if complement {
         let mut present = [false; 256];
         for &b in &s1 { present[b as usize] = true; }
         s1 = (0u8..=255).filter(|&b| !present[b as usize]).collect();
     }
-    let s2 = sets.get(1).map(|x| expand_tr_set(x, Some(s1.len()))).unwrap_or_default();
+    let s2 = match sets.get(1) {
+        Some(x) => match expand_tr_set(x, Some(s1.len()), true, translating) {
+            Ok(v) => v,
+            Err(e) => { io.errf(format_args!("tr: {}\n", e)); return 1; }
+        },
+        None => Vec::new(),
+    };
+
+    if translating && !s1.is_empty() && s2.is_empty() && !truncate {
+        io.err("tr: when not truncating set1, string2 must be non-empty\n");
+        return 1;
+    }
 
     let mut del_tbl = [false; 256];
     let mut sq_tbl = [false; 256];
@@ -2381,12 +2713,13 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
         if squeeze {
             for &b in &s2 { sq_tbl[b as usize] = true; }
         }
-    } else if sets.len() >= 2 {
+    } else if translating {
         let len = if truncate { s1.len().min(s2.len()) } else { s1.len() };
-        let last2 = *s2.last().unwrap_or(&0);
-        for k in 0..len {
-            let to = s2.get(k).copied().unwrap_or(last2);
-            map[s1[k] as usize] = to;
+        if let Some(&last2) = s2.last() {
+            for k in 0..len {
+                let to = s2.get(k).copied().unwrap_or(last2);
+                map[s1[k] as usize] = to;
+            }
         }
         if squeeze {
             for &b in &s2 { sq_tbl[b as usize] = true; }
@@ -2432,36 +2765,41 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
 #[inline(never)]
 pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut append = false;
+    let mut warn_nopipe = false;
     let mut files = Vec::new();
     let mut done = false;
     for a in args {
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
-            match a.as_str() {
-                "-a" | "--append" => append = true,
-                "-i" | "--ignore-interrupts" | "-p" => {}
-                s if !s.starts_with("--") => {
-                    for c in s[1..].chars() {
-                        match c {
-                            'a' => append = true,
-                            'i' | 'p' => {}
-                            _ => { crate::applets::err_invalid_opt(io, "tee", c); return 1; }
-                        }
+            if a == "-a" || a == "--append" { append = true; }
+            else if a == "-i" || a == "--ignore-interrupts" {}
+            else if a == "-p" || a == "--output-error" || a == "--output-error=warn-nopipe" { warn_nopipe = true; }
+            else if a == "--output-error=warn" || a == "--output-error=exit" || a == "--output-error=exit-nopipe" {
+                warn_nopipe = a.ends_with("nopipe");
+            } else if !a.starts_with("--") {
+                for c in a[1..].chars() {
+                    match c {
+                        'a' => append = true,
+                        'i' => {}
+                        'p' => warn_nopipe = true,
+                        _ => { crate::applets::err_invalid_opt(io, "tee", c); return 1; }
                     }
                 }
-                _ => { crate::applets::err_unrec_opt(io, "tee", a); return 1; }
+            } else {
+                crate::applets::err_unrec_opt(io, "tee", a);
+                return 1;
             }
         } else {
             files.push(a.clone());
         }
     }
     let mut st = 0;
-    let mut outs: Vec<BufWriter<File>> = Vec::new();
+    let mut outs: Vec<(String, BufWriter<File>, bool)> = Vec::new();
     for f in &files {
         let p = path::resolve(cwd, f);
         let res = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).append(append).truncate(!append));
         match res {
-            Ok(fh) => outs.push(BufWriter::with_capacity(32 * 1024, fh)),
+            Ok(fh) => outs.push((f.clone(), BufWriter::with_capacity(32 * 1024, fh), true)),
             Err(e) => { crate::applets::err_io(io, "tee", f, &e); st = 1; }
         }
     }
@@ -2474,21 +2812,56 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => { st = 1; break; }
+            Err(e) => { crate::applets::err_io(io, "tee", "stdin", &e); st = 1; break; }
         };
         if !stdout_broken {
             if let Err(e) = stdout_w.write_all(&buf[..n]) {
-                if is_broken(&e) { stdout_broken = true; } else { st = 1; }
+                if is_broken(&e) {
+                    stdout_broken = true;
+                    if !warn_nopipe {
+                        for (name, w, alive) in &mut outs {
+                            if *alive {
+                                if let Err(fe) = w.flush() {
+                                    crate::applets::err_io(io, "tee", name, &fe);
+                                }
+                            }
+                        }
+                        return SIGPIPE;
+                    }
+                } else {
+                    crate::applets::err_io(io, "tee", "standard output", &e);
+                    st = 1;
+                }
             }
         }
-        for w in &mut outs {
-            if w.write_all(&buf[..n]).is_err() { st = 1; }
+        for (name, w, alive) in &mut outs {
+            if !*alive { continue; }
+            if let Err(e) = w.write_all(&buf[..n]) {
+                if !is_broken(&e) || !warn_nopipe {
+                    crate::applets::err_io(io, "tee", name, &e);
+                    st = 1;
+                }
+                *alive = false;
+            }
         }
     }
-    for w in &mut outs { let _ = w.flush(); }
+    for (name, w, alive) in &mut outs {
+        if !*alive { continue; }
+        if let Err(e) = w.flush() {
+            if !is_broken(&e) || !warn_nopipe {
+                crate::applets::err_io(io, "tee", name, &e);
+                st = 1;
+            }
+        }
+    }
     if !stdout_broken {
-        let r = stdout_w.flush();
-        if let Err(e) = r { return finish_w(Err(e), st); }
+        if let Err(e) = stdout_w.flush() {
+            if is_broken(&e) {
+                return if warn_nopipe { st } else { SIGPIPE };
+            }
+            crate::applets::err_io(io, "tee", "standard output", &e);
+            st = 1;
+        }
     }
     st
 }
@@ -2739,18 +3112,38 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut s1, mut s2, mut s3, mut icase, mut zero, mut total) = (false, false, false, false, false, false);
     // 0 = default (warn once per file + exit 1 at end), 1 = --check-order (stop immediately), 2 = --nocheck-order
     let mut order_mode: u8 = 0;
-    let mut odel = "\t".to_string();
+    let mut odel_opt: Option<Vec<u8>> = None;
     let mut files = Vec::new();
     let mut done = false;
-    for a in args {
+    let mut ai = 0;
+    while ai < args.len() {
+        let a = args[ai].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
             if a == "--total" { total = true; }
             else if a == "--zero-terminated" { zero = true; }
             else if a == "--check-order" { order_mode = 1; }
             else if a == "--nocheck-order" { order_mode = 2; }
-            else if let Some(v) = a.strip_prefix("--output-delimiter=") { odel = v.to_string(); }
-            else if !a.starts_with("--") {
+            else if a == "--output-delimiter" || a.starts_with("--output-delimiter=") {
+                let v = if let Some(v) = a.strip_prefix("--output-delimiter=") {
+                    v
+                } else {
+                    ai += 1;
+                    match args.get(ai) {
+                        Some(v) => v.as_str(),
+                        None => { io.err("comm: option '--output-delimiter' requires an argument\n"); return 1; }
+                    }
+                };
+                // Empty `--output-delimiter=` means NUL byte in GNU comm.
+                let bytes = if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() };
+                if let Some(ref prev) = odel_opt {
+                    if prev != &bytes {
+                        io.err("comm: multiple output delimiters specified\n");
+                        return 1;
+                    }
+                }
+                odel_opt = Some(bytes);
+            } else if !a.starts_with("--") {
                 for c in a[1..].chars() {
                     match c {
                         '1' => s1 = true,
@@ -2766,20 +3159,24 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 return 1;
             }
         } else {
-            files.push(a.clone());
+            files.push(a.to_string());
         }
+        ai += 1;
     }
     if files.len() != 2 {
         io.err("comm: requires two file operands\n");
         return 1;
     }
+    let odel = odel_opt.unwrap_or_else(|| vec![b'\t']);
     let d1 = match read_all_input(&files[0], io, cwd, "comm") { Ok(d) => d, Err(()) => return 1 };
     let d2 = match read_all_input(&files[1], io, cwd, "comm") { Ok(d) => d, Err(()) => return 1 };
     let sep = if zero { 0u8 } else { b'\n' };
     let l1 = split_records(&d1, sep);
     let l2 = split_records(&d2, sep);
-    let p2 = if s1 { "" } else { odel.as_str() };
-    let p3 = format!("{}{}", if s1 { "" } else { odel.as_str() }, if s2 { "" } else { odel.as_str() });
+    let p2: &[u8] = if s1 { b"" } else { &odel };
+    let mut p3: Vec<u8> = Vec::new();
+    if !s1 { p3.extend_from_slice(&odel); }
+    if !s2 { p3.extend_from_slice(&odel); }
     let Some(mut out) = out_writer(io) else { return 1 };
     let (mut i, mut j) = (0usize, 0usize);
     let (mut c1, mut c2, mut c3) = (0u64, 0u64, 0u64);
@@ -2824,18 +3221,27 @@ pub fn comm(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Ordering::Greater => {
                 c2 += 1;
                 let line = l2[j]; prev2 = Some(line); j += 1;
-                if !s2 { out.write_all(p2.as_bytes()).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
+                if !s2 { out.write_all(p2).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
             }
             Ordering::Equal => {
                 c3 += 1;
                 let line = l1[i]; prev1 = Some(l1[i]); prev2 = Some(l2[j]); i += 1; j += 1;
-                if !s3 { out.write_all(p3.as_bytes()).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
+                if !s3 { out.write_all(&p3).and_then(|_| out.write_all(line)).and_then(|_| out.write_all(&[sep])) } else { Ok(()) }
             }
         };
         if let Err(e) = r { return finish_w(Err(e), 0); }
     }
     if total {
-        let _ = write!(out, "{}{}{}{}{}{}total{}", c1, odel, c2, odel, c3, odel, sep as char);
+        let mut tbuf = Vec::new();
+        tbuf.extend_from_slice(c1.to_string().as_bytes());
+        tbuf.extend_from_slice(&odel);
+        tbuf.extend_from_slice(c2.to_string().as_bytes());
+        tbuf.extend_from_slice(&odel);
+        tbuf.extend_from_slice(c3.to_string().as_bytes());
+        tbuf.extend_from_slice(&odel);
+        tbuf.extend_from_slice(b"total");
+        tbuf.push(sep);
+        let _ = out.write_all(&tbuf);
     }
     let st = if bad1 || bad2 {
         let _ = out.flush();
@@ -3465,42 +3871,151 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
 #[inline(never)]
 pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut echo_mode, mut repeat, mut zero) = (false, false, false);
-    let mut range: Option<(i64, i64)> = None;
+    let mut range: Option<(u64, u64)> = None;
     let mut head_count: Option<usize> = None;
     let mut out_file: Option<String> = None;
     let mut rest = Vec::new();
     let mut done = false;
     let mut i = 0;
+
+    let parse_count = |v: &str, head_count: &mut Option<usize>| -> Result<(), String> {
+        let n = v.parse::<usize>().map_err(|_| format!("invalid line count: '{}'", v))?;
+        *head_count = Some(head_count.map_or(n, |prev| prev.min(n)));
+        Ok(())
+    };
+    let parse_range = |v: &str| -> Result<(u64, u64), String> {
+        let (lo_s, hi_s) = v.split_once('-').ok_or_else(|| format!("invalid input range: '{}'", v))?;
+        let lo = lo_s.parse::<u64>().map_err(|_| format!("invalid input range: '{}'", v))?;
+        let hi = hi_s.parse::<u64>().map_err(|_| format!("invalid input range: '{}'", v))?;
+        if hi < lo {
+            return Err(format!("invalid input range: '{}'", v));
+        }
+        Ok((lo, hi))
+    };
+
     while i < args.len() {
         let a = args[i].as_str();
-        if !done && a == "--" { done = true; }
-        else if !done && a.starts_with('-') && a != "-" {
-            if a == "-e" || a == "--echo" { echo_mode = true; }
-            else if a == "-r" || a == "--repeat" { repeat = true; }
-            else if a == "-z" || a == "--zero-terminated" { zero = true; }
-            else if a == "-n" || a == "--head-count" { i += 1; head_count = args.get(i).and_then(|v| v.parse().ok()); }
-            else if let Some(v) = a.strip_prefix("--head-count=").or_else(|| a.strip_prefix("-n")) { head_count = v.parse().ok(); }
-            else if a == "-i" || a == "--input-range" {
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "--echo" {
+                echo_mode = true;
+            } else if a == "--repeat" {
+                repeat = true;
+            } else if a == "--zero-terminated" {
+                zero = true;
+            } else if a == "--head-count" {
+                if i + 1 >= args.len() { io.err("shuf: option '--head-count' requires an argument\n"); return 1; }
                 i += 1;
-                if let Some((lo, hi)) = args.get(i).and_then(|v| v.split_once('-')) {
-                    if let (Ok(a), Ok(b)) = (lo.parse::<i64>(), hi.parse::<i64>()) { range = Some((a, b)); }
+                if let Err(e) = parse_count(&args[i], &mut head_count) { io.errf(format_args!("shuf: {}\n", e)); return 1; }
+            } else if let Some(v) = a.strip_prefix("--head-count=") {
+                if let Err(e) = parse_count(v, &mut head_count) { io.errf(format_args!("shuf: {}\n", e)); return 1; }
+            } else if a == "--input-range" {
+                if i + 1 >= args.len() { io.err("shuf: option '--input-range' requires an argument\n"); return 1; }
+                i += 1;
+                if range.is_some() { io.err("shuf: multiple -i options specified\n"); return 1; }
+                match parse_range(&args[i]) {
+                    Ok(r) => range = Some(r),
+                    Err(e) => { io.errf(format_args!("shuf: {}\n", e)); return 1; }
                 }
-            } else if let Some(v) = a.strip_prefix("--input-range=").or_else(|| a.strip_prefix("-i")) {
-                if let Some((lo, hi)) = v.split_once('-') {
-                    if let (Ok(a), Ok(b)) = (lo.parse::<i64>(), hi.parse::<i64>()) { range = Some((a, b)); }
+            } else if let Some(v) = a.strip_prefix("--input-range=") {
+                if range.is_some() { io.err("shuf: multiple -i options specified\n"); return 1; }
+                match parse_range(v) {
+                    Ok(r) => range = Some(r),
+                    Err(e) => { io.errf(format_args!("shuf: {}\n", e)); return 1; }
                 }
-            } else if a == "-o" || a == "--output" { i += 1; out_file = args.get(i).cloned(); }
-            else { crate::applets::err_invalid_opt_str(io, "shuf", a); return 1; }
+            } else if a == "--output" {
+                if i + 1 >= args.len() { io.err("shuf: option '--output' requires an argument\n"); return 1; }
+                i += 1;
+                if out_file.is_some() { io.err("shuf: multiple output files specified\n"); return 1; }
+                out_file = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--output=") {
+                if out_file.is_some() { io.err("shuf: multiple output files specified\n"); return 1; }
+                out_file = Some(v.to_string());
+            } else if !a.starts_with("--") {
+                let bs = a.as_bytes();
+                let mut k = 1;
+                while k < bs.len() {
+                    match bs[k] {
+                        b'e' => echo_mode = true,
+                        b'r' => repeat = true,
+                        b'z' => zero = true,
+                        b'n' => {
+                            let v = if k + 1 < bs.len() {
+                                &a[k + 1..]
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].as_str()
+                            } else {
+                                io.err("shuf: option requires an argument -- 'n'\n");
+                                return 1;
+                            };
+                            if let Err(e) = parse_count(v, &mut head_count) { io.errf(format_args!("shuf: {}\n", e)); return 1; }
+                            break;
+                        }
+                        b'i' => {
+                            let v = if k + 1 < bs.len() {
+                                &a[k + 1..]
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].as_str()
+                            } else {
+                                io.err("shuf: option requires an argument -- 'i'\n");
+                                return 1;
+                            };
+                            if range.is_some() { io.err("shuf: multiple -i options specified\n"); return 1; }
+                            match parse_range(v) {
+                                Ok(r) => range = Some(r),
+                                Err(e) => { io.errf(format_args!("shuf: {}\n", e)); return 1; }
+                            }
+                            break;
+                        }
+                        b'o' => {
+                            let v = if k + 1 < bs.len() {
+                                a[k + 1..].to_string()
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].clone()
+                            } else {
+                                io.err("shuf: option requires an argument -- 'o'\n");
+                                return 1;
+                            };
+                            if out_file.is_some() { io.err("shuf: multiple output files specified\n"); return 1; }
+                            out_file = Some(v);
+                            break;
+                        }
+                        c => { crate::applets::err_invalid_opt(io, "shuf", c as char); return 1; }
+                    }
+                    k += 1;
+                }
+            } else {
+                crate::applets::err_unrec_opt(io, "shuf", a);
+                return 1;
+            }
         } else {
             rest.push(a.to_string());
         }
         i += 1;
     }
+
+    if echo_mode && range.is_some() {
+        io.err("shuf: cannot combine -e and -i options\n");
+        return 1;
+    }
+    if range.is_some() && !rest.is_empty() {
+        io.errf(format_args!("shuf: extra operand '{}'\n", rest[0]));
+        return 1;
+    }
+    if !echo_mode && range.is_none() && rest.len() > 1 {
+        io.errf(format_args!("shuf: extra operand '{}'\n", rest[1]));
+        return 1;
+    }
+
     let sep = if zero { 0u8 } else { b'\n' };
     let mut items: Vec<Vec<u8>> = if echo_mode {
         rest.into_iter().map(|s| s.into_bytes()).collect()
     } else if let Some((lo, hi)) = range {
-        if hi < lo { Vec::new() } else { (lo..=hi).map(|n| n.to_string().into_bytes()).collect() }
+        (lo..=hi).map(|n| n.to_string().into_bytes()).collect()
     } else {
         let inp = rest.first().map(|s| s.as_str()).unwrap_or("-");
         let data = match read_all_input(inp, io, cwd, "shuf") { Ok(d) => d, Err(()) => return 1 };
@@ -3519,15 +4034,18 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut out_bytes = Vec::new();
     if repeat {
         if items.is_empty() {
-            if head_count == Some(0) { return 0; }
-            io.err("shuf: no lines to repeat\n");
-            return 1;
-        }
-        let lim = head_count.unwrap_or(items.len());
-        for _ in 0..lim {
-            let idx = (next_rand() as usize) % items.len();
-            out_bytes.extend_from_slice(&items[idx]);
-            out_bytes.push(sep);
+            if head_count != Some(0) {
+                io.err("shuf: no lines to repeat\n");
+                return 1;
+            }
+            // head_count == Some(0): write empty output (truncating -o file if given).
+        } else {
+            let lim = head_count.unwrap_or(items.len());
+            for _ in 0..lim {
+                let idx = (next_rand() as usize) % items.len();
+                out_bytes.extend_from_slice(&items[idx]);
+                out_bytes.push(sep);
+            }
         }
     } else {
         for idx in (1..items.len()).rev() {
@@ -3563,19 +4081,55 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut files = Vec::new();
     let mut done = false;
     let mut i = 0;
+    let parse_wrap = |v: &str| -> Result<usize, String> {
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("base64: invalid wrap size: '{}'\n", v));
+        }
+        v.parse::<usize>().map_err(|_| format!("base64: invalid wrap size: '{}'\n", v))
+    };
     while i < args.len() {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
-            if a == "-d" || a == "-D" || a == "--decode" { decode = true; }
-            else if a == "-i" || a == "--ignore-garbage" { ignore_garbage = true; }
-            else if a == "-w" || a == "--wrap" { i += 1; wrap = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(76); }
-            else if let Some(v) = a.strip_prefix("--wrap=").or_else(|| a.strip_prefix("-w")) { wrap = v.parse().unwrap_or(76); }
-            else if !a.starts_with("--") {
-                for c in a[1..].chars() {
+            if a == "--decode" { decode = true; }
+            else if a == "--ignore-garbage" { ignore_garbage = true; }
+            else if a == "--wrap" {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    io.err("base64: option '--wrap' requires an argument\n");
+                    return 1;
+                };
+                match parse_wrap(v) {
+                    Ok(w) => wrap = w,
+                    Err(e) => { io.err(&e); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--wrap=") {
+                match parse_wrap(v) {
+                    Ok(w) => wrap = w,
+                    Err(e) => { io.err(&e); return 1; }
+                }
+            } else if !a.starts_with("--") {
+                let mut chars = a[1..].chars();
+                while let Some(c) = chars.next() {
                     match c {
                         'd' | 'D' => decode = true,
                         'i' => ignore_garbage = true,
+                        'w' => {
+                            let v = if !chars.as_str().is_empty() {
+                                chars.as_str()
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(s) => s.as_str(),
+                                    None => { io.err("base64: option requires an argument -- 'w'\n"); return 1; }
+                                }
+                            };
+                            match parse_wrap(v) {
+                                Ok(w) => wrap = w,
+                                Err(e) => { io.err(&e); return 1; }
+                            }
+                            break;
+                        }
                         _ => { crate::applets::err_invalid_opt(io, "base64", c); return 1; }
                     }
                 }
@@ -3584,6 +4138,10 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
             files.push(a.to_string());
         }
         i += 1;
+    }
+    if files.len() > 1 {
+        io.errf(format_args!("base64: extra operand '{}'\n", files[1]));
+        return 1;
     }
     let inp = files.first().map(|s| s.as_str()).unwrap_or("-");
     if !decode {
@@ -3710,8 +4268,16 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         if b == b'=' {
             if qlen == 2 {
+                if (q[1] & 0x0f) != 0 {
+                    invalid = true;
+                    break;
+                }
                 pad_need = 1;
             } else if qlen == 3 {
+                if (q[2] & 0x03) != 0 {
+                    invalid = true;
+                    break;
+                }
                 qlen = 0;
             } else {
                 invalid = true;
@@ -3747,51 +4313,114 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= od
 
+fn parse_od_offset(s: &str) -> Option<u64> {
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(h, 16).ok();
+    }
+    if s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return u64::from_str_radix(&s[1..], 8).ok();
+    }
+    parse_size_u64(s)
+}
+
+fn od_named_char(b: u8) -> &'static str {
+    const NAMES: [&str; 33] = [
+        "nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel",
+        "bs", "ht", "nl", "vt", "ff", "cr", "so", "si",
+        "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb",
+        "can", "em", "sub", "esc", "fs", "gs", "rs", "us", "sp",
+    ];
+    let c = b & 0x7f;
+    if c <= 32 { NAMES[c as usize] } else if c == 127 { "del" } else { "" }
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 { let t = b; b = a % b; a = t; }
+    a.max(1)
+}
+
+fn lcm_usize(a: usize, b: usize) -> usize {
+    a / gcd_usize(a, b) * b
+}
+
 #[inline(never)]
 pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut addr_radix = 'o'; // o, d, x, n
-    let mut fmts: Vec<(char, usize)> = Vec::new(); // (type: c, a, x, o, u, d; size bytes)
+    let mut fmts: Vec<(char, usize, bool)> = Vec::new(); // (type: c, a, x, o, u, d, f; size bytes; z ascii trailer)
     let mut limit: Option<usize> = None;
     let mut skip: usize = 0;
     let mut width: usize = 16;
+    let mut width_explicit = false;
     let mut verbose = false;
     let mut files = Vec::new();
     let mut done = false;
     let mut i = 0;
-    let parse_type = |s: &str, fmts: &mut Vec<(char, usize)>| {
+    let parse_type = |s: &str, fmts: &mut Vec<(char, usize, bool)>| -> Result<(), String> {
         let cs: Vec<char> = s.chars().collect();
+        if cs.is_empty() {
+            return Err(format!("od: invalid type string '{}'\n", s));
+        }
         let mut k = 0;
         while k < cs.len() {
             let t = cs[k];
             k += 1;
-            let mut sz = match t {
-                'c' | 'a' => 1,
-                _ => 4,
+            let sz = match t {
+                'a' | 'c' => 1,
+                'd' | 'o' | 'u' | 'x' => {
+                    let s_sz = if k < cs.len() && cs[k].is_ascii_digit() {
+                        let st = k;
+                        while k < cs.len() && cs[k].is_ascii_digit() { k += 1; }
+                        cs[st..k].iter().collect::<String>().parse::<usize>().unwrap_or(0)
+                    } else if k < cs.len() && matches!(cs[k], 'C' | 'S' | 'I' | 'L') {
+                        let v = match cs[k] { 'C' => 1, 'S' => 2, 'I' => 4, _ => 8 };
+                        k += 1;
+                        v
+                    } else {
+                        4
+                    };
+                    if !matches!(s_sz, 1 | 2 | 4 | 8) {
+                        return Err(format!("od: invalid type string '{}';\nthis system doesn't provide a {}-byte integral type\n", s, s_sz));
+                    }
+                    s_sz
+                }
+                'f' => {
+                    let s_sz = if k < cs.len() && cs[k].is_ascii_digit() {
+                        let st = k;
+                        while k < cs.len() && cs[k].is_ascii_digit() { k += 1; }
+                        cs[st..k].iter().collect::<String>().parse::<usize>().unwrap_or(0)
+                    } else if k < cs.len() && matches!(cs[k], 'F' | 'D' | 'L') {
+                        let v = match cs[k] { 'F' => 4, _ => 8 };
+                        k += 1;
+                        v
+                    } else {
+                        8
+                    };
+                    if !matches!(s_sz, 4 | 8) {
+                        return Err(format!("od: invalid type string '{}';\nthis system doesn't provide a {}-byte floating point type\n", s, s_sz));
+                    }
+                    s_sz
+                }
+                _ => return Err(format!("od: invalid type string '{}'\n", s)),
             };
-            if k < cs.len() && cs[k].is_ascii_digit() {
-                let st = k;
-                while k < cs.len() && cs[k].is_ascii_digit() { k += 1; }
-                sz = cs[st..k].iter().collect::<String>().parse().unwrap_or(sz);
-            } else if k < cs.len() && matches!(cs[k], 'C' | 'S' | 'I' | 'L') {
-                sz = match cs[k] { 'C' => 1, 'S' => 2, 'I' => 4, _ => 8 };
-                k += 1;
-            }
-            fmts.push((t, sz));
+            let z = if k < cs.len() && cs[k] == 'z' { k += 1; true } else { false };
+            fmts.push((t, sz, z));
         }
+        Ok(())
     };
     while i < args.len() {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
             if a == "-v" || a == "--output-duplicates" { verbose = true; }
-            else if a == "-c" { fmts.push(('c', 1)); }
-            else if a == "-b" { fmts.push(('o', 1)); }
-            else if a == "-x" { fmts.push(('x', 2)); }
-            else if a == "-o" { fmts.push(('o', 2)); }
-            else if a == "-d" { fmts.push(('u', 2)); }
-            else if a == "-s" { fmts.push(('d', 2)); }
-            else if a == "-i" { fmts.push(('d', 4)); }
-            else if a == "-a" { fmts.push(('a', 1)); }
+            else if a == "-c" { fmts.push(('c', 1, false)); }
+            else if a == "-b" { fmts.push(('o', 1, false)); }
+            else if a == "-x" { fmts.push(('x', 2, false)); }
+            else if a == "-o" { fmts.push(('o', 2, false)); }
+            else if a == "-d" { fmts.push(('u', 2, false)); }
+            else if a == "-s" { fmts.push(('d', 2, false)); }
+            else if a == "-i" { fmts.push(('d', 4, false)); }
+            else if a == "-f" { fmts.push(('f', 4, false)); }
+            else if a == "-a" { fmts.push(('a', 1, false)); }
             else if let Some(v) = if a == "-A" || a == "--address-radix" { i += 1; Some(args.get(i).map(|s| s.as_str()).unwrap_or("")) } else { a.strip_prefix("--address-radix=").or_else(|| a.strip_prefix("-A")) } {
                 match if v.len() == 1 { v.chars().next() } else { None } {
                     Some(c @ ('d' | 'o' | 'x' | 'n')) => addr_radix = c,
@@ -3800,39 +4429,41 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             } else if a == "-t" || a == "--format" {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => parse_type(v, &mut fmts),
+                    Some(v) => { if let Err(e) = parse_type(v, &mut fmts) { io.err(&e); return 1; } }
                     None => { io.err("od: option requires an argument -- 't'\n"); return 1; }
                 }
             } else if let Some(v) = a.strip_prefix("--format=").or_else(|| a.strip_prefix("-t")) {
-                parse_type(v, &mut fmts);
+                if let Err(e) = parse_type(v, &mut fmts) { io.err(&e); return 1; }
             } else if let Some(v) = if a == "-N" || a == "--read-bytes" { i += 1; Some(args.get(i).map(|s| s.as_str()).unwrap_or("")) } else { a.strip_prefix("--read-bytes=").or_else(|| a.strip_prefix("-N")) } {
-                match parse_size_u64(v) {
+                match parse_od_offset(v) {
                     Some(x) => limit = Some(x as usize),
                     None => { io.errf(format_args!("od: invalid -N argument '{}'\n", v)); return 1; }
                 }
             } else if let Some(v) = if a == "-j" || a == "--skip-bytes" { i += 1; Some(args.get(i).map(|s| s.as_str()).unwrap_or("")) } else { a.strip_prefix("--skip-bytes=").or_else(|| a.strip_prefix("-j")) } {
-                match parse_size_u64(v) {
+                match parse_od_offset(v) {
                     Some(x) => skip = x as usize,
                     None => { io.errf(format_args!("od: invalid -j argument '{}'\n", v)); return 1; }
                 }
             } else if a == "--width" || a == "-w" {
                 width = 32;
+                width_explicit = true;
             } else if let Some(v) = a.strip_prefix("--width=").or_else(|| a.strip_prefix("-w")) {
                 match v.parse::<usize>() {
-                    Ok(n) if n > 0 => width = n,
+                    Ok(n) if n > 0 => { width = n; width_explicit = true; }
                     _ => { io.errf(format_args!("od: invalid width '{}'\n", v)); return 1; }
                 }
             } else if !a.starts_with("--") {
                 for c in a[1..].chars() {
                     match c {
-                        'c' => fmts.push(('c', 1)),
-                        'b' => fmts.push(('o', 1)),
-                        'x' => fmts.push(('x', 2)),
-                        'o' => fmts.push(('o', 2)),
-                        'd' => fmts.push(('u', 2)),
-                        's' => fmts.push(('d', 2)),
-                        'i' => fmts.push(('d', 4)),
-                        'a' => fmts.push(('a', 1)),
+                        'c' => fmts.push(('c', 1, false)),
+                        'b' => fmts.push(('o', 1, false)),
+                        'x' => fmts.push(('x', 2, false)),
+                        'o' => fmts.push(('o', 2, false)),
+                        'd' => fmts.push(('u', 2, false)),
+                        's' => fmts.push(('d', 2, false)),
+                        'i' => fmts.push(('d', 4, false)),
+                        'f' => fmts.push(('f', 4, false)),
+                        'a' => fmts.push(('a', 1, false)),
                         'v' => verbose = true,
                         _ => { crate::applets::err_invalid_opt(io, "od", c); return 1; }
                     }
@@ -3846,14 +4477,25 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         i += 1;
     }
-    if fmts.is_empty() { fmts.push(('o', 2)); }
+    if fmts.is_empty() { fmts.push(('o', 2, false)); }
     if files.is_empty() { files.push("-".into()); }
 
-    // Stream only up to skip + limit bytes (important for /dev/zero!)
+    let lcm_sz = fmts.iter().map(|&(_, s, _)| s.max(1)).fold(1usize, lcm_usize);
+    if width_explicit && width % lcm_sz != 0 {
+        io.errf(format_args!("od: invalid width {}; using {} instead\n", width, lcm_sz));
+        width = lcm_sz;
+    }
+
+    // Stream only up to skip + limit bytes (important for /dev/zero!).
+    // Continue across unreadable/missing/directory operands like GNU od, recording status 1.
+    let mut st = 0;
     let mut data = Vec::new();
     let need = limit.map(|l| skip.saturating_add(l));
     for f in &files {
-        let mut rd = match open_reader(f, io, cwd, "od") { Ok(r) => r, Err(_) => return 1 };
+        let mut rd = match open_reader(f, io, cwd, "od") {
+            Ok(r) => r,
+            Err(_) => { st = 1; continue; }
+        };
         let mut buf = [0u8; 8192];
         loop {
             let want = match need {
@@ -3865,7 +4507,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Ok(0) => break,
                 Ok(n) => data.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => { crate::applets::err_io(io, "od", f, &e); st = 1; break; }
             }
         }
         if need.is_some_and(|n| data.len() >= n) { break; }
@@ -3903,19 +4545,36 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         starred = false;
         prev_chunk = Some(chunk);
-        for (fi, &(ft, sz)) in fmts.iter().enumerate() {
+        for (fi, &(ft, sz, show_z)) in fmts.iter().enumerate() {
             if fi == 0 {
                 write_addr(&mut out, skip + off);
             } else {
                 out.push_str(addr_pad);
             }
             let step = sz.max(1);
+            let field_w = match ft {
+                'a' | 'c' => 4,
+                'x' => step * 2 + 1,
+                'o' => match step { 1 => 4, 2 => 7, 4 => 12, _ => 23 },
+                'u' => match step { 1 => 4, 2 => 6, 4 => 11, _ => 21 },
+                'd' => match step { 1 => 5, 2 => 7, 4 => 12, _ => 21 },
+                'f' => if step == 4 { 16 } else { 25 },
+                _ => 3,
+            };
             let mut k = 0;
             while k < chunk.len() {
                 let part = &chunk[k..(k + step).min(chunk.len())];
                 let mut v = 0u64;
                 for (bi, &b) in part.iter().enumerate() { v |= (b as u64) << (bi * 8); }
                 match ft {
+                    'a' => {
+                        let name = od_named_char(part[0]);
+                        if !name.is_empty() {
+                            let _ = write!(out, " {:>3}", name);
+                        } else {
+                            let _ = write!(out, "   {}", (part[0] & 0x7f) as char);
+                        }
+                    }
                     'c' => match part[0] {
                         0 => out.push_str("  \\0"),
                         0x07 => out.push_str("  \\a"),
@@ -3936,9 +4595,48 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         let w = match step { 1 => 4, 2 => 6, 4 => 11, _ => 20 };
                         let _ = write!(out, " {:w$}", sv, w = w);
                     }
+                    'f' => {
+                        if step == 4 {
+                            let mut b4 = [0u8; 4];
+                            b4[..part.len()].copy_from_slice(part);
+                            let fv = f32::from_le_bytes(b4) as f64;
+                            let s = if fv.is_sign_negative() && !fv.is_nan() && fv != 0.0 {
+                                format!("-{}", crate::builtins::c_general(fv.abs(), 8, false, false))
+                            } else if fv.is_sign_negative() && fv == 0.0 {
+                                "-0".into()
+                            } else {
+                                crate::builtins::c_general(fv, 8, false, false)
+                            };
+                            let _ = write!(out, " {:>15}", s);
+                        } else {
+                            let mut b8 = [0u8; 8];
+                            b8[..part.len()].copy_from_slice(part);
+                            let fv = f64::from_le_bytes(b8);
+                            let s = if fv.is_sign_negative() && !fv.is_nan() && fv != 0.0 {
+                                format!("-{}", crate::builtins::c_general(fv.abs(), 16, false, false))
+                            } else if fv.is_sign_negative() && fv == 0.0 {
+                                "-0".into()
+                            } else {
+                                crate::builtins::c_general(fv, 16, false, false)
+                            };
+                            let _ = write!(out, " {:>24}", s);
+                        }
+                    }
                     _ => { let _ = write!(out, " {:02x}", part[0]); }
                 }
                 k += step;
+            }
+            if show_z {
+                let cols_emitted = (chunk.len() + step - 1) / step;
+                let total_cols = width / step;
+                for _ in cols_emitted..total_cols {
+                    for _ in 0..field_w { out.push(' '); }
+                }
+                out.push_str("  >");
+                for &b in chunk {
+                    out.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+                }
+                out.push('<');
             }
             out.push('\n');
         }
@@ -3948,7 +4646,10 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         write_addr(&mut out, skip + slice.len());
         out.push('\n');
     }
-    if io.out(&out) { 0 } else { SIGPIPE }
+    if !io.out(&out) {
+        return SIGPIPE;
+    }
+    st
 }
 
 // ========================================================================= seq
@@ -3958,6 +4659,240 @@ fn dec_places(s: &str) -> usize {
         Some((_, f)) => f.bytes().take_while(|b| b.is_ascii_digit()).count(),
         None => 0,
     }
+}
+
+fn seq_looks_like_number(a: &str) -> bool {
+    let rest = a.strip_prefix('-').unwrap_or(a);
+    let b = rest.as_bytes();
+    matches!(b.first(), Some(b'0'..=b'9') | Some(b'.'))
+}
+
+/// Exact decimal representation `(mantissa, exp10, print_prec)` where value = `mantissa * 10^exp10`.
+fn parse_seq_decimal(s: &str) -> Option<(i128, i32, usize)> {
+    let t = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if t.is_empty() || t != t.trim_end_matches(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let (neg, body) = if let Some(b) = t.strip_prefix('-') {
+        (true, b)
+    } else if let Some(b) = t.strip_prefix('+') {
+        (false, b)
+    } else {
+        (false, t)
+    };
+    if body.starts_with("0x") || body.starts_with("0X") {
+        return None;
+    }
+    let (mant_part, exp_part) = match body.find(['e', 'E']) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mant_part.find('.') {
+        Some(pos) => (&mant_part[..pos], Some(&mant_part[pos + 1..])),
+        None => (mant_part, None),
+    };
+    if int_part.is_empty() && frac_part.map_or(true, str::is_empty) {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(fp) = frac_part {
+        if !fp.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let exp_val: i32 = match exp_part {
+        None => 0,
+        Some(ep) => {
+            if ep.is_empty() { return None; }
+            let eb = ep.strip_prefix('+').or_else(|| ep.strip_prefix('-')).unwrap_or(ep);
+            if eb.is_empty() || !eb.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            ep.parse::<i32>().ok()?
+        }
+    };
+    let frac_len = frac_part.map_or(0, str::len) as i32;
+    let mut digits = String::with_capacity(int_part.len() + frac_len as usize);
+    digits.push_str(int_part);
+    if let Some(fp) = frac_part {
+        digits.push_str(fp);
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let mut mag: i128 = 0;
+    for b in trimmed.bytes() {
+        mag = mag.checked_mul(10)?.checked_add((b - b'0') as i128)?;
+    }
+    let mant = if neg { mag.checked_neg()? } else { mag };
+    let exp10 = exp_val.checked_sub(frac_len)?;
+    let print_prec = if exp10 < 0 { (-exp10) as usize } else { 0 };
+    Some((mant, exp10, print_prec))
+}
+
+fn pow10_i128(n: u32) -> Option<i128> {
+    10i128.checked_pow(n)
+}
+
+fn fmt_scaled_i128(v: i128, scale_div: i128, prec: usize, width: usize) -> String {
+    let q = v / scale_div;
+    let neg = q < 0;
+    let u = q.unsigned_abs();
+    let body = if prec == 0 {
+        u.to_string()
+    } else {
+        let p10 = 10u128.pow(prec as u32);
+        format!("{}.{:0p$}", u / p10, u % p10, p = prec)
+    };
+    let total_len = body.len() + usize::from(neg);
+    if width > total_len {
+        let mut out = String::with_capacity(width);
+        if neg { out.push('-'); }
+        for _ in 0..(width - total_len) { out.push('0'); }
+        out.push_str(&body);
+        out
+    } else if neg {
+        format!("-{}", body)
+    } else {
+        body
+    }
+}
+
+fn parse_seq_f64(s: &str) -> Option<(f64, bool)> {
+    let t = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if t.is_empty() || t != t.trim_end_matches(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Some((v, n)) = crate::builtins::parse_hex_float_prefix(t) {
+        if n == t.len() && v.is_finite() {
+            return Some((v, true));
+        }
+        return None;
+    }
+    let v = t.parse::<f64>().ok()?;
+    if v.is_finite() { Some((v, false)) } else { None }
+}
+
+struct SeqFmt {
+    prefix: String,
+    suffix: String,
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: usize,
+    prec: Option<usize>,
+    spec: char,
+}
+
+fn parse_seq_fmt(fmt: &str) -> Result<SeqFmt, String> {
+    let cs: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut found: Option<(bool, bool, bool, bool, bool, usize, Option<usize>, char)> = None;
+    while i < cs.len() {
+        if cs[i] != '%' {
+            if found.is_none() { prefix.push(cs[i]); } else { suffix.push(cs[i]); }
+            i += 1;
+            continue;
+        }
+        if i + 1 < cs.len() && cs[i + 1] == '%' {
+            if found.is_none() { prefix.push('%'); } else { suffix.push('%'); }
+            i += 2;
+            continue;
+        }
+        if found.is_some() {
+            return Err(format!("seq: format '{}' has too many % directives\n", fmt));
+        }
+        let mut j = i + 1;
+        let (mut left, mut plus, mut space, mut alt, mut zero) = (false, false, false, false, false);
+        while j < cs.len() {
+            match cs[j] {
+                '-' => left = true,
+                '+' => plus = true,
+                ' ' => space = true,
+                '#' => alt = true,
+                '0' => zero = true,
+                '\'' => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        let ws = j;
+        while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
+        let width: usize = if j > ws { cs[ws..j].iter().collect::<String>().parse().unwrap_or(0).min(1024 * 1024) } else { 0 };
+        let mut prec: Option<usize> = None;
+        if j < cs.len() && cs[j] == '.' {
+            j += 1;
+            let ps = j;
+            while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
+            prec = Some(if j > ps { cs[ps..j].iter().collect::<String>().parse().unwrap_or(0).min(1024) } else { 0 });
+        }
+        if j < cs.len() && cs[j] == 'L' {
+            j += 1;
+        }
+        if j >= cs.len() {
+            return Err(format!("seq: format '{}' ends in %\n", fmt));
+        }
+        let spec = cs[j];
+        if !matches!(spec, 'a' | 'A' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G') {
+            return Err(format!("seq: format '{}' has unknown %{} directive\n", fmt, spec));
+        }
+        found = Some((left, plus, space, alt, zero, width, prec, spec));
+        i = j + 1;
+    }
+    match found {
+        Some((left, plus, space, alt, zero, width, prec, spec)) => Ok(SeqFmt {
+            prefix, suffix, left, plus, space, alt, zero, width, prec, spec,
+        }),
+        None => Err(format!("seq: format '{}' has no % directive\n", fmt)),
+    }
+}
+
+fn format_seq_f(sf: &SeqFmt, v: f64) -> String {
+    let p = sf.prec.unwrap_or(6).min(1024);
+    let mut num = match sf.spec {
+        'f' | 'F' if p == 0 && sf.alt => format!("{:.0}.", v.abs()),
+        'f' | 'F' => format!("{:.*}", p, v.abs()),
+        'e' | 'E' => crate::builtins::c_exp(v.abs(), p, sf.spec == 'E'),
+        'a' | 'A' => crate::builtins::c_hex_float(v.abs(), sf.prec, sf.spec == 'A', sf.alt),
+        _ => crate::builtins::c_general(v.abs(), p, sf.spec == 'G', sf.alt),
+    };
+    let sign = if v.is_sign_negative() && !v.is_nan() {
+        "-"
+    } else if sf.plus {
+        "+"
+    } else if sf.space {
+        " "
+    } else {
+        ""
+    };
+    let zero_pad = sf.zero && !sf.left && v.is_finite();
+    if zero_pad && num.len() + sign.len() < sf.width {
+        let pad = "0".repeat(sf.width - num.len() - sign.len());
+        if matches!(sf.spec, 'a' | 'A') && num.len() >= 2 {
+            num.insert_str(2, &pad);
+        } else {
+            num = pad + &num;
+        }
+    }
+    let body = format!("{}{}", sign, num);
+    let mut out = String::with_capacity(sf.prefix.len() + body.len().max(sf.width) + sf.suffix.len());
+    out.push_str(&sf.prefix);
+    if body.len() < sf.width {
+        let pad_len = sf.width - body.len();
+        if sf.left {
+            out.push_str(&body);
+            for _ in 0..pad_len { out.push(' '); }
+        } else {
+            for _ in 0..pad_len { out.push(' '); }
+            out.push_str(&body);
+        }
+    } else {
+        out.push_str(&body);
+    }
+    out.push_str(&sf.suffix);
+    out
 }
 
 #[inline(never)]
@@ -3970,20 +4905,94 @@ pub fn seq(args: &[String], io: &Io) -> i32 {
     let mut done = false;
     while i < args.len() {
         let a = args[i].as_str();
-        if !done && a == "--" { done = true; }
-        else if !done && (a == "-w" || a == "--equal-width") { equal_w = true; }
-        else if !done && (a == "-s" || a == "--separator") { i += 1; if let Some(v) = args.get(i) { sep = v.clone(); } }
-        else if !done && a.starts_with("--separator=") { sep = a[12..].to_string(); }
-        else if !done && a.starts_with("-s") && a.len() > 2 { sep = a[2..].to_string(); }
-        else if !done && (a == "-f" || a == "--format") { i += 1; fmt_str = args.get(i).cloned(); }
-        else if !done && a.starts_with("--format=") { fmt_str = Some(a[9..].to_string()); }
-        else { nums.push(a.to_string()); }
+        if !done && a == "--" {
+            done = true;
+            i += 1;
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 && !seq_looks_like_number(a) {
+            if a == "--equal-width" {
+                equal_w = true;
+            } else if a == "--separator" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => sep = v.clone(),
+                    None => { io.err("seq: option '--separator' requires an argument\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--separator=") {
+                sep = v.to_string();
+            } else if a == "--format" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => fmt_str = Some(v.clone()),
+                    None => { io.err("seq: option '--format' requires an argument\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--format=") {
+                fmt_str = Some(v.to_string());
+            } else if !a.starts_with("--") {
+                let mut chars = a[1..].chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'w' => equal_w = true,
+                        's' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                sep = rest.to_string();
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(v) => sep = v.clone(),
+                                    None => { io.err("seq: option requires an argument -- 's'\n"); return 1; }
+                                }
+                            }
+                            break;
+                        }
+                        'f' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                fmt_str = Some(rest.to_string());
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(v) => fmt_str = Some(v.clone()),
+                                    None => { io.err("seq: option requires an argument -- 'f'\n"); return 1; }
+                                }
+                            }
+                            break;
+                        }
+                        _ => {
+                            crate::applets::err_invalid_opt(io, "seq", c);
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                crate::applets::err_unrec_opt(io, "seq", a);
+                return 1;
+            }
+            i += 1;
+            continue;
+        }
+        // GNU seq stops option parsing at the first operand (`+f:s:w`).
+        done = true;
+        nums.push(a.to_string());
         i += 1;
     }
     if nums.is_empty() || nums.len() > 3 {
         io.err("seq: invalid number of operands\n");
         return 1;
     }
+    if equal_w && fmt_str.is_some() {
+        io.err("seq: format string may not be specified when printing equal width strings\n");
+        return 1;
+    }
+    let parsed_fmt = match fmt_str {
+        Some(ref f) => match parse_seq_fmt(f) {
+            Ok(sf) => Some(sf),
+            Err(e) => { io.err(&e); return 1; }
+        },
+        None => None,
+    };
     let (s_first, s_step, s_last) = match nums.len() {
         1 => ("1", "1", nums[0].as_str()),
         2 => (nums[0].as_str(), "1", nums[1].as_str()),
@@ -3992,97 +5001,125 @@ pub fn seq(args: &[String], io: &Io) -> i32 {
 
     let Some(mut out) = out_writer(io) else { return 1 };
 
-    // Fast integer path
-    if fmt_str.is_none() && !s_first.contains('.') && !s_step.contains('.') && !s_last.contains('.')
-        && !s_first.contains(['e', 'E']) && !s_step.contains(['e', 'E']) && !s_last.contains(['e', 'E'])
-    {
-        let (first, step, last) = match (s_first.parse::<i64>(), s_step.parse::<i64>(), s_last.parse::<i64>()) {
-            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-            _ => { io.err("seq: invalid floating point argument\n"); return 1; }
-        };
-        if step == 0 {
-            io.err("seq: invalid Zero increment value: '0'\n");
-            return 1;
-        }
-        let width = if equal_w {
-            let wf = format!("{}", first).len();
-            let last_hit = if (step > 0 && first <= last) || (step < 0 && first >= last) {
-                first + ((last - first) / step) * step
-            } else {
-                first
-            };
-            wf.max(format!("{}", last_hit).len())
-        } else {
-            0
-        };
-        let mut cur = first;
-        let mut first_out = true;
-        let mut buf = [0u8; 24];
-        let r = (|| -> std::io::Result<()> {
-            if !equal_w && sep == "\n" && step > 0 {
-                let mut batch = [0u8; 4096];
-                let mut bpos = 0usize;
-                while cur <= last {
-                    let s = fmt_i64(&mut buf, cur);
-                    if bpos + s.len() + 1 > batch.len() {
-                        out.write_all(&batch[..bpos])?;
-                        bpos = 0;
+    // Exact decimal / i128 path (handles integers > i64::MAX, fixed-point > 2^53, scientific notation,
+    // and exact decimal endpoint comparisons without floating-point drift).
+    if parsed_fmt.is_none() {
+        if let (Some((mf, ef, pf)), Some((ms, es, ps)), Some((ml, el, _pl))) =
+            (parse_seq_decimal(s_first), parse_seq_decimal(s_step), parse_seq_decimal(s_last))
+        {
+            let common_exp = ef.min(es).min(el).min(0);
+            let scale = (-common_exp) as u32;
+            let df = (ef - common_exp) as u32;
+            let ds = (es - common_exp) as u32;
+            let dl = (el - common_exp) as u32;
+            if scale <= 30 {
+                if let (Some(p_f), Some(p_s), Some(p_l)) = (pow10_i128(df), pow10_i128(ds), pow10_i128(dl)) {
+                    if let (Some(first), Some(step), Some(last)) = (mf.checked_mul(p_f), ms.checked_mul(p_s), ml.checked_mul(p_l)) {
+                        if step == 0 {
+                            io.err("seq: invalid Zero increment value: '0'\n");
+                            return 1;
+                        }
+                        let prec = pf.max(ps);
+                        let scale_div = pow10_i128(scale - prec as u32).unwrap_or(1);
+                        let width = if equal_w {
+                            let wf = fmt_scaled_i128(first, scale_div, prec, 0).len();
+                            let wl = fmt_scaled_i128(last, scale_div, prec, 0).len();
+                            wf.max(wl)
+                        } else {
+                            0
+                        };
+                        // Ultra-fast batch i64 path for common integer `seq 1 N`
+                        if scale == 0 && !equal_w && sep == "\n" && step > 0 {
+                            if let (Ok(f64i), Ok(s64i), Ok(l64i)) = (i64::try_from(first), i64::try_from(step), i64::try_from(last)) {
+                                let mut cur = f64i;
+                                let mut buf = [0u8; 24];
+                                let r = (|| -> std::io::Result<()> {
+                                    let mut batch = [0u8; 4096];
+                                    let mut bpos = 0usize;
+                                    while cur <= l64i {
+                                        let s = fmt_i64(&mut buf, cur);
+                                        if bpos + s.len() + 1 > batch.len() {
+                                            out.write_all(&batch[..bpos])?;
+                                            bpos = 0;
+                                        }
+                                        batch[bpos..bpos + s.len()].copy_from_slice(s);
+                                        bpos += s.len();
+                                        batch[bpos] = b'\n';
+                                        bpos += 1;
+                                        cur = match cur.checked_add(s64i) { Some(n) => n, None => break };
+                                    }
+                                    if bpos > 0 { out.write_all(&batch[..bpos])?; }
+                                    out.flush()
+                                })();
+                                return finish_w(r, 0);
+                            }
+                        }
+                        let mut cur = first;
+                        let mut first_out = true;
+                        let r = (|| -> std::io::Result<()> {
+                            while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
+                                if !first_out { out.write_all(sep.as_bytes())?; }
+                                first_out = false;
+                                let s = fmt_scaled_i128(cur, scale_div, prec, width);
+                                out.write_all(s.as_bytes())?;
+                                cur = match cur.checked_add(step) { Some(n) => n, None => break };
+                            }
+                            if !first_out { out.write_all(b"\n")?; }
+                            out.flush()
+                        })();
+                        return finish_w(r, 0);
                     }
-                    batch[bpos..bpos + s.len()].copy_from_slice(s);
-                    bpos += s.len();
-                    batch[bpos] = b'\n';
-                    bpos += 1;
-                    cur = match cur.checked_add(step) { Some(n) => n, None => break };
                 }
-                if bpos > 0 { out.write_all(&batch[..bpos])?; }
-                return out.flush();
             }
-            while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
-                if !first_out { out.write_all(sep.as_bytes())?; }
-                first_out = false;
-                if equal_w {
-                    write!(out, "{:0w$}", cur, w = width)?;
-                } else {
-                    out.write_all(fmt_i64(&mut buf, cur))?;
-                }
-                cur = match cur.checked_add(step) { Some(n) => n, None => break };
-            }
-            if !first_out { out.write_all(b"\n")?; }
-            out.flush()
-        })();
-        return finish_w(r, 0);
+        }
     }
 
-    // Float path
-    let (first, step, last) = match (s_first.parse::<f64>(), s_step.parse::<f64>(), s_last.parse::<f64>()) {
-        (Ok(a), Ok(b), Ok(c)) if a.is_finite() && b.is_finite() && c.is_finite() => (a, b, c),
-        _ => { io.err("seq: invalid floating point argument\n"); return 1; }
+    // Float / -f / hex-float path
+    let (first, h1, step, h2, last, h3) = match (parse_seq_f64(s_first), parse_seq_f64(s_step), parse_seq_f64(s_last)) {
+        (Some((a, ha)), Some((b, hb)), Some((c, hc))) => (a, ha, b, hb, c, hc),
+        _ => {
+            let bad = if parse_seq_f64(s_first).is_none() { s_first } else if parse_seq_f64(s_step).is_none() { s_step } else { s_last };
+            io.errf(format_args!("seq: invalid floating point argument: '{}'\n", bad));
+            return 1;
+        }
     };
     if step == 0.0 {
         io.err("seq: invalid Zero increment value\n");
         return 1;
     }
-    let prec = dec_places(s_first).max(dec_places(s_step));
-    let width = if equal_w {
+    let any_hex = h1 || h2 || h3;
+    let prec = if any_hex {
+        0
+    } else {
+        let p1 = parse_seq_decimal(s_first).map_or_else(|| dec_places(s_first), |x| x.2);
+        let p2 = parse_seq_decimal(s_step).map_or_else(|| dec_places(s_step), |x| x.2);
+        p1.max(p2)
+    };
+    let width = if equal_w && !any_hex {
         format!("{:.p$}", first, p = prec).len().max(format!("{:.p$}", last, p = prec).len())
     } else {
         0
     };
-    let eps = step.abs() * 1e-9;
     let mut k = 0i64;
     let mut first_out = true;
     let r = (|| -> std::io::Result<()> {
         loop {
             let v = first + (k as f64) * step;
-            if (step > 0.0 && v > last + eps) || (step < 0.0 && v < last - eps) {
+            if (step > 0.0 && v > last) || (step < 0.0 && v < last) {
                 break;
             }
             if !first_out { out.write_all(sep.as_bytes())?; }
             first_out = false;
-            if let Some(ref f) = fmt_str {
-                // Minimal printf %f/%g/%e support
-                let rendered = format_seq_f(f, v);
+            if let Some(ref sf) = parsed_fmt {
+                let rendered = format_seq_f(sf, v);
                 out.write_all(rendered.as_bytes())?;
+            } else if any_hex {
+                let s = if v.is_sign_negative() && v != 0.0 {
+                    format!("-{}", crate::builtins::c_general(v.abs(), 6, false, false))
+                } else {
+                    crate::builtins::c_general(v.abs(), 6, false, false)
+                };
+                out.write_all(s.as_bytes())?;
             } else if equal_w {
                 write!(out, "{:0w$.p$}", v, w = width, p = prec)?;
             } else {
@@ -4090,60 +5127,12 @@ pub fn seq(args: &[String], io: &Io) -> i32 {
             }
             k += 1;
             if k > 100_000_000 { break; }
-            // the step is below the precision of the numbers (`seq 1e18 1e18`, `seq 1e17 1 2e17`):
-            // the next value would print the same again, for ever
             if first + (k as f64) * step == v { break; }
         }
         if !first_out { out.write_all(b"\n")?; }
         out.flush()
     })();
     finish_w(r, 0)
-}
-
-fn format_seq_f(fmt: &str, v: f64) -> String {
-    let mut out = String::new();
-    let cs: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    while i < cs.len() {
-        if cs[i] == '%' && i + 1 < cs.len() {
-            if cs[i + 1] == '%' { out.push('%'); i += 2; continue; }
-            let mut j = i + 1;
-            let mut zero = false;
-            while j < cs.len() && matches!(cs[j], '-' | '+' | ' ' | '#' | '0') {
-                if cs[j] == '0' { zero = true; }
-                j += 1;
-            }
-            let ws = j;
-            while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
-            let width: usize = cs[ws..j].iter().collect::<String>().parse().unwrap_or(0);
-            let mut prec: Option<usize> = None;
-            if j < cs.len() && cs[j] == '.' {
-                j += 1;
-                let ps = j;
-                while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
-                prec = Some(cs[ps..j].iter().collect::<String>().parse().unwrap_or(0));
-            }
-            if j < cs.len() {
-                let spec = cs[j];
-                let s = match spec {
-                    'f' | 'F' => format!("{:.p$}", v, p = prec.unwrap_or(6)),
-                    'e' => format!("{:.p$e}", v, p = prec.unwrap_or(6)),
-                    'E' => format!("{:.p$E}", v, p = prec.unwrap_or(6)),
-                    _ => format!("{}", v),
-                };
-                if width > s.len() {
-                    let pad = if zero { '0' } else { ' ' };
-                    for _ in 0..(width - s.len()) { out.push(pad); }
-                }
-                out.push_str(&s);
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(cs[i]);
-        i += 1;
-    }
-    out
 }
 
 fn fmt_i64(buf: &mut [u8; 24], v: i64) -> &[u8] {
@@ -4162,9 +5151,664 @@ fn fmt_i64(buf: &mut [u8; 24], v: i64) -> &[u8] {
 
 // ========================================================================= expr
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExprInt {
+    neg: bool,
+    /// Little-endian base 10^9 limbs; canonical zero has `limbs.is_empty()` and `neg == false`.
+    limbs: Vec<u32>,
+}
+
+impl ExprInt {
+    const BASE: u64 = 1_000_000_000;
+
+    fn zero() -> Self { Self { neg: false, limbs: Vec::new() } }
+
+    /// Strict GNU `expr` integer grammar: `^-?[0-9]+$` (leading `+` is NOT an integer).
+    fn parse_strict(s: &str) -> Option<Self> {
+        let (neg, body) = match s.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, s),
+        };
+        if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let body = body.trim_start_matches('0');
+        if body.is_empty() {
+            return Some(Self::zero());
+        }
+        let mut limbs = Vec::with_capacity((body.len() + 8) / 9);
+        let mut end = body.len();
+        while end > 0 {
+            let start = end.saturating_sub(9);
+            let chunk: u32 = body[start..end].parse().ok()?;
+            limbs.push(chunk);
+            end = start;
+        }
+        let mut r = Self { neg, limbs };
+        r.norm();
+        Some(r)
+    }
+
+    fn norm(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn is_zero(&self) -> bool { self.limbs.is_empty() }
+
+    fn cmp_mag(a: &[u32], b: &[u32]) -> Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+    }
+
+    fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u64;
+        for i in 0..n {
+            let av = a.get(i).copied().unwrap_or(0) as u64;
+            let bv = b.get(i).copied().unwrap_or(0) as u64;
+            let s = av + bv + carry;
+            out.push((s % Self::BASE) as u32);
+            carry = s / Self::BASE;
+        }
+        if carry > 0 { out.push(carry as u32); }
+        out
+    }
+
+    /// Requires `cmp_mag(a, b) != Less`.
+    fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow = 0i64;
+        for i in 0..a.len() {
+            let av = a[i] as i64;
+            let bv = b.get(i).copied().unwrap_or(0) as i64;
+            let mut d = av - bv - borrow;
+            if d < 0 {
+                d += Self::BASE as i64;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            out.push(d as u32);
+        }
+        out
+    }
+
+    fn add(&self, o: &Self) -> Self {
+        let mut r = if self.neg == o.neg {
+            Self { neg: self.neg, limbs: Self::add_mag(&self.limbs, &o.limbs) }
+        } else {
+            match Self::cmp_mag(&self.limbs, &o.limbs) {
+                Ordering::Less => Self { neg: o.neg, limbs: Self::sub_mag(&o.limbs, &self.limbs) },
+                Ordering::Greater => Self { neg: self.neg, limbs: Self::sub_mag(&self.limbs, &o.limbs) },
+                Ordering::Equal => Self::zero(),
+            }
+        };
+        r.norm();
+        r
+    }
+
+    fn sub(&self, o: &Self) -> Self {
+        let mut neg_o = o.clone();
+        if !neg_o.is_zero() { neg_o.neg = !neg_o.neg; }
+        self.add(&neg_o)
+    }
+
+    fn mul(&self, o: &Self) -> Self {
+        if self.is_zero() || o.is_zero() { return Self::zero(); }
+        let mut out = vec![0u64; self.limbs.len() + o.limbs.len()];
+        for (i, &a) in self.limbs.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &b) in o.limbs.iter().enumerate() {
+                let prod = (a as u64) * (b as u64) + out[i + j] + carry;
+                out[i + j] = prod % Self::BASE;
+                carry = prod / Self::BASE;
+            }
+            out[i + o.limbs.len()] += carry;
+        }
+        let mut carry = 0u64;
+        let mut limbs = Vec::with_capacity(out.len() + 1);
+        for v in out {
+            let s = v + carry;
+            limbs.push((s % Self::BASE) as u32);
+            carry = s / Self::BASE;
+        }
+        if carry > 0 { limbs.push(carry as u32); }
+        let mut r = Self { neg: self.neg != o.neg, limbs };
+        r.norm();
+        r
+    }
+
+    fn cmp_val(&self, o: &Self) -> Ordering {
+        match (self.neg, o.neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => Self::cmp_mag(&self.limbs, &o.limbs),
+            (true, true) => Self::cmp_mag(&o.limbs, &self.limbs),
+        }
+    }
+
+    fn div_rem_mag(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        if Self::cmp_mag(a, b) == Ordering::Less {
+            return (Vec::new(), a.to_vec());
+        }
+        if b.len() == 1 {
+            let d = b[0] as u64;
+            let mut q = vec![0u32; a.len()];
+            let mut rem = 0u64;
+            for i in (0..a.len()).rev() {
+                let cur = rem * Self::BASE + a[i] as u64;
+                q[i] = (cur / d) as u32;
+                rem = cur % d;
+            }
+            let r = if rem == 0 { Vec::new() } else { vec![rem as u32] };
+            return (q, r);
+        }
+        // Long division in base 10^9 using binary search per quotient limb.
+        let mut q = vec![0u32; a.len()];
+        let mut rem: Vec<u32> = Vec::new();
+        let b_int = Self { neg: false, limbs: b.to_vec() };
+        for i in (0..a.len()).rev() {
+            if !rem.is_empty() || a[i] != 0 {
+                rem.insert(0, a[i]);
+            }
+            if Self::cmp_mag(&rem, b) == Ordering::Less {
+                continue;
+            }
+            let (mut lo, mut hi) = (1u64, Self::BASE - 1);
+            let mut best = 0u64;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let prod = b_int.mul(&Self { neg: false, limbs: vec![mid as u32] });
+                match Self::cmp_mag(&prod.limbs, &rem) {
+                    Ordering::Greater => hi = mid - 1,
+                    _ => {
+                        best = mid;
+                        lo = mid + 1;
+                    }
+                }
+            }
+            q[i] = best as u32;
+            let prod = b_int.mul(&Self { neg: false, limbs: vec![best as u32] });
+            rem = Self::sub_mag(&rem, &prod.limbs);
+            while rem.last() == Some(&0) { rem.pop(); }
+        }
+        (q, rem)
+    }
+
+    fn div_rem(&self, o: &Self) -> Result<(Self, Self), String> {
+        if o.is_zero() {
+            return Err("division by zero".into());
+        }
+        let (ql, rl) = Self::div_rem_mag(&self.limbs, &o.limbs);
+        let mut q = Self { neg: self.neg != o.neg, limbs: ql };
+        let mut r = Self { neg: self.neg, limbs: rl };
+        q.norm();
+        r.norm();
+        Ok((q, r))
+    }
+
+    fn to_usize_clamped(&self) -> Option<usize> {
+        if self.neg { return None; }
+        let mut acc: usize = 0;
+        for &l in self.limbs.iter().rev() {
+            acc = acc.saturating_mul(Self::BASE as usize).saturating_add(l as usize);
+        }
+        Some(acc)
+    }
+}
+
+impl std::fmt::Display for ExprInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.limbs.is_empty() {
+            return f.write_str("0");
+        }
+        if self.neg { f.write_str("-")?; }
+        let mut it = self.limbs.iter().rev();
+        if let Some(top) = it.next() {
+            write!(f, "{}", top)?;
+        }
+        for limb in it {
+            write!(f, "{:09}", limb)?;
+        }
+        Ok(())
+    }
+}
+
+// --- POSIX BRE anchored leftmost-longest matcher with backreferences for `expr` ---
+
+#[derive(Clone)]
+enum BreClassItem {
+    Ch(u32),
+    Range(u32, u32),
+    Posix(String),
+}
+
+#[derive(Clone)]
+enum BreNode {
+    Alt(Vec<BreNode>),
+    Seq(Vec<BreNode>),
+    Rep(Box<BreNode>, usize, Option<usize>),
+    Group(usize, Box<BreNode>),
+    Backref(usize),
+    Dot,
+    AnchorStart,
+    AnchorEnd,
+    Lit(u32),
+    Bracket(bool, Vec<BreClassItem>),
+}
+
+struct BreParser<'a> {
+    cs: Vec<char>,
+    pos: usize,
+    groups: usize,
+    _m: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> BreParser<'a> {
+    fn new(pat: &'a str, c_locale: bool) -> Self {
+        let cs = if c_locale {
+            crate::shell::decode_raw_bytes(pat).iter().map(|&b| b as char).collect()
+        } else {
+            pat.chars().collect()
+        };
+        Self { cs, pos: 0, groups: 0, _m: std::marker::PhantomData }
+    }
+    fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
+    fn peek2(&self) -> Option<char> { self.cs.get(self.pos + 1).copied() }
+
+    fn parse_alt(&mut self, in_group: bool) -> Result<BreNode, String> {
+        let mut branches = vec![self.parse_seq(in_group)?];
+        while self.peek() == Some('\\') && self.peek2() == Some('|') {
+            self.pos += 2;
+            branches.push(self.parse_seq(in_group)?);
+        }
+        if branches.len() == 1 { Ok(branches.pop().unwrap()) } else { Ok(BreNode::Alt(branches)) }
+    }
+
+    fn parse_seq(&mut self, in_group: bool) -> Result<BreNode, String> {
+        let mut items: Vec<BreNode> = Vec::new();
+        while self.pos < self.cs.len() {
+            let c = self.cs[self.pos];
+            if c == '\\' {
+                match self.peek2() {
+                    Some('|') => break,
+                    Some(')') => {
+                        if in_group { break; }
+                        return Err("Unmatched ) or \\)".into());
+                    }
+                    Some('(') => {
+                        self.pos += 2;
+                        self.groups += 1;
+                        let gid = self.groups;
+                        let body = self.parse_alt(true)?;
+                        if self.peek() != Some('\\') || self.peek2() != Some(')') {
+                            return Err("Unmatched ( or \\(".into());
+                        }
+                        self.pos += 2;
+                        let mut node = BreNode::Group(gid, Box::new(body));
+                        node = self.parse_quant(node)?;
+                        items.push(node);
+                        continue;
+                    }
+                    Some(d @ '1'..='9') => {
+                        let idx = (d as u8 - b'0') as usize;
+                        if idx > self.groups {
+                            return Err("Invalid back reference".into());
+                        }
+                        self.pos += 2;
+                        let mut node = BreNode::Backref(idx);
+                        node = self.parse_quant(node)?;
+                        items.push(node);
+                        continue;
+                    }
+                    Some(esc) => {
+                        self.pos += 2;
+                        let mut node = BreNode::Lit(esc as u32);
+                        node = self.parse_quant(node)?;
+                        items.push(node);
+                        continue;
+                    }
+                    None => {
+                        return Err("Trailing backslash".into());
+                    }
+                }
+            }
+            let node = match c {
+                '^' if items.is_empty() => {
+                    self.pos += 1;
+                    BreNode::AnchorStart
+                }
+                '$' if self.at_end_of_branch(in_group) => {
+                    self.pos += 1;
+                    BreNode::AnchorEnd
+                }
+                '.' => {
+                    self.pos += 1;
+                    self.parse_quant(BreNode::Dot)?
+                }
+                '*' if items.is_empty() => {
+                    self.pos += 1;
+                    self.parse_quant(BreNode::Lit('*' as u32))?
+                }
+                '[' => {
+                    let b = self.parse_bracket()?;
+                    self.parse_quant(b)?
+                }
+                _ => {
+                    self.pos += 1;
+                    self.parse_quant(BreNode::Lit(c as u32))?
+                }
+            };
+            items.push(node);
+        }
+        Ok(BreNode::Seq(items))
+    }
+
+    fn at_end_of_branch(&self, in_group: bool) -> bool {
+        let next = self.cs.get(self.pos + 1).copied();
+        match next {
+            None => true,
+            Some('\\') => {
+                let n2 = self.cs.get(self.pos + 2).copied();
+                n2 == Some('|') || (in_group && n2 == Some(')'))
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_quant(&mut self, mut node: BreNode) -> Result<BreNode, String> {
+        loop {
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    node = BreNode::Rep(Box::new(node), 0, None);
+                }
+                Some('\\') if self.peek2() == Some('+') => {
+                    self.pos += 2;
+                    node = BreNode::Rep(Box::new(node), 1, None);
+                }
+                Some('\\') if self.peek2() == Some('?') => {
+                    self.pos += 2;
+                    node = BreNode::Rep(Box::new(node), 0, Some(1));
+                }
+                Some('\\') if self.peek2() == Some('{') => {
+                    self.pos += 2;
+                    let start = self.pos;
+                    while self.pos < self.cs.len() && self.cs[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    let min: usize = self.cs[start..self.pos].iter().collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
+                    let max = if self.peek() == Some(',') {
+                        self.pos += 1;
+                        let ms = self.pos;
+                        while self.pos < self.cs.len() && self.cs[self.pos].is_ascii_digit() {
+                            self.pos += 1;
+                        }
+                        if self.pos == ms {
+                            None
+                        } else {
+                            let m: usize = self.cs[ms..self.pos].iter().collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
+                            if m < min { return Err("Invalid content of \\{\\}".into()); }
+                            Some(m)
+                        }
+                    } else {
+                        Some(min)
+                    };
+                    if self.peek() != Some('\\') || self.peek2() != Some('}') {
+                        return Err("Unmatched \\{".into());
+                    }
+                    self.pos += 2;
+                    node = BreNode::Rep(Box::new(node), min, max);
+                }
+                _ => break,
+            }
+        }
+        Ok(node)
+    }
+
+    fn parse_bracket(&mut self) -> Result<BreNode, String> {
+        self.pos += 1; // skip '['
+        let neg = if self.peek() == Some('^') { self.pos += 1; true } else { false };
+        let mut items = Vec::new();
+        let mut first = true;
+        while self.pos < self.cs.len() {
+            let c = self.cs[self.pos];
+            if c == ']' && !first {
+                self.pos += 1;
+                return Ok(BreNode::Bracket(neg, items));
+            }
+            first = false;
+            if c == '[' && self.peek2() == Some(':') {
+                if let Some(end) = (self.pos + 2..self.cs.len().saturating_sub(1)).find(|&k| self.cs[k] == ':' && self.cs[k + 1] == ']') {
+                    let cls: String = self.cs[self.pos + 2..end].iter().collect();
+                    items.push(BreClassItem::Posix(cls));
+                    self.pos = end + 2;
+                    continue;
+                }
+            }
+            self.pos += 1;
+            if self.peek() == Some('-') && self.peek2().is_some() && self.peek2() != Some(']') {
+                self.pos += 1;
+                let hi = self.cs[self.pos];
+                self.pos += 1;
+                items.push(BreClassItem::Range(c as u32, hi as u32));
+            } else {
+                items.push(BreClassItem::Ch(c as u32));
+            }
+        }
+        Err("Unmatched [ or [^".into())
+    }
+}
+
+fn bre_posix_class(cls: &str, tok: u32, c_locale: bool) -> bool {
+    if c_locale {
+        let b = tok as u8;
+        match cls {
+            "alnum" => b.is_ascii_alphanumeric(),
+            "alpha" => b.is_ascii_alphabetic(),
+            "blank" => matches!(b, b' ' | b'\t'),
+            "cntrl" => b.is_ascii_control(),
+            "digit" => b.is_ascii_digit(),
+            "graph" => b.is_ascii_graphic(),
+            "lower" => b.is_ascii_lowercase(),
+            "print" => b.is_ascii_graphic() || b == b' ',
+            "punct" => b.is_ascii_punctuation(),
+            "space" => matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
+            "upper" => b.is_ascii_uppercase(),
+            "xdigit" => b.is_ascii_hexdigit(),
+            _ => false,
+        }
+    } else {
+        let Some(c) = char::from_u32(tok) else { return false };
+        match cls {
+            "alnum" => c.is_alphanumeric(),
+            "alpha" => c.is_alphabetic(),
+            "blank" => c == ' ' || c == '\t',
+            "cntrl" => c.is_control(),
+            "digit" => c.is_ascii_digit(),
+            "graph" => !c.is_whitespace() && !c.is_control(),
+            "lower" => c.is_lowercase(),
+            "print" => !c.is_control(),
+            "punct" => c.is_ascii_punctuation(),
+            "space" => c.is_whitespace(),
+            "upper" => c.is_uppercase(),
+            "xdigit" => c.is_ascii_hexdigit(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BreState {
+    pos: usize,
+    caps: [Option<(usize, usize)>; 10],
+}
+
+fn bre_eval(node: &BreNode, hay: &[u32], st: &BreState, c_locale: bool, steps: &mut usize, out: &mut Vec<BreState>) {
+    if *steps > 200_000 { return; }
+    *steps += 1;
+    match node {
+        BreNode::Lit(ch) => {
+            if hay.get(st.pos) == Some(ch) {
+                let mut ns = st.clone();
+                ns.pos += 1;
+                out.push(ns);
+            }
+        }
+        BreNode::Dot => {
+            if st.pos < hay.len() {
+                let mut ns = st.clone();
+                ns.pos += 1;
+                out.push(ns);
+            }
+        }
+        BreNode::AnchorStart => {
+            if st.pos == 0 { out.push(st.clone()); }
+        }
+        BreNode::AnchorEnd => {
+            if st.pos == hay.len() { out.push(st.clone()); }
+        }
+        BreNode::Bracket(neg, items) => {
+            if let Some(&tok) = hay.get(st.pos) {
+                let matched = items.iter().any(|it| match it {
+                    BreClassItem::Ch(c) => tok == *c,
+                    BreClassItem::Range(lo, hi) => tok >= *lo && tok <= *hi,
+                    BreClassItem::Posix(cls) => bre_posix_class(cls, tok, c_locale),
+                });
+                if matched != *neg {
+                    let mut ns = st.clone();
+                    ns.pos += 1;
+                    out.push(ns);
+                }
+            }
+        }
+        BreNode::Backref(idx) => {
+            if let Some((a, b)) = st.caps.get(*idx).copied().flatten() {
+                let slice = &hay[a..b];
+                if hay.get(st.pos..st.pos + slice.len()) == Some(slice) {
+                    let mut ns = st.clone();
+                    ns.pos += slice.len();
+                    out.push(ns);
+                }
+            }
+        }
+        BreNode::Group(idx, body) => {
+            let start = st.pos;
+            let mut mid = Vec::new();
+            bre_eval(body, hay, st, c_locale, steps, &mut mid);
+            for mut ns in mid {
+                if *idx < ns.caps.len() {
+                    ns.caps[*idx] = Some((start, ns.pos));
+                }
+                out.push(ns);
+            }
+        }
+        BreNode::Alt(branches) => {
+            for b in branches {
+                bre_eval(b, hay, st, c_locale, steps, out);
+            }
+        }
+        BreNode::Seq(items) => {
+            let mut cur = vec![st.clone()];
+            for it in items {
+                let mut next = Vec::new();
+                for s in &cur {
+                    bre_eval(it, hay, s, c_locale, steps, &mut next);
+                }
+                if next.is_empty() { return; }
+                // Dedup identical states to avoid exponential blowup
+                next.sort_by_key(|s| (s.pos, s.caps));
+                next.dedup_by_key(|s| (s.pos, s.caps));
+                cur = next;
+            }
+            out.extend(cur);
+        }
+        BreNode::Rep(inner, min, max) => {
+            let mut cur = vec![st.clone()];
+            let mut count = 0usize;
+            loop {
+                if count >= *min {
+                    out.extend(cur.iter().cloned());
+                }
+                if max.is_some_and(|m| count >= m) {
+                    break;
+                }
+                let mut next = Vec::new();
+                for s in &cur {
+                    let before = s.pos;
+                    let mut stepped = Vec::new();
+                    bre_eval(inner, hay, s, c_locale, steps, &mut stepped);
+                    for ns in stepped {
+                        // Avoid infinite zero-width repetition loops
+                        if ns.pos > before || count < *min {
+                            next.push(ns);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                next.sort_by_key(|s| (s.pos, s.caps));
+                next.dedup_by_key(|s| (s.pos, s.caps));
+                cur = next;
+                count += 1;
+            }
+        }
+    }
+}
+
+fn expr_match(s: &str, pat: &str, c_locale: bool) -> Result<String, String> {
+    let mut parser = BreParser::new(pat, c_locale);
+    let ast = parser.parse_alt(false)?;
+    if parser.pos < parser.cs.len() {
+        return Err("Unmatched ) or \\)".into());
+    }
+    let has_group = parser.groups > 0;
+    let raw_bytes = if c_locale { Some(crate::shell::decode_raw_bytes(s)) } else { None };
+    let hay: Vec<u32> = if let Some(ref b) = raw_bytes {
+        b.iter().map(|&x| x as u32).collect()
+    } else {
+        s.chars().map(|c| c as u32).collect()
+    };
+    let init = BreState { pos: 0, caps: [None; 10] };
+    let mut results = Vec::new();
+    let mut steps = 0usize;
+    bre_eval(&ast, &hay, &init, c_locale, &mut steps, &mut results);
+    // POSIX leftmost-longest: pick maximum total match end, breaking ties by longest group 1.
+    let best = results.into_iter().max_by_key(|st| {
+        let g1_len = st.caps[1].map_or(0, |(a, b)| b - a);
+        (st.pos, g1_len)
+    });
+    if let Some(st) = best {
+        if has_group {
+            if let Some((a, b)) = st.caps[1] {
+                if let Some(ref rb) = raw_bytes {
+                    Ok(crate::shell::encode_raw_bytes(&rb[a..b]))
+                } else {
+                    Ok(hay[a..b].iter().filter_map(|&u| char::from_u32(u)).collect())
+                }
+            } else {
+                Ok(String::new())
+            }
+        } else {
+            Ok(st.pos.to_string())
+        }
+    } else if has_group {
+        Ok(String::new())
+    } else {
+        Ok("0".into())
+    }
+}
+
 struct ExprParser<'a> {
     toks: &'a [String],
     pos: usize,
+    c_locale: bool,
 }
 
 impl<'a> ExprParser<'a> {
@@ -4174,162 +5818,194 @@ impl<'a> ExprParser<'a> {
         if r.is_some() { self.pos += 1; }
         r
     }
-    fn is_truthy(s: &str) -> bool { !s.is_empty() && s != "0" && s != "-0" }
-    fn as_int(s: &str) -> Option<i64> { s.parse::<i64>().ok() }
+    fn is_truthy(s: &str) -> bool {
+        if s.is_empty() { return false; }
+        !ExprInt::parse_strict(s).is_some_and(|n| n.is_zero())
+    }
 
-    fn parse_or(&mut self) -> Result<String, String> {
-        let mut l = self.parse_and()?;
+    fn parse_or(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_and(eval)?;
         while self.peek() == Some("|") {
             self.next();
-            let r = self.parse_and()?;
-            if !Self::is_truthy(&l) {
+            let need_r = eval && !Self::is_truthy(&l);
+            let r = self.parse_and(need_r)?;
+            if need_r {
                 l = if Self::is_truthy(&r) { r } else { "0".into() };
             }
         }
         Ok(l)
     }
-    fn parse_and(&mut self) -> Result<String, String> {
-        let mut l = self.parse_cmp()?;
+    fn parse_and(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_cmp(eval)?;
         while self.peek() == Some("&") {
             self.next();
-            let r = self.parse_cmp()?;
-            if !Self::is_truthy(&l) || !Self::is_truthy(&r) { l = "0".into(); }
+            let need_r = eval && Self::is_truthy(&l);
+            let r = self.parse_cmp(need_r)?;
+            if eval && (!Self::is_truthy(&l) || !Self::is_truthy(&r)) {
+                l = "0".into();
+            }
         }
         Ok(l)
     }
-    fn parse_cmp(&mut self) -> Result<String, String> {
-        let mut l = self.parse_add()?;
-        while let Some(op @ ("=" | "==" | "!=" | "<" | "<=" | ">" | ">=")) = self.peek().map(|s| s) {
+    fn parse_cmp(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_add(eval)?;
+        while let Some(op @ ("=" | "==" | "!=" | "<" | "<=" | ">" | ">=")) = self.peek() {
             let op = op.to_string();
             self.next();
-            let r = self.parse_add()?;
-            let ord = match (Self::as_int(&l), Self::as_int(&r)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => l.cmp(&r),
-            };
-            let ok = match op.as_str() {
-                "=" | "==" => ord == Ordering::Equal,
-                "!=" => ord != Ordering::Equal,
-                "<" => ord == Ordering::Less,
-                "<=" => ord != Ordering::Greater,
-                ">" => ord == Ordering::Greater,
-                ">=" => ord != Ordering::Less,
-                _ => false,
-            };
-            l = if ok { "1".into() } else { "0".into() };
+            let r = self.parse_add(eval)?;
+            if eval {
+                let ord = match (ExprInt::parse_strict(&l), ExprInt::parse_strict(&r)) {
+                    (Some(a), Some(b)) => a.cmp_val(&b),
+                    _ => l.cmp(&r),
+                };
+                let ok = match op.as_str() {
+                    "=" | "==" => ord == Ordering::Equal,
+                    "!=" => ord != Ordering::Equal,
+                    "<" => ord == Ordering::Less,
+                    "<=" => ord != Ordering::Greater,
+                    ">" => ord == Ordering::Greater,
+                    ">=" => ord != Ordering::Less,
+                    _ => false,
+                };
+                l = if ok { "1".into() } else { "0".into() };
+            }
         }
         Ok(l)
     }
-    fn parse_add(&mut self) -> Result<String, String> {
-        let mut l = self.parse_mul()?;
+    fn parse_add(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_mul(eval)?;
         while let Some(op @ ("+" | "-")) = self.peek() {
             let op = op.to_string();
             self.next();
-            let r = self.parse_mul()?;
-            let a = Self::as_int(&l).ok_or("non-integer argument")?;
-            let b = Self::as_int(&r).ok_or("non-integer argument")?;
-            let res = if op == "+" { a.wrapping_add(b) } else { a.wrapping_sub(b) };
-            l = res.to_string();
+            let r = self.parse_mul(eval)?;
+            if eval {
+                let a = ExprInt::parse_strict(&l).ok_or("non-integer argument")?;
+                let b = ExprInt::parse_strict(&r).ok_or("non-integer argument")?;
+                let res = if op == "+" { a.add(&b) } else { a.sub(&b) };
+                l = res.to_string();
+            }
         }
         Ok(l)
     }
-    fn parse_mul(&mut self) -> Result<String, String> {
-        let mut l = self.parse_colon()?;
+    fn parse_mul(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_colon(eval)?;
         while let Some(op @ ("*" | "/" | "%")) = self.peek() {
             let op = op.to_string();
             self.next();
-            let r = self.parse_colon()?;
-            let a = Self::as_int(&l).ok_or("non-integer argument")?;
-            let b = Self::as_int(&r).ok_or("non-integer argument")?;
-            let res = match op.as_str() {
-                "*" => a.wrapping_mul(b),
-                "/" => { if b == 0 { return Err("division by zero".into()); } a / b }
-                _ => { if b == 0 { return Err("division by zero".into()); } a % b }
-            };
-            l = res.to_string();
+            let r = self.parse_colon(eval)?;
+            if eval {
+                let a = ExprInt::parse_strict(&l).ok_or("non-integer argument")?;
+                let b = ExprInt::parse_strict(&r).ok_or("non-integer argument")?;
+                let res = match op.as_str() {
+                    "*" => a.mul(&b),
+                    "/" => a.div_rem(&b)?.0,
+                    _ => a.div_rem(&b)?.1,
+                };
+                l = res.to_string();
+            }
         }
         Ok(l)
     }
-    fn parse_colon(&mut self) -> Result<String, String> {
-        let mut l = self.parse_prim()?;
+    fn parse_colon(&mut self, eval: bool) -> Result<String, String> {
+        let mut l = self.parse_prim(eval)?;
         while self.peek() == Some(":") {
             self.next();
-            let pat = self.parse_prim()?;
-            l = expr_match(&l, &pat)?;
+            let pat = self.parse_prim(eval)?;
+            if eval {
+                l = expr_match(&l, &pat, self.c_locale)?;
+            }
         }
         Ok(l)
     }
-    fn parse_prim(&mut self) -> Result<String, String> {
+    fn parse_prim(&mut self, eval: bool) -> Result<String, String> {
         let t = self.next().ok_or("syntax error: missing argument")?.to_string();
         match t.as_str() {
             "(" => {
-                let v = self.parse_or()?;
+                let v = self.parse_or(eval)?;
                 if self.next() != Some(")") { return Err("syntax error: expected ')'".into()); }
                 Ok(v)
             }
             "+" => self.next().map(|s| s.to_string()).ok_or_else(|| "syntax error".into()),
             "length" => {
-                let s = self.parse_prim()?;
-                Ok(s.chars().count().to_string())
+                let s = self.parse_prim(eval)?;
+                if !eval { return Ok(String::new()); }
+                let n = if self.c_locale { crate::shell::decode_raw_bytes(&s).len() } else { s.chars().count() };
+                Ok(n.to_string())
             }
             "match" => {
-                let s = self.parse_prim()?;
-                let p = self.parse_prim()?;
-                expr_match(&s, &p)
+                let s = self.parse_prim(eval)?;
+                let p = self.parse_prim(eval)?;
+                if !eval { return Ok(String::new()); }
+                expr_match(&s, &p, self.c_locale)
             }
             "substr" => {
-                let s = self.parse_prim()?;
-                let pos = Self::as_int(&self.parse_prim()?).ok_or("non-integer argument")?;
-                let len = Self::as_int(&self.parse_prim()?).ok_or("non-integer argument")?;
-                if pos <= 0 || len <= 0 { return Ok(String::new()); }
-                Ok(s.chars().skip((pos - 1) as usize).take(len as usize).collect())
+                let s = self.parse_prim(eval)?;
+                let pos_s = self.parse_prim(eval)?;
+                let len_s = self.parse_prim(eval)?;
+                if !eval { return Ok(String::new()); }
+                let pos = ExprInt::parse_strict(&pos_s).ok_or("non-integer argument")?;
+                let len = ExprInt::parse_strict(&len_s).ok_or("non-integer argument")?;
+                let (Some(p), Some(l)) = (pos.to_usize_clamped(), len.to_usize_clamped()) else {
+                    return Ok(String::new());
+                };
+                if p == 0 || l == 0 { return Ok(String::new()); }
+                if self.c_locale {
+                    let raw = crate::shell::decode_raw_bytes(&s);
+                    let start = (p - 1).min(raw.len());
+                    let end = start.saturating_add(l).min(raw.len());
+                    Ok(crate::shell::encode_raw_bytes(&raw[start..end]))
+                } else {
+                    Ok(s.chars().skip(p - 1).take(l).collect())
+                }
             }
             "index" => {
-                let s = self.parse_prim()?;
-                let chars = self.parse_prim()?;
-                for (idx, c) in s.chars().enumerate() {
-                    if chars.contains(c) { return Ok((idx + 1).to_string()); }
+                let s = self.parse_prim(eval)?;
+                let chars = self.parse_prim(eval)?;
+                if !eval { return Ok(String::new()); }
+                if self.c_locale {
+                    let sb = crate::shell::decode_raw_bytes(&s);
+                    let cb = crate::shell::decode_raw_bytes(&chars);
+                    for (idx, b) in sb.iter().enumerate() {
+                        if cb.contains(b) { return Ok((idx + 1).to_string()); }
+                    }
+                    Ok("0".into())
+                } else {
+                    for (idx, c) in s.chars().enumerate() {
+                        if chars.contains(c) { return Ok((idx + 1).to_string()); }
+                    }
+                    Ok("0".into())
                 }
-                Ok("0".into())
             }
             _ => Ok(t),
         }
     }
 }
 
-fn expr_match(s: &str, pat: &str) -> Result<String, String> {
-    let ere = bre_to_ere(pat);
-    let anchored = format!("^(?:{})", ere_to_rust(&ere));
-    let re = regex::Regex::new(&anchored).map_err(|e| e.to_string())?;
-    let has_group = re.captures_len() > 1;
-    if let Some(caps) = re.captures(s) {
-        if has_group {
-            Ok(caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default())
-        } else {
-            Ok(caps.get(0).map(|m| m.as_str().chars().count()).unwrap_or(0).to_string())
-        }
-    } else if has_group {
-        Ok(String::new())
-    } else {
-        Ok("0".into())
-    }
-}
-
 #[inline(never)]
-pub fn expr(args: &[String], io: &Io) -> i32 {
+pub fn expr_with_locale(args: &[String], io: &Io, c_locale: bool) -> i32 {
     let toks = if args.first().map(|s| s.as_str()) == Some("--") { &args[1..] } else { args };
     if toks.is_empty() {
         io.err("expr: missing operand\n");
         return 2;
     }
-    let mut p = ExprParser { toks, pos: 0 };
-    match p.parse_or() {
+    let mut p = ExprParser { toks, pos: 0, c_locale };
+    match p.parse_or(true) {
         Ok(val) => {
             if p.pos < p.toks.len() {
                 io.errf(format_args!("expr: syntax error: unexpected argument '{}'\n", p.toks[p.pos]));
                 return 2;
             }
-            io.outf(format_args!("{}\n", val));
+            let raw = crate::shell::decode_raw_bytes(&val);
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.extend_from_slice(&raw);
+            out.push(b'\n');
+            if let Some(mut w) = out_writer(io) {
+                if let Err(e) = w.write_all(&out).and_then(|_| w.flush()) {
+                    return if is_broken(&e) { SIGPIPE } else { 2 };
+                }
+            } else {
+                return 2;
+            }
             if ExprParser::is_truthy(&val) { 0 } else { 1 }
         }
         Err(e) => {
@@ -4341,7 +6017,7 @@ pub fn expr(args: &[String], io: &Io) -> i32 {
 
 // ========================================================================= basename / dirname / yes
 
-pub fn basename(args: &[String], io: &Io) -> i32 {
+pub fn basename_with_posix(args: &[String], io: &Io, _posixly_correct: bool) -> i32 {
     let (mut multi, mut zero) = (false, false);
     let mut suffix: Option<String> = None;
     let mut ops = Vec::new();
@@ -4351,15 +6027,37 @@ pub fn basename(args: &[String], io: &Io) -> i32 {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a.len() > 1 {
-            if a == "-a" || a == "--multiple" { multi = true; }
-            else if a == "-z" || a == "--zero" { zero = true; }
-            else if a == "-s" || a == "--suffix" { i += 1; suffix = args.get(i).cloned(); multi = true; }
-            else if let Some(v) = a.strip_prefix("--suffix=").or_else(|| a.strip_prefix("-s")) { suffix = Some(v.to_string()); multi = true; }
-            else if !a.starts_with("--") {
-                for c in a[1..].chars() {
+            if a == "--multiple" { multi = true; }
+            else if a == "--zero" { zero = true; }
+            else if a == "--suffix" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => { suffix = Some(v.clone()); multi = true; }
+                    None => { io.err("basename: option '--suffix' requires an argument\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--suffix=") {
+                suffix = Some(v.to_string());
+                multi = true;
+            } else if !a.starts_with("--") {
+                let mut chars = a[1..].chars();
+                while let Some(c) = chars.next() {
                     match c {
                         'a' => multi = true,
                         'z' => zero = true,
+                        's' => {
+                            multi = true;
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                suffix = Some(rest.to_string());
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(v) => suffix = Some(v.clone()),
+                                    None => { io.err("basename: option requires an argument -- 's'\n"); return 1; }
+                                }
+                            }
+                            break;
+                        }
                         _ => { crate::applets::err_invalid_opt(io, "basename", c); return 1; }
                     }
                 }
@@ -4368,12 +6066,18 @@ pub fn basename(args: &[String], io: &Io) -> i32 {
                 return 1;
             }
         } else {
+            // GNU basename uses "+as:z" and stops option parsing at the first operand.
+            done = true;
             ops.push(a.to_string());
         }
         i += 1;
     }
     if ops.is_empty() {
         io.err("basename: missing operand\n");
+        return 1;
+    }
+    if !multi && ops.len() > 2 {
+        io.errf(format_args!("basename: extra operand '{}'\n", ops[2]));
         return 1;
     }
     if !multi && ops.len() == 2 {
@@ -4400,17 +6104,27 @@ pub fn basename(args: &[String], io: &Io) -> i32 {
     if io.out(&out) { 0 } else { SIGPIPE }
 }
 
-pub fn dirname(args: &[String], io: &Io) -> i32 {
+pub fn dirname_with_posix(args: &[String], io: &Io, posixly_correct: bool) -> i32 {
     let mut zero = false;
     let mut ops = Vec::new();
     let mut done = false;
     for a in args {
         if !done && a == "--" { done = true; }
-        else if !done && (a == "-z" || a == "--zero") { zero = true; }
-        else if !done && a.starts_with('-') && a.len() > 1 {
-            crate::applets::err_invalid_opt_str(io, "dirname", a);
+        else if !done && a == "--zero" { zero = true; }
+        else if !done && a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            for c in a[1..].chars() {
+                if c == 'z' {
+                    zero = true;
+                } else {
+                    crate::applets::err_invalid_opt(io, "dirname", c);
+                    return 1;
+                }
+            }
+        } else if !done && a.starts_with("--") {
+            crate::applets::err_unrec_opt(io, "dirname", a);
             return 1;
         } else {
+            if posixly_correct { done = true; }
             ops.push(a.clone());
         }
     }

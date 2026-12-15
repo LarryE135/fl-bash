@@ -428,7 +428,19 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
                         'f' => {
                             explicit = true;
                             match std::fs::read_to_string(rp(&v)) {
-                                Ok(t) => patterns.extend(t.lines().map(str::to_owned)),
+                                Ok(t) => {
+                                    if !t.is_empty() {
+                                        let trimmed = t.strip_suffix('\n').unwrap_or(&t);
+                                        for line in trimmed.split('\n') {
+                                            let p = if cfg!(windows) && !o.binary_raw {
+                                                line.strip_suffix('\r').unwrap_or(line)
+                                            } else {
+                                                line
+                                            };
+                                            patterns.push(p.to_owned());
+                                        }
+                                    }
+                                }
                                 Err(e) => {
                                     eprintln!("grep: {}: {}", v, crate::shell::io_err_text(&e));
                                     return 2;
@@ -819,7 +831,8 @@ impl StreamState {
         self.offset += nread as u64;
         let cur = self.ln;
         self.ln += 1;
-        let line = if o.binary_raw || o.zero { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
+        let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+        let line = if strip_cr { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
         let is_match = if self.binary && !o.zero && memchr::memchr(0, line).is_some() {
             line.split(|&b| b == 0).any(|seg| re.is_match_ascii(seg, ascii_hint) != o.invert)
         } else {
@@ -971,7 +984,8 @@ fn grep_stream(
                 }
                 if stop.is_none() && pos < avail.len() && carry.is_empty() {
                     let slice = &avail[pos..];
-                    if re.lit.is_some() || (chunk_ascii && (o.binary_raw || memchr::memchr(b'\r', slice).is_none())) {
+                    let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+                    if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
                         if whole_file && pos == 0 && re.find_whole(slice, 0).is_none() {
                             let n = avail.len();
                             rd.consume(n);
@@ -1045,7 +1059,7 @@ fn grep_stream(
                     let end = pos + rel;
                     if fast_plain && carry.is_empty() {
                         let raw = &avail[pos..end];
-                        let line = if o.binary_raw { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
+                        let line = if cfg!(windows) && !o.binary_raw { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
                         if re.is_match_ascii(line, chunk_ascii) != o.invert {
                             state.count += 1;
                             if out.write_all(&avail[pos..=end]).is_err() {
@@ -1160,7 +1174,7 @@ fn print_line(
     if o.byte_offset { write!(out, "{}{}", off, sepc)?; }
     if let Some(re) = color_re {
         let mut last = 0usize;
-        let body = if o.binary_raw || o.zero { line } else { line.strip_suffix(b"\r").unwrap_or(line) };
+        let body = if cfg!(windows) && !o.binary_raw && !o.zero { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
         for m in re.find_iter(body) {
             if m.start() == m.end() {
                 continue;

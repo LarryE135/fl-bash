@@ -2,7 +2,7 @@
 //! Replaces `uu_date` (which pulled in `jiff` + `jiff-tzdb` + 19 `icu_*` crates + `parse_datetime`),
 //! `uu_sleep`, `uu_env`, `uu_printenv`, `uu_uname`, `uu_whoami`.
 use crate::path;
-use crate::shell::{Io, Shell};
+use crate::shell::Io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -557,12 +557,8 @@ fn tokenize_date_spec(spec: &str) -> Vec<String> {
 /// Parse common `date -d` / `touch -d` specifications -> (unix_secs, nanos).
 /// Uses calendar-accurate month/year arithmetic (overflowing day like GNU `mktime`) and rejects
 /// unrecognized trailing words instead of silently ignoring them.
-pub fn parse_date_string(spec: &str, tz_off: i64) -> Result<(i64, u32), String> {
-    parse_date_with_tz(spec, Some(tz_off), None, false)
-}
-
 #[inline(never)]
-fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, utc: bool) -> Result<(i64, u32), String> {
+pub(crate) fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, utc: bool) -> Result<(i64, u32), String> {
     let resolve_off = |t: i64| -> i64 {
         match tz_fixed {
             Some(off) => off,
@@ -1171,12 +1167,23 @@ fn printenv_common(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 
     for a in args {
         if !done && a == "--" {
             done = true;
-        } else if !done && (a == "-0" || a == "--null") {
+        } else if !done && a == "--null" {
             nul = true;
-        } else if !done && a.starts_with('-') && a.len() > 1 {
-            crate::applets::err_invalid_opt_str(io, "printenv", a);
+        } else if !done && a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            for c in a[1..].chars() {
+                if c == '0' {
+                    nul = true;
+                } else {
+                    crate::applets::err_invalid_opt(io, "printenv", c);
+                    return 2;
+                }
+            }
+        } else if !done && a.starts_with("--") {
+            crate::applets::err_unrec_opt(io, "printenv", a);
             return 2;
         } else {
+            // GNU printenv uses "+0" (never permutes options after first operand).
+            done = true;
             names.push(a.as_str());
         }
     }
@@ -1208,8 +1215,8 @@ fn printenv_common(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 
     st
 }
 
-pub fn printenv_inproc(sh: &Shell, args: &[String], io: &Io) -> i32 {
-    printenv_common(args, io, sh.export_env())
+pub fn printenv_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 {
+    printenv_common(args, io, env)
 }
 
 pub fn printenv_main(args: &[String], io: &Io) -> i32 {
@@ -1225,52 +1232,124 @@ struct EnvSpec {
     cmd_idx: usize,
 }
 
-fn parse_env_args(args: &[String], io: &Io, allow_chdir: bool) -> Result<EnvSpec, i32> {
+fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
     let mut spec = EnvSpec {
         ignore: false, nul: false, chdir: None,
         unsets: Vec::new(), sets: Vec::new(), cmd_idx: args.len(),
     };
     let mut i = 0;
+    let mut opts_done = false;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "-" || a == "-i" || a == "--ignore-environment" {
-            spec.ignore = true;
-        } else if a == "-0" || a == "--null" {
-            spec.nul = true;
-        } else if a == "-u" || a == "--unset" {
+        if !opts_done && a == "--" {
+            opts_done = true;
             i += 1;
-            match args.get(i) {
-                Some(u) => spec.unsets.push(u.clone()),
-                None => {
-                    io.err("env: option requires an argument -- 'u'\n");
-                    return Err(125);
+            continue;
+        }
+        if !opts_done && a == "-" {
+            spec.ignore = true;
+            i += 1;
+            continue;
+        }
+        if !opts_done && a.starts_with("--") {
+            if a == "--ignore-environment" {
+                spec.ignore = true;
+            } else if a == "--null" {
+                spec.nul = true;
+            } else if a == "--unset" {
+                i += 1;
+                match args.get(i) {
+                    Some(u) => spec.unsets.push(u.clone()),
+                    None => {
+                        io.err("env: option '--unset' requires an argument\n");
+                        return Err(125);
+                    }
+                }
+            } else if let Some(u) = a.strip_prefix("--unset=") {
+                spec.unsets.push(u.to_string());
+            } else if a == "--chdir" {
+                i += 1;
+                match args.get(i) {
+                    Some(d) => spec.chdir = Some(d.clone()),
+                    None => {
+                        io.err("env: option '--chdir' requires an argument\n");
+                        return Err(125);
+                    }
+                }
+            } else if let Some(d) = a.strip_prefix("--chdir=") {
+                spec.chdir = Some(d.to_string());
+            } else {
+                crate::applets::err_unrec_opt(io, "env", a);
+                return Err(125);
+            }
+            i += 1;
+            continue;
+        }
+        if !opts_done && a.starts_with('-') && a.len() > 1 {
+            let mut chars = a[1..].chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    'i' => spec.ignore = true,
+                    '0' => spec.nul = true,
+                    'u' => {
+                        let rest = chars.as_str();
+                        if !rest.is_empty() {
+                            spec.unsets.push(rest.to_string());
+                        } else {
+                            i += 1;
+                            match args.get(i) {
+                                Some(u) => spec.unsets.push(u.clone()),
+                                None => {
+                                    io.err("env: option requires an argument -- 'u'\n");
+                                    return Err(125);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    'C' => {
+                        let rest = chars.as_str();
+                        if !rest.is_empty() {
+                            spec.chdir = Some(rest.to_string());
+                        } else {
+                            i += 1;
+                            match args.get(i) {
+                                Some(d) => spec.chdir = Some(d.clone()),
+                                None => {
+                                    io.err("env: option requires an argument -- 'C'\n");
+                                    return Err(125);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => {
+                        crate::applets::err_invalid_opt(io, "env", c);
+                        return Err(125);
+                    }
                 }
             }
-        } else if let Some(u) = a.strip_prefix("--unset=").or_else(|| a.strip_prefix("-u")) {
-            spec.unsets.push(u.to_string());
-        } else if allow_chdir && (a == "-C" || a == "--chdir") {
             i += 1;
-            spec.chdir = args.get(i).cloned();
-        } else if allow_chdir && a.starts_with("--chdir=") {
-            spec.chdir = Some(a["--chdir=".len()..].to_string());
-        } else if allow_chdir && a.starts_with("-C") {
-            spec.chdir = Some(a[2..].to_string());
-        } else if a == "--" {
-            i += 1;
-            spec.cmd_idx = i;
-            break;
-        } else if a.starts_with('-') {
-            if allow_chdir {
-                crate::applets::err_unrec_opt(io, "env", a);
-            }
-            return Err(125);
-        } else if let Some((k, v)) = a.split_once('=') {
-            spec.sets.push((k.to_string(), v.to_string()));
-        } else {
-            spec.cmd_idx = i;
-            break;
+            continue;
         }
-        i += 1;
+        // Once an assignment is seen (or after `--`), no more options are parsed;
+        // consecutive NAME=VAL entries still apply before the command.
+        if let Some((k, v)) = a.split_once('=') {
+            opts_done = true;
+            spec.sets.push((k.to_string(), v.to_string()));
+            i += 1;
+            continue;
+        }
+        spec.cmd_idx = i;
+        break;
+    }
+    if spec.nul && spec.cmd_idx < args.len() {
+        io.err("env: cannot specify --null (-0) with command\n");
+        return Err(125);
+    }
+    if spec.chdir.is_some() && spec.cmd_idx >= args.len() {
+        io.err("env: must specify command with --chdir (-C)\n");
+        return Err(125);
     }
     Ok(spec)
 }
@@ -1302,22 +1381,21 @@ fn emit_env_list(map: Vec<(String, String)>, nul: bool, io: &Io) -> i32 {
     if io.out(&out) { 0 } else { 141 }
 }
 
-pub fn env_inproc(sh: &Shell, args: &[String], io: &Io) -> Option<i32> {
-    let spec = match parse_env_args(args, io, false) {
+pub fn env_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> Option<i32> {
+    let spec = match parse_env_args(args, io) {
         Ok(s) => s,
-        Err(125) if args.iter().any(|a| a == "-u" || a == "--unset") && args.last().map(|s| s.as_str()) == Some("-u") || args.last().map(|s| s.as_str()) == Some("--unset") => return Some(125),
-        Err(_) => return None,
+        Err(c) => return Some(c),
     };
     if spec.cmd_idx < args.len() {
         return None;
     }
-    let base = if spec.ignore { Vec::new() } else { sh.export_env() };
+    let base = if spec.ignore { Vec::new() } else { env };
     let map = build_env_list(base, &spec.unsets, spec.sets);
     Some(emit_env_list(map, spec.nul, io))
 }
 
 pub fn env_main(args: &[String], io: &Io) -> i32 {
-    let spec = match parse_env_args(args, io, true) {
+    let spec = match parse_env_args(args, io) {
         Ok(s) => s,
         Err(c) => return c,
     };

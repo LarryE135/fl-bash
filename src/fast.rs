@@ -77,9 +77,9 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "base64" => Some(text::base64(args, io, cwd)),
         "od" => Some(text::od(args, io, cwd)),
         "seq" => Some(text::seq(args, io)),
-        "expr" => Some(text::expr(args, io)),
-        "basename" => Some(text::basename(args, io)),
-        "dirname" => Some(text::dirname(args, io)),
+        "expr" => Some(text::expr_with_locale(args, io, tz == Some("C"))),
+        "basename" => Some(text::basename_with_posix(args, io, tz == Some("P"))),
+        "dirname" => Some(text::dirname_with_posix(args, io, tz == Some("P"))),
         "yes" => Some(text::yes(args, io)),
         // Filesystem utilities
         "mkdir" => Some(fs_ops::mkdir(args, io, cwd)),
@@ -87,12 +87,12 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "rmdir" => Some(fs_ops::rmdir(args, io, cwd)),
         "cp" => Some(fs_ops::cp(args, io, cwd)),
         "mv" => Some(fs_ops::mv(args, io, cwd)),
-        "touch" => Some(fs_ops::touch(args, io, cwd)),
+        "touch" => Some(fs_ops::touch_with_tz(args, io, cwd, tz)),
         "ls" => Some(fs_ops::ls_with_posix(args, io, cwd, tz == Some("P"))),
         "ln" => Some(fs_ops::ln(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
         "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
-        "du" => Some(fs_ops::du(args, io, cwd)),
+        "du" => Some(fs_ops::du_with_block_env(args, io, cwd, tz)),
         // System & time utilities
         "date" => Some(sys_ops::date(args, io, cwd, tz)),
         "uname" => Some(sys_ops::uname(args, io)),
@@ -141,15 +141,29 @@ fn merged_env(sh: &Shell, temps: &[(String, String)]) -> Vec<(String, String)> {
 pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io) -> Option<i32> {
     let args = &argv[1..];
     match argv[0].as_str() {
-        "printenv" => Some(sys_ops::printenv_inproc(sh, args, io)),
-        "env" => sys_ops::env_inproc(sh, args, io),
-        "date" => {
+        "printenv" => {
+            let ev = if temps.is_empty() { sh.export_env() } else { merged_env(sh, temps) };
+            Some(sys_ops::printenv_inproc(args, io, ev))
+        }
+        "env" => {
+            let ev = if temps.is_empty() { sh.export_env() } else { merged_env(sh, temps) };
+            sys_ops::env_inproc(args, io, ev)
+        }
+        "date" | "touch" => {
             let tz_tmp = temps.iter().rev().find(|(k, _)| k == "TZ").map(|(_, v)| v.clone());
             let tz = tz_tmp.or_else(|| sh.get_str("TZ"));
             try_run_stateless(argv, &sh.cwd, tz.as_deref(), io)
         }
-        "wc" | "sed" | "uniq" | "find" => try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io),
-        "ls" => {
+        "du" => {
+            let env_bs = ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| {
+                temps.iter().rev().find(|(tk, _)| tk == k).map(|(_, v)| v.clone()).or_else(|| sh.get_str(k))
+            });
+            try_run_stateless(argv, &sh.cwd, env_bs.as_deref(), io)
+        }
+        "wc" | "sed" | "uniq" | "find" | "expr" => {
+            try_run_stateless(argv, &sh.cwd, if sh.is_c_locale(temps) { Some("C") } else { None }, io)
+        }
+        "ls" | "basename" | "dirname" => {
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
             try_run_stateless(argv, &sh.cwd, if posix { Some("P") } else { None }, io)
         }

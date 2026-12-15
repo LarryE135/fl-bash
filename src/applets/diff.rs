@@ -2,8 +2,7 @@
 //! `-r` for directories, `-` for stdin, "\ No newline at end of file". Line diff with Myers'
 //! O(ND) algorithm. Exit status like GNU diff: 0 same, 1 different, 2 trouble.
 use crate::shell::Io;
-use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[inline(never)]
@@ -141,13 +140,18 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         io.err(if files.len() < 2 { "diff: missing operand\n" } else { "diff: extra operand\n" });
         return 2;
     }
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let st = diff_paths(&files[0], &files[1], &o, io, &cwd, &mut out, true);
-    io.out(&out);
+    if !out.is_empty() {
+        if let Some(mut f) = io.fds[1].as_deref() {
+            let _ = f.write_all(&out);
+            let _ = f.flush();
+        }
+    }
     st
 }
 
-fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String, top: bool) -> i32 {
+fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>, top: bool) -> i32 {
     let pa = crate::path::resolve(cwd, a);
     let pb = crate::path::resolve(cwd, b);
     let (da, db) = (a != "-" && pa.is_dir(), b != "-" && pb.is_dir());
@@ -193,8 +197,8 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
     }
     let la = split_lines(&ta, o.strip_trailing_cr);
     let lb = split_lines(&tb, o.strip_trailing_cr);
-    let ka: Vec<String> = la.iter().map(|l| key(l, o)).collect();
-    let kb: Vec<String> = lb.iter().map(|l| key(l, o)).collect();
+    let ka: Vec<(Vec<u8>, bool)> = la.iter().map(|l| key(l, o)).collect();
+    let kb: Vec<(Vec<u8>, bool)> = lb.iter().map(|l| key(l, o)).collect();
     let script = myers(&ka, &kb);
     let ignored = compute_ignored_blank(&script, &la, &lb, o.ignore_blank, o.ignore_all_ws || o.ignore_ws_amount);
     if !script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]) {
@@ -215,8 +219,8 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
         );
     }
     if let Some(ctx) = o.unified {
-        write_u_header(out, "--- ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
-        write_u_header(out, "+++ ", o.labels.get(1).map(|s| s.as_str()), &b, b_missing, cwd);
+        write_u_header(out, b"--- ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
+        write_u_header(out, b"+++ ", o.labels.get(1).map(|s| s.as_str()), &b, b_missing, cwd);
         unified(&script, &ignored, &la, &lb, ctx, out);
     } else {
         normal(&script, &ignored, &la, &lb, out);
@@ -225,7 +229,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut String,
 }
 
 #[inline(never)]
-fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
+fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> i32 {
     let mut entries: Vec<String> = std::fs::read_dir(dir_path)
         .map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -247,7 +251,7 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
 }
 
 #[inline(never)]
-fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut String) -> i32 {
+fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> i32 {
     let names = |p: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
         crate::applets::sort_strs(&mut v);
@@ -320,11 +324,11 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
 }
 
 #[inline(never)]
-fn write_u_header(out: &mut String, pfx: &str, label: Option<&str>, p: &str, missing: bool, cwd: &Path) {
-    out.push_str(pfx);
+fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, missing: bool, cwd: &Path) {
+    out.extend_from_slice(pfx);
     if let Some(lbl) = label {
-        out.push_str(lbl);
-        out.push('\n');
+        out.extend_from_slice(lbl.as_bytes());
+        out.push(b'\n');
         return;
     }
     if missing {
@@ -356,27 +360,26 @@ fn read_input(p: &str, io: &Io, cwd: &Path) -> Result<Vec<u8>, (bool, String)> {
         .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, crate::shell::io_err_text(&e)))
 }
 
-/// Lines without their "\n"; the last element records whether the file ended without newline.
+/// Raw byte lines without their "\n"; the last element records whether the file ended without newline.
 struct Line {
-    text: String,
+    text: Vec<u8>,
     no_nl: bool,
 }
 
 fn split_lines(b: &[u8], strip_cr: bool) -> Vec<Line> {
-    let s = String::from_utf8_lossy(b);
     let mut v: Vec<Line> = vec![];
-    if s.is_empty() {
+    if b.is_empty() {
         return v;
     }
-    let mut parts: Vec<&str> = s.split('\n').collect();
-    let ends_nl = s.ends_with('\n');
+    let mut parts: Vec<&[u8]> = b.split(|&x| x == b'\n').collect();
+    let ends_nl = b.ends_with(b"\n");
     if ends_nl {
         parts.pop();
     }
     let n = parts.len();
     for (i, p) in parts.into_iter().enumerate() {
-        let text = if strip_cr { p.strip_suffix('\r').unwrap_or(p) } else { p };
-        v.push(Line { text: text.to_string(), no_nl: i + 1 == n && !ends_nl });
+        let text = if strip_cr { p.strip_suffix(b"\r").unwrap_or(p) } else { p };
+        v.push(Line { text: text.to_vec(), no_nl: i + 1 == n && !ends_nl });
     }
     v
 }
@@ -386,7 +389,7 @@ fn compute_ignored_blank(script: &[Edit], a: &[Line], b: &[Line], ignore_blank: 
     if !ignore_blank {
         return ign;
     }
-    let is_blank = |s: &str| s.is_empty() || (ws_blank && s.bytes().all(|c| matches!(c, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)));
+    let is_blank = |s: &[u8]| s.is_empty() || (ws_blank && s.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)));
     let mut i = 0;
     while i < script.len() {
         if matches!(script[i], Edit::Eq(..)) {
@@ -420,34 +423,43 @@ fn compute_ignored_blank(script: &[Edit], a: &[Line], b: &[Line], ignore_blank: 
     ign
 }
 
-fn key(l: &Line, o: &Opts) -> String {
-    let mut s = l.text.clone();
-    if o.ignore_all_ws {
-        s.retain(|c| !c.is_whitespace());
+fn key(l: &Line, o: &Opts) -> (Vec<u8>, bool) {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c);
+    let mut s = if o.ignore_all_ws {
+        l.text.iter().copied().filter(|&b| !is_ws(b)).collect::<Vec<u8>>()
     } else if o.ignore_ws_amount {
-        let mut t = String::new();
+        let mut end = l.text.len();
+        while end > 0 && is_ws(l.text[end - 1]) {
+            end -= 1;
+        }
+        let mut t = Vec::with_capacity(end);
         let mut ws = false;
-        for c in s.trim_end().chars() {
-            if c.is_whitespace() {
+        for &b in &l.text[..end] {
+            if is_ws(b) {
                 ws = true;
             } else {
                 if ws {
-                    t.push(' ');
+                    t.push(b' ');
                 }
                 ws = false;
-                t.push(c);
+                t.push(b);
             }
         }
-        s = t;
-    }
+        t
+    } else {
+        l.text.clone()
+    };
     if o.ignore_case {
-        s = s.to_lowercase();
+        if let Ok(utf8) = std::str::from_utf8(&s) {
+            s = utf8.to_lowercase().into_bytes();
+        } else {
+            for b in &mut s {
+                b.make_ascii_lowercase();
+            }
+        }
     }
-    // a missing final newline is a difference
-    if l.no_nl {
-        s.push('\u{0}');
-    }
-    s
+    // Keep `no_nl` out-of-band so embedded NUL bytes never collide with missing trailing newline.
+    (s, l.no_nl)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -457,7 +469,7 @@ enum Edit {
     Ins(usize),
 }
 
-fn myers(a: &[String], b: &[String]) -> Vec<Edit> {
+fn myers<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Edit> {
     // trim common prefix / suffix first (cheap, and keeps D small)
     let mut pre = 0;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
@@ -534,16 +546,16 @@ fn myers(a: &[String], b: &[String]) -> Vec<Edit> {
     all
 }
 
-fn push_line(out: &mut String, prefix: &str, l: &Line) {
-    out.push_str(prefix);
-    out.push_str(&l.text);
-    out.push('\n');
+fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line) {
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&l.text);
+    out.push(b'\n');
     if l.no_nl {
-        out.push_str("\\ No newline at end of file\n");
+        out.extend_from_slice(b"\\ No newline at end of file\n");
     }
 }
 
-fn unified(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], ctx: usize, out: &mut String) {
+fn unified(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], ctx: usize, out: &mut Vec<u8>) {
     // indices of non-ignored changed edits
     let changes: Vec<usize> = script
         .iter()
@@ -592,16 +604,16 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], ctx: usize
             Some(y) => y + 1,
             None => prev_b(script, start),
         };
-        out.push_str("@@ -");
+        out.extend_from_slice(b"@@ -");
         if ac == 1 { let _ = write!(out, "{}", a_start); } else { let _ = write!(out, "{},{}", a_start, ac); }
-        out.push_str(" +");
+        out.extend_from_slice(b" +");
         if bc == 1 { let _ = write!(out, "{}", b_start); } else { let _ = write!(out, "{},{}", b_start, bc); }
-        out.push_str(" @@\n");
+        out.extend_from_slice(b" @@\n");
         for e in hunk {
             match *e {
-                Edit::Eq(x, _) => push_line(out, " ", &a[x]),
-                Edit::Del(x) => push_line(out, "-", &a[x]),
-                Edit::Ins(y) => push_line(out, "+", &b[y]),
+                Edit::Eq(x, _) => push_line(out, b" ", &a[x]),
+                Edit::Del(x) => push_line(out, b"-", &a[x]),
+                Edit::Ins(y) => push_line(out, b"+", &b[y]),
             }
         }
         i = j + 1;
@@ -628,7 +640,7 @@ fn prev_b(script: &[Edit], upto: usize) -> usize {
     n
 }
 
-fn normal(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], out: &mut String) {
+fn normal(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], out: &mut Vec<u8>) {
     let mut i = 0;
     let (mut na, mut nb) = (0usize, 0usize); // lines consumed so far
     while i < script.len() {
@@ -658,12 +670,12 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], out: &mut S
                     nb += ins.len();
                     continue;
                 }
-                let wr = |out: &mut String, s: usize, c: usize| {
+                let wr = |out: &mut Vec<u8>, s: usize, c: usize| {
                     if c <= 1 { let _ = write!(out, "{}", s); } else { let _ = write!(out, "{},{}", s, s + c - 1); }
                 };
                 if !dels.is_empty() && !ins.is_empty() {
                     wr(out, na + 1, dels.len());
-                    out.push('c');
+                    out.push(b'c');
                     wr(out, nb + 1, ins.len());
                 } else if !dels.is_empty() {
                     wr(out, na + 1, dels.len());
@@ -672,15 +684,15 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line], b: &[Line], out: &mut S
                     let _ = write!(out, "{}a", na);
                     wr(out, nb + 1, ins.len());
                 }
-                out.push('\n');
+                out.push(b'\n');
                 for &x in &dels {
-                    push_line(out, "< ", &a[x]);
+                    push_line(out, b"< ", &a[x]);
                 }
                 if !dels.is_empty() && !ins.is_empty() {
-                    out.push_str("---\n");
+                    out.extend_from_slice(b"---\n");
                 }
                 for &y in &ins {
-                    push_line(out, "> ", &b[y]);
+                    push_line(out, b"> ", &b[y]);
                 }
                 na += dels.len();
                 nb += ins.len();

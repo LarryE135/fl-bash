@@ -16,6 +16,8 @@ pub struct XC {
     pub s: bool,
     /// An empty quote immediately before this character starts a field.
     empty_before: bool,
+    /// Came from an unquoted list expansion ($@ / $* / ${a[@]} / ${a[*]}).
+    from_list: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +32,9 @@ struct Acc {
     fast: Option<String>,
     /// Inside an unquoted here-document: `$*` joins with `' '` (or `""` if `IFS=""`), not `IFS[0]`.
     heredoc: bool,
+    /// Inside an unquoted parameter default/alternate word (`${v:-a,b}`): unquoted literal
+    /// characters are subject to IFS field splitting.
+    split_lit: bool,
 }
 
 impl Acc {
@@ -40,13 +45,19 @@ impl Acc {
         Acc { fast: Some(String::new()), heredoc: true, ..Default::default() }
     }
     fn push_str(&mut self, s: &str, q: bool, split: bool) {
+        self.push_str_flags(s, q, split, false);
+    }
+    fn push_str_list(&mut self, s: &str) {
+        self.push_str_flags(s, false, true, true);
+    }
+    fn push_str_flags(&mut self, s: &str, q: bool, split: bool, from_list: bool) {
         if let Some(f) = &mut self.fast {
             f.push_str(s);
             return;
         }
         let mut empty_before = self.cur_q;
         for c in s.chars() {
-            self.cur.push(XC { c, q, s: split, empty_before });
+            self.cur.push(XC { c, q, s: split, empty_before, from_list });
             empty_before = false;
         }
         self.cur_q = empty_before || (q && s.is_empty());
@@ -195,7 +206,7 @@ impl Shell {
                     return Ok(());
                 }
                 // value needs splitting / globbing: same treatment as the general path below
-                let field: Vec<XC> = s.chars().map(|c| XC { c, q: false, s: true, empty_before: false }).collect();
+                let field: Vec<XC> = s.chars().map(|c| XC { c, q: false, s: true, empty_before: false, from_list: false }).collect();
                 out.extend(self.split_and_glob(vec![(field, false)], io)?);
                 return Ok(());
             }
@@ -346,7 +357,7 @@ impl Shell {
     fn expand_parts(&mut self, parts: &[WordPart], dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
         for p in parts {
             match p {
-                WordPart::Lit(t) => acc.push_str(t, dq, false),
+                WordPart::Lit(t) => acc.push_str(t, dq, !dq && acc.split_lit),
                 WordPart::SQ(t) => {
                     acc.cur_q = true;
                     acc.push_str(t, true, false);
@@ -636,69 +647,125 @@ impl Shell {
                 return Ok(());
             }
             ParamOp::Transform(t) if matches!(t, 'A' | 'a' | 'K' | 'k') => {
-                let var = self.lookup(&pe.name);
-                let whole = matches!(pe.sub, Subscript::At | Subscript::Star | Subscript::None);
-                let out: Vec<String> = match (t, var) {
-                    (_, None) => vec![],
-                    ('a', Some(v)) => {
-                        let f = v.flags();
-                        if whole && matches!(pe.sub, Subscript::At | Subscript::Star) {
-                            let n = match &v.val {
-                                Value::Arr(m) => m.len(),
-                                Value::Assoc(m) => m.len(),
-                                _ => 1,
-                            };
-                            vec![f; n]
-                        } else {
-                            vec![f]
-                        }
-                    }
-                    ('A', Some(v)) => {
-                        let flags = v.flags();
-                        let name = self.ref_name(&pe.name);
-                        let body = match &v.val {
-                            Value::Str(x) => quote_q(x),
-                            Value::Int(n) => quote_q(&n.to_string()),
-                            Value::Arr(m) => format!("({})", m.iter().map(|(k, x)| format!("[{}]={}", k, dquote(x))).collect::<Vec<_>>().join(" ")),
-                            Value::Assoc(m) => format!("({} )", m.iter().map(|(k, x)| format!("[{}]={}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")),
-                        };
-                        if flags.is_empty() {
-                            vec![format!("{}={}", name, body)]
-                        } else if matches!(pe.sub, Subscript::At) {
-                            vec!["declare".into(), format!("-{}", flags), format!("{}={}", name, body)]
-                        } else {
-                            vec![format!("declare -{} {}={}", flags, name, body)]
-                        }
-                    }
-                    (_, Some(v)) => {
-                        // K / k: key value pairs
-                        let is_assoc = matches!(&v.val, Value::Assoc(m) if !m.is_empty());
-                        let pairs: Vec<(String, String)> = match &v.val {
-                            Value::Str(x) => vec![("0".into(), x.clone())],
-                            Value::Int(n) => vec![("0".into(), n.to_string())],
-                            Value::Arr(m) => m.iter().map(|(k, x)| (k.to_string(), x.clone())).collect(),
-                            Value::Assoc(m) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
-                        };
-                        if *t == 'K' {
-                            let mut s = pairs.iter().map(|(k, x)| format!("{} {}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ");
-                            if is_assoc {
-                                s.push(' ');
+                match *t {
+                    'a' => {
+                        if matches!(pe.name.as_str(), "@" | "*") && matches!(pe.sub, Subscript::None) {
+                            let items = vec![String::new(); self.pos.len()];
+                            if !items.is_empty() {
+                                self.emit_list(items, if pe.name == "*" { 2 } else { 0 }, dq, acc);
                             }
-                            vec![s]
-                        } else {
-                            pairs.into_iter().flat_map(|(k, x)| [k, x]).collect()
+                            return Ok(());
                         }
+                        if let Some(v) = self.lookup(&pe.name) {
+                            let f = v.flags();
+                            let is_arr = matches!(v.val, Value::Arr(_) | Value::Assoc(_));
+                            if matches!(pe.sub, Subscript::At | Subscript::Star) {
+                                if is_arr {
+                                    let n = match &v.val {
+                                        Value::Arr(m) => m.len(),
+                                        Value::Assoc(m) => m.len(),
+                                        _ => 0,
+                                    };
+                                    if n > 0 {
+                                        self.emit_list(vec![f; n], u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
+                                    }
+                                } else if !v.unset && !(f.is_empty() && matches!(pe.sub, Subscript::At)) {
+                                    acc.push_str(&f, dq, !dq);
+                                }
+                            } else if !(v.unset && f.is_empty()) {
+                                acc.push_str(&f, dq, !dq);
+                            }
+                        }
+                        return Ok(());
                     }
-                };
-                if out.is_empty() {
-                    return Ok(());
+                    'A' => {
+                        if matches!(pe.name.as_str(), "@" | "*") && matches!(pe.sub, Subscript::None) {
+                            if !self.pos.is_empty() {
+                                let mut items = vec!["set".into(), "--".into()];
+                                items.extend(self.pos.iter().map(|a| quote_q(a)));
+                                self.emit_list(items, if pe.name == "*" { 2 } else { 0 }, dq, acc);
+                            }
+                            return Ok(());
+                        }
+                        if let Some(v) = self.lookup(&pe.name).cloned() {
+                            let flags = v.flags();
+                            let name = self.ref_name(&pe.name).to_string();
+                            let whole_arr = matches!(pe.sub, Subscript::At | Subscript::Star)
+                                && matches!(&v.val, Value::Arr(_) | Value::Assoc(_));
+                            if whole_arr {
+                                let rhs = if v.unset {
+                                    None
+                                } else {
+                                    Some(match &v.val {
+                                        Value::Arr(m) => format!(
+                                            "({})",
+                                            m.iter().map(|(k, x)| format!("[{}]={}", k, dquote(x))).collect::<Vec<_>>().join(" ")
+                                        ),
+                                        Value::Assoc(m) if m.is_empty() => "()".to_string(),
+                                        Value::Assoc(m) => format!(
+                                            "({} )",
+                                            m.iter().map(|(k, x)| format!("[{}]={}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")
+                                        ),
+                                        _ => unreachable!(),
+                                    })
+                                };
+                                let tail = match rhs {
+                                    Some(body) => format!("{}={}", name, body),
+                                    None => name.to_string(),
+                                };
+                                if matches!(pe.sub, Subscript::At) {
+                                    self.emit_list(vec!["declare".into(), format!("-{}", flags), tail], 0, dq, acc);
+                                } else {
+                                    acc.push_str(&format!("declare -{} {}", flags, tail), dq, !dq);
+                                }
+                            } else {
+                                let pv = self.param_value(&ParamExp { name: pe.name.clone(), sub: pe.sub.clone(), op: ParamOp::Plain }, io)?;
+                                let elem_val = match pv {
+                                    PVal::Str(s) => Some(s),
+                                    PVal::List(mut l, _) if l.len() == 1 => Some(l.remove(0)),
+                                    _ => None,
+                                };
+                                match (elem_val, flags.is_empty()) {
+                                    (Some(s), true) => acc.push_str(&format!("{}={}", name, quote_q(&s)), dq, !dq),
+                                    (Some(s), false) => acc.push_str(&format!("declare -{} {}={}", flags, name, quote_q(&s)), dq, !dq),
+                                    (None, false) => acc.push_str(&format!("declare -{} {}", flags, name), dq, !dq),
+                                    (None, true) => {}
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    'K' | 'k' => {
+                        let whole_arr = matches!(pe.sub, Subscript::At | Subscript::Star)
+                            && self.lookup(&pe.name).is_some_and(|v| !v.unset && matches!(v.val, Value::Arr(_) | Value::Assoc(_)));
+                        if whole_arr {
+                            if let Some(v) = self.lookup(&pe.name) {
+                                let is_assoc = matches!(&v.val, Value::Assoc(m) if !m.is_empty());
+                                let pairs: Vec<(String, String)> = match &v.val {
+                                    Value::Arr(m) => m.iter().map(|(k, x)| (k.to_string(), x.clone())).collect(),
+                                    Value::Assoc(m) => m.iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
+                                    _ => vec![],
+                                };
+                                if pairs.is_empty() {
+                                    return Ok(());
+                                }
+                                if *t == 'K' {
+                                    let mut s = pairs.iter().map(|(k, x)| format!("{} {}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ");
+                                    if is_assoc {
+                                        s.push(' ');
+                                    }
+                                    acc.push_str(&s, dq, !dq);
+                                } else {
+                                    let items: Vec<String> = pairs.into_iter().flat_map(|(k, x)| [k, x]).collect();
+                                    self.emit_list(items, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        // Non-whole-array `@K` / `@k` behaves identically to `@Q`: fall through.
+                    }
+                    _ => unreachable!(),
                 }
-                if out.len() == 1 {
-                    acc.push_str(&out[0], dq, !dq);
-                } else {
-                    self.emit_list(out, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
-                }
-                return Ok(());
             }
             ParamOp::Keys => {
                 let keys: Vec<String> = match self.lookup(&pe.name).filter(|v| !v.unset).map(|v| &v.val) {
@@ -756,7 +823,11 @@ impl Shell {
                             if dq && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
                                 acc.cur_q = true;
                             }
-                            return self.expand_parts(&w.parts, dq, acc, io);
+                            let prev = acc.split_lit;
+                            if !dq { acc.split_lit = true; }
+                            let r = self.expand_parts(&w.parts, dq, acc, io);
+                            acc.split_lit = prev;
+                            return r;
                         }
                     }
                     ParamOp::Alt(..) => {
@@ -764,7 +835,11 @@ impl Shell {
                             if dq && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
                                 acc.cur_q = true;
                             }
-                            return self.expand_parts(&w.parts, dq, acc, io);
+                            let prev = acc.split_lit;
+                            if !dq { acc.split_lit = true; }
+                            let r = self.expand_parts(&w.parts, dq, acc, io);
+                            acc.split_lit = prev;
+                            return r;
                         }
                         return Ok(());
                     }
@@ -811,7 +886,13 @@ impl Shell {
         let op = pe.op.clone();
         let transform = |sh: &mut Shell, s: String| -> R<String> { sh.apply_op(&op, s, io) };
         let val = match val {
-            PVal::Unset => PVal::Str(transform(self, String::new())?),
+            PVal::Unset => {
+                if matches!(op, ParamOp::Transform(_)) {
+                    PVal::Unset
+                } else {
+                    PVal::Str(transform(self, String::new())?)
+                }
+            }
             PVal::Str(s) => PVal::Str(transform(self, s)?),
             PVal::List(l, star) => {
                 if let ParamOp::Substr(off, len) = &pe.op {
@@ -1015,10 +1096,20 @@ impl Shell {
             ParamOp::Default(colon, w) | ParamOp::Alt(colon, w) | ParamOp::Assign(colon, w) | ParamOp::Error(colon, w) => {
                 let missing = if *colon { is_null } else { is_unset };
                 match op {
-                    ParamOp::Default(..) if missing => return self.expand_parts(&w.parts, dq, acc, io),
+                    ParamOp::Default(..) if missing => {
+                        let prev = acc.split_lit;
+                        if !dq { acc.split_lit = true; }
+                        let r = self.expand_parts(&w.parts, dq, acc, io);
+                        acc.split_lit = prev;
+                        return r;
+                    }
                     ParamOp::Alt(..) => {
                         if !missing {
-                            return self.expand_parts(&w.parts, dq, acc, io);
+                            let prev = acc.split_lit;
+                            if !dq { acc.split_lit = true; }
+                            let r = self.expand_parts(&w.parts, dq, acc, io);
+                            acc.split_lit = prev;
+                            return r;
                         }
                         return Ok(());
                     }
@@ -1039,7 +1130,13 @@ impl Shell {
             }
             _ => {
                 let val = match val {
-                    PVal::Unset => PVal::Str(self.apply_op(op, String::new(), io)?),
+                    PVal::Unset => {
+                        if matches!(op, ParamOp::Transform(_)) {
+                            PVal::Unset
+                        } else {
+                            PVal::Str(self.apply_op(op, String::new(), io)?)
+                        }
+                    }
                     PVal::Str(s) => PVal::Str(self.apply_op(op, s, io)?),
                     PVal::List(l, star) => {
                         let mut out = vec![];
@@ -1114,13 +1211,35 @@ impl Shell {
             }
             return;
         }
-        // unquoted $@ / $*: each element split separately
-        for (i, s) in l.iter().enumerate() {
-            if i > 0 {
-                acc.end_field();
-            }
-            acc.push_str(s, false, true);
+        // unquoted $@ / $*: when IFS is non-empty, bash joins elements with IFS[0]
+        // and splits the combined stream; when IFS is empty, each element stays separate.
+        if l.is_empty() {
+            return;
         }
+        if acc.fast.is_some() || self.ifs_str().is_empty() {
+            for (i, s) in l.iter().enumerate() {
+                if i > 0 {
+                    acc.end_field();
+                }
+                acc.push_str(s, false, true);
+            }
+            return;
+        }
+        let mut tmp = [0u8; 4];
+        let sep = self.ifs_str().chars().next().unwrap().encode_utf8(&mut tmp);
+        let joined = l.join(sep);
+        acc.push_str_list(&joined);
+    }
+
+    fn shell_is_c_locale(&self) -> bool {
+        for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let Some(v) = self.get_str(k) {
+                if !v.is_empty() {
+                    return crate::applets::text::is_c_locale_val(Some(v.as_str()));
+                }
+            }
+        }
+        false
     }
 
     fn apply_op(&mut self, op: &ParamOp, s: String, io: &Io) -> R<String> {
@@ -1191,18 +1310,33 @@ impl Shell {
                     }
                     None => None,
                 };
+                let c_loc = self.shell_is_c_locale();
                 let mut out = String::new();
                 for (i, c) in s.chars().enumerate() {
                     let sel = pat.as_ref().map_or(true, |p| p.matches(&c.to_string()));
                     if (*all || i == 0) && sel {
-                        match mode {
-                            1 => out.extend(c.to_uppercase()),
-                            0 => out.extend(c.to_lowercase()),
-                            _ => {
-                                if c.is_uppercase() {
-                                    out.extend(c.to_lowercase())
-                                } else {
-                                    out.extend(c.to_uppercase())
+                        if c_loc {
+                            match mode {
+                                1 => out.push(c.to_ascii_uppercase()),
+                                0 => out.push(c.to_ascii_lowercase()),
+                                _ => {
+                                    if c.is_ascii_uppercase() {
+                                        out.push(c.to_ascii_lowercase());
+                                    } else {
+                                        out.push(c.to_ascii_uppercase());
+                                    }
+                                }
+                            }
+                        } else {
+                            match mode {
+                                1 => out.extend(c.to_uppercase()),
+                                0 => out.extend(c.to_lowercase()),
+                                _ => {
+                                    if c.is_uppercase() {
+                                        out.extend(c.to_lowercase())
+                                    } else {
+                                        out.extend(c.to_uppercase())
+                                    }
                                 }
                             }
                         }
@@ -1213,14 +1347,21 @@ impl Shell {
                 out
             }
             ParamOp::Transform(t) => match t {
-                'Q' => quote_q(&s),
+                'Q' | 'K' | 'k' => quote_q(&s),
                 'E' => crate::builtins::interpret_escapes(&s, false).0,
                 'P' => prompt_expand(&s, self),
-                'U' => s.to_uppercase(),
-                'L' => s.to_lowercase(),
+                'U' => if self.shell_is_c_locale() { s.to_ascii_uppercase() } else { s.to_uppercase() },
+                'L' => if self.shell_is_c_locale() { s.to_ascii_lowercase() } else { s.to_lowercase() },
                 'u' => {
+                    let c_loc = self.shell_is_c_locale();
                     let mut c = s.chars();
                     match c.next() {
+                        Some(f) if c_loc => {
+                            let mut o = String::with_capacity(s.len());
+                            o.push(f.to_ascii_uppercase());
+                            o.push_str(c.as_str());
+                            o
+                        }
                         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
                         None => String::new(),
                     }
@@ -1464,6 +1605,7 @@ fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]
     let mut out = vec![];
     let mut start = 0;
     let mut after_ws = false;
+    let mut seen_delim = false;
     for (i, x) in f.iter().enumerate() {
         if !x.s || !ifs.contains(x.c) { continue; }
         let ws = matches!(x.c, ' ' | '\t' | '\n');
@@ -1473,7 +1615,11 @@ fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]
         }
         // Adjacent IFS whitespace and a non-whitespace separator count as
         // one delimiter. Two non-whitespace separators yield an empty field.
-        after_ws = ws && (has_field || after_ws);
+        // Leading IFS whitespace from unquoted $@/$*/${a[@]}/${a[*]} also
+        // absorbs one immediately following non-whitespace IFS char (bash).
+        let leading_list_ws = ws && !seen_delim && !has_field && x.from_list;
+        after_ws = ws && (has_field || after_ws || leading_list_ws);
+        if !ws { seen_delim = true; }
         start = i + 1;
     }
     if start != f.len() || trailing_quote { out.push(&f[start..]); }
@@ -1668,7 +1814,13 @@ pub fn quote_q(s: &str) -> String {
                 '\x0b' => o.push_str("\\v"),
                 '\\' => o.push_str("\\\\"),
                 '\'' => o.push_str("\\'"),
-                c if c.is_control() => { use std::fmt::Write as _; let _ = write!(o, "\\{:03o}", c as u32); }
+                c if c.is_control() => {
+                    use std::fmt::Write as _;
+                    let mut buf = [0u8; 4];
+                    for &b in c.encode_utf8(&mut buf).as_bytes() {
+                        let _ = write!(o, "\\{:03o}", b);
+                    }
+                }
                 c => o.push(c),
             }
         }

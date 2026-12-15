@@ -4,8 +4,16 @@ use crate::path;
 use crate::shell::{Flow, Io, Shell, Value, Var, R};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub const BUILTINS: &str = ": true false echo printf cd pwd export unset local declare typeset readonly set shift exit return break continue eval source . test [ read type command which hash wait trap getopts let shopt exec pushd popd dirs umask alias unalias mapfile readarray builtin kill jobs ulimit disown help times caller enable";
+
+pub fn is_special_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        ":" | "." | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset"
+    )
+}
 
 pub fn is_builtin(name: &str) -> bool {
     // asked for every simple command: a `match` (compiled to length + byte compares) instead of
@@ -339,57 +347,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             }
         }
         "shopt" => shopt(sh, args, io),
-        "pushd" => {
-            let target = match args.first() {
-                Some(t) => t.clone(),
-                None => match sh.rare.as_deref().and_then(|r| r.dir_stack.last()) {
-                    Some(d) => path::to_posix(d),
-                    None => {
-                        sh.errmsg(io, "pushd: no other directory");
-                        return Ok(1);
-                    }
-                },
-            };
-            let old = sh.cwd.clone();
-            let st = cd(sh, &[target], &Io { fds: [None, None, io.fds[2].clone(), None, None, None, None, None, None, None], extra: None });
-            if st == 0 {
-                sh.rare.get_or_insert_with(Default::default).dir_stack.push(old);
-                print_dirs(sh, io);
-            }
-            st
-        }
-        "popd" => match sh.rare.as_deref_mut().and_then(|r| r.dir_stack.pop()) {
-            Some(d) => {
-                sh.set_cwd(d);
-                print_dirs(sh, io);
-                0
-            }
-            None => {
-                sh.errmsg(io, "popd: directory stack empty");
-                1
-            }
-        },
-        "dirs" => {
-            if args.iter().any(|a| a == "-c") {
-                if let Some(r) = sh.rare.as_deref_mut() {
-                    r.dir_stack.clear();
-                }
-            } else if args.iter().any(|a| a == "-p" || a == "-v") {
-                let mut v = vec![path::to_posix(&sh.cwd)];
-                if let Some(r) = sh.rare.as_deref() {
-                    for d in r.dir_stack.iter().rev() {
-                        v.push(path::to_posix(d));
-                    }
-                }
-                let verbose = args.iter().any(|a| a == "-v");
-                for (i, d) in v.iter().enumerate() {
-                    io.out(&if verbose { format!("{:2}  {}\n", i, d) } else { format!("{}\n", d) });
-                }
-            } else {
-                print_dirs(sh, io);
-            }
-            0
-        }
+        "pushd" => pushd_builtin(sh, args, io),
+        "popd" => popd_builtin(sh, args, io),
+        "dirs" => dirs_builtin(sh, args, io),
         "mapfile" | "readarray" => return mapfile(sh, args, io),
         "kill" => kill(sh, args, io),
         "exec" => return sh.exec_builtin(argv, vec![], io),
@@ -397,16 +357,284 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
     })
 }
 
-#[inline(never)]
-fn print_dirs(sh: &Shell, io: &Io) {
-    let mut v = vec![path::to_posix(&sh.cwd)];
-    if let Some(r) = sh.rare.as_deref() {
-        for d in r.dir_stack.iter().rev() {
-            v.push(path::to_posix(d));
+fn fmt_dir_entry(sh: &Shell, d: &Path, long: bool) -> String {
+    let s = path::to_posix(d);
+    if !long {
+        if let Some(h) = sh.get_str("HOME") {
+            let h = h.trim_end_matches('/');
+            if !h.is_empty() {
+                if s == h {
+                    return "~".to_string();
+                }
+                if let Some(rest) = s.strip_prefix(h) {
+                    if rest.starts_with('/') {
+                        return format!("~{}", rest);
+                    }
+                }
+            }
         }
     }
+    s
+}
+
+fn dir_stack_entries(sh: &Shell) -> Vec<PathBuf> {
+    let mut v = vec![sh.cwd.clone()];
+    if let Some(r) = sh.rare.as_deref() {
+        for d in r.dir_stack.iter().rev() {
+            v.push(d.clone());
+        }
+    }
+    v
+}
+
+#[inline(never)]
+fn print_dirs(sh: &Shell, io: &Io) {
+    let v: Vec<String> = dir_stack_entries(sh).iter().map(|d| fmt_dir_entry(sh, d, false)).collect();
     io.out(&v.join(" "));
     io.out("\n");
+}
+
+fn parse_stack_offset(arg: &str) -> Option<(bool /* from_top */, usize)> {
+    let (from_top, rest) = if let Some(r) = arg.strip_prefix('+') {
+        (true, r)
+    } else if let Some(r) = arg.strip_prefix('-') {
+        (false, r)
+    } else {
+        return None;
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok().map(|n| (from_top, n))
+}
+
+fn resolve_stack_index(from_top: bool, n: usize, len: usize) -> Option<usize> {
+    if n >= len {
+        None
+    } else if from_top {
+        Some(n)
+    } else {
+        Some(len - 1 - n)
+    }
+}
+
+#[inline(never)]
+fn pushd_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut no_cd = false;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut done = false;
+    for a in args {
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && a == "-n" {
+            no_cd = true;
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 && parse_stack_offset(a).is_none() {
+            sh.errf(io, format_args!("pushd: {}: invalid option", a));
+            return 2;
+        }
+        operands.push(a.as_str());
+    }
+    if operands.len() > 1 {
+        sh.errmsg(io, "pushd: too many arguments");
+        return 1;
+    }
+    if operands.is_empty() {
+        let len = 1 + sh.rare.as_deref().map(|r| r.dir_stack.len()).unwrap_or(0);
+        if len < 2 {
+            sh.errmsg(io, "pushd: no other directory");
+            return 1;
+        }
+        if no_cd {
+            return 0;
+        }
+        let target_path = sh.rare.as_deref_mut().and_then(|r| r.dir_stack.pop()).unwrap();
+        let target_str = path::to_posix(&target_path);
+        let old = sh.cwd.clone();
+        sh.rare.get_or_insert_with(Default::default).dir_stack.push(old);
+        let st = cd_impl(sh, &target_str, false, false, "pushd", io);
+        if st != 0 {
+            return st;
+        }
+        print_dirs(sh, io);
+        return 0;
+    }
+    let op = operands[0];
+    if !done {
+        if let Some((from_top, n)) = parse_stack_offset(op) {
+            let mut full = dir_stack_entries(sh);
+            let Some(idx) = resolve_stack_index(from_top, n, full.len()) else {
+                sh.errf(io, format_args!("pushd: {}: directory stack index out of range", op));
+                return 1;
+            };
+            full.rotate_left(idx);
+            if no_cd {
+                // Keep cwd as slot 0; store rotated slots 1.. in dir_stack (reversed), no output (matches Bash).
+                let new_stack: Vec<PathBuf> = full[1..].iter().rev().cloned().collect();
+                sh.rare.get_or_insert_with(Default::default).dir_stack = new_stack;
+                return 0;
+            }
+            let target_str = path::to_posix(&full[0]);
+            let st = cd_impl(sh, &target_str, false, false, "pushd", io);
+            if st != 0 {
+                return st;
+            }
+            let new_stack: Vec<PathBuf> = full[1..].iter().rev().cloned().collect();
+            sh.rare.get_or_insert_with(Default::default).dir_stack = new_stack;
+            print_dirs(sh, io);
+            return 0;
+        }
+    }
+    if no_cd {
+        // Bash `pushd -n dir` stores dir as-is at index 1 without changing cwd or checking existence.
+        sh.rare.get_or_insert_with(Default::default).dir_stack.push(PathBuf::from(op));
+        print_dirs(sh, io);
+        return 0;
+    }
+    let old = sh.cwd.clone();
+    let st = cd_impl(sh, op, false, true, "pushd", io);
+    if st == 0 {
+        sh.rare.get_or_insert_with(Default::default).dir_stack.push(old);
+        print_dirs(sh, io);
+    }
+    st
+}
+
+#[inline(never)]
+fn popd_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut no_cd = false;
+    let mut offset: Option<(&str, bool, usize)> = None;
+    let mut done = false;
+    for a in args {
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && a == "-n" {
+            no_cd = true;
+            continue;
+        }
+        if let Some((from_top, n)) = parse_stack_offset(a) {
+            offset = Some((a.as_str(), from_top, n));
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 {
+            sh.errf(io, format_args!("popd: {}: invalid option", a));
+            return 2;
+        }
+        sh.errf(io, format_args!("popd: {}: invalid argument", a));
+        return 2;
+    }
+    let stack_len = sh.rare.as_deref().map(|r| r.dir_stack.len()).unwrap_or(0);
+    if stack_len == 0 {
+        sh.errmsg(io, "popd: directory stack empty");
+        return 1;
+    }
+    let total_len = 1 + stack_len;
+    let (raw, from_top, n) = offset.unwrap_or(("+0", true, 0));
+    let Some(idx) = resolve_stack_index(from_top, n, total_len) else {
+        sh.errf(io, format_args!("popd: {}: directory stack index out of range", raw));
+        return 1;
+    };
+    if idx == 0 {
+        if no_cd {
+            // `popd -n` / `popd -n +0`: drop entry 1 without changing cwd.
+            sh.rare.as_deref_mut().unwrap().dir_stack.pop();
+            print_dirs(sh, io);
+            return 0;
+        }
+        let target = sh.rare.as_deref().unwrap().dir_stack.last().unwrap().clone();
+        let target_str = path::to_posix(&target);
+        let st = cd_impl(sh, &target_str, false, false, "popd", io);
+        if st != 0 {
+            return st;
+        }
+        sh.rare.as_deref_mut().unwrap().dir_stack.pop();
+        print_dirs(sh, io);
+        return 0;
+    }
+    // idx > 0: remove entry at index idx from stack (dir_stack is stored reversed).
+    let rev_pos = stack_len - idx;
+    sh.rare.as_deref_mut().unwrap().dir_stack.remove(rev_pos);
+    print_dirs(sh, io);
+    0
+}
+
+#[inline(never)]
+fn dirs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let (mut clear, mut long, mut per_line, mut verbose) = (false, false, false, false);
+    let mut offset: Option<(&str, bool, usize)> = None;
+    let mut done = false;
+    for a in args {
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && (a.starts_with('+') || a.starts_with('-')) {
+            if let Some((from_top, n)) = parse_stack_offset(a) {
+                offset = Some((a.as_str(), from_top, n));
+                continue;
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                for c in a[1..].chars() {
+                    match c {
+                        'c' => clear = true,
+                        'l' => long = true,
+                        'p' => per_line = true,
+                        'v' => {
+                            verbose = true;
+                            per_line = true;
+                        }
+                        _ => {
+                            sh.errf(io, format_args!("dirs: -{}: invalid option", c));
+                            return 2;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        sh.errf(io, format_args!("dirs: {}: invalid number", a));
+        return 1;
+    }
+    if clear {
+        if let Some(r) = sh.rare.as_deref_mut() {
+            r.dir_stack.clear();
+        }
+        return 0;
+    }
+    let full = dir_stack_entries(sh);
+    if let Some((raw, from_top, n)) = offset {
+        let Some(idx) = resolve_stack_index(from_top, n, full.len()) else {
+            sh.errf(io, format_args!("dirs: {}: directory stack index out of range", raw));
+            return 1;
+        };
+        let disp = fmt_dir_entry(sh, &full[idx], long);
+        if verbose {
+            io.outf(format_args!("{:2}  {}\n", idx, disp));
+        } else {
+            io.outf(format_args!("{}\n", disp));
+        }
+        return 0;
+    }
+    if per_line {
+        for (i, d) in full.iter().enumerate() {
+            let disp = fmt_dir_entry(sh, d, long);
+            if verbose {
+                io.outf(format_args!("{:2}  {}\n", i, disp));
+            } else {
+                io.outf(format_args!("{}\n", disp));
+            }
+        }
+    } else {
+        let v: Vec<String> = full.iter().map(|d| fmt_dir_entry(sh, d, long)).collect();
+        io.out(&v.join(" "));
+        io.out("\n");
+    }
+    0
 }
 
 // ------------------------------------------------------------------ echo
@@ -563,6 +791,102 @@ pub fn interpret_escapes(s: &str, echo_style: bool) -> (String, bool) {
     (crate::shell::encode_raw_bytes(&bs), stop)
 }
 
+/// Parse and apply a POSIX symbolic mode string (`[ugoa]*([+-=][rwxXstugo]*)+`, comma-separated).
+/// `empty_who_mask`: mask applied when `who` is omitted (e.g. `sh.umask` for `chmod`/`mkdir`, `0` for `umask`).
+pub fn apply_symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bool) -> Result<u32, String> {
+    if spec.is_empty() {
+        return Err(format!("invalid mode: '{}'", spec));
+    }
+    let mut mode = cur;
+    for clause in spec.split(',') {
+        if clause.is_empty() {
+            return Err(format!("invalid mode: '{}'", spec));
+        }
+        let bytes = clause.as_bytes();
+        let mut i = 0;
+        let mut who: u32 = 0;
+        let mut who_explicit = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'u' => { who |= 0o700; who_explicit = true; i += 1; }
+                b'g' => { who |= 0o070; who_explicit = true; i += 1; }
+                b'o' => { who |= 0o007; who_explicit = true; i += 1; }
+                b'a' => { who |= 0o777; who_explicit = true; i += 1; }
+                _ => break,
+            }
+        }
+        if !who_explicit {
+            who = 0o777 & !empty_who_mask;
+        }
+        if i >= bytes.len() || !matches!(bytes[i], b'+' | b'-' | b'=') {
+            return Err(format!("invalid mode: '{}'", spec));
+        }
+        while i < bytes.len() {
+            let op = bytes[i];
+            if !matches!(op, b'+' | b'-' | b'=') {
+                return Err(format!("invalid mode: '{}'", spec));
+            }
+            i += 1;
+            let mut perm: u32 = 0;
+            let mut special: u32 = 0;
+            while i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'=') {
+                match bytes[i] {
+                    b'r' => perm |= 0o444,
+                    b'w' => perm |= 0o222,
+                    b'x' => perm |= 0o111,
+                    b'X' => {
+                        if is_dir || (mode & 0o111) != 0 {
+                            perm |= 0o111;
+                        }
+                    }
+                    b's' => {
+                        if (who & 0o700) != 0 { special |= 0o4000; }
+                        if (who & 0o070) != 0 { special |= 0o2000; }
+                    }
+                    b't' => {
+                        if !who_explicit || (who & 0o007) != 0 {
+                            special |= 0o1000;
+                        }
+                    }
+                    b'u' => {
+                        let bits = (mode >> 6) & 7;
+                        perm |= (bits << 6) | (bits << 3) | bits;
+                    }
+                    b'g' => {
+                        let bits = (mode >> 3) & 7;
+                        perm |= (bits << 6) | (bits << 3) | bits;
+                    }
+                    b'o' => {
+                        let bits = mode & 7;
+                        perm |= (bits << 6) | (bits << 3) | bits;
+                    }
+                    _ => return Err(format!("invalid mode: '{}'", spec)),
+                }
+                i += 1;
+            }
+            let masked = (perm & who) | special;
+            match op {
+                b'+' => mode |= masked,
+                b'-' => mode &= !masked,
+                b'=' => {
+                    let clear_special = if !who_explicit {
+                        0o7000
+                    } else {
+                        let mut cs = 0;
+                        if (who & 0o700) != 0 { cs |= 0o4000; }
+                        if (who & 0o070) != 0 { cs |= 0o2000; }
+                        if (who & 0o007) != 0 { cs |= 0o1000; }
+                        cs
+                    };
+                    mode = (mode & !(who | clear_special)) | masked;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(mode)
+}
+
 #[inline(never)]
 fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut symbolic = false;
@@ -614,53 +938,188 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         return 0;
     }
     let spec = operands[0];
-    if !spec.is_empty() && spec.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+    let new_mask = if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        if !spec.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            sh.errf(io, format_args!("umask: {}: octal number out of range", spec));
+            return 1;
+        }
         match u32::from_str_radix(spec, 8) {
-            Ok(v) if v <= 0o777 => {
-                sh.umask = v;
-                // subshells are threads: theirs stays on the thread (see umask.rs)
-                if !cfg!(test) && sh.subshell == 0 {
-                    crate::umask::set_process_umask(v);
-                } else {
-                    crate::umask::set_thread(v);
-                }
-                0
-            }
+            Ok(v) if v <= 0o777 => v,
             _ => {
                 sh.errf(io, format_args!("umask: {}: octal number out of range", spec));
-                1
+                return 1;
             }
         }
     } else {
-        sh.errf(io, format_args!("umask: {}: invalid symbolic mode or octal mask", spec));
-        1
+        let cur_perm = (!sh.umask) & 0o777;
+        match apply_symbolic_mode(cur_perm, spec, 0, false) {
+            Ok(p) => (!p) & 0o777,
+            Err(_) => {
+                sh.errf(io, format_args!("umask: {}: invalid symbolic mode or octal mask", spec));
+                return 1;
+            }
+        }
+    };
+    sh.umask = new_mask;
+    // subshells are threads: theirs stays on the thread (see umask.rs)
+    if !cfg!(test) && sh.subshell == 0 {
+        crate::umask::set_process_umask(new_mask);
+    } else {
+        crate::umask::set_thread(new_mask);
     }
+    0
 }
 
 #[inline(never)]
 fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    // Setting resource limits is unsupported on Windows; queries still report unlimited.
-    let mut has_val = false;
+    let mut hard = false;
+    let mut soft = false;
     let mut show_all = false;
+    let mut res_flag: Option<char> = None;
+    let mut val_arg: Option<&str> = None;
+    let mut done = false;
     for a in args {
-        if a == "-a" {
-            show_all = true;
-        } else if a.starts_with('-') && a.len() > 1 {
-            // option flag (query)
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 {
+            for c in a[1..].chars() {
+                match c {
+                    'H' => hard = true,
+                    'S' => soft = true,
+                    'a' => show_all = true,
+                    'b' | 'c' | 'd' | 'e' | 'f' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'P'
+                    | 'q' | 'r' | 'R' | 's' | 't' | 'T' | 'u' | 'v' | 'w' | 'x' => {
+                        res_flag = Some(c);
+                    }
+                    _ => {
+                        sh.errf(io, format_args!("ulimit: -{}: invalid option", c));
+                        return 2;
+                    }
+                }
+            }
         } else {
-            has_val = true;
+            done = true;
+            if val_arg.is_none() {
+                val_arg = Some(a.as_str());
+            }
         }
     }
-    if has_val {
-        sh.errmsg(io, "ulimit: modifying resource limits is not supported on this platform");
-        return 1;
+    let flag = res_flag.unwrap_or('f');
+    if let Some(v) = val_arg {
+        if !matches!(v, "unlimited" | "soft" | "hard") && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit())) {
+            sh.errf(io, format_args!("ulimit: {}: invalid number", v));
+            return 1;
+        }
     }
-    if show_all {
-        io.out("file size               (blocks, -f) unlimited\nopen files                      (-n) unlimited\nstack size              (kbytes, -s) unlimited\n");
-    } else {
+    #[cfg(unix)]
+    {
+        fn unix_res(flag: char) -> Option<(libc::c_int, u64)> {
+            // (RLIMIT_*, block_scale)
+            match flag {
+                'c' => Some((libc::RLIMIT_CORE as libc::c_int, 512)),
+                'd' => Some((libc::RLIMIT_DATA as libc::c_int, 1024)),
+                'f' => Some((libc::RLIMIT_FSIZE as libc::c_int, 512)),
+                'n' => Some((libc::RLIMIT_NOFILE as libc::c_int, 1)),
+                's' => Some((libc::RLIMIT_STACK as libc::c_int, 1024)),
+                't' => Some((libc::RLIMIT_CPU as libc::c_int, 1)),
+                'v' => Some((libc::RLIMIT_AS as libc::c_int, 1024)),
+                #[cfg(target_os = "linux")]
+                'l' => Some((libc::RLIMIT_MEMLOCK as libc::c_int, 1024)),
+                #[cfg(target_os = "linux")]
+                'u' => Some((libc::RLIMIT_NPROC as libc::c_int, 1)),
+                _ => None,
+            }
+        }
+        fn fmt_rlim(val: libc::rlim_t, scale: u64) -> String {
+            if val == libc::RLIM_INFINITY {
+                "unlimited".into()
+            } else {
+                ((val as u64) / scale).to_string()
+            }
+        }
+        if let Some(v) = val_arg {
+            let Some((res, scale)) = unix_res(flag) else {
+                sh.errf(io, format_args!("ulimit: -{}: cannot modify limit: unsupported resource", flag));
+                return 1;
+            };
+            let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if unsafe { libc::getrlimit(res as _, &mut rl) } != 0 {
+                sh.errmsg(io, "ulimit: cannot get limit");
+                return 1;
+            }
+            let target: libc::rlim_t = match v {
+                "unlimited" => libc::RLIM_INFINITY,
+                "soft" => rl.rlim_cur,
+                "hard" => rl.rlim_max,
+                _ => match v.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)) {
+                    Some(n) => n as libc::rlim_t,
+                    None => {
+                        sh.errf(io, format_args!("ulimit: {}: limit out of range", v));
+                        return 1;
+                    }
+                },
+            };
+            if !hard && !soft {
+                rl.rlim_cur = target;
+                rl.rlim_max = target;
+            } else {
+                if soft { rl.rlim_cur = target; }
+                if hard { rl.rlim_max = target; }
+            }
+            if unsafe { libc::setrlimit(res as _, &rl) } != 0 {
+                sh.errf(io, format_args!("ulimit: -{}: cannot modify limit: Operation not permitted", flag));
+                return 1;
+            }
+            return 0;
+        }
+        let use_hard = hard && !soft;
+        if show_all {
+            for (label, f) in [
+                ("core file size          (blocks, -c)", 'c'),
+                ("data seg size           (kbytes, -d)", 'd'),
+                ("file size               (blocks, -f)", 'f'),
+                ("open files                      (-n)", 'n'),
+                ("stack size              (kbytes, -s)", 's'),
+                ("cpu time               (seconds, -t)", 't'),
+                ("virtual memory          (kbytes, -v)", 'v'),
+            ] {
+                if let Some((res, scale)) = unix_res(f) {
+                    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                    if unsafe { libc::getrlimit(res as _, &mut rl) } == 0 {
+                        let v = if use_hard { rl.rlim_max } else { rl.rlim_cur };
+                        io.outf(format_args!("{} {}\n", label, fmt_rlim(v, scale)));
+                    }
+                }
+            }
+            return 0;
+        }
+        if let Some((res, scale)) = unix_res(flag) {
+            let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if unsafe { libc::getrlimit(res as _, &mut rl) } == 0 {
+                let v = if use_hard { rl.rlim_max } else { rl.rlim_cur };
+                io.outf(format_args!("{}\n", fmt_rlim(v, scale)));
+                return 0;
+            }
+        }
         io.out("unlimited\n");
+        return 0;
     }
-    0
+    #[cfg(not(unix))]
+    {
+        let _ = (hard, soft, flag);
+        if val_arg.is_some() {
+            sh.errmsg(io, "ulimit: modifying resource limits is not supported on this platform");
+            return 1;
+        }
+        if show_all {
+            io.out("file size               (blocks, -f) unlimited\nopen files                      (-n) unlimited\nstack size              (kbytes, -s) unlimited\n");
+        } else {
+            io.out("unlimited\n");
+        }
+        0
+    }
 }
 
 // ---------------------------------------------------------------- printf
@@ -668,12 +1127,31 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let mut args = args;
     let mut var = None;
-    if args.first().map(|s| s.as_str()) == Some("-v") && args.len() >= 2 {
-        var = Some(args[1].clone());
-        args = &args[2..];
-    }
-    if args.first().map(|s| s.as_str()) == Some("--") {
-        args = &args[1..];
+    while let Some(a) = args.first().map(|s| s.as_str()) {
+        if a == "--" {
+            args = &args[1..];
+            break;
+        }
+        if !a.starts_with('-') || a.len() == 1 {
+            break;
+        }
+        if a == "-v" {
+            if args.len() < 2 {
+                sh.errmsg(io, "printf: -v: option requires an argument");
+                sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
+                return Ok(2);
+            }
+            var = Some(args[1].clone());
+            args = &args[2..];
+        } else if let Some(rest) = a.strip_prefix("-v") {
+            var = Some(rest.to_string());
+            args = &args[1..];
+        } else {
+            let bad = a.chars().nth(1).unwrap_or('?');
+            sh.errf(io, format_args!("printf: -{}: invalid option", bad));
+            sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
+            return Ok(2);
+        }
     }
     if args.is_empty() {
         sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
@@ -708,60 +1186,354 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     Ok(st)
 }
 
-fn parse_num_arg(a: &str, errs: &mut Vec<String>) -> (i64, bool) {
-    let t = a.trim();
-    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
-        return (rest.chars().next().map_or(0, |c| c as i64), true);
-    }
-    if t.is_empty() {
-        return (0, true);
-    }
-    let (neg, body) = if let Some(b) = t.strip_prefix('-') { (true, b) } else { (false, t.strip_prefix('+').unwrap_or(t)) };
-    let v = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        i64::from_str_radix(h, 16).ok()
-    } else if body.len() > 1 && body.starts_with('0') && body.chars().all(|c| c.is_digit(8)) {
-        i64::from_str_radix(&body[1..], 8).ok()
-    } else if !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) {
-        // 64-bit range like bash: out-of-range values clamp (bash warns and still succeeds)
-        let big = body.parse::<i128>().unwrap_or(i128::MAX);
-        let signed = if neg { -big } else { big };
-        if signed > i64::MAX as i128 || signed < i64::MIN as i128 {
-            errs.push(format!("warning: {}: Numerical result out of range", a));
+fn printf_is_c_locale(sh: &Shell) -> bool {
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(v) = sh.get_str(k) {
+            if !v.is_empty() {
+                return crate::applets::text::is_c_locale_val(Some(v.as_str()));
+            }
         }
-        return (signed.clamp(i64::MIN as i128, i64::MAX as i128) as i64, true);
+    }
+    false
+}
+
+fn char_const_val(a: &str, c_locale: bool) -> Option<u64> {
+    let rest = a.strip_prefix('\'').or_else(|| a.strip_prefix('"'))?;
+    if c_locale {
+        let raw = crate::shell::decode_raw_bytes(rest);
+        Some(raw.first().copied().unwrap_or(0) as u64)
     } else {
-        body.parse::<i64>().ok()
-    };
-    match v {
-        Some(v) => (if neg { v.wrapping_neg() } else { v }, true),
-        None => {
-            // leading digits
-            let digits: String = body.chars().take_while(|c| c.is_ascii_digit()).collect();
-            errs.push(format!("{}: invalid number", a));
-            let v = digits.parse::<i64>().unwrap_or(0);
-            (if neg { -v } else { v }, false)
-        }
+        Some(rest.chars().next().map_or(0, |c| c as u32 as u64))
     }
 }
 
-fn parse_float_arg(a: &str, errs: &mut Vec<String>) -> (f64, bool) {
-    let t = a.trim();
-    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
-        return (rest.chars().next().map_or(0.0, |c| c as u32 as f64), true);
+/// Core integer prefix scanner matching C `strtoimax(..., 0)` / `strtoumax(..., 0)`.
+/// Returns `(neg, magnitude, overflow, base, leftover, had_digits)`.
+fn scan_c_int(t: &str) -> (bool, u128, bool, u32, &str, bool) {
+    let (neg, body) = if let Some(b) = t.strip_prefix('-') {
+        (true, b)
+    } else if let Some(b) = t.strip_prefix('+') {
+        (false, b)
+    } else {
+        (false, t)
+    };
+    let (base, digits_src) = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if h.as_bytes().first().is_some_and(|b| b.is_ascii_hexdigit()) {
+            (16u32, h)
+        } else {
+            // "0x..." with non-hex after 'x': strtol parses "0" with leftover "x..."
+            (10u32, body)
+        }
+    } else if body.starts_with('0') {
+        (8u32, body)
+    } else {
+        (10u32, body)
+    };
+    let mut mag: u128 = 0;
+    let mut overflow = false;
+    let mut consumed = 0usize;
+    for (idx, ch) in digits_src.char_indices() {
+        let Some(d) = ch.to_digit(base) else { break };
+        consumed = idx + ch.len_utf8();
+        match mag.checked_mul(base as u128).and_then(|v| v.checked_add(d as u128)) {
+            Some(v) => mag = v,
+            None => {
+                mag = u128::MAX;
+                overflow = true;
+            }
+        }
     }
+    let leftover = &digits_src[consumed..];
+    (neg, mag, overflow, base, leftover, consumed > 0)
+}
+
+fn parse_int_arg(a: &str, c_locale: bool, errs: &mut Vec<String>) -> (i64, bool) {
+    if let Some(v) = char_const_val(a, c_locale) {
+        return (v as i64, true);
+    }
+    if a.is_empty() {
+        return (0, true);
+    }
+    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
     if t.is_empty() {
+        errs.push(format!("{}: invalid number", a));
+        return (0, false);
+    }
+    let (neg, mag, overflow, base, leftover, had_digits) = scan_c_int(t);
+    if !had_digits {
+        errs.push(format!("{}: invalid number", a));
+        return (0, false);
+    }
+    let (val, out_of_range) = if !neg {
+        if overflow || mag > i64::MAX as u128 {
+            (i64::MAX, true)
+        } else {
+            (mag as i64, false)
+        }
+    } else {
+        let min_mag = (i64::MAX as u128) + 1;
+        if overflow || mag > min_mag {
+            (i64::MIN, true)
+        } else if mag == min_mag {
+            (i64::MIN, false)
+        } else {
+            (-(mag as i64), false)
+        }
+    };
+    if !leftover.is_empty() {
+        let msg = match base {
+            8 => format!("{}: invalid octal number", a),
+            16 => format!("{}: invalid hex number", a),
+            _ => format!("{}: invalid number", a),
+        };
+        errs.push(msg);
+        return (val, false);
+    }
+    if out_of_range {
+        errs.push(format!("warning: {}: Numerical result out of range", a));
+    }
+    (val, true)
+}
+
+fn parse_uint_arg(a: &str, c_locale: bool, errs: &mut Vec<String>) -> (u64, bool) {
+    if let Some(v) = char_const_val(a, c_locale) {
+        return (v, true);
+    }
+    if a.is_empty() {
+        return (0, true);
+    }
+    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if t.is_empty() {
+        errs.push(format!("{}: invalid number", a));
+        return (0, false);
+    }
+    let (neg, mag, overflow, base, leftover, had_digits) = scan_c_int(t);
+    if !had_digits {
+        errs.push(format!("{}: invalid number", a));
+        return (0, false);
+    }
+    let (val, out_of_range) = if overflow || mag > u64::MAX as u128 {
+        (u64::MAX, true)
+    } else if neg {
+        ((mag as u64).wrapping_neg(), false)
+    } else {
+        (mag as u64, false)
+    };
+    if !leftover.is_empty() {
+        let msg = match base {
+            8 => format!("{}: invalid octal number", a),
+            16 => format!("{}: invalid hex number", a),
+            _ => format!("{}: invalid number", a),
+        };
+        errs.push(msg);
+        return (val, false);
+    }
+    if out_of_range {
+        errs.push(format!("warning: {}: Numerical result out of range", a));
+    }
+    (val, true)
+}
+
+/// Parse a C hexadecimal floating-point prefix (`[+-]?0[xX]([0-9a-fA-F]+(\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)([pP][+-]?\d+)?`).
+/// Returns `(value, bytes_consumed)`.
+pub fn parse_hex_float_prefix(s: &str) -> Option<(f64, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    if i + 2 > b.len() || b[i] != b'0' || !matches!(b[i + 1], b'x' | b'X') {
+        return None;
+    }
+    i += 2;
+    let mut sig: u64 = 0;
+    let mut bits_used: u32 = 0;
+    let mut extra_exp: i64 = 0;
+    let mut any_digit = false;
+    let mut sticky = false;
+    let mut push_nibble = |d: u8, is_frac: bool| {
+        if sig == 0 && d == 0 {
+            if is_frac {
+                extra_exp -= 4;
+            }
+            return;
+        }
+        if bits_used <= 56 {
+            sig = (sig << 4) | (d as u64);
+            bits_used += 4;
+            if is_frac {
+                extra_exp -= 4;
+            }
+        } else {
+            if d != 0 {
+                sticky = true;
+            }
+            if !is_frac {
+                extra_exp += 4;
+            }
+        }
+    };
+    while i < b.len() && b[i].is_ascii_hexdigit() {
+        any_digit = true;
+        let d = (b[i] as char).to_digit(16).unwrap() as u8;
+        push_nibble(d, false);
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            any_digit = true;
+            let d = (b[i] as char).to_digit(16).unwrap() as u8;
+            push_nibble(d, true);
+            i += 1;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    let mut p_exp: i64 = 0;
+    if i < b.len() && matches!(b[i], b'p' | b'P') {
+        let save = i;
+        i += 1;
+        let mut eneg = false;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            eneg = b[i] == b'-';
+            i += 1;
+        }
+        let estart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            p_exp = p_exp.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+            i += 1;
+        }
+        if i == estart {
+            i = save;
+            p_exp = 0;
+        } else if eneg {
+            p_exp = -p_exp;
+        }
+    }
+    let mut val = if sig == 0 {
+        0.0f64
+    } else {
+        let mut v = sig as f64;
+        if sticky {
+            v += 0.5;
+        }
+        let mut exp = p_exp.saturating_add(extra_exp);
+        if exp > 2048 {
+            f64::INFINITY
+        } else if exp < -2048 {
+            0.0
+        } else {
+            while exp > 1000 {
+                v *= 2.0f64.powi(1000);
+                exp -= 1000;
+            }
+            while exp < -1000 {
+                v *= 2.0f64.powi(-1000);
+                exp += 1000;
+            }
+            v * 2.0f64.powi(exp as i32)
+        }
+    };
+    if neg {
+        val = -val;
+    }
+    Some((val, i))
+}
+
+/// Scan longest valid C `strtod` floating-point prefix. Returns `(value, bytes_consumed)`.
+fn scan_c_float_prefix(s: &str) -> Option<(f64, usize)> {
+    if let Some(res) = parse_hex_float_prefix(s) {
+        return Some(res);
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let rem = &s[i..];
+    let lower_head: String = rem.chars().take(8).map(|c| c.to_ascii_lowercase()).collect();
+    if lower_head.starts_with("infinity") {
+        let end = i + 8;
+        return s[..end].parse::<f64>().ok().map(|v| (v, end));
+    }
+    if lower_head.starts_with("inf") {
+        let end = i + 3;
+        return s[..end].parse::<f64>().ok().map(|v| (v, end));
+    }
+    if lower_head.starts_with("nan") {
+        let mut end = i + 3;
+        if end < b.len() && b[end] == b'(' {
+            let mut k = end + 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b')' {
+                end = k + 1;
+            }
+        }
+        let v = if s.starts_with('-') { -f64::NAN } else { f64::NAN };
+        return Some((v, end));
+    }
+    let dstart = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i > dstart;
+    let mut frac_digits = false;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let fstart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = i > fstart;
+    }
+    if !int_digits && !frac_digits {
+        return None;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let estart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == estart {
+            i = save;
+        }
+    }
+    let val = s[..i].parse::<f64>().ok()?;
+    Some((val, i))
+}
+
+fn parse_float_arg(a: &str, c_locale: bool, errs: &mut Vec<String>) -> (f64, bool) {
+    if let Some(v) = char_const_val(a, c_locale) {
+        return (v as f64, true);
+    }
+    if a.is_empty() {
         return (0.0, true);
     }
-    match t.parse::<f64>() {
-        Ok(v) => (v, true),
-        Err(_) => {
-            let (i, ok) = parse_num_arg(t, &mut vec![]);
-            if ok {
-                (i as f64, true)
-            } else {
-                errs.push(format!("{}: invalid number", a));
-                (0.0, false)
-            }
+    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if t.is_empty() {
+        errs.push(format!("{}: invalid number", a));
+        return (0.0, false);
+    }
+    match scan_c_float_prefix(t) {
+        Some((v, n)) if n == t.len() => (v, true),
+        Some((v, _)) => {
+            errs.push(format!("{}: invalid number", a));
+            (v, false)
+        }
+        None => {
+            errs.push(format!("{}: invalid number", a));
+            (0.0, false)
         }
     }
 }
@@ -820,7 +1592,7 @@ pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
 
 #[cold]
 #[inline(never)]
-fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
+pub fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
     let hex_digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
     let px = if upper { "0X" } else { "0x" };
     let pp = if upper { 'P' } else { 'p' };
@@ -949,6 +1721,7 @@ pub fn shell_quote(s: &str) -> String {
 /// Byte-accurate printf formatter. Returns (raw output bytes, status, error messages).
 fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<String>) {
     let f: Vec<char> = fmt.chars().collect();
+    let c_locale = printf_is_c_locale(sh);
     let mut out: Vec<u8> = Vec::new();
     let mut ai = 0usize;
     let mut st = 0;
@@ -994,6 +1767,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             out.push((v & 0xff) as u8);
                             i = p;
                         } else {
+                            errs.push("missing hex digit for \\x".into());
                             out.extend_from_slice(b"\\x");
                             i += 2;
                         }
@@ -1013,6 +1787,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
                             i = p;
                         } else {
+                            errs.push(format!("missing unicode digit for \\{}", f[j]));
                             out.push(b'\\');
                             push_char_raw(&mut out, f[j]);
                             i += 2;
@@ -1048,7 +1823,10 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             const MAX_PRINTF_PAD: usize = 1024 * 1024;
             let mut width: Option<usize> = None;
             if j < f.len() && f[j] == '*' {
-                let (w, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
+                let (w, ok) = parse_int_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), c_locale, &mut errs);
+                if !ok {
+                    st = 1;
+                }
                 ai += 1;
                 used_arg = true;
                 if w < 0 {
@@ -1076,7 +1854,10 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             if j < f.len() && f[j] == '.' {
                 j += 1;
                 if j < f.len() && f[j] == '*' {
-                    let (p, _) = parse_num_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), &mut errs);
+                    let (p, ok) = parse_int_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), c_locale, &mut errs);
+                    if !ok {
+                        st = 1;
+                    }
                     ai += 1;
                     used_arg = true;
                     prec = if p < 0 { None } else { Some((p as usize).min(MAX_PRINTF_PAD)) };
@@ -1111,7 +1892,13 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             .unwrap_or(0);
                         let t = match arg.map(str::trim) {
                             None | Some("") | Some("-1") | Some("-2") => now,
-                            Some(a) => parse_num_arg(a, &mut errs).0,
+                            Some(a) => {
+                                let (n, ok) = parse_int_arg(a, c_locale, &mut errs);
+                                if !ok {
+                                    st = 1;
+                                }
+                                n
+                            }
                         };
                         let mut body = strftime_utc(&tf, t);
                         if let Some(p) = prec {
@@ -1184,8 +1971,52 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     let raw = crate::shell::decode_raw_bytes(a);
                     raw.first().map(|&b| vec![b]).unwrap_or_default()
                 }
-                'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
-                    let (v, ok) = parse_num_arg(arg.unwrap_or("0"), &mut errs);
+                'd' | 'i' => {
+                    let (v, ok) = parse_int_arg(arg.unwrap_or("0"), c_locale, &mut errs);
+                    if !ok {
+                        st = 1;
+                    }
+                    let mut digits = if v == 0 && prec == Some(0) {
+                        String::new()
+                    } else {
+                        v.unsigned_abs().to_string()
+                    };
+                    if let Some(p) = prec {
+                        if digits.len() < p {
+                            let mut z = "0".repeat(p - digits.len());
+                            z.push_str(&digits);
+                            digits = z;
+                        }
+                    }
+                    let sign = if v < 0 {
+                        "-"
+                    } else if flags.contains('+') {
+                        "+"
+                    } else if flags.contains(' ') {
+                        " "
+                    } else {
+                        ""
+                    };
+                    if zero && prec.is_none() {
+                        let w = width.unwrap_or(0);
+                        let cur = sign.len() + digits.len();
+                        if cur < w {
+                            let mut z = "0".repeat(w - cur);
+                            z.push_str(&digits);
+                            digits = z;
+                        }
+                    }
+                    if sign.is_empty() {
+                        digits.into_bytes()
+                    } else {
+                        let mut b = Vec::with_capacity(sign.len() + digits.len());
+                        b.extend_from_slice(sign.as_bytes());
+                        b.extend_from_slice(digits.as_bytes());
+                        b
+                    }
+                }
+                'u' | 'x' | 'X' | 'o' => {
+                    let (v, ok) = parse_uint_arg(arg.unwrap_or("0"), c_locale, &mut errs);
                     if !ok {
                         st = 1;
                     }
@@ -1196,8 +2027,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             'x' => format!("{:x}", v),
                             'X' => format!("{:X}", v),
                             'o' => format!("{:o}", v),
-                            'u' => (v as u64).to_string(),
-                            _ => v.unsigned_abs().to_string(),
+                            _ => v.to_string(),
                         }
                     };
                     if let Some(p) = prec {
@@ -1219,40 +2049,26 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     } else {
                         ""
                     };
-                    let sign = if matches!(conv, 'd' | 'i') {
-                        if v < 0 {
-                            "-"
-                        } else if flags.contains('+') {
-                            "+"
-                        } else if flags.contains(' ') {
-                            " "
-                        } else {
-                            ""
-                        }
-                    } else {
-                        ""
-                    };
                     if zero && prec.is_none() {
                         let w = width.unwrap_or(0);
-                        let cur = sign.len() + alt_prefix.len() + digits.len();
+                        let cur = alt_prefix.len() + digits.len();
                         if cur < w {
                             let mut z = "0".repeat(w - cur);
                             z.push_str(&digits);
                             digits = z;
                         }
                     }
-                    if sign.is_empty() && alt_prefix.is_empty() {
+                    if alt_prefix.is_empty() {
                         digits.into_bytes()
                     } else {
-                        let mut b = Vec::with_capacity(sign.len() + alt_prefix.len() + digits.len());
-                        b.extend_from_slice(sign.as_bytes());
+                        let mut b = Vec::with_capacity(alt_prefix.len() + digits.len());
                         b.extend_from_slice(alt_prefix.as_bytes());
                         b.extend_from_slice(digits.as_bytes());
                         b
                     }
                 }
                 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
-                    let (v, ok) = parse_float_arg(arg.unwrap_or("0"), &mut errs);
+                    let (v, ok) = parse_float_arg(arg.unwrap_or("0"), c_locale, &mut errs);
                     if !ok {
                         st = 1;
                     }
@@ -1271,7 +2087,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
                         }
                     };
-                    let sign = if v.is_sign_negative() && !v.is_nan() && (v != 0.0 || v.is_infinite() || matches!(conv, 'a' | 'A')) {
+                    let sign = if v.is_sign_negative() && !v.is_nan() {
                         "-"
                     } else if flags.contains('+') {
                         "+"
@@ -1323,45 +2139,94 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
 
 // -------------------------------------------------------------------- cd
 
-#[inline(never)]
-fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    let mut args: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-L" | "-P" | "-e" | "-@")).collect();
-    if args.first().map(|s| s.as_str()) == Some("--") {
-        args.remove(0);
+fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return Ok(PathBuf::from(stripped));
+            }
+        }
     }
+    Ok(c)
+}
+
+fn cd_allows_cdpath(target: &str) -> bool {
+    if target.is_empty() || target == "-" || target == "." || target == ".." {
+        return false;
+    }
+    if target.starts_with('/') || target.starts_with("./") || target.starts_with("../") {
+        return false;
+    }
+    if path::IS_WIN {
+        let b = target.as_bytes();
+        if target.starts_with('\\') || target.starts_with(".\\") || target.starts_with("..\\") {
+            return false;
+        }
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return false;
+        }
+    }
+    true
+}
+
+fn cd_impl(sh: &mut Shell, target: &str, physical: bool, use_cdpath: bool, cmd_name: &str, io: &Io) -> i32 {
     let mut print = false;
-    let target = match args.first() {
-        None => match sh.get_str("HOME") {
-            Some(h) => h,
-            None => {
-                sh.errmsg(io, "cd: HOME not set");
-                return 1;
+    let mut resolved: Option<PathBuf> = None;
+
+    if use_cdpath && cd_allows_cdpath(target) {
+        if let Some(cdpath) = sh.get_str("CDPATH") {
+            if !cdpath.is_empty() {
+                for entry in cdpath.split(':') {
+                    let cand = if entry.is_empty() {
+                        path::resolve(&sh.cwd, target)
+                    } else {
+                        let base = path::resolve(&sh.cwd, entry);
+                        path::resolve(&base, target)
+                    };
+                    let check = if physical {
+                        canonicalize_clean(&cand).ok()
+                    } else {
+                        let norm = path::normalize(&cand);
+                        if norm.is_dir() { Some(norm) } else { None }
+                    };
+                    if let Some(dir) = check {
+                        if dir.is_dir() && std::fs::read_dir(&dir).is_ok() {
+                            if !entry.is_empty() {
+                                print = true;
+                            }
+                            resolved = Some(dir);
+                            break;
+                        }
+                    }
+                }
             }
-        },
-        Some(a) if a.as_str() == "-" => match sh.get_str("OLDPWD") {
-            Some(o) => {
-                print = true;
-                o
-            }
-            None => {
-                sh.errmsg(io, "cd: OLDPWD not set");
-                return 1;
-            }
-        },
-        Some(a) => (*a).clone(),
-    };
-    if args.len() > 1 {
-        sh.errmsg(io, "cd: too many arguments");
-        return 1;
+        }
     }
-    let p = path::normalize(&path::resolve(&sh.cwd, &target));
+
+    let p = match resolved {
+        Some(dir) => dir,
+        None => {
+            let cand = path::resolve(&sh.cwd, target);
+            if physical {
+                match canonicalize_clean(&cand) {
+                    Ok(c) => c,
+                    Err(_) => path::normalize(&cand),
+                }
+            } else {
+                path::normalize(&cand)
+            }
+        }
+    };
     if !p.is_dir() {
         let why = if p.exists() { "Not a directory" } else { "No such file or directory" };
-        sh.errf(io, format_args!("cd: {}: {}", target, why));
+        sh.errf(io, format_args!("{}: {}: {}", cmd_name, target, why));
         return 1;
     }
     if std::fs::read_dir(&p).is_err() {
-        sh.errf(io, format_args!("cd: {}: Permission denied", target));
+        sh.errf(io, format_args!("{}: {}: Permission denied", cmd_name, target));
         return 1;
     }
     sh.set_cwd(p);
@@ -1369,6 +2234,71 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         io.outf(format_args!("{}\n", path::to_posix(&sh.cwd)));
     }
     0
+}
+
+#[inline(never)]
+fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut physical = false;
+    let mut operands: Vec<&String> = Vec::new();
+    let mut done = false;
+    for a in args {
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 {
+            for c in a[1..].chars() {
+                match c {
+                    'L' => physical = false,
+                    'P' => physical = true,
+                    'e' | '@' => {}
+                    _ => {
+                        sh.errf(io, format_args!("cd: -{}: invalid option", c));
+                        return 2;
+                    }
+                }
+            }
+            continue;
+        }
+        operands.push(a);
+    }
+    let mut print = false;
+    let mut use_cdpath = true;
+    let target = match operands.first() {
+        None => {
+            use_cdpath = false;
+            match sh.get_str("HOME") {
+                Some(h) => h,
+                None => {
+                    sh.errmsg(io, "cd: HOME not set");
+                    return 1;
+                }
+            }
+        }
+        Some(a) if a.as_str() == "-" => {
+            use_cdpath = false;
+            match sh.get_str("OLDPWD") {
+                Some(o) => {
+                    print = true;
+                    o
+                }
+                None => {
+                    sh.errmsg(io, "cd: OLDPWD not set");
+                    return 1;
+                }
+            }
+        }
+        Some(a) => (*a).clone(),
+    };
+    if operands.len() > 1 {
+        sh.errmsg(io, "cd: too many arguments");
+        return 1;
+    }
+    let st = cd_impl(sh, &target, physical, use_cdpath, "cd", io);
+    if st == 0 && print {
+        io.outf(format_args!("{}\n", path::to_posix(&sh.cwd)));
+    }
+    st
 }
 
 // ------------------------------------------------------------- declare
@@ -1902,7 +2832,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         Some(f) => f,
         None => {
             sh.errmsg(io, "source: filename argument required");
-            return Ok(2);
+            return if sh.opts.posix { Err(Flow::Exit(2)) } else { Ok(2) };
         }
     };
     let mut p = path::resolve(&sh.cwd, file);
@@ -1920,7 +2850,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
             sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
-            return Ok(1);
+            return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
         }
     };
     if sh.source_depth >= 128 {
@@ -3469,8 +4399,12 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         0
     };
 
-    // Zero-allocation fast path for the 99% case: single target variable (or REPLY), no -a, no escapes.
-    if arr.is_none() && extra_names.is_empty() && escaped_positions.is_empty() {
+    // Zero-allocation fast path for the 99% case: single target variable (or REPLY), no -a, no escapes,
+    // and IFS contains only whitespace (non-whitespace IFS needs single-trailing-delim stripping).
+    let fast_ifs_ok = first_name.is_none()
+        || exact
+        || sh.ifs_str().chars().all(|c| matches!(c, ' ' | '\t' | '\n'));
+    if arr.is_none() && extra_names.is_empty() && escaped_positions.is_empty() && fast_ifs_ok {
         let mut slice_end = buf.len();
         if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
             slice_end -= 1;
@@ -3545,8 +4479,9 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         return status;
     }
+    let esc: Vec<bool> = line.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect();
     if let Some(a) = arr {
-        let fields: Vec<String> = split_ifs(&line, &ifs, usize::MAX);
+        let fields: Vec<String> = split_ifs_esc(&line, &esc, &ifs, usize::MAX);
         let _ = sh.set_array(a, fields);
         return status;
     }
@@ -3557,14 +4492,9 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut names = Vec::with_capacity(1 + extra_names.len());
     names.push(first_name.unwrap());
     names.extend(extra_names);
-    let is_ws = |c: char| (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
-    let esc: Vec<bool> = line.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect();
     let fields = split_ifs_esc(&line, &esc, &ifs, names.len());
     for (k, n) in names.iter().enumerate() {
-        let mut v = fields.get(k).cloned().unwrap_or_default();
-        if k == names.len() - 1 && escaped_positions.is_empty() {
-            v = v.trim_end_matches(is_ws).to_string();
-        }
+        let v = fields.get(k).cloned().unwrap_or_default();
         if let Err(e) = read_assign(sh, n, v, io) {
             if !e.is_empty() {
                 sh.errf(io, format_args!("read: {}", e));
@@ -3610,11 +4540,6 @@ fn read_assign_elem(sh: &mut Shell, n: &str, v: String, io: &Io) -> Result<(), S
     }
 }
 
-/// Split for `read`: at most `max` fields, the last one takes the rest of the line.
-fn split_ifs(line: &str, ifs: &str, max: usize) -> Vec<String> {
-    split_ifs_esc(line, &[], ifs, max)
-}
-
 /// Like split_ifs; `esc[i]` marks characters that were backslash-escaped (never separators).
 fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String> {
     let cs: Vec<char> = line.chars().collect();
@@ -3628,11 +4553,34 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
     let mut out = vec![];
     while i < cs.len() {
         if out.len() + 1 == max {
-            let mut end = cs.len();
-            while end > i && is_ws_at(end - 1) {
-                end -= 1;
+            // If only a single field followed by optional IFS whitespace + at most one
+            // non-whitespace IFS delimiter + optional IFS whitespace remains, strip that
+            // trailing delimiter (POSIX/bash); otherwise keep the rest of the line with
+            // trailing unescaped IFS whitespace trimmed.
+            let st = i;
+            let mut j = i;
+            while j < cs.len() && !is_sep_at(j) {
+                j += 1;
             }
-            out.push(cs[i..end].iter().collect());
+            let mut k = j;
+            while k < cs.len() && is_ws_at(k) {
+                k += 1;
+            }
+            if k < cs.len() && is_sep_at(k) && !is_ws_at(k) {
+                k += 1;
+                while k < cs.len() && is_ws_at(k) {
+                    k += 1;
+                }
+            }
+            if k == cs.len() {
+                out.push(cs[st..j].iter().collect());
+            } else {
+                let mut end = cs.len();
+                while end > i && is_ws_at(end - 1) {
+                    end -= 1;
+                }
+                out.push(cs[i..end].iter().collect());
+            }
             return out;
         }
         let st = i;
