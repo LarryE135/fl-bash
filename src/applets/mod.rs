@@ -105,6 +105,36 @@ pub fn err_io(io: &crate::shell::Io, cmd: &str, path: &str, e: &std::io::Error) 
     io.errf(format_args!("{}: {}: {}\n", cmd, path, crate::shell::io_err_text(e)));
 }
 
+#[cold]
+#[inline(never)]
+pub fn err_msg(io: &crate::shell::Io, cmd: &str, msg: &str) {
+    io.errf(format_args!("{}: {}\n", cmd, msg));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_extra(io: &crate::shell::Io, cmd: &str, arg: &str) {
+    io.errf(format_args!("{}: extra operand '{}'\n", cmd, arg));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_path_msg(io: &crate::shell::Io, cmd: &str, path: &str, msg: &str) {
+    io.errf(format_args!("{}: {}: {}\n", cmd, path, msg));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_val(io: &crate::shell::Io, cmd: &str, what: &str, val: &str) {
+    io.errf(format_args!("{}: {} '{}'\n", cmd, what, val));
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_arg_for(io: &crate::shell::Io, cmd: &str, val: &str, opt: &str) {
+    io.errf(format_args!("{}: invalid argument '{}' for '{}'\n", cmd, val, opt));
+}
+
 /// Entry point in the applet process. `args[0]` is the applet name.
 pub fn run(args: Vec<String>) -> i32 {
     let name = args[0].as_str();
@@ -114,7 +144,7 @@ pub fn run(args: Vec<String>) -> i32 {
         std::env::var("TZ").ok()
     } else if name == "du" {
         ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
-    } else if matches!(name, "wc" | "sed" | "uniq" | "find" | "expr") && text::is_c_locale_env() {
+    } else if matches!(name, "wc" | "sed" | "uniq" | "find" | "expr" | "cut" | "nl") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if matches!(name, "ls" | "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())

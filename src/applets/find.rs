@@ -770,7 +770,7 @@ fn visit(
                     vec![]
                 }
             };
-            children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            crate::applets::sort_cold(&mut children, |a, b| a.name.cmp(&b.name));
             let dlen = disp_buf.len();
             let d_need_sep = !disp_buf.ends_with('/');
             let nlen = nat_buf.len();

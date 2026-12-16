@@ -175,6 +175,10 @@ impl Table {
         self.done.iter().rev().find(|e| e.0 == pid).copied()
     }
 
+    pub fn forget(&mut self, pid: u32) {
+        self.done.retain(|e| e.0 != pid);
+    }
+
     pub fn wait_all(&mut self) {
         for mut job in self.list.drain(..) { job.finish(); }
         self.done.clear();

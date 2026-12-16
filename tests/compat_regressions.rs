@@ -1091,3 +1091,172 @@ fn v106_f938ce1_compat_regressions() {
         "dq=1\ndaq=1\ncd=2\ncss=0\nmk=1\nrmdir: removing directory, 'r1/r2'\nrmdir: removing directory, 'r1'\n1\na,|b,||c,\n 63 64\ndu=1\n",
     );
 }
+
+#[test]
+fn v107_6234198_audit_regressions() {
+    let w = Work::new();
+
+    // F01: tee --output-error=exit / exit-nopipe / warn / warn-nopipe
+    w.check(
+        &["-c", r#"mkdir -p tdir; printf seed >tout; printf new | tee --output-error=exit tdir tout >/dev/null 2>/dev/null; echo "e=$?:$(cat tout)"; printf seed >tout; printf new | tee --output-error=exit-nopipe tdir tout >/dev/null 2>/dev/null; echo "en=$?:$(cat tout)"; printf seed >tout; printf new | tee --output-error=warn tdir tout >/dev/null 2>/dev/null; echo "w=$?:$(cat tout)"; printf seed >tout; printf new | tee --output-error=warn-nopipe tdir tout >/dev/null 2>/dev/null; echo "wn=$?:$(cat tout)""#],
+        0,
+        "e=1:seed\nen=1:seed\nw=1:new\nwn=1:new\n",
+    );
+
+    // F02: cmp overflow skips, lowercase k/kB suffixes, reject c/w/b, leading space, +0/-0, hex/octal
+    w.check(
+        &["-c", r#"printf x >cL; printf y >cR; cmp cL cR 18446744073709551615 18446744073709551615 2>/dev/null; echo "ov1=$?"; cmp cL cR 9223372036854775808 9223372036854775808 2>/dev/null; echo "ov2=$?"; cmp -i 9223372036854775808 cL cR 2>/dev/null; echo "ov3=$?"; printf abc >cA; printf xbc >cB; cmp -i ' +1' cA cB; echo "sp=$?"; cmp -i -0 cA cA; echo "z=$?"; cmp -n 1k cA cA; echo "k=$?"; cmp -n 1kB cA cA; echo "kb=$?"; cmp -n 1b cA cA 2>/dev/null; echo "b=$?""#],
+        0,
+        "ov1=2\nov2=2\nov3=2\nsp=0\nz=0\nk=0\nkb=0\nb=2\n",
+    );
+
+    // F03: base64 --wrap / -w with leading +, whitespace, -0
+    w.check(
+        &["-c", r#"printf abcde | base64 --wrap=+4 | tr '\n' '|'; echo; printf abcde | base64 -w +004 | tr '\n' '|'; echo; printf a | base64 -w ' 4' | tr '\n' '|'; echo; printf a | base64 -w -0; echo; printf a | base64 -w +0; echo"#],
+        0,
+        "YWJj|ZGU=|\nYWJj|ZGU=|\nYQ==|\nYQ==\nYQ==\n",
+    );
+
+    // POSIX redirection brace expansion
+    w.check(
+        &["-c", r#"printf keep >'{x,y}'; set -o posix; v="a b"; printf NEW > "$v"; printf NEW > $v; printf NEW > {x,y} 2>/dev/null; echo "r=$?:$(cat '{x,y}')"; printf NEW >> {x,y} 2>/dev/null; echo "a=$?"; printf NEW >| {x,y} 2>/dev/null; echo "c=$?""#],
+        0,
+        "r=1:keep\na=1\nc=1\n",
+    );
+
+    // unset clustered options, -nv/-vn, -v -f conflict, unknown opt, scalar subscripts
+    w.check(
+        &["-c", r#"x=old; declare -n ref=x; unset -nv ref; echo "nv=$?:${x-u}:${ref-u}"; declare -n ref=x; unset -vn ref; echo "vn=$?:${x-u}:${ref-u}"; x=sc; unset -nv x; echo "nvsc=$?:$x"; f() { :; }; unset -vf f 2>/dev/null; echo "vf=$?"; unset -z x 2>/dev/null; echo "z=$?:$x"; unset 'x[2]' 2>/dev/null; echo "s2=$?:$x"; unset 'x[-1]' 2>/dev/null; echo "sm1=$?:$x"; unset 'x[@]' 2>/dev/null; echo "sat=$?:$x"; unset 'x[0]'; echo "s0=$?:${x-u}"; readonly rx=1; unset -n rx 2>/dev/null; echo "ro=$?:$rx""#],
+        0,
+        "nv=0:old:u\nvn=0:old:u\nnvsc=0:sc\nvf=1\nz=2:sc\ns2=1:sc\nsm1=1:sc\nsat=1:sc\ns0=0:u\nro=1:1\n",
+    );
+
+    // mv -t/-T conflict, --update=none-fail vs -n/-f/-i, --backup, -S, --strip-trailing-slashes
+    w.check(
+        &["-c", r#"mkdir -p mtd; printf SRC >ms; printf DST >md; mv -t mtd -T ms 2>/dev/null; echo "c1=$?"; mv --update=none-fail -f ms md 2>/dev/null; echo "nf=$?:$(cat md)"; mv --update=none-fail -n ms md 2>/dev/null; echo "nn=$?:$(cat md)"; mv -S .bak -b ms md; echo "bk=$?:$(cat md):$(cat md.bak)"; printf A >m1; ln m1 m2; mv -n m1 m2 2>/dev/null; echo "hl=$?""#],
+        0,
+        "c1=1\nnf=1:DST\nnn=0:DST\nbk=0:SRC:DST\nhl=0\n",
+    );
+
+    // test / [ / [[ -ef hardlinks and empty path for -ef/-nt/-ot
+    w.check(
+        &["-c", r#"printf hi >tf1; ln tf1 tf2; test tf1 -ef tf2; echo "hl=$?"; [[ tf1 -ef tf2 ]]; echo "hl2=$?"; test '' -ef .; echo "e1=$?"; [[ '' -ef . ]]; echo "e2=$?"; test '' -nt tf1; echo "nt=$?"; test '' -ot tf1; echo "ot=$?""#],
+        0,
+        "hl=0\nhl2=0\ne1=1\ne2=1\nnt=1\not=0\n",
+    );
+
+    // paste parallel mode: missing file does not consume stdin
+    w.check(
+        &["-c", r#"printf 'one\ntwo\n' | { paste - no_such_paste_file 2>/dev/null; echo "rc=$?"; cat; }"#],
+        0,
+        "rc=1\none\ntwo\n",
+    );
+
+    // EXIT trap self-replacement & POSIX top-level invalid return
+    w.check(
+        &["-c", r#"(trap 'echo first; trap "echo second" EXIT' EXIT; exit 7); echo "sub=$?"; v=$(trap 'echo c1; trap "echo c2" EXIT' EXIT; exit 5); echo "cs=$?:$v""#],
+        0,
+        "first\nsub=7\ncs=5:c1\n",
+    );
+    w.check(&["-c", r#"set -o posix; trap 'return 9' EXIT; true"#], 2, "");
+
+    // touch -r + -d combined relative base (including across DST) & leading UTC timezone
+    w.check(
+        &["-c", r#"touch -d '@1200000000' tref; touch -r tref -d '2 seconds' tout; date -u -r tout +%s; TZ=America/New_York touch -d 'UTC 2024-01-01' tutc; date -u -r tutc +%s; touch -d '@1300000000' tdst; TZ=America/New_York touch -r tdst -d '-1 day' tdst2; date -u -r tdst2 +%s"#],
+        0,
+        "1200000002\n1704067200\n1299913600\n",
+    );
+
+    // nproc OMP_NUM_THREADS/OMP_THREAD_LIMIT/--, uname --/-p/-i, sleep --/hex/ws
+    w.check(
+        &["-c", r#"export OMP_NUM_THREADS=' 2,3 '; nproc --; export OMP_THREAD_LIMIT=1; nproc; unset OMP_NUM_THREADS OMP_THREAD_LIMIT; uname -- >/dev/null; echo "u=$?"; uname -p; uname -i; sleep --; echo "s0=$?"; sleep ' 0.001s'; echo "s1=$?"; sleep 0x1p-10s; echo "s2=$?"; sleep -- -0; echo "s3=$?"; sleep 0 -- --help 2>/dev/null; echo "s4=$?""#],
+        0,
+        "2\n1\nu=0\nunknown\nunknown\ns0=0\ns1=0\ns2=0\ns3=0\ns4=1\n",
+    );
+
+    // type clustered flags, -f, -P, --, func body, command -v mixed, hash
+    w.check(
+        &["-c", r#"type -- read; type -P read 2>/dev/null; echo "pr=$?"; widget() { :; }; type -t -f widget 2>/dev/null; echo "tf=$?"; type widget | head -n 2; command -v read missing_xyz_99; echo "cv=$?"; hash missing_xyz_99 2>/dev/null; echo "hm=$?"; hash -p /bin/demo demo; hash -t demo; hash -d demo; hash -t demo 2>/dev/null; echo "hd=$?""#],
+        0,
+        "read is a shell builtin\npr=1\ntf=1\nwidget is a function\nwidget () \nread\ncv=0\nhm=1\n/bin/demo\nhd=1\n",
+    );
+
+    // wait POSIX re-wait = 127, wait -p array subscript
+    w.check(
+        &["-c", r#"set -o posix; (exit 7) & pid=$!; wait "$pid"; echo "w1=$?"; wait "$pid" 2>/dev/null; echo "w2=$?"; (exit 3) & pid2=$!; wait -p 'wp[1]' "$pid2"; echo "wp=$?:$([ "${wp[1]}" = "$pid2" ] && echo ok)""#],
+        0,
+        "w1=7\nw2=127\nwp=3:ok\n",
+    );
+
+    // printf -v NUL truncation & %Q
+    w.check(
+        &["-c", r#"printf -v pv -- 'A\000B'; printf '%s\n' "$pv" | wc -c; printf -v pq -- 'pre:%2.3Q' 'a b'; printf '<%s>\n' "$pq"; declare -i pi=2; printf -v pi -- 'A\000B'; echo "pi=$?:$pi""#],
+        0,
+        "2\n<pre:a\\ b>\npi=0:0\n",
+    );
+
+    // getopts OPTERR=0, loud missing unset OPTARG, readonly, bad-dest advance, OPTIND clamp, ::
+    w.check(
+        &["-c", r#"OPTERR=0; set -- -z; getopts a o 2>ge; echo "q=$?:$o:$(wc -c < ge | tr -d ' ')"; OPTIND=1; set -- -a val -b; getopts a:b: o; getopts a:b: o 2>/dev/null; echo "lm=$?:$o:${OPTARG-U}"; OPTIND=1; set -- -a -b; getopts ab 'o[1]' 2>/dev/null; r1=$?; getopts ab o; echo "bd=$r1:$?:$o:$OPTIND"; OPTIND=5; set -- -a; getopts a o; echo "cl=$?:$OPTIND"; OPTIND=1; set -- -b; getopts ::b: o; echo "dc=$?:$o:<${OPTARG-U}>""#],
+        0,
+        "q=0:?:0\nlm=0:?:U\nbd=1:0:b:3\ncl=1:2\ndc=0:::<>\n",
+    );
+    w.check(
+        &["-c", r#"set -- -a; readonly ro_o=held; getopts a ro_o 2>/dev/null; echo "ro=$?:$ro_o:$OPTIND""#],
+        0,
+        "ro=2:held:2\n",
+    );
+
+    // mapfile whitespace numeric args & u32 wrap
+    w.check(
+        &["-c", r#"printf 'one\ntwo\nthree\n' | { mapfile -t -O 4294967295 a; echo "$?:${a[4294967295]}:${a[0]}:${a[1]}"; }; printf 'x\ny\n' | { mapfile -t -n ' 1 ' b; echo "$?:${#b[@]}:${b[0]}"; }"#],
+        0,
+        "0:one:two:three\n0:1:x\n",
+    );
+
+    // umask 0..0o7777 and umask -S with mode
+    w.check(
+        &["-c", r#"umask 022; umask 1077; echo "rc=$?"; umask; umask -S 027; umask -Sp 022"#],
+        0,
+        "rc=0\n0077\nu=rwx,g=rx,o=\nu=rwx,g=rx,o=rx\n",
+    );
+
+    // nl overflow + C.UTF-8 -bp^.$ on NUL/0xff, comm equal-only unsorted, cut -c in C locale, od --endian/float/align, tail -2q, tr octal warn
+    w.check(
+        &["-c", r#"printf 'a\nb\n' | nl -v9223372036854775807 2>/dev/null; echo "nlov=$?"; printf '\0\n\377\na\n' | LC_ALL=C.UTF-8 nl -bp'^.$' | tr '\0\377' 'ZX'; printf 'b\na\n' >cm1; printf 'b\na\n' >cm2; comm cm1 cm2 >/dev/null 2>cme; echo "cm=$?:$(wc -c < cme | tr -d ' ')"; printf '\303\251a\n' | LC_ALL=C cut -c1 | od -An -tx1 | tr -d ' \n'; echo; printf 'AB' | od -An --endian=big -tx2 | tr -d ' \n'; echo; printf 'a' | od -An -tf4 | tr -d ' \n'; echo; printf 'AB' | od -An -tx1 -to2 | tr '\n' '|'; echo; printf 'a\nb\n' | tail -2q 2>/dev/null; echo "t2q=$?"; printf '0' | tr '\400' AB 2>tre; grep -q 'ambiguous octal escape' tre && echo "tr=warn""#],
+        0,
+        "9223372036854775807\ta\nnlov=1\n       Z\n       X\n     1\ta\ncm=0:0\nc30a\n4142\n1.36e-43\n  41 42| 041101|\nt2q=1\nBtr=warn\n",
+    );
+
+    // realpath -s / -L / -se checks
+    w.check(
+        &["-c", r#"mkdir -p rpbase; printf x >rpplain; realpath -s rpplain/ 2>/dev/null; echo "r1=$?"; realpath -s rpplain/file 2>/dev/null; echo "r2=$?"; realpath -s rpbase/new/../x 2>/dev/null; echo "r3=$?"; realpath -L rpbase/new/../x 2>/dev/null; echo "r4=$?"; realpath -s rpbase/new/file >/dev/null; echo "r5=$?""#],
+        0,
+        "r1=1\nr2=1\nr3=1\nr4=1\nr5=0\n",
+    );
+
+    #[cfg(unix)]
+    {
+        // Linux-specific: realpath backslash filename, touch -h symlink/dangling, mv -u symlink mtime, uname real nodename
+        w.check(
+            &["-c", r#"mkdir -p rpx && printf a > 'rpx/x\y' && mkdir -p rpx/x && printf b > rpx/x/y && realpath --relative-to=rpx 'rpx/x\y'"#],
+            0,
+            "x\\y\n",
+        );
+        w.check(
+            &["-c", r#"ln -s no_such_target dang && touch -h -d '@1234567890' dang && echo ok"#],
+            0,
+            "ok\n",
+        );
+        w.check(
+            &["-c", r#"printf PAY >pay; printf SRC >msrc; ln -s pay mdst; touch -h -d '@1000000000' mdst; touch -d '@1200000000' msrc; touch -d '@1300000000' pay; mv -u msrc mdst; cat mdst"#],
+            0,
+            "SRC",
+        );
+        w.check(
+            &["-c", r#"HOSTNAME=fake_host_99 uname -n | grep -vq '^fake_host_99$' && echo ok"#],
+            0,
+            "ok\n",
+        );
+    }
+}

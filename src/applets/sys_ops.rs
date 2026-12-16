@@ -559,15 +559,24 @@ fn tokenize_date_spec(spec: &str) -> Vec<String> {
 /// unrecognized trailing words instead of silently ignoring them.
 #[inline(never)]
 pub(crate) fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, utc: bool) -> Result<(i64, u32), String> {
+    parse_date_with_base(spec, tz_fixed, tz_env, utc, None)
+}
+
+#[inline(never)]
+pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, utc: bool, base: Option<(i64, u32)>) -> Result<(i64, u32), String> {
     let resolve_off = |t: i64| -> i64 {
         match tz_fixed {
             Some(off) => off,
             None => resolve_tz_at(tz_env, utc, t).0,
         }
     };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let now_s = now.as_secs() as i64;
-    let now_n = now.subsec_nanos();
+    let (now_s, now_n) = match base {
+        Some(pair) => pair,
+        None => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            (now.as_secs() as i64, now.subsec_nanos())
+        }
+    };
     let init_off = resolve_off(now_s);
 
     let s = spec.trim();
@@ -628,54 +637,68 @@ pub(crate) fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Opti
     let mut has_base_time = false;
     let mut idx = 0usize;
 
+    // 0. Optional leading timezone token (e.g. `UTC 2024-01-01`, `GMT 12:00:00`)
+    if toks.len() >= 2
+        && parse_iso_date_tok(&toks[0]).is_none()
+        && parse_time_tok(&toks[0]).is_none()
+        && !is_signed_rel_tok(&toks, 0)
+    {
+        if let Some(eo) = parse_tz_offset_tok(&toks[0]) {
+            explicit_off = Some(eo);
+            idx = 1;
+        }
+    }
+
     // 1. Optional leading explicit ISO date / time / keyword
-    if let Some((yy, mm, dd)) = parse_iso_date_tok(&toks[0]) {
-        y = yy;
-        m = mm as i64;
-        d = dd as i64;
-        h = 0;
-        min = 0;
-        sec = 0;
-        ns = 0;
-        has_base_date = true;
-        idx = 1;
-        if idx < toks.len() {
-            if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
-                h = hh;
-                min = mi;
-                sec = sc;
-                ns = nss;
-                if let Some(eo) = eoff { explicit_off = Some(eo); }
-                has_base_time = true;
-                idx += 1;
+    if idx < toks.len() {
+        if let Some((yy, mm, dd)) = parse_iso_date_tok(&toks[idx]) {
+            y = yy;
+            m = mm as i64;
+            d = dd as i64;
+            h = 0;
+            min = 0;
+            sec = 0;
+            ns = 0;
+            has_base_date = true;
+            idx += 1;
+            if idx < toks.len() {
+                if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
+                    h = hh;
+                    min = mi;
+                    sec = sc;
+                    ns = nss;
+                    if let Some(eo) = eoff { explicit_off = Some(eo); }
+                    has_base_time = true;
+                    idx += 1;
+                }
             }
-        }
-        if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
-            if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
-                explicit_off = Some(eo);
-                idx += 1;
+            if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
+                if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
+                    explicit_off = Some(eo);
+                    idx += 1;
+                }
             }
-        }
-    } else if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[0]) {
-        h = hh;
-        min = mi;
-        sec = sc;
-        ns = nss;
-        if let Some(eo) = eoff { explicit_off = Some(eo); }
-        has_base_time = true;
-        idx = 1;
-        if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
-            if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
-                explicit_off = Some(eo);
-                idx += 1;
+        } else if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
+            h = hh;
+            min = mi;
+            sec = sc;
+            ns = nss;
+            if let Some(eo) = eoff { explicit_off = Some(eo); }
+            has_base_time = true;
+            idx += 1;
+            if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
+                if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
+                    explicit_off = Some(eo);
+                    idx += 1;
+                }
             }
-        }
-    } else {
-        match toks[0].to_ascii_lowercase().as_str() {
-            "now" | "today" => { idx = 1; }
-            "yesterday" => { d -= 1; idx = 1; }
-            "tomorrow" => { d += 1; idx = 1; }
-            _ => {}
+        } else {
+            match toks[idx].to_ascii_lowercase().as_str() {
+                "now" | "today" => { idx += 1; }
+                "yesterday" => { d -= 1; idx += 1; }
+                "tomorrow" => { d += 1; idx += 1; }
+                _ => {}
+            }
         }
     }
 
@@ -813,6 +836,8 @@ pub(crate) fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Opti
     let base_wall = days * 86400 + h * 3600 + min * 60 + sec;
     let base_epoch = if let Some(eo) = explicit_off {
         base_wall - eo
+    } else if !has_base_date && !has_base_time && target_wd.is_none() {
+        base_wall - init_off
     } else {
         let o_guess = resolve_off(base_wall - init_off);
         let o_before = resolve_off(base_wall - o_guess - 43200);
@@ -1040,7 +1065,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 "seconds" => "%Y-%m-%d %H:%M:%S%:z",
                 "ns" => "%Y-%m-%d %H:%M:%S.%N%:z",
                 _ => {
-                    io.errf(format_args!("date: invalid argument '{}' for '--rfc-3339'\n", v));
+                    crate::applets::err_arg_for(io, "date", &(v), "--rfc-3339");
                     return 1;
                 }
             }.into());
@@ -1054,7 +1079,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
                 "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z",
                 _ => {
-                    io.errf(format_args!("date: invalid argument '{}' for '--iso-8601'\n", v));
+                    crate::applets::err_arg_for(io, "date", &(v), "--iso-8601");
                     return 1;
                 }
             }.into());
@@ -1093,7 +1118,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 }
             },
             Err(e) => {
-                io.errf(format_args!("date: {}: {}\n", rf, crate::shell::io_err_text(&e)));
+                crate::applets::err_io(io, "date", &(rf), &e);
                 return 1;
             }
         }
@@ -1101,7 +1126,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
         match parse_date_with_tz(sp, None, tz_env, utc) {
             Ok(pair) => pair,
             Err(e) => {
-                io.errf(format_args!("date: {}\n", e));
+                crate::applets::err_msg(io, "date", &(e));
                 return 1;
             }
         }
@@ -1119,37 +1144,88 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
 
 // ========================================================================= sleep
 
+fn parse_sleep_arg(a: &str) -> Option<f64> {
+    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if t.is_empty() {
+        return None;
+    }
+    let unit_mult = |u: &str| -> Option<f64> {
+        match u {
+            "" | "s" => Some(1.0),
+            "m" => Some(60.0),
+            "h" => Some(3600.0),
+            "d" => Some(86400.0),
+            _ => None,
+        }
+    };
+    let (v, mult) = if let Some((hv, used)) = crate::builtins::parse_hex_float_prefix(t) {
+        (hv, unit_mult(&t[used..])?)
+    } else {
+        let (num_s, mult) = match t.as_bytes().last().copied() {
+            Some(b's') if !t.eq_ignore_ascii_case("inf") => (&t[..t.len() - 1], 1.0),
+            Some(b'm') => (&t[..t.len() - 1], 60.0),
+            Some(b'h') => (&t[..t.len() - 1], 3600.0),
+            Some(b'd') => (&t[..t.len() - 1], 86400.0),
+            _ => (t, 1.0),
+        };
+        if num_s.is_empty() || num_s.as_bytes().last().is_some_and(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        (num_s.parse::<f64>().ok()?, mult)
+    };
+    if v.is_nan() || v < 0.0 {
+        return None;
+    }
+    Some(v * mult)
+}
+
+#[inline(never)]
 pub fn sleep_cmd(args: &[String], io: &Io) -> i32 {
     if args.is_empty() {
         io.err("sleep: missing operand\n");
         return 1;
     }
-    let mut total = 0.0f64;
+    let mut end_opts = false;
+    let mut operands = Vec::new();
     for a in args {
-        if a == "--help" {
-            io.out("Usage: sleep NUMBER[SUFFIX]...\n");
-            return 0;
-        }
-        if a == "--" {
-            continue;
-        }
-        let (num_s, mult) = if let Some(r) = a.strip_suffix('s') {
-            (r, 1.0)
-        } else if let Some(r) = a.strip_suffix('m') {
-            (r, 60.0)
-        } else if let Some(r) = a.strip_suffix('h') {
-            (r, 3600.0)
-        } else if let Some(r) = a.strip_suffix('d') {
-            (r, 86400.0)
-        } else {
-            (a.as_str(), 1.0)
-        };
-        match num_s.parse::<f64>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => total += v * mult,
-            _ => {
-                io.errf(format_args!("sleep: invalid time interval '{}'\n", a));
-                return 1;
+        if !end_opts && a == "--" {
+            end_opts = true;
+        } else if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a == "--help" {
+                io.out("Usage: sleep NUMBER[SUFFIX]...\n");
+                return 0;
             }
+            if a == "--version" {
+                io.out(concat!("sleep (flash-sh) ", env!("CARGO_PKG_VERSION"), "\n"));
+                return 0;
+            }
+            if a.starts_with("--") {
+                crate::applets::err_unrec_opt(io, "sleep", a);
+            } else {
+                crate::applets::err_invalid_opt(io, "sleep", a[1..].chars().next().unwrap_or('-'));
+            }
+            return 1;
+        } else {
+            operands.push(a.as_str());
+        }
+    }
+    let mut total = 0.0f64;
+    let mut ok = true;
+    for a in operands {
+        match parse_sleep_arg(a) {
+            Some(secs) => total += secs,
+            None => {
+                crate::applets::err_val(io, "sleep", "invalid time interval", &(a));
+                ok = false;
+            }
+        }
+    }
+    if !ok {
+        return 1;
+    }
+    if !total.is_finite() {
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
         }
     }
     if total > 0.0 {
@@ -1457,71 +1533,104 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
 
 #[inline(never)]
 pub fn uname(args: &[String], io: &Io) -> i32 {
-    let (mut s, mut n, mut r, mut v, mut m, mut o) = (false, false, false, false, false, false);
+    let (mut s, mut n, mut r, mut v, mut m, mut p, mut hw, mut o) = (false, false, false, false, false, false, false, false);
     let mut any = false;
+    let mut done = false;
     for a in args {
-        match a.as_str() {
-            "-a" | "--all" => { s = true; n = true; r = true; v = true; m = true; o = true; any = true; }
-            "-s" | "--kernel-name" => { s = true; any = true; }
-            "-n" | "--nodename" => { n = true; any = true; }
-            "-r" | "--kernel-release" => { r = true; any = true; }
-            "-v" | "--kernel-version" => { v = true; any = true; }
-            "-m" | "--machine" | "-p" | "--processor" | "-i" | "--hardware-platform" => { m = true; any = true; }
-            "-o" | "--operating-system" => { o = true; any = true; }
-            x if x.starts_with('-') && !x.starts_with("--") => {
-                for c in x[1..].chars() {
-                    any = true;
-                    match c {
-                        'a' => { s = true; n = true; r = true; v = true; m = true; o = true; }
-                        's' => s = true,
-                        'n' => n = true,
-                        'r' => r = true,
-                        'v' => v = true,
-                        'm' | 'p' | 'i' => m = true,
-                        'o' => o = true,
-                        _ => {
-                            crate::applets::err_invalid_opt(io, "uname", c);
-                            return 1;
+        if !done && a == "--" {
+            done = true;
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 {
+            match a.as_str() {
+                "--help" => {
+                    io.out("Usage: uname [OPTION]...\nPrint certain system information.  With no OPTION, same as -s.\n");
+                    return 0;
+                }
+                "--version" => {
+                    io.out(concat!("uname (flash-sh) ", env!("CARGO_PKG_VERSION"), "\n"));
+                    return 0;
+                }
+                "-a" | "--all" => { s = true; n = true; r = true; v = true; m = true; o = true; any = true; }
+                "-s" | "--kernel-name" => { s = true; any = true; }
+                "-n" | "--nodename" => { n = true; any = true; }
+                "-r" | "--kernel-release" => { r = true; any = true; }
+                "-v" | "--kernel-version" => { v = true; any = true; }
+                "-m" | "--machine" => { m = true; any = true; }
+                "-p" | "--processor" => { p = true; any = true; }
+                "-i" | "--hardware-platform" => { hw = true; any = true; }
+                "-o" | "--operating-system" => { o = true; any = true; }
+                x if !x.starts_with("--") => {
+                    for c in x[1..].chars() {
+                        any = true;
+                        match c {
+                            'a' => { s = true; n = true; r = true; v = true; m = true; o = true; }
+                            's' => s = true,
+                            'n' => n = true,
+                            'r' => r = true,
+                            'v' => v = true,
+                            'm' => m = true,
+                            'p' => p = true,
+                            'i' => hw = true,
+                            'o' => o = true,
+                            _ => {
+                                crate::applets::err_invalid_opt(io, "uname", c);
+                                return 1;
+                            }
                         }
                     }
                 }
+                _ => {
+                    crate::applets::err_unrec_opt(io, "uname", a);
+                    return 1;
+                }
             }
-            _ => {
-                io.errf(format_args!("uname: extra operand '{}'\n", a));
-                return 1;
-            }
+        } else {
+            crate::applets::err_extra(io, "uname", &(a));
+            return 1;
         }
     }
     if !any {
         s = true;
     }
-    let sysname = match std::env::consts::OS {
-        "windows" => "Windows_NT",
-        "linux" => "Linux",
-        "macos" => "Darwin",
-        "freebsd" => "FreeBSD",
-        "openbsd" => "OpenBSD",
-        "netbsd" => "NetBSD",
-        other => other,
+    #[cfg(unix)]
+    let (sysname, nodename, release, version, machine) = {
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut uts) } == 0 {
+            let cs = |arr: &[libc::c_char]| -> String {
+                unsafe { std::ffi::CStr::from_ptr(arr.as_ptr()) }.to_string_lossy().into_owned()
+            };
+            (cs(&uts.sysname), cs(&uts.nodename), cs(&uts.release), cs(&uts.version), cs(&uts.machine))
+        } else {
+            ("Linux".into(), "localhost".into(), "0.0".into(), "flash-sh".into(), std::env::consts::ARCH.into())
+        }
     };
-    let nodename = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "localhost".into());
-    let release = if path::IS_WIN { "10.0" } else { "0.0" };
-    let version = if path::IS_WIN { "Windows" } else { "flash-sh" };
-    let machine = match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        other => other,
-    };
-    let os = if path::IS_WIN { "Msys" } else { "GNU/Linux" };
-    let mut parts = Vec::new();
-    if s { parts.push(sysname.to_string()); }
-    if n { parts.push(nodename); }
-    if r { parts.push(release.to_string()); }
-    if v { parts.push(version.to_string()); }
-    if m { parts.push(machine.to_string()); }
-    if o { parts.push(os.to_string()); }
+    #[cfg(not(unix))]
+    let (sysname, nodename, release, version, machine) = (
+        match std::env::consts::OS {
+            "windows" => "Windows_NT",
+            "linux" => "Linux",
+            "macos" => "Darwin",
+            "freebsd" => "FreeBSD",
+            "openbsd" => "OpenBSD",
+            "netbsd" => "NetBSD",
+            other => other,
+        }.to_string(),
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into()),
+        if path::IS_WIN { "10.0" } else { "0.0" }.to_string(),
+        if path::IS_WIN { "Windows" } else { "flash-sh" }.to_string(),
+        std::env::consts::ARCH.to_string(),
+    );
+    let os = if path::IS_WIN { "Msys" } else if cfg!(target_os = "linux") { "GNU/Linux" } else { sysname.as_str() };
+    let mut parts: Vec<&str> = Vec::new();
+    if s { parts.push(&sysname); }
+    if n { parts.push(&nodename); }
+    if r { parts.push(&release); }
+    if v { parts.push(&version); }
+    if m { parts.push(&machine); }
+    if p { parts.push("unknown"); }
+    if hw { parts.push("unknown"); }
+    if o { parts.push(os); }
     let out = format!("{}\n", parts.join(" "));
     if io.out(&out) { 0 } else { 141 }
 }
@@ -1537,7 +1646,7 @@ pub fn whoami(args: &[String], io: &Io) -> i32 {
             io.out("whoami (flash-sh)\n");
             return 0;
         }
-        io.errf(format_args!("whoami: extra operand '{}'\n", a));
+        crate::applets::err_extra(io, "whoami", &(a));
         return 1;
     }
     let u = std::env::var("USERNAME")

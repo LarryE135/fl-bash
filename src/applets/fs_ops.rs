@@ -108,7 +108,7 @@ fn file_id_nlink(p: &Path, follow: bool) -> Option<(u64, u64, u64)> {
     }
 }
 
-fn same_file_id(a: &Path, b: &Path, follow_a: bool, follow_b: bool) -> bool {
+pub(crate) fn same_file_id(a: &Path, b: &Path, follow_a: bool, follow_b: bool) -> bool {
     match (file_id_nlink(a, follow_a), file_id_nlink(b, follow_b)) {
         (Some((d1, i1, _)), Some((d2, i2, _))) => d1 == d2 && i1 == i2,
         _ => false,
@@ -173,12 +173,12 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 };
                 match parse_mkdir_mode(ms) {
                     Ok(m) => mode = Some(m),
-                    Err(e) => { io.errf(format_args!("mkdir: {}\n", e)); return 1; }
+                    Err(e) => { crate::applets::err_msg(io, "mkdir", &(e)); return 1; }
                 }
             } else if let Some(ms) = a.strip_prefix("--mode=") {
                 match parse_mkdir_mode(ms) {
                     Ok(m) => mode = Some(m),
-                    Err(e) => { io.errf(format_args!("mkdir: {}\n", e)); return 1; }
+                    Err(e) => { crate::applets::err_msg(io, "mkdir", &(e)); return 1; }
                 }
             } else if !a.starts_with("--") {
                 let bytes = a.as_bytes();
@@ -200,7 +200,7 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             };
                             match parse_mkdir_mode(ms) {
                                 Ok(m) => mode = Some(m),
-                                Err(e) => { io.errf(format_args!("mkdir: {}\n", e)); return 1; }
+                                Err(e) => { crate::applets::err_msg(io, "mkdir", &(e)); return 1; }
                             }
                             break;
                         }
@@ -558,7 +558,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         "once" => { interactive = 1; force = false; }
                         "never" | "no" | "none" => { interactive = 0; }
                         other => {
-                            io.errf(format_args!("rm: invalid argument '{}' for '--interactive'\n", other));
+                            crate::applets::err_arg_for(io, "rm", &(other), "--interactive");
                             return 1;
                         }
                     }
@@ -604,7 +604,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
     for f in files {
         // GNU rm: never `.` or `..` (also `dir/.`, `../..`), and with -r never the root
         if is_dot_or_dotdot(&f) {
-            io.errf(format_args!("rm: refusing to remove '.' or '..' directory: skipping '{}'\n", f));
+            crate::applets::err_val(io, "rm", "refusing to remove '.' or '..' directory: skipping", &(f));
             st = 1;
             continue;
         }
@@ -980,7 +980,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     "none-fail" => { opts.no_clobber = true; opts.no_clobber_fail = true; opts.update = false; }
                     "all" => { opts.update = false; opts.no_clobber = false; opts.no_clobber_fail = false; }
                     _ => {
-                        io.errf(format_args!("cp: invalid argument '{}' for '--update'\n", u));
+                        crate::applets::err_arg_for(io, "cp", &(u), "--update");
                         return 1;
                     }
                 }
@@ -1083,7 +1083,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         if let Err(e) = copy_one(&sp, &dp, &s, &dst_disp, opts, io, &mut hlinks) {
             if let CopyErr::Msg(msg) = e {
-                io.errf(format_args!("cp: {}\n", msg));
+                crate::applets::err_msg(io, "cp", &(msg));
             }
             st = 1;
         }
@@ -1137,57 +1137,99 @@ fn is_root_dir(p: &Path) -> bool {
 
 #[inline(never)]
 pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
-    let (mut force, mut no_clobber, mut no_clobber_fail, mut interactive, mut update, mut verbose, mut no_target_dir) = (false, false, false, false, false, false, false);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Inter { Default, Yes, Ask, No }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Upd { All, Older, None, NoneFail }
+    let (mut inter, mut upd) = (Inter::Default, Upd::All);
+    let (mut verbose, mut no_target_dir, mut strip_slashes, mut backup) = (false, false, false, false);
+    let mut backup_suffix = "~".to_string();
     let mut target_dir: Option<String> = None;
     let mut ops = Vec::new();
     let mut done = false;
     let mut i = 0;
+    let set_td = |target_dir: &mut Option<String>, val: Option<String>, opt: &str, io: &Io| -> bool {
+        let Some(v) = val else {
+            crate::applets::err_opt_arg(io, "mv", opt);
+            return false;
+        };
+        if target_dir.is_some() {
+            io.err("mv: multiple target directories specified\n");
+            return false;
+        }
+        *target_dir = Some(v);
+        true
+    };
     while i < args.len() {
         let a = args[i].as_str();
         if !done && a == "--" {
             done = true;
         } else if !done && a.starts_with('-') && a.len() > 1 {
-            if a == "--force" { force = true; interactive = false; no_clobber = false; no_clobber_fail = false; }
-            else if a == "--no-clobber" { no_clobber = true; no_clobber_fail = false; interactive = false; }
-            else if a == "--interactive" { interactive = true; no_clobber = false; no_clobber_fail = false; }
-            else if a == "--update" { update = true; }
+            if a == "--force" { inter = Inter::Yes; }
+            else if a == "--no-clobber" { inter = Inter::No; if upd == Upd::NoneFail { upd = Upd::None; } }
+            else if a == "--interactive" { inter = Inter::Ask; }
+            else if a == "--update" { upd = Upd::Older; }
             else if let Some(u) = a.strip_prefix("--update=") {
                 match u {
-                    "older" => { update = true; no_clobber = false; no_clobber_fail = false; }
-                    "none" => { no_clobber = true; no_clobber_fail = false; update = false; }
-                    "none-fail" => { no_clobber = true; no_clobber_fail = true; update = false; }
-                    "all" => { update = false; no_clobber = false; no_clobber_fail = false; }
+                    "older" => upd = Upd::Older,
+                    "none" => upd = Upd::None,
+                    "none-fail" => upd = Upd::NoneFail,
+                    "all" => upd = Upd::All,
                     _ => {
-                        io.errf(format_args!("mv: invalid argument '{}' for '--update'\n", u));
+                        crate::applets::err_arg_for(io, "mv", &(u), "--update");
                         return 1;
                     }
                 }
             }
             else if a == "--verbose" { verbose = true; }
-            else if a == "--no-target-directory" { no_target_dir = true; }
+            else if a == "--strip-trailing-slashes" { strip_slashes = true; }
+            else if a == "--backup" { backup = true; }
+            else if let Some(b) = a.strip_prefix("--backup=") {
+                match b {
+                    "none" | "off" => backup = false,
+                    "simple" | "never" | "existing" | "nil" | "numbered" | "t" => backup = true,
+                    _ => {
+                        crate::applets::err_arg_for(io, "mv", &(b), "backup type");
+                        return 1;
+                    }
+                }
+            } else if a == "--suffix" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => backup_suffix = v.clone(),
+                    None => { crate::applets::err_opt_arg(io, "mv", "--suffix"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--suffix=") {
+                backup_suffix = v.to_string();
+            } else if a == "--no-target-directory" { no_target_dir = true; }
             else if a == "--target-directory" {
                 i += 1;
-                target_dir = args.get(i).cloned();
+                if !set_td(&mut target_dir, args.get(i).cloned(), "--target-directory", io) { return 1; }
             } else if let Some(d) = a.strip_prefix("--target-directory=") {
-                target_dir = Some(d.to_string());
+                if !set_td(&mut target_dir, Some(d.to_string()), "--target-directory", io) { return 1; }
             } else if !a.starts_with("--") {
                 let bs = a.as_bytes();
                 let mut k = 1;
                 while k < bs.len() {
                     match bs[k] {
-                        b'f' => { force = true; interactive = false; no_clobber = false; }
-                        b'n' => { no_clobber = true; interactive = false; }
-                        b'u' => update = true,
+                        b'f' => inter = Inter::Yes,
+                        b'n' => { inter = Inter::No; if upd == Upd::NoneFail { upd = Upd::None; } }
+                        b'u' => upd = Upd::Older,
                         b'v' => verbose = true,
+                        b'b' => backup = true,
                         b'T' => no_target_dir = true,
-                        b'i' => { interactive = true; no_clobber = false; }
-                        b't' => {
-                            if k + 1 < bs.len() {
-                                target_dir = Some(a[k + 1..].to_string());
-                            } else {
-                                i += 1;
-                                target_dir = args.get(i).cloned();
+                        b'i' => inter = Inter::Ask,
+                        b'S' => {
+                            let v = if k + 1 < bs.len() { Some(a[k + 1..].to_string()) } else { i += 1; args.get(i).cloned() };
+                            match v {
+                                Some(s) => backup_suffix = s,
+                                None => { crate::applets::err_opt_arg(io, "mv", "-S"); return 1; }
                             }
+                            break;
+                        }
+                        b't' => {
+                            let v = if k + 1 < bs.len() { Some(a[k + 1..].to_string()) } else { i += 1; args.get(i).cloned() };
+                            if !set_td(&mut target_dir, v, "-t", io) { return 1; }
                             break;
                         }
                         c => {
@@ -1207,6 +1249,10 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
         i += 1;
     }
 
+    if no_target_dir && target_dir.is_some() {
+        io.err("mv: cannot combine --target-directory (-t) and --no-target-directory (-T)\n");
+        return 1;
+    }
     let (sources, dst_str, into_dir) = if let Some(td) = target_dir {
         if ops.is_empty() {
             io.err("mv: missing file operand\n");
@@ -1216,6 +1262,10 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
     } else {
         if ops.len() < 2 {
             io.err("mv: missing destination file operand\n");
+            return 1;
+        }
+        if no_target_dir && ops.len() > 2 {
+            crate::applets::err_extra(io, "mv", &(ops[2]));
             return 1;
         }
         let dst = ops.pop().unwrap();
@@ -1228,9 +1278,13 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
         io.errf(format_args!("mv: target '{}' is not a directory\n", dst_str));
         return 1;
     }
-    let _ = force;
     let mut st = 0;
-    for s in sources {
+    for mut s in sources {
+        if strip_slashes {
+            while s.len() > 1 && (s.ends_with('/') || (path::IS_WIN && s.ends_with('\\'))) {
+                s.pop();
+            }
+        }
         let sp = path::resolve(cwd, &s);
         let (dp, dst_disp) = if into_dir {
             match sp.file_name() {
@@ -1257,31 +1311,35 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 continue;
             }
         }
+        let mut do_backup = false;
         if let Ok(dp_meta) = fs::symlink_metadata(&dp) {
+            if inter == Inter::No || upd == Upd::None {
+                continue;
+            }
+            if upd == Upd::NoneFail {
+                crate::applets::err_val(io, "mv", "not replacing", &(dst_disp));
+                st = 1;
+                continue;
+            }
+            let same_entry = same_dir_entry(&sp, &dp);
             if same_file_id(&sp, &dp, false, false) {
                 let win_case_rename = path::IS_WIN
-                    && same_dir_entry(&sp, &dp)
+                    && same_entry
                     && path::normalize(&sp).file_name() != path::normalize(&dp).file_name();
-                if !win_case_rename {
+                if !win_case_rename && !(backup && !same_entry) {
                     io.errf(format_args!("mv: '{}' and '{}' are the same file\n", s, dst_disp));
                     st = 1;
                     continue;
                 }
             }
-            if no_clobber {
-                if no_clobber_fail {
-                    st = 1;
-                }
-                continue;
-            }
-            if update {
-                if let (Ok(st_m), Ok(dt_m)) = (fs::metadata(&sp).and_then(|m| m.modified()), fs::metadata(&dp).and_then(|m| m.modified())) {
+            if upd == Upd::Older {
+                if let (Ok(st_m), Ok(dt_m)) = (sp_meta.modified(), dp_meta.modified()) {
                     if st_m <= dt_m {
                         continue;
                     }
                 }
             }
-            if interactive && !confirm_prompt(io, format_args!("mv: overwrite '{}'? ", dst_disp)) {
+            if inter == Inter::Ask && !confirm_prompt(io, format_args!("mv: overwrite '{}'? ", dst_disp)) {
                 st = 1;
                 continue;
             }
@@ -1295,10 +1353,12 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     st = 1;
                     continue;
                 }
-                if let Err(e) = fs::remove_dir(&dp) {
-                    err_act(io, "mv: cannot overwrite", &dst_disp, &e);
-                    st = 1;
-                    continue;
+                if !backup {
+                    if let Err(e) = fs::remove_dir(&dp) {
+                        err_act(io, "mv: cannot overwrite", &dst_disp, &e);
+                        st = 1;
+                        continue;
+                    }
                 }
             } else if src_dir && !dst_dir {
                 io.errf(format_args!("mv: cannot overwrite non-directory '{}' with directory '{}'\n", dst_disp, s));
@@ -1306,6 +1366,21 @@ pub fn mv(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 continue;
             } else if !src_dir && dst_dir {
                 io.errf(format_args!("mv: cannot overwrite directory '{}' with non-directory\n", dst_disp));
+                st = 1;
+                continue;
+            }
+            do_backup = backup && !same_entry;
+        }
+        if do_backup {
+            let mut bp = dp.as_os_str().to_os_string();
+            bp.push(&backup_suffix);
+            let bp = PathBuf::from(bp);
+            if path::IS_WIN && bp.is_file() {
+                clear_readonly(&bp);
+                let _ = fs::remove_file(&bp);
+            }
+            if let Err(e) = fs::rename(&dp, &bp) {
+                io.errf(format_args!("mv: cannot backup '{}': {}\n", dst_disp, io_err(&e)));
                 st = 1;
                 continue;
             }
@@ -1427,7 +1502,22 @@ fn epoch_to_systime(secs: i64, ns: u32) -> SystemTime {
     }
 }
 
-fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>) -> std::io::Result<()> {
+fn systime_to_epoch(st: SystemTime) -> (i64, u32) {
+    match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let ns = d.subsec_nanos();
+            if ns == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - ns)
+            }
+        }
+    }
+}
+
+fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>, no_deref: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -1436,26 +1526,14 @@ fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>
             let Some(st) = t else {
                 return libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT };
             };
-            match st.duration_since(UNIX_EPOCH) {
-                Ok(d) => libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos() as _ },
-                Err(e) => {
-                    let d = e.duration();
-                    let ns = d.subsec_nanos();
-                    if ns == 0 {
-                        libc::timespec { tv_sec: -(d.as_secs() as libc::time_t), tv_nsec: 0 }
-                    } else {
-                        libc::timespec {
-                            tv_sec: -(d.as_secs() as libc::time_t) - 1,
-                            tv_nsec: (1_000_000_000 - ns) as _,
-                        }
-                    }
-                }
-            }
+            let (secs, ns) = systime_to_epoch(st);
+            libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: ns as _ }
         }
         let c_path = CString::new(p.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
         let times = [to_ts(atime), to_ts(mtime)];
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        let flags = if no_deref { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), flags) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -1466,9 +1544,11 @@ fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | if no_deref { FILE_FLAG_OPEN_REPARSE_POINT } else { 0 };
         let file = OpenOptions::new()
             .access_mode(FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(flags)
             .open(p)?;
         let mut ft = fs::FileTimes::new();
         if let Some(a) = atime { ft = ft.set_accessed(a); }
@@ -1479,8 +1559,10 @@ fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>
 
 #[inline(never)]
 pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> i32 {
-    let (mut no_create, mut only_a, mut only_m) = (false, false, false);
-    let mut ts: Option<(SystemTime, SystemTime)> = None;
+    let (mut no_create, mut no_deref, mut only_a, mut only_m) = (false, false, false, false);
+    let mut ref_file: Option<String> = None;
+    let mut date_spec: Option<String> = None;
+    let mut t_spec: Option<String> = None;
     let mut files = Vec::new();
     let mut done = false;
     let mut i = 0;
@@ -1490,38 +1572,25 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
             done = true;
         } else if !done && a.starts_with('-') && a.len() > 1 {
             if a == "--no-create" { no_create = true; }
+            else if a == "--no-dereference" { no_deref = true; }
             else if a == "--date" {
                 i += 1;
                 let Some(sp) = args.get(i) else {
-                    io.err("touch: option '--date' requires an argument\n");
+                    crate::applets::err_opt_arg(io, "touch", "--date");
                     return 1;
                 };
-                match sys_ops::parse_date_with_tz(sp, None, tz, false) {
-                    Ok((secs, ns)) => { let t = epoch_to_systime(secs, ns); ts = Some((t, t)); }
-                    Err(e) => { io.errf(format_args!("touch: {}\n", e)); return 1; }
-                }
+                date_spec = Some(sp.clone());
             } else if let Some(sp) = a.strip_prefix("--date=") {
-                match sys_ops::parse_date_with_tz(sp, None, tz, false) {
-                    Ok((secs, ns)) => { let t = epoch_to_systime(secs, ns); ts = Some((t, t)); }
-                    Err(e) => { io.errf(format_args!("touch: {}\n", e)); return 1; }
-                }
+                date_spec = Some(sp.to_string());
             } else if a == "--reference" {
                 i += 1;
                 let Some(rf) = args.get(i) else {
-                    io.err("touch: option '--reference' requires an argument\n");
+                    crate::applets::err_opt_arg(io, "touch", "--reference");
                     return 1;
                 };
-                let rp = path::resolve(cwd, rf);
-                match fs::metadata(&rp).and_then(|m| Ok((m.accessed()?, m.modified()?))) {
-                    Ok(pair) => ts = Some(pair),
-                    Err(e) => { err_act(io, "touch: failed to get attributes of", rf, &e); return 1; }
-                }
+                ref_file = Some(rf.clone());
             } else if let Some(rf) = a.strip_prefix("--reference=") {
-                let rp = path::resolve(cwd, rf);
-                match fs::metadata(&rp).and_then(|m| Ok((m.accessed()?, m.modified()?))) {
-                    Ok(pair) => ts = Some(pair),
-                    Err(e) => { err_act(io, "touch: failed to get attributes of", rf, &e); return 1; }
-                }
+                ref_file = Some(rf.to_string());
             } else if !a.starts_with("--") {
                 let mut chars = a[1..].chars();
                 while let Some(c) = chars.next() {
@@ -1530,10 +1599,7 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
                         'a' => only_a = true,
                         'm' => only_m = true,
                         'f' => {}
-                        'h' => {
-                            io.err("touch: unsupported option '-h'\n");
-                            return 1;
-                        }
+                        'h' => no_deref = true,
                         'd' => {
                             let sp = if !chars.as_str().is_empty() {
                                 chars.as_str()
@@ -1544,10 +1610,7 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
                                     None => { io.err("touch: option requires an argument -- 'd'\n"); return 1; }
                                 }
                             };
-                            match sys_ops::parse_date_with_tz(sp, None, tz, false) {
-                                Ok((secs, ns)) => { let t = epoch_to_systime(secs, ns); ts = Some((t, t)); }
-                                Err(e) => { io.errf(format_args!("touch: {}\n", e)); return 1; }
-                            }
+                            date_spec = Some(sp.to_string());
                             break;
                         }
                         'r' => {
@@ -1560,11 +1623,7 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
                                     None => { io.err("touch: option requires an argument -- 'r'\n"); return 1; }
                                 }
                             };
-                            let rp = path::resolve(cwd, rf);
-                            match fs::metadata(&rp).and_then(|m| Ok((m.accessed()?, m.modified()?))) {
-                                Ok(pair) => ts = Some(pair),
-                                Err(e) => { err_act(io, "touch: failed to get attributes of", rf, &e); return 1; }
-                            }
+                            ref_file = Some(rf.to_string());
                             break;
                         }
                         't' => {
@@ -1577,10 +1636,7 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
                                     None => { io.err("touch: option requires an argument -- 't'\n"); return 1; }
                                 }
                             };
-                            match parse_touch_t(sp, tz) {
-                                Some(t) => ts = Some((t, t)),
-                                None => { io.errf(format_args!("touch: invalid date format '{}'\n", sp)); return 1; }
-                            }
+                            t_spec = Some(sp.to_string());
                             break;
                         }
                         _ => {
@@ -1602,13 +1658,58 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
         io.err("touch: missing file operand\n");
         return 1;
     }
+    if t_spec.is_some() && (ref_file.is_some() || date_spec.is_some()) {
+        io.err("touch: cannot specify times from more than one source\n");
+        return 1;
+    }
+    let ref_times = if let Some(ref rf) = ref_file {
+        let rp = path::resolve(cwd, rf);
+        let md = if no_deref { fs::symlink_metadata(&rp) } else { fs::metadata(&rp) };
+        match md.and_then(|m| Ok((m.accessed()?, m.modified()?))) {
+            Ok(pair) => Some(pair),
+            Err(e) => { err_act(io, "touch: failed to get attributes of", rf, &e); return 1; }
+        }
+    } else {
+        None
+    };
+    let (target_a, target_m) = if let Some(ref sp) = date_spec {
+        if let Some((ra, rm)) = ref_times {
+            let ta = match sys_ops::parse_date_with_base(sp, None, tz, false, Some(systime_to_epoch(ra))) {
+                Ok((s, n)) => epoch_to_systime(s, n),
+                Err(e) => { crate::applets::err_msg(io, "touch", &(e)); return 1; }
+            };
+            let tm = match sys_ops::parse_date_with_base(sp, None, tz, false, Some(systime_to_epoch(rm))) {
+                Ok((s, n)) => epoch_to_systime(s, n),
+                Err(e) => { crate::applets::err_msg(io, "touch", &(e)); return 1; }
+            };
+            (ta, tm)
+        } else {
+            match sys_ops::parse_date_with_tz(sp, None, tz, false) {
+                Ok((secs, ns)) => { let t = epoch_to_systime(secs, ns); (t, t) }
+                Err(e) => { crate::applets::err_msg(io, "touch", &(e)); return 1; }
+            }
+        }
+    } else if let Some(ref sp) = t_spec {
+        match parse_touch_t(sp, tz) {
+            Some(t) => (t, t),
+            None => { crate::applets::err_val(io, "touch", "invalid date format", &(sp)); return 1; }
+        }
+    } else if let Some(pair) = ref_times {
+        pair
+    } else {
+        let now = SystemTime::now();
+        (now, now)
+    };
     let set_a = only_a || !only_m;
     let set_m = only_m || !only_a;
-    let (target_a, target_m) = ts.unwrap_or_else(|| { let now = SystemTime::now(); (now, now) });
     let mut st = 0;
     for f in files {
         let p = path::resolve(cwd, &f);
-        if !p.exists() {
+        if no_deref {
+            if no_create && fs::symlink_metadata(&p).is_err() {
+                continue;
+            }
+        } else if !p.exists() {
             if no_create {
                 continue;
             }
@@ -1618,7 +1719,7 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
                 continue;
             }
         }
-        if let Err(e) = set_path_times(&p, set_a.then_some(target_a), set_m.then_some(target_m)) {
+        if let Err(e) = set_path_times(&p, set_a.then_some(target_a), set_m.then_some(target_m), no_deref) {
             err_act(io, "touch: setting times of", &f, &e);
             st = 1;
         }
@@ -1711,7 +1812,7 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
             return 1;
         }
         if ops.len() > 2 {
-            io.errf(format_args!("ln: extra operand '{}'\n", ops[2]));
+            crate::applets::err_extra(io, "ln", &(ops[2]));
             return 1;
         }
     }
@@ -2363,15 +2464,15 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
                 "--group-directories-first" => opts.group_dirs_first = true,
                 "--color=never" | "--color=auto" => {}
                 "--color" | "--color=always" => {
-                    io.errf(format_args!("ls: unsupported option '{}'\n", a));
+                    crate::applets::err_val(io, "ls", "unsupported option", &(a));
                     return 2;
                 }
                 s if s.starts_with("--color=") => {
-                    io.errf(format_args!("ls: invalid argument '{}' for '--color'\n", &s[8..]));
+                    crate::applets::err_arg_for(io, "ls", &(&s[8..]), "--color");
                     return 2;
                 }
                 s if s.starts_with("--time-style") || s.starts_with("--quoting-style") || s == "--full-time" => {
-                    io.errf(format_args!("ls: unsupported option '{}'\n", s));
+                    crate::applets::err_val(io, "ls", "unsupported option", &(s));
                     return 2;
                 }
                 s if !s.starts_with("--") => {
@@ -2551,6 +2652,60 @@ fn push_path_comps(p: &Path, resolved: &mut PathBuf, stack: &mut Vec<std::ffi::O
 }
 
 #[inline(never)]
+fn logical_abs_checked(abs: &Path, trailing_slash: bool, mode: CanonMode, no_symlinks: bool) -> Result<PathBuf, std::io::Error> {
+    let mut cur = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(c.as_os_str()),
+            std::path::Component::CurDir => {
+                if no_symlinks && mode != CanonMode::Missing {
+                    if let Ok(m) = fs::metadata(&cur) {
+                        if !m.is_dir() {
+                            return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
+                        }
+                    }
+                }
+            }
+            std::path::Component::ParentDir => {
+                if mode != CanonMode::Missing {
+                    let m = fs::metadata(&cur)?;
+                    if !m.is_dir() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
+                    }
+                }
+                cur.pop();
+            }
+            std::path::Component::Normal(n) => {
+                if no_symlinks && mode != CanonMode::Missing {
+                    if let Ok(m) = fs::metadata(&cur) {
+                        if !m.is_dir() {
+                            return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
+                        }
+                    }
+                }
+                cur.push(n);
+            }
+        }
+    }
+    if no_symlinks {
+        if mode == CanonMode::Existing {
+            let m = fs::metadata(&cur)?;
+            if trailing_slash && !m.is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
+            }
+        } else if mode == CanonMode::AllButLast && trailing_slash {
+            if let Ok(m) = fs::metadata(&cur) {
+                if !m.is_dir() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+#[inline(never)]
 fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, logical: bool) -> Result<PathBuf, std::io::Error> {
     if s.is_empty() {
         return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -2558,16 +2713,9 @@ fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, log
     let trailing_slash = s.ends_with('/') || (cfg!(windows) && s.ends_with('\\'));
     let abs = path::resolve(cwd, s);
     if no_symlinks {
-        let res = lexical_abs(&abs);
-        if mode == CanonMode::Existing {
-            let m = fs::symlink_metadata(&res)?;
-            if trailing_slash && !m.is_dir() {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
-            }
-        }
-        return Ok(res);
+        return logical_abs_checked(&abs, trailing_slash, mode, true);
     }
-    let target = if logical { lexical_abs(&abs) } else { abs };
+    let target = if logical { logical_abs_checked(&abs, trailing_slash, mode, false)? } else { abs };
     if mode == CanonMode::Existing || (mode == CanonMode::AllButLast && (!cfg!(windows) || !s.contains(".."))) {
         match fs::canonicalize(&target) {
             Ok(c) => {
@@ -2739,7 +2887,7 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 let s = if under_base {
                     if let Some(base) = effective_rel_to {
                         if let Some(rp) = rel_path(base, &res) {
-                            rp.to_string_lossy().replace('\\', "/")
+                            if path::IS_WIN { rp.to_string_lossy().replace('\\', "/") } else { rp.to_string_lossy().into_owned() }
                         } else {
                             path::to_posix(&res)
                         }
@@ -2975,7 +3123,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     if end - start < 3 {
         if !quiet {
-            io.errf(format_args!("mktemp: too few X's in template '{}'\n", template));
+            crate::applets::err_val(io, "mktemp", "too few X's in template", &(template));
         }
         return 1;
     }
@@ -3095,7 +3243,7 @@ fn du_walk(
     st: &mut i32,
 ) -> u64 {
     if depth >= 256 {
-        io.errf(format_args!("du: maximum directory nesting exceeded at '{}'\n", disp));
+        crate::applets::err_val(io, "du", "maximum directory nesting exceeded at", &(disp));
         *st = 1;
         return 0;
     }
@@ -3139,7 +3287,7 @@ fn du_walk(
         let canon = if deref { fs::canonicalize(p).ok() } else { None };
         if let Some(ref c) = canon {
             if ancestors.contains(c) {
-                io.errf(format_args!("du: warning: circular directory structure at '{}'\n", disp));
+                crate::applets::err_val(io, "du", "warning: circular directory structure at", &(disp));
                 *st = 1;
                 return 0;
             }
@@ -3245,7 +3393,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 match v.parse::<usize>() {
                     Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
                     Err(_) => {
-                        io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
+                        crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                         return 1;
                     }
                 }
@@ -3256,7 +3404,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 match v.parse::<usize>() {
                     Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
                     Err(_) => {
-                        io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
+                        crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                         return 1;
                     }
                 }
@@ -3265,7 +3413,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 match parse_block_size(v) {
                     Some(bs) => block_size = bs,
                     None => {
-                        io.errf(format_args!("du: invalid --block-size argument '{}'\n", v));
+                        crate::applets::err_val(io, "du", "invalid --block-size argument", &(v));
                         return 1;
                     }
                 }
@@ -3275,7 +3423,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 match parse_block_size(v) {
                     Some(bs) => block_size = bs,
                     None => {
-                        io.errf(format_args!("du: invalid --block-size argument '{}'\n", v));
+                        crate::applets::err_val(io, "du", "invalid --block-size argument", &(v));
                         return 1;
                     }
                 }
@@ -3299,7 +3447,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                             match v.parse::<usize>() {
                                 Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
                                 Err(_) => {
-                                    io.errf(format_args!("du: invalid maximum depth '{}'\n", v));
+                                    crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                                     return 1;
                                 }
                             }
@@ -3310,7 +3458,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                             match parse_block_size(v) {
                                 Some(b) => block_size = b,
                                 None => {
-                                    io.errf(format_args!("du: invalid -B argument '{}'\n", v));
+                                    crate::applets::err_val(io, "du", "invalid -B argument", &(v));
                                     return 1;
                                 }
                             }

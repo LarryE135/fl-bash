@@ -1185,7 +1185,10 @@ fn upstream_and_downstream_compat_regressions() {
     let (_, _, rc) = run_with_err("ln -i new.txt old.txt < /dev/null", &td);
     assert_eq!(rc, 1, "ln -i declined must exit 1 per GNU coreutils 9.7");
     let (_, _, rc) = run_with_err("touch -h old.txt", &td);
+    assert_eq!(rc, 0);
+    let (_, _, rc) = run_with_err("touch -h no_such_touch_h.txt", &td);
     assert_ne!(rc, 0);
+    assert!(!td.join("no_such_touch_h.txt").exists());
     let (o, _, rc) = run_with_err("mkdir -pv mpv/a/b", &td);
     assert_eq!(rc, 0);
     assert_eq!(

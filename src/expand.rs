@@ -281,8 +281,15 @@ impl Shell {
             _ => {}
         }
         let failed = |_| "redirection expansion failed".to_owned();
-        if self.opts.posix || (fast_ok(self, &w.parts, false)
-            && !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{')))) {
+        if self.opts.posix {
+            let mut bws = brace_expand(w);
+            if bws.len() != 1 {
+                return Err(format!("{}: ambiguous redirect", crate::jobs::word_src(w)));
+            }
+            return self.expand_nosplit(&bws.pop().unwrap(), io).map(Cow::Owned).map_err(failed);
+        }
+        if fast_ok(self, &w.parts, false)
+            && !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
             return self.expand_nosplit(w, io).map(Cow::Owned).map_err(failed);
         }
         let mut fields = self.expand_words(std::slice::from_ref(w), io).map_err(failed)?;

@@ -524,6 +524,7 @@ pub struct RareShell {
     pub dir_stack: Vec<PathBuf>,
     pub source_stack: Vec<String>,
     pub test_v: Vec<(String, bool)>,
+    pub hash_tbl: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -587,6 +588,8 @@ pub struct Shell {
     pub nref_depth: u8,
     /// True while top of `self.locals` is a temporary prefix-assignment frame (`K=v cmd`).
     pub temp_frame: bool,
+    /// True once `run_exit_trap` has started in this shell (prevents re-firing self-installed EXIT traps).
+    pub exit_trap_done: bool,
     /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
     pub rare: Option<Box<RareShell>>,
 }
@@ -699,6 +702,7 @@ impl Shell {
             io_dirty: 0,
             nref_depth: 0,
             temp_frame: false,
+            exit_trap_done: false,
             rare: None,
         };
         for (k, v) in std::env::vars_os() {
@@ -894,6 +898,9 @@ impl Shell {
 
     fn set_scalar_mode(&mut self, name: &str, val: String, global: bool, append: bool) -> Result<(), String> {
         if name == "OPTIND" { self.getopts_sub = 1; }
+        if name == "PATH" {
+            if let Some(r) = self.rare.as_deref_mut() { r.hash_tbl.clear(); }
+        }
         if name == "RANDOM" {
             let seed: u64 = val.trim().parse().unwrap_or(0);
             RNG.store(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1, std::sync::atomic::Ordering::SeqCst);
@@ -1127,6 +1134,9 @@ impl Shell {
         if self.lookup_raw(name).is_some_and(|v| v.readonly) {
             return Err(format!("{}: cannot unset: readonly variable", name));
         }
+        if name == "PATH" {
+            if let Some(r) = self.rare.as_deref_mut() { r.hash_tbl.clear(); }
+        }
         let current = self.locals.len();
         for (i, frame) in self.locals.iter_mut().enumerate().rev() {
             if let Some(v) = frame.get_mut(name) {
@@ -1176,22 +1186,23 @@ impl Shell {
         self.locals[len - 1].insert(name.to_string(), var);
     }
 
-    pub fn is_c_locale(&self, temps: &[(String, String)]) -> bool {
-        let lookup = |k: &str| -> Option<String> {
-            if let Some((_, v)) = temps.iter().rev().find(|(tk, _)| tk == k) {
-                return Some(v.clone());
-            }
-            for f in self.locals.iter().rev() {
-                if let Some(v) = f.get(k) {
-                    if v.exported {
-                        if let Some(s) = v.scalar() { return Some(s); }
-                    }
+    pub fn get_exported(&self, k: &str, temps: &[(String, String)]) -> Option<String> {
+        if let Some((_, v)) = temps.iter().rev().find(|(tk, _)| tk == k) {
+            return Some(v.clone());
+        }
+        for f in self.locals.iter().rev() {
+            if let Some(v) = f.get(k) {
+                if v.exported {
+                    if let Some(s) = v.scalar() { return Some(s); }
                 }
             }
-            self.globals.get(k).filter(|v| v.exported).and_then(|v| v.scalar())
-        };
+        }
+        self.globals.get(k).filter(|v| v.exported).and_then(|v| v.scalar())
+    }
+
+    pub fn is_c_locale(&self, temps: &[(String, String)]) -> bool {
         for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
-            if let Some(v) = lookup(k) {
+            if let Some(v) = self.get_exported(k, temps) {
                 if !v.is_empty() {
                     return crate::applets::text::is_c_locale_val(Some(v.as_str()));
                 }
@@ -1275,6 +1286,18 @@ impl Shell {
     #[inline(never)]
     pub fn errf(&self, io: &Io, args: std::fmt::Arguments<'_>) {
         self.errmsg(io, &args.to_string());
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn err_kv(&self, io: &Io, cmd: &str, msg: &str) {
+        self.errf(io, format_args!("{}: {}", cmd, msg));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn err_kv2(&self, io: &Io, cmd: &str, a: &str, msg: &str) {
+        self.errf(io, format_args!("{}: {}: {}", cmd, a, msg));
     }
 
     // Trace the command on the caller's descriptors, before its own redirections.
@@ -1687,17 +1710,7 @@ impl Shell {
         if !crate::fast::is_stateless_applet(name, &argv[1..]) {
             return Ok(None);
         }
-        let tz = if matches!(name.as_str(), "date" | "touch") {
-            self.get_str("TZ")
-        } else if name == "du" {
-            ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| self.get_str(k))
-        } else if matches!(name.as_str(), "wc" | "sed" | "uniq" | "find" | "expr") && self.is_c_locale(&[]) {
-            Some("C".to_string())
-        } else if matches!(name.as_str(), "ls" | "basename" | "dirname") && self.get_str("POSIXLY_CORRECT").is_some() {
-            Some("P".to_string())
-        } else {
-            None
-        };
+        let tz = crate::fast::applet_ctx(self, name.as_str(), &[]);
         Ok(Some((argv, tz)))
     }
 
@@ -2910,6 +2923,9 @@ impl Shell {
             }
             return Resolved::NotFound;
         }
+        if let Some(p) = self.rare.as_deref().and_then(|r| r.hash_tbl.get(name)) {
+            return Resolved::Path(PathBuf::from(p));
+        }
         if applets::has(name) && !applets::path_first(name) && std::env::var_os("FLASH_SH_NO_APPLETS").is_none() {
             return Resolved::Applet;
         }
@@ -3522,13 +3538,18 @@ impl Shell {
 
     /// Run the EXIT trap (once). Returns the exit status if the trap itself ran `exit N`.
     pub fn run_exit_trap(&mut self, io: &Io) -> Option<i32> {
+        if self.exit_trap_done {
+            return None;
+        }
         if let Some(t) = self.traps.remove("EXIT") {
+            self.exit_trap_done = true;
             if t.is_empty() {
                 return None;
             }
             let st = self.status;
             let r = self.run_source(&t, io);
             self.status = st;
+            self.traps.remove("EXIT");
             if let Err(Flow::Exit(n)) = r {
                 return Some(n);
             }
@@ -3551,6 +3572,7 @@ impl Shell {
         sub.moved_closed = 0;
         sub.io_dirty &= !5;
         sub.subshell += 1;
+        sub.exit_trap_done = false;
         sub.bashpid = crate::jobs::synthetic_id();
         sub.traps.retain(|k, v| {
             v.is_empty()
