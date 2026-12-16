@@ -1,11 +1,9 @@
 ================ META ================
-release: v1.0.8
-commit: 52a043cee9a555667ff876c9d57ae43215a1734e
-flash-sh Dist (BUILD_STD=1): 1892352 bytes  sha256=586e607c595e3a6fe8fc46ca15be59d2b062772c5457590fd49cf6d796f9802c
-flash-sh Stable GNU Release: 2352640 bytes  sha256=0a561012f8dc771fd81a9ee8698823e98bc45d7b79183fcf71fb61570b94dc32
-flash-sh Stable MSVC (CI)  : 2227200 bytes
+branch: main (unreleased; latest release v1.0.8 @ 52a043c)
+commit: 0da5240e63f9e3af160ea429e9abe584bbba5dac
+flash-sh Dist (BUILD_STD=1): 1916928 bytes  sha256=eff72a04ca53f29b...
+flash-sh Stable GNU Release: 2386944 bytes  sha256=9c44186085a1c123...
 reference bash             : GNU bash, version 5.3.15(1)-release (x86_64-pc-cygwin)
-main CI                    : https://github.com/LarryE135/fl-bash/actions/runs/49758435988 (Linux + Windows success)
 
 ================ COMPAT-EDGE --suite all (908 IDs, 2680 runs) ================
 file: 886 tests, 8 differences (8 behavior, 0 stderr-presence), 31 stderr-text only
@@ -13,57 +11,51 @@ c: 886 tests, 9 differences (9 behavior, 0 stderr-presence), 31 stderr-text only
 standby: 886 tests, 9 differences (9 behavior, 0 stderr-presence), 31 stderr-text only
 cli: 22 tests, 2 differences (1 behavior, 1 stderr-presence), 6 stderr-text only
 all (dedup): {'total': 908, 'exact': 860, 'stderr-text': 37, 'stderr-presence': 1, 'behavior': 10}
-base (406) : {'total': 406, 'exact': 374, 'stderr-text': 24, 'stderr-presence': 0, 'behavior': 8}
-ext  (502) : {'total': 502, 'exact': 486, 'stderr-text': 13, 'stderr-presence': 1, 'behavior': 2}
 Dist vs Stable parity: 908/908 identical (0 regressions)
 
 ================ COMPAT-EDGE --suite all --modes c --no-inproc (886 runs) ================
 c: 886 tests, 9 differences, 31 stderr-text only (0 regressions vs baseline)
 
-================ v1.0.7 (6234198) INCREMENTAL AUDIT REPLAY ================
-cmp focus + new (ALL)      : 23/23 + 440/440 exact
-base64/extra wrap (ALL)    : 180/180 exact (strict = padding preserved in -d)
-nl/extra (ALL)             : 378/378 exact
-od/extra + matrix          : 270/270 + 126/126 exact
-comm/extra + matrix        : 384/384 + 20/20 exact (excl. comm - -)
-unset/matrix + focus       : 194/194 + 14/14 exact
-trap-exit/matrix+ext+posix : 192/192 + 4/4 exact
-getopts/matrix + focus     : 288/288 + 10/10 exact
-sleep/matrix + focus       : 228/228 + 18/18 exact
-tee/focus+policy+matrix    : 258/258 non-/dev/full exact
-redir/paste/wait/mapfile   : 3/3 + 72/72 + 8/8 + 22/22 exact
-umask/sysinfo/type/text    : 96/96 + 140/140 + 119/119 + 57/57 exact (excl. TXT-07 & 5.2/5.3 split)
-mv/touch/realpath/test-ef  : 58/58 + 128/128 + 38/38 + 87/87 non-symlink exact (Unix symlink/backslash/uname verified in Linux CI)
+================ REGRESSION & AUDIT REPLAY SUITES ================
+cargo test --release : 76/76 passed (48 unit + 28 compat_regressions; incl. 510-case DP-oracle diff + streaming regressions)
+standby.py           : 5/5 passed
+jq/run.py            : 181/181 passed
+wintest.py           : 30/30 passed
+conformance (Win)    : 460/490 passed (93.9%, new_fail vs baseline: 0)
+winsuite (Win)       : 772/785 passed (98.3%, new_fail vs baseline: 0)
+audit-6234198 replay : paste/stream-c 144/144, od 224/224, nl 57/57, comm 41/41, base64/extra 60/60, text/ranges/uniq 0 regressions
 
-================ STANDBY / JQ / MCP / WINTEST / CONFORMANCE / WINSUITE ================
-standby.py         : 5/5 passed
-jq/run.py          : 181/181 passed
-MCP test/mcp.mjs   : 38/38 passed (unpacked fl-bash-mcp-1.0.8-win32-x64.zip)
-wintest.py         : 30/30 passed (local + Windows CI 30/30)
-process/run.sh     : 17/17 passed (Linux CI)
-conformance (Win)  : 460/490 local (new_fail: 0) · 462/490 Windows CI (94.3%)
-conformance (Lin)  : 485/490 Linux CI (99.0%)
-winsuite           : 772/785 passed (98.3%, new_fail vs baseline: 0)
-cargo test --release: 74/74 passed (47 unit + 27 compat_regressions)
+================ PAIRED A/B LATENCY & PEAK COMMIT MEMORY vs OFFICIAL v1.0.8 DIST ================
+workload           | v1.0.8 ms    new ms     dt% | v1.0.8 MiB   new MiB   mem_x
+----------------------------------------------------------------------------------
+diff_50k_5ed       |     44.98     27.63  -38.6% |      43.56     13.91    3.1x
+diff_50k_100ed     |     99.49     29.00  -70.9% |     335.37     14.19   23.6x
+diff_50k_500ed     |    308.78     29.81  -90.3% |    1559.07     14.20  109.8x
+diff_q_50k_500ed   |    302.58     15.78  -94.8% |    1559.06      0.84 1865.0x
+diff_5k_alldiff    |    764.77     16.61  -97.8% |    1541.11      4.01  384.5x
+diff_2k_rep        |    118.99     31.54  -73.5% |     209.49      1.67  125.6x
+tail_n100_128M     |     39.24     13.94  -64.5% |     129.06      1.15  112.4x
+tail_c100_128M     |     40.98     14.60  -64.4% |     129.07      1.08  119.7x
+tail_plus_128M     |     74.92     66.34  -11.4% |     129.05      0.89  145.5x
+tail_pipe_128M     |    104.63     70.75  -32.4% |     386.88      1.20  323.7x
+head_neg_128M      |     42.51     31.44  -26.0% |     129.05      1.15  112.0x
+uniq_128M          |    317.10    116.11  -63.4% |     541.80      0.84  648.1x
+nl_ba_128M         |    165.55    126.35  -23.7% |     177.16      0.84  210.9x
+fold_w80_128M      |    304.45    102.97  -66.2% |     129.08      0.84  153.7x
+tac_128M           |     71.47     94.56  +32.3% |     129.07      1.53   84.5x
+comm_32M           |     71.39     82.52  +15.6% |      79.14      0.91   86.9x
+paste_32M          |     86.58     67.23  -22.4% |      79.16      0.91   87.3x
+join_32M           |   1015.55    164.02  -83.8% |     350.69      0.90  388.6x
+base64_d_32M       |     97.78    105.61   +8.0% |      57.64      0.88   65.6x
+od_16M             |    170.59    155.20   -9.0% |     113.00      0.87  130.3x
+split_128M         |    121.64    102.22  -16.0% |     128.99      0.77  167.6x
+sort_n_500k        |    117.48     51.91  -55.8% |      27.91     28.13    1.0x
 
-================ PAIRED A/B BENCHMARKS vs OFFICIAL v1.0.7 DIST ================
---- core long (n=20) ---
-  arith_loop           v1.0.7= 39.33ms  v1.0.8= 37.51ms  median= -4.63%  paired= -2.70%
-  echo_printf          v1.0.7= 69.27ms  v1.0.8= 66.44ms  median= -4.09%  paired= -5.42%
-  string_ops           v1.0.7= 64.53ms  v1.0.8= 61.12ms  median= -5.29%  paired= -4.71%
-  func_calls           v1.0.7= 68.46ms  v1.0.8= 65.86ms  median= -3.79%  paired= -3.58%
-  redirect             v1.0.7= 63.22ms  v1.0.8= 62.38ms  median= -1.33%  paired= -1.84%
-  read_lines           v1.0.7= 52.43ms  v1.0.8= 50.26ms  median= -4.14%  paired= -4.55%
---- targeted touched applets & builtins (n=16) ---
-  cmp_5MB_same         v1.0.7= 55.21ms  v1.0.8= 27.16ms  median=-50.80%  paired=-52.34%
-  cut_100k_C           v1.0.7= 32.71ms  v1.0.8= 19.59ms  median=-40.12%  paired=-42.19%
-  unset_10k            v1.0.7= 30.87ms  v1.0.8= 28.53ms  median= -7.58%  paired= -9.45%
-  mapfile_50k          v1.0.7= 24.33ms  v1.0.8= 22.55ms  median= -7.31%  paired= -4.71%
-  comm_100k            v1.0.7= 22.28ms  v1.0.8= 21.13ms  median= -5.16%  paired= -3.82%
-  od_128KB             v1.0.7= 17.34ms  v1.0.8= 16.79ms  median= -3.19%  paired= -5.63%
-  realpath_500         v1.0.7= 57.97ms  v1.0.8= 56.21ms  median= -3.04%  paired= -3.93%
-  base64_1MB           v1.0.7= 22.63ms  v1.0.8= 21.95ms  median= -3.03%  paired= +1.08%
-  paste_100k           v1.0.7= 25.16ms  v1.0.8= 24.94ms  median= -0.86%  paired= -4.80%
-  printf_v_15k         v1.0.7= 50.93ms  v1.0.8= 50.58ms  median= -0.68%  paired= -5.62%
-  nl_100k              v1.0.7= 23.88ms  v1.0.8= 23.83ms  median= -0.19%  paired= +2.71%
-  tee_5MB (unbuf 8KB)  v1.0.7= 24.14ms  v1.0.8= 28.47ms  median=+17.94%  paired=+15.17%
+================ CORE SHELL PAIRED A/B vs OFFICIAL v1.0.8 DIST ================
+  arith_loop           n=20  v1.0.8=  36.58ms  new=  34.07ms  median= -6.86%  paired= -7.05%
+  echo_printf          n=20  v1.0.8=  62.64ms  new=  59.49ms  median= -5.02%  paired= -6.13%
+  string_ops           n=20  v1.0.8=  57.81ms  new=  54.07ms  median= -6.47%  paired= -6.06%
+  func_calls           n=20  v1.0.8=  61.92ms  new=  58.51ms  median= -5.51%  paired= -4.69%
+  redirect             n=20  v1.0.8=  60.47ms  new=  60.24ms  median= -0.38%  paired= +0.47%
+  read_lines           n=20  v1.0.8=  48.41ms  new=  46.50ms  median= -3.95%  paired= -1.54%
+  cut_100k_C           n=16  v1.0.8=  32.52ms  new=  17.13ms  median=-47.33%  paired=-47.61%
