@@ -2,6 +2,39 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.8] - 2026-12-16
+
+### Fixed
+- **Priority `v1.0.7` (`6234198`) audit regressions (F01–F03)**:
+  - `tee` (F01, `src/applets/text.rs`): implemented 5-mode `--output-error` policy (`warn`, `warn-nopipe`, `exit`, `exit-nopipe`, default) with unbuffered 8 KiB direct fd writes (stdout first, then files), immediate exit 1 without touching later targets on `exit`/`exit-nopipe` open or write failure, and immediate SIGPIPE (`141`) on default broken pipe.
+  - `cmp` (F02, `src/applets/small.rs`): enforced `i64::MAX` upper bound on skip/limit values, supported leading whitespace, `+`/`-0`, `0x` hex, `0` octal, and GNU `k`/`kB`/`KB`/`KiB`..`EiB` suffixes while rejecting `c`/`w`/`b`, used `SeekFrom::Current` on regular files, and switched comparison to an unmonomorphized 8 KiB chunked reader (~2× faster on 5 MB identical inputs).
+  - `base64` (F03, `src/applets/text.rs`): accepted leading ASCII whitespace, `+`, and `-0` in `--wrap`/`-w` while preserving strict `=` padding validation in `-d`.
+- **Shell & builtins (`src/builtins.rs`, `src/expand.rs`, `src/shell.rs`, `src/jobs.rs`)**:
+  - POSIX redirections: ran brace expansion before `expand_nosplit` under `set -o posix` so `printf NEW > {x,y}` fails as an ambiguous redirect without splitting/globbing `$v` or `*.log`.
+  - `unset`: clustered short flags, `-nv`/`-vn` nameref-only deletion with readonly checks, `-v -f` conflict rejection, exit 2 on unknown options, and scalar subscript restriction to `[0]`.
+  - `EXIT` traps & POSIX `return`: prevented self-reinstalled `EXIT` traps from re-firing; returned exit code 2 for top-level/EXIT-trap invalid `return` under `set -o posix`.
+  - `type` / `command` / `hash`: clustered option flags (`-at`/`-ap`/`-aP`/`-af`/`-tf`), `--`, `-f` function bypass, `-P` PATH-only lookup, function definition display, mixed `command -v`/`-V` exit status, and full `hash` (`-r`/`-d`/`-t`/`-p`/`-l`/`--`, cleared on `PATH` change).
+  - `wait`: supported array subscript targets in `-p` (unset before waiting) and forgot waited PIDs under `set -o posix` so re-waiting returns 127.
+  - `printf -v` & `%Q`: truncated `printf -v` values at the first NUL byte and implemented `%Q` (raw precision truncation before shell quoting and field width).
+  - `getopts`: clamped `OPTIND` to `$# + 1`, honored `OPTERR=0`, unset `OPTARG` on non-silent missing option argument, handled leading `::`, and advanced `OPTIND`/`OPTARG` before validating/assigning target variables.
+  - `mapfile` & `umask` & `test`: trimmed whitespace on `mapfile` numeric arguments with `u32` `-O` index wrap; accepted `0..=0o7777` octal masks and printed symbolic output for `umask -S <mode>`; implemented `test`/`[`/`[[` `-ef` via file-ID comparison (hardlinks) and rejected empty paths in `-ef`/`-nt`/`-ot`.
+- **Built-in applets (`src/applets/{fs_ops,sys_ops,text,small,mod}.rs`, `src/fast.rs`)**:
+  - `mv`: rejected `-t`+`-T`, multiple `-t`, and extra `-T` operands; separated interactive flags from `--update=older|none|none-fail`; checked skip policy before hardlink same-file error; compared `lstat` mtime for `-u`; added `--strip-trailing-slashes` and `-b`/`--backup`/`-S`.
+  - `touch`: combined `-r ref -d spec` using ref atime/mtime as base (preserving base offset for pure relative offsets across DST and supporting leading `UTC` TZ tokens); added `-h`/`--no-dereference` (`AT_SYMLINK_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
+  - `realpath`: preserved literal `\` in relative output on non-Windows and fixed all 48 `-s`/`-se`/`-L`/`-eL` missing-parent, non-directory-intermediate, and dangling-symlink cases.
+  - `paste` / `nl` / `comm` / `od` / `tail` / `cut` / `tr`: parallel `paste` opens/reads named files before consuming stdin `-`; `nl` detects line-number overflow and honors `RE_DOT_NOT_NULL` in `C`/`C.UTF-8`; `comm` suppresses default order warnings until an unpairable line is seen; `od` adds `--endian`, short aliases (`-D/-O/-h/-l/-I/-L/-F/-H/-X/-S`), shortest round-trip float formatting, and multi-type column padding; `tail` rejects `-2q`; `cut -c` uses byte mode in `C`/`POSIX` locale; `tr` warns on ambiguous octal escapes `> \377`.
+  - `nproc` / `uname` / `sleep`: `nproc` handles `--`, unknown option rejection, Unix `_SC_NPROCESSORS_ONLN` under `--all`, and exported `OMP_NUM_THREADS`/`OMP_THREAD_LIMIT`; `uname` supports `--`/`--help`/`--version`/`-p`/`-i` (`unknown`, omitted in `-a`) and real `libc::uname`; `sleep` supports GNU option permutation, `--`, hex floats (`0x1p-10s`), and `-0`.
+
+### Performance & Binary Size
+- Outlined `unset_builtin` and cold builtins, deduplicated cold error formatters (`err_msg`/`err_extra`/`err_val`/`err_arg_for`, `Shell::err_kv`/`err_kv2`), merged `od` float formatting (removing the sole `f32::parse` monomorphization), de-monomorphized `cmp_readers`, and reused `HashMap<String, String>` for `hash_tbl`.
+- Paired A/B vs official `v1.0.7` Dist: all 6 core long shell loops faster (**-1.3% to -5.3%**), `cmp` 5 MB **-50.8%**, `cut -c` in `C` locale **-40.1%**, `unset` **-7.6%**, `mapfile` **-7.3%**.
+- Zero new crate dependencies (17 Windows crates / 18 total in `Cargo.lock`).
+- Windows x64 Dist (`BUILD_STD=1`, nightly `6c709eb42`): **1,892,352 B** (1.80 MiB, +9.7 KB vs `v1.0.7`); Windows x64 Stable MSVC Release: **2,227,200 B** (2.12 MiB).
+
+### Verification
+- Added `v107_6234198_audit_regressions` (including `#[cfg(unix)]` cases) in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **74/74** Rust unit & black-box tests (`cargo test --release --locked`, 47 unit + 27 integration), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **908/908** `compat-edge --suite all` & **886/886** `--no-inproc` (**0 regressions** vs `main` baseline, Dist == Stable 908/908 parity), **772/785** WinSuite (`new_fail: 0`), **462/490** Windows CI Conformance (460/490 local), **485/490 (99.0%)** Linux Conformance vs GNU Bash, and **38/38** unpacked MCP self-tests.
+
 ## [1.0.7] - 2026-12-15
 
 ### Performance
