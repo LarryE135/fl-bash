@@ -1260,3 +1260,165 @@ fn v107_6234198_audit_regressions() {
         );
     }
 }
+
+#[test]
+fn perf_streaming_and_linear_diff_regressions() {
+    let w = Work::new();
+
+    // 1. diff: -q streaming & ignore flags + linear-space Myers across large & repeated inputs + -U 0
+    w.check(
+        &[
+            "-c",
+            r#"
+seq 1 3000 > dA
+cp dA dB
+diff -q dA dB; echo "qeq=$?"
+sed '1500s/1500/1500_X/' dA > dC
+diff -q dA dC >/dev/null; echo "qne=$?"
+printf 'hello  world\n\nfoo\r\n' > diA
+printf 'HELLO world\nFOO\n' > diB
+diff -q -i -b -B --strip-trailing-cr diA diB; echo "qign=$?"
+diff -U 0 dA dC | grep -E '^(@@|-1500|\+1500)'
+seq 1 400 | awk '{print "tok_" ($1 % 17)}' > rA
+seq 1 400 | awk '{if ($1 % 29 == 0) print "EDIT_" $1; else print "tok_" (($1 + 3) % 17)}' > rB
+diff -u rA rB | grep -c '^[-+]' | awk '{print ($1 > 20 ? "rep=ok" : "rep=bad")}'
+"#,
+        ],
+        0,
+        "qeq=0\nqne=1\nqign=0\n@@ -1500 +1500 @@\n-1500\n+1500_X\nrep=ok\n",
+    );
+
+    // 2. head/tail seekable (>128 KiB) vs pipe parity
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -w 1 15000 > big15k
+cmp <(tail -n 7 big15k) <(cat big15k | tail -n 7); echo "tn=$?"
+cmp <(tail -c 99 big15k) <(cat big15k | tail -c 99); echo "tc=$?"
+cmp <(tail -n +14995 big15k) <(cat big15k | tail -n +14995); echo "tp=$?"
+cmp <(head -n -14995 big15k) <(cat big15k | head -n -14995); echo "hn=$?"
+cmp <(head -c -89950 big15k) <(cat big15k | head -c -89950); echo "hc=$?"
+tail -n 3 big15k | tr '\n' ','
+echo
+head -n -14997 big15k | tr '\n' ','
+echo
+"#,
+        ],
+        0,
+        "tn=0\ntc=0\ntp=0\nhn=0\nhc=0\n14998,14999,15000,\n00001,00002,00003,\n",
+    );
+
+    // 3. tac >64 KiB chunk boundary: single-byte and overlapping multi-byte separators (seekable vs pipe parity)
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -w 1 15000 > tbig
+cmp <(tac tbig) <(cat tbig | tac); echo "tac1=$?"
+# Build >65536 bytes with overlapping 'aa' straddling 65536 boundary
+awk 'BEGIN{for(i=0;i<6553;i++) printf "0123456789"; printf "xaaab_end"}' > tov
+cmp <(tac -s aa tov) <(cat tov | tac -s aa); echo "tac_ov=$?"
+cmp <(tac -b -s aa tov) <(cat tov | tac -b -s aa); echo "tac_bov=$?"
+"#,
+        ],
+        0,
+        "tac1=0\ntac_ov=0\ntac_bov=0\n",
+    );
+
+    // 4. uniq, nl, fold streaming over >128 KiB
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{for(i=1;i<=10000;i++){printf "k%05d\n", int((i-1)/2)}}' > ubig
+uniq -c ubig | wc -l
+uniq -d ubig | wc -l
+uniq -u ubig | wc -l
+uniq --all-repeated=separate ubig | wc -l
+nl -ba -w4 -nrz -s: ubig | tail -n 1
+awk 'BEGIN{for(i=0;i<2000;i++) print "abcdefghijklmnopqrstuvwxyz 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ"}' > fbig
+fold -w 20 fbig | wc -l
+fold -sw 20 fbig | head -n 2 | tr '\n' '|'
+echo
+"#,
+        ],
+        0,
+        "5000\n5000\n0\n14999\n10000:k04999\n8000\nabcdefghijklmnopqrst|uvwxyz 0123456789 |\n",
+    );
+
+    // 5. paste, comm, join, split streaming over >64 KiB
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -w 1 10000 > s1
+seq -w 5001 15000 > s2
+paste -d: s1 s2 | tail -n 1
+printf 'a\nb\nc\n' | paste - - | tr '\n' '|'
+echo
+comm -12 s1 s2 | wc -l
+comm --total s1 s2 | tail -n 1 | tr '\t' ','
+awk 'BEGIN{for(i=1;i<=5000;i++) printf "k%05d,A%d\n", i, i}' > j1
+awk 'BEGIN{for(i=1;i<=5000;i++) { printf "k%05d,B%d\n", i, i; if (i==2500) printf "k%05d,B2500_dup\n", i }}' > j2
+join -t, j1 j2 | wc -l
+join -t, -o auto -e NA -a 1 <(printf 'k1,a\nk2,b\n') <(printf 'k1,x,y\n') | tr '\n' '|'
+echo
+join -t, --header <(printf 'id,v1\nk1,a\n') <(printf 'id,v2\nk1,b\n') | tr '\n' '|'
+echo
+mkdir -p spdir
+split -l 2500 s1 spdir/p_
+ls spdir | wc -l
+cat spdir/p_* | cmp - s1; echo "spl=$?"
+mkdir -p spempty
+: > emptyf
+split -b 100 emptyf spempty/e_
+ls spempty | wc -l
+"#,
+        ],
+        0,
+        "10000:15000\na\tb|c\t|\n5000\n5000,5000,5000,total\n5001\nk1,a,x,y|k2,b,NA,NA|\nid,v1,v2|k1,a,b|\n4\nspl=0\n0\n",
+    );
+
+    // 6. base64 -d & od streaming over >64 KiB
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{for(i=0;i<2000;i++) printf "0123456789abcdef0123456789ABCDEF\n"}' > rawb
+base64 rawb > encb
+base64 -d encb | cmp - rawb; echo "b64=$?"
+printf '@@@@' >> encb
+base64 -d encb >/dev/null 2>/dev/null; echo "b64err=$?"
+printf 'hello\0world\0ab\0longstring\0' > sbin
+od -An -S 4 sbin | tr '\n' ','
+echo
+od -j 65967 -N 16 -An -tx1 rawb | tr -s ' '
+od -j 66000 -An -tx1 rawb; echo "odeof=$?"
+printf 'AAAAAAAAAAAAAAAA' > rep16
+cat rep16 rep16 rep16 > rep48
+od -tx1 rep48 | grep -c '^\*$'
+"#,
+        ],
+        0,
+        "b64=0\nb64err=1\nhello,world,longstring,\n 30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66\nodeof=0\n1\n",
+    );
+
+    // 7. sort -n parallel packed sort (>32,768 lines) + edge cases (-0.0, negatives, floats, >15 digits, -u, -s, -r)
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{for(i=40000;i>=1;i--) print ((i*7919) % 40000) - 20000}' | sort -n | awk 'NR==1{a=$0} NR==40000{b=$0} {if(NR>1 && $0+0 < p+0) bad=1; p=$0} END{print a, b, bad+0}'
+printf -- '-0.0\n0\n-10.5\n-2\n9999999999999999\n9999999999999991\n1.25\n1.2\n' | sort -n | tr '\n' ','
+echo
+printf '2 b\n2 a\n1 z\n' | sort -ns -k1,1 | tr '\n' '|'
+echo
+printf '2 b\n2 a\n1 z\n' | sort -nu -k1,1 | tr '\n' '|'
+echo
+"#,
+        ],
+        0,
+        "-20000 19999 0\n-10.5,-2,-0.0,0,1.2,1.25,9999999999999991,9999999999999999,\n1 z|2 b|2 a|\n1 z|2 b|\n",
+    );
+}
