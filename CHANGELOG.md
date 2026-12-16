@@ -2,6 +2,24 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.0.9] - 2026-12-17
+
+### Performance
+- **Linear-space `diff` & streaming `-q` (`src/applets/diff.rs`)**:
+  - Replaced Myers per-iteration state cloning ($\Theta((N+M)\cdot D)$ memory) with zero-copy `Line<'a>` (`memchr_iter`), open-addressed `u32` line-key interning (no `HashMap`), exact missing-line pruning, Eugene Myers (1986 §4b) linear-space bidirectional divide-and-conquer, and incremental $O(N)$ `unified()` hunk line tracking.
+  - Added 64 KiB chunked streaming `brief_files_fast` for `diff -q` without ignore flags and $O(N)$ normalized-key comparison without Myers for `diff -q` with `-i`/`-b`/`-w`/`-B`/`--strip-trailing-cr`.
+  - Paired A/B vs `v1.0.8` Dist: `diff` 50k/500 edits peak commit memory **`1,559 → 14.2 MiB` (110×)** & latency **`309 → 29.8 ms` (-90.3%)**; `diff -q` 50k/500 edits **`1,559 → 0.84 MiB` (1,865×)** & **`303 → 15.8 ms` (-94.8%)**; `diff` 5k all-different **`1,541 → 4.0 MiB` (385×)** & **`765 → 16.6 ms` (-97.8%)**; `diff` 2k repeated tokens **`209 → 1.67 MiB` (126×)** & **`119 → 31.5 ms` (-73.5%)**.
+- **Constant-memory streaming for 12 text applets (`src/applets/text.rs`)**:
+  - Added shared non-generic streaming helpers (`open_in_file`, `is_seekable_file` with Windows `GetFileType == FILE_TYPE_DISK` and Unix end-byte probe for `/proc`/`/sys`, `memchr`-accelerated `read_record_ex` replacing `BufReader::read_until`, 256 KiB `stream_copy_n`, and reverse `rfind_nth_line_start`).
+  - Converted `head` (negative `-n`/`-c`), `tail`, `uniq`, `nl`, `fold`, `tac` (256 KiB reverse chunks with exact overlapping multi-byte separator handling), `comm`, `paste` (preserving named-file-open-before-stdin semantics), `join` (slice-range streaming merge buffering only equal-key runs), `split`, `base64 -d`, and `od` (`u64` seek-skip + 16 KiB batched formatting + streaming `-S`) from whole-file buffering to constant-memory streaming (**`0.77–1.53 MiB`** peak commit RAM on 16–128 MiB inputs, **65×–648×** memory reduction; `uniq` -63.4%, `fold` -66.2%, `join` -83.8%, `tail` -64.5%, `paste` -22.4%, `nl` -23.7%, `split` -16.0%, and `cut` 100k -47.3%).
+- **Parallel numeric `sort -n` (`src/applets/text.rs`)**:
+  - Added fast $\le 15$-digit integer parsing in `leading_num` and IEEE-754 order-preserving `u64` packed `(key, idx)` parallel merge sort (`par_sort_num`) for single-key `sort -n` (500k lines: **`117.5 → 51.9 ms`, -55.8%**).
+- Zero new crate dependencies; Windows x64 Dist (`BUILD_STD=1`): **1,916,928 B** (+24 KiB vs `v1.0.8`); Windows x64 Stable MSVC (CI): **2,258,944 B**.
+
+### Verification
+- Added 510-case DP-oracle unit test `linear_myers_matches_dp_oracle` in `src/applets/diff.rs` and `perf_streaming_and_linear_diff_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **76/76** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 28 integration), **181/181** `jq`, **30/30** Windows special, **17/17** Linux process tests, **5/5** standby, **908/908** `compat-edge --suite all` & **886/886** `--no-inproc` (**0 regressions**, Dist == Stable 908/908 parity), **772/785** WinSuite (`new_fail: 0`), **462/490 (94.3%)** Windows CI Conformance (460/490 local, `new_fail: 0`), **485/490 (99.0%)** Linux Conformance vs GNU Bash, and `audit-6234198` evidence replays (`paste` 144/144, `od` 224/224, `nl` 57/57, `comm` 41/41, `base64/extra` 60/60, `text`/`ranges`/`uniq` 0 regressions).
+
 ## [1.0.8] - 2026-12-16
 
 ### Fixed

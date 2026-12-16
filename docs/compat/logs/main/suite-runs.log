@@ -1,9 +1,11 @@
 ================ META ================
-branch: main (unreleased; latest release v1.0.8 @ 52a043c)
-commit: 0da5240e63f9e3af160ea429e9abe584bbba5dac
+tag: v1.0.9 (tagged for testing, no GitHub Release; latest GitHub Release v1.0.8 @ 52a043c)
+perf commit: 0da5240e63f9e3af160ea429e9abe584bbba5dac
 flash-sh Dist (BUILD_STD=1): 1916928 bytes  sha256=eff72a04ca53f29b...
 flash-sh Stable GNU Release: 2386944 bytes  sha256=9c44186085a1c123...
+flash-sh Stable MSVC (CI)  : 2258944 bytes
 reference bash             : GNU bash, version 5.3.15(1)-release (x86_64-pc-cygwin)
+main CI (50f339f)          : https://github.com/LarryE135/fl-bash/actions/runs/49826457586 (Linux + Windows success)
 
 ================ COMPAT-EDGE --suite all (908 IDs, 2680 runs) ================
 file: 886 tests, 8 differences (8 behavior, 0 stderr-presence), 31 stderr-text only
@@ -20,8 +22,10 @@ c: 886 tests, 9 differences, 31 stderr-text only (0 regressions vs baseline)
 cargo test --release : 76/76 passed (48 unit + 28 compat_regressions; incl. 510-case DP-oracle diff + streaming regressions)
 standby.py           : 5/5 passed
 jq/run.py            : 181/181 passed
-wintest.py           : 30/30 passed
-conformance (Win)    : 460/490 passed (93.9%, new_fail vs baseline: 0)
+wintest.py           : 30/30 passed (local + Windows CI 30/30)
+process/run.sh       : 17/17 passed (Linux CI)
+conformance (Win)    : 460/490 local (new_fail: 0) · 462/490 Windows CI (94.3%)
+conformance (Lin)    : 485/490 Linux CI (99.0%)
 winsuite (Win)       : 772/785 passed (98.3%, new_fail vs baseline: 0)
 audit-6234198 replay : paste/stream-c 144/144, od 224/224, nl 57/57, comm 41/41, base64/extra 60/60, text/ranges/uniq 0 regressions
 
