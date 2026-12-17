@@ -1159,8 +1159,14 @@ fn fmt_num(n: f64, fmt: &str) -> String {
     if n.is_infinite() {
         return if n < 0.0 { "-inf".into() } else { "inf".into() };
     }
-    if n == n.trunc() && n.abs() < 1e16 {
-        return format!("{}", n as i64);
+    if n == 0.0 {
+        return "0".into();
+    }
+    if n == n.trunc() {
+        if n.abs() < 9e18 {
+            return format!("{}", n as i64);
+        }
+        return format!("{:.0}", n);
     }
     sprintf(fmt, &[Val::Num(n)])
 }
@@ -1522,6 +1528,7 @@ struct Specials {
     fs: usize,
     fpat: usize,
     fieldwidths: usize,
+    ignorecase: usize,
     rs: usize,
     rt: usize,
     ofs: usize,
@@ -1555,7 +1562,7 @@ enum InStream {
 struct Interp<'a> {
     prog: &'a Program,
     regs: Vec<Regex>,
-    dyn_re: Vec<(String, Regex)>,
+    dyn_re: Vec<(String, bool, Regex)>,
     globals: Globals,
     sp: Specials,
     frames: Vec<HashMap<String, Cell>>,
@@ -1579,11 +1586,12 @@ struct Interp<'a> {
     rand_seed: f64,
     rng: u64,
     exiting: Option<i32>,
+    open_err: bool,
     broken: bool,
 }
 
 fn special_scalar(name: &str) -> bool {
-    matches!(name, "NF" | "NR" | "FNR" | "FS" | "FPAT" | "FIELDWIDTHS" | "OFS" | "ORS" | "RS" | "RT" | "SUBSEP" | "RSTART" | "RLENGTH" | "FILENAME" | "CONVFMT" | "OFMT")
+    matches!(name, "NF" | "NR" | "FNR" | "FS" | "FPAT" | "FIELDWIDTHS" | "IGNORECASE" | "OFS" | "ORS" | "RS" | "RT" | "SUBSEP" | "RSTART" | "RLENGTH" | "FILENAME" | "CONVFMT" | "OFMT")
 }
 
 impl<'a> Interp<'a> {
@@ -1639,12 +1647,12 @@ impl<'a> Interp<'a> {
             return self.set_var(name, v);
         }
         let i = self.globals.slot(name, slot);
-        if i == self.sp.fs {
-            self.field_mode = 0;
-        } else if i == self.sp.fpat {
-            self.field_mode = 1;
-        } else if i == self.sp.fieldwidths {
-            self.field_mode = 2;
+        if i == self.sp.fs || i == self.sp.fpat || i == self.sp.fieldwidths {
+            // Mutating FS/FPAT/FIELDWIDTHS mid-record only affects subsequent records (gawk).
+            if !self.fields_valid && !self.fields.is_empty() {
+                self.split_fields();
+            }
+            self.field_mode = if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 };
         }
         self.globals.vals[i] = Cell::Scalar(v);
     }
@@ -1735,11 +1743,15 @@ impl<'a> Interp<'a> {
                 return;
             }
         }
-        match name {
-            "FS" => self.field_mode = 0,
-            "FPAT" => self.field_mode = 1,
-            "FIELDWIDTHS" => self.field_mode = 2,
-            _ => {}
+        if matches!(name, "FS" | "FPAT" | "FIELDWIDTHS") {
+            if !self.fields_valid && !self.fields.is_empty() {
+                self.split_fields();
+            }
+            self.field_mode = match name {
+                "FS" => 0,
+                "FPAT" => 1,
+                _ => 2,
+            };
         }
         if let Some(c) = self.globals.get_mut(name) {
             *c = Cell::Scalar(v);
@@ -1771,21 +1783,38 @@ impl<'a> Interp<'a> {
         }
     }
 
+    #[inline]
+    fn icase(&self) -> bool {
+        match self.globals.vals.get(self.sp.ignorecase) {
+            Some(Cell::Scalar(v)) => truthy(v),
+            _ => false,
+        }
+    }
+
     fn regex(&mut self, src: &str) -> Result<Regex, Ctl> {
-        if let Some((_, r)) = self.dyn_re.iter().find(|(k, _)| k == src) {
+        let ic = self.icase();
+        if let Some((_, _, r)) = self.dyn_re.iter().find(|(k, c, _)| *c == ic && k == src) {
             return Ok(r.clone());
         }
-        let r = compile_re(src).map_err(Ctl::Err)?;
+        let r = compile_re(src, ic).map_err(Ctl::Err)?;
         if self.dyn_re.len() > 256 {
             self.dyn_re.clear();
         }
-        self.dyn_re.push((src.to_string(), r.clone()));
+        self.dyn_re.push((src.to_string(), ic, r.clone()));
         Ok(r)
+    }
+
+    fn reg_at(&mut self, i: usize) -> EResult<Regex> {
+        if !self.icase() {
+            return Ok(self.regs[i].clone());
+        }
+        let src = self.prog.regexes[i].as_str();
+        self.regex(src)
     }
 
     fn re_of(&mut self, e: &Expr) -> EResult<Regex> {
         if let Expr::Ere(i) = e {
-            return Ok(self.regs[*i].clone());
+            return self.reg_at(*i);
         }
         let v = self.eval(e)?;
         let cf = self.convfmt();
@@ -1902,7 +1931,8 @@ impl<'a> Interp<'a> {
         }
         let fs = self.sget_slot(self.sp.fs);
         let rs_empty = self.sget_slot(self.sp.rs).is_empty();
-        if !rs_empty && (&*fs == " " || (fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(&*fs))) {
+        let ic = self.icase();
+        if !rs_empty && (&*fs == " " || (!ic && fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(&*fs))) {
             // common cases (default blanks, one plain character): split into the existing
             // field strings, reusing their buffers instead of allocating every field
             let mut n = 0;
@@ -1999,7 +2029,7 @@ impl<'a> Interp<'a> {
         }
         let mut v: Vec<String> = if fs.chars().count() == 1 && fs != "\\" {
             let c = fs.chars().next().unwrap();
-            if c == '\t' || !"^$.[]|()*+?{}".contains(c) {
+            if !self.icase() && (c == '\t' || !"^$.[]|()*+?{}".contains(c)) {
                 let parts: Vec<String> = s.split(c).map(String::from).collect();
                 if let Some(se) = seps {
                     for idx in 1..parts.len() {
@@ -2207,7 +2237,8 @@ impl<'a> Interp<'a> {
             Expr::Num(n) => Val::Num(*n),
             Expr::Str(s) => Val::Str(Rc::from(s.as_str())),
             Expr::Ere(i) => {
-                Val::Num(self.regs[*i].is_match(&self.fields[0]) as i32 as f64)
+                let r = self.reg_at(*i)?;
+                Val::Num(r.is_match(&self.fields[0]) as i32 as f64)
             }
             Expr::Var(n, slot) => self.get_var_at(n, slot),
             Expr::Field(i) => {
@@ -2517,10 +2548,14 @@ impl<'a> Interp<'a> {
             "index" => {
                 let a = s!(0);
                 let b = s!(1);
-                match a.find(&b) {
-                    Some(p) => Val::Num((a[..p].chars().count() + 1) as f64),
-                    None => Val::Num(0.0),
-                }
+                let found = if self.icase() {
+                    let al = a.to_lowercase();
+                    let bl = b.to_lowercase();
+                    al.find(&bl).map(|p| al[..p].chars().count() + 1)
+                } else {
+                    a.find(&b).map(|p| a[..p].chars().count() + 1)
+                };
+                Val::Num(found.unwrap_or(0) as f64)
             }
             "split" => {
                 let st = s!(0);
@@ -2539,7 +2574,7 @@ impl<'a> Interp<'a> {
                     if st.is_empty() {
                         vec![]
                     } else {
-                        let r = self.regs[*i].clone();
+                        let r = self.reg_at(*i)?;
                         Self::split_regex_parts(&r, &st, seps_opt)
                     }
                 } else {
@@ -3278,6 +3313,7 @@ impl<'a> Interp<'a> {
                 }
                 Err(e) => {
                     self.err(&format!("fatal: cannot open file `{}' for reading: {}", f, crate::shell::io_err_text(&e)));
+                    self.open_err = true;
                     self.exiting = Some(2);
                     continue;
                 }
@@ -3370,6 +3406,9 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+        }
+        if code == 0 && self.open_err {
+            code = 2;
         }
         if !(exited && self.broken) {
             self.exiting = Some(code);
@@ -3614,7 +3653,7 @@ fn read_record(rd: &mut dyn BufRead, rs: &str) -> Option<(String, String)> {
         return Some((bytes_to_string(buf), rt));
     }
     // regex RS (gawk): read everything that is left and split lazily
-    let re = compile_re(rs).ok()?;
+    let re = compile_re(rs, false).ok()?;
     let mut all = Vec::new();
     let _ = rd.read_to_end(&mut all);
     let mut text = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -3636,9 +3675,12 @@ thread_local! {
     static PENDING: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-fn compile_re(src: &str) -> Result<Regex, String> {
+fn compile_re(src: &str, icase: bool) -> Result<Regex, String> {
     let conv = crate::applets::grep::ere_to_rust(src);
-    Regex::new(&conv).map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))
+    regex::RegexBuilder::new(&conv)
+        .case_insensitive(icase)
+        .build()
+        .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))
 }
 
 fn substitute(re: &Regex, src: &str, repl: &str, global: bool) -> (String, usize) {
@@ -3882,7 +3924,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
     };
     let mut regs = vec![];
     for r in &prog.regexes {
-        match compile_re(r) {
+        match compile_re(r, false) {
             Ok(x) => regs.push(x),
             Err(e) => {
                 io.errf(format_args!("awk: {}\n", e));
@@ -3917,13 +3959,14 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         rand_seed: 0.0,
         rng: 0x2545F4914F6CDD1D,
         exiting: None,
+        open_err: false,
         broken: false,
     };
     let g = &mut it.globals;
     for (k, v) in [("FS", " "), ("FPAT", ""), ("FIELDWIDTHS", ""), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("RT", ""), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", "")] {
         g.insert(k.into(), Cell::Scalar(Val::Str(Rc::from(v))));
     }
-    for k in ["NR", "FNR", "RSTART"] {
+    for k in ["NR", "FNR", "RSTART", "IGNORECASE"] {
         g.insert(k.into(), Cell::Scalar(Val::Num(0.0)));
     }
     g.insert("RLENGTH".into(), Cell::Scalar(Val::Num(-1.0)));
@@ -3951,6 +3994,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         fs: g.slot_of("FS"),
         fpat: g.slot_of("FPAT"),
         fieldwidths: g.slot_of("FIELDWIDTHS"),
+        ignorecase: g.slot_of("IGNORECASE"),
         rs: g.slot_of("RS"),
         rt: g.slot_of("RT"),
         ofs: g.slot_of("OFS"),

@@ -94,6 +94,8 @@ pub enum ParamOp {
     Transform(char),
     /// `${!prefix*}` (true) / `${!prefix@}` (false): names of variables starting with prefix
     PrefixNames(bool),
+    /// Closed `${...}` with invalid syntax; errors at expansion time (Bash `bad substitution`).
+    BadSubst(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,7 +145,7 @@ pub enum AssignValue {
 pub enum Command {
     Simple(SimpleCmd),
     Compound(Compound, Vec<Redir>),
-    FuncDef(String, Arc<Command>),
+    FuncDef(String, Arc<Command>, Arc<str>),
 }
 
 #[derive(Debug)]
@@ -219,6 +221,8 @@ pub struct AndOr {
 pub struct ListItem {
     pub cmd: Arc<AndOr>,
     pub background: bool,
+    /// True when terminated by a newline or EOF (Bash top-level error recovery boundary).
+    pub nl_after: bool,
 }
 
 #[derive(Debug, Default)]

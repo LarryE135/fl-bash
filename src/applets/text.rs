@@ -1637,10 +1637,72 @@ fn f64_sort_key(v: f64, rev: bool) -> u64 {
     if rev { !k } else { k }
 }
 
+/// Exact arbitrary-precision numeric string comparator (GNU `strnumcmp` semantics).
+/// Used as tie-breaker whenever `f64` sort keys compare equal (>53-bit ints, tiny decimals, ±inf).
+#[inline(never)]
+fn cmp_num_str(a: &[u8], b: &[u8]) -> Ordering {
+    #[inline]
+    fn parse_parts(s: &[u8]) -> (i8, &[u8], &[u8]) {
+        let mut i = 0;
+        while i < s.len() && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
+        let neg = i < s.len() && s[i] == b'-';
+        if neg { i += 1; }
+        while i < s.len() && s[i] == b'0' { i += 1; }
+        let int_start = i;
+        while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+        let int_part = &s[int_start..i];
+        let mut frac_part: &[u8] = b"";
+        if i < s.len() && s[i] == b'.' {
+            i += 1;
+            let fstart = i;
+            while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+            let mut fend = i;
+            while fend > fstart && s[fend - 1] == b'0' { fend -= 1; }
+            frac_part = &s[fstart..fend];
+        }
+        if int_part.is_empty() && frac_part.is_empty() {
+            (0, b"", b"")
+        } else if neg {
+            (-1, int_part, frac_part)
+        } else {
+            (1, int_part, frac_part)
+        }
+    }
+    let (sa, ia, fa) = parse_parts(a);
+    let (sb, ib, fb) = parse_parts(b);
+    if sa != sb {
+        return sa.cmp(&sb);
+    }
+    if sa == 0 {
+        return Ordering::Equal;
+    }
+    let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(ib)).then_with(|| fa.cmp(fb));
+    if sa < 0 { mag.reverse() } else { mag }
+}
+
+#[inline]
+fn cmp_num_key(lines: &[&[u8]], ia: u32, ib: u32, key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool) -> Ordering {
+    let (ka, kb) = if let Some(ks) = key {
+        (extract_key(lines[ia as usize], ks, delim, ignore_blanks),
+         extract_key(lines[ib as usize], ks, delim, ignore_blanks))
+    } else {
+        (lines[ia as usize], lines[ib as usize])
+    };
+    cmp_num_str(ka, kb)
+}
+
 #[inline(always)]
-fn cmp_num_rec(lines: &[&[u8]], a: (u64, u32), b: (u64, u32), stable: bool, line_rev: bool) -> Ordering {
+fn cmp_num_rec(
+    lines: &[&[u8]], a: (u64, u32), b: (u64, u32),
+    key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
+    key_rev: bool, stable: bool, line_rev: bool,
+) -> Ordering {
     a.0.cmp(&b.0).then_with(|| {
-        if stable {
+        let ord = cmp_num_key(lines, a.1, b.1, key, delim, ignore_blanks);
+        let ord = if key_rev { ord.reverse() } else { ord };
+        if ord != Ordering::Equal {
+            ord
+        } else if stable {
             a.1.cmp(&b.1)
         } else if line_rev {
             lines[b.1 as usize].cmp(lines[a.1 as usize])
@@ -1650,22 +1712,26 @@ fn cmp_num_rec(lines: &[&[u8]], a: (u64, u32), b: (u64, u32), stable: bool, line
     })
 }
 
-fn par_sort_num(lines: &[&[u8]], src: &mut [(u64, u32)], tmp: &mut [(u64, u32)], depth: u8, stable: bool, line_rev: bool) {
+fn par_sort_num(
+    lines: &[&[u8]], src: &mut [(u64, u32)], tmp: &mut [(u64, u32)], depth: u8,
+    key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
+    key_rev: bool, stable: bool, line_rev: bool,
+) {
     if depth == 0 || src.len() < 32_768 {
-        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, stable, line_rev));
+        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, key, delim, ignore_blanks, key_rev, stable, line_rev));
         return;
     }
     let mid = src.len() / 2;
     let (sa, sb) = src.split_at_mut(mid);
     let (ta, tb) = tmp.split_at_mut(mid);
     std::thread::scope(|s| {
-        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, stable, line_rev));
-        par_sort_num(lines, sa, ta, depth - 1, stable, line_rev);
+        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev));
+        par_sort_num(lines, sa, ta, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev);
         let _ = h.join();
     });
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while i < sa.len() && j < sb.len() {
-        if cmp_num_rec(lines, sa[i], sb[j], stable, line_rev) != Ordering::Greater {
+        if cmp_num_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, key_rev, stable, line_rev) != Ordering::Greater {
             tmp[k] = sa[i];
             i += 1;
         } else {
@@ -1681,10 +1747,15 @@ fn par_sort_num(lines: &[&[u8]], src: &mut [(u64, u32)], tmp: &mut [(u64, u32)],
     src.copy_from_slice(tmp);
 }
 
+/// GNU `sort -g` general numeric key: returns `(class, value)` where
+/// `0` = non-numeric (sorts before NaN), `1` = NaN (sorts before -inf), `2` = finite/±inf.
 #[inline]
-fn parse_general_num(b: &[u8]) -> f64 {
+fn parse_general_num(b: &[u8]) -> (u8, f64) {
     let s = std::str::from_utf8(b).unwrap_or("").trim_start();
     let tok = s.split_whitespace().next().unwrap_or("");
+    if tok.is_empty() {
+        return (0, 0.0);
+    }
     let (neg, rest) = if let Some(r) = tok.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = tok.strip_prefix('+') {
@@ -1697,12 +1768,21 @@ fn parse_general_num(b: &[u8]) -> f64 {
         if !digits.is_empty() {
             if let Ok(v) = u128::from_str_radix(&digits, 16) {
                 let f = v as f64;
-                return if neg { -f } else { f };
+                return (2, if neg { -f } else { f });
             }
         }
     }
+    if rest.len() >= 3 {
+        let lo3 = [rest.as_bytes()[0].to_ascii_lowercase(), rest.as_bytes()[1].to_ascii_lowercase(), rest.as_bytes()[2].to_ascii_lowercase()];
+        if &lo3 == b"nan" {
+            return (1, 0.0);
+        }
+        if &lo3 == b"inf" {
+            return (2, if neg { f64::NEG_INFINITY } else { f64::INFINITY });
+        }
+    }
     if let Ok(v) = tok.parse::<f64>() {
-        return v;
+        return if v.is_nan() { (1, 0.0) } else { (2, v) };
     }
     let bytes = tok.as_bytes();
     let mut i = 0;
@@ -1736,9 +1816,13 @@ fn parse_general_num(b: &[u8]) -> f64 {
         }
     }
     if has_dig {
-        tok[..i].parse::<f64>().unwrap_or(0.0)
+        match tok[..i].parse::<f64>() {
+            Ok(v) if v.is_nan() => (1, 0.0),
+            Ok(v) => (2, v),
+            Err(_) => (0, 0.0),
+        }
     } else {
-        0.0
+        (0, 0.0)
     }
 }
 
@@ -1871,7 +1955,8 @@ pub fn cmp_file_version(a: &[u8], b: &[u8]) -> Ordering {
 /// Pre-computed Schwartzian sort key (computed once per line instead of O(N log N) times).
 enum PreKey<'a> {
     Raw(&'a [u8]),
-    Num(f64),
+    Num(f64, &'a [u8]),
+    GenNum(u8, f64),
     Month(u8),
     Rand(u64, &'a [u8]),
     Version(&'a [u8], usize, u16, u32),
@@ -1885,11 +1970,12 @@ impl<'a> PreKey<'a> {
             while slice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { slice = &slice[1..]; }
         }
         if fl.numeric {
-            PreKey::Num(leading_num(slice).0)
+            PreKey::Num(leading_num(slice).0, slice)
         } else if fl.general_num {
-            PreKey::Num(parse_general_num(slice))
+            let (cls, v) = parse_general_num(slice);
+            PreKey::GenNum(cls, v)
         } else if fl.human_num {
-            PreKey::Num(parse_human_num(slice))
+            PreKey::GenNum(2, parse_human_num(slice))
         } else if fl.month {
             PreKey::Month(parse_month(slice))
         } else if fl.random {
@@ -1914,7 +2000,12 @@ impl<'a> PreKey<'a> {
     fn cmp_with(&self, other: &Self, reverse: bool) -> Ordering {
         let ord = match (self, other) {
             (PreKey::Raw(a), PreKey::Raw(b)) => a.cmp(b),
-            (PreKey::Num(a), PreKey::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (PreKey::Num(a, sa), PreKey::Num(b, sb)) => {
+                a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| cmp_num_str(sa, sb))
+            }
+            (PreKey::GenNum(ca, a), PreKey::GenNum(cb, b)) => {
+                ca.cmp(cb).then_with(|| if *ca == 2 { a.partial_cmp(b).unwrap_or(Ordering::Equal) } else { Ordering::Equal })
+            }
             (PreKey::Month(a), PreKey::Month(b)) => a.cmp(b),
             (PreKey::Rand(ha, a), PreKey::Rand(hb, b)) => ha.cmp(hb).then_with(|| a.cmp(b)),
             (PreKey::Version(a, ai, ap, an), PreKey::Version(b, bi, bp, bn)) => {
@@ -2061,6 +2152,193 @@ fn sort_plain_records(data: &[u8], recs: &mut Vec<PlainRec>, rev: bool, limit: O
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeyRec {
+    prefix: u64,
+    idx: u32,
+    k_off: u16,
+    k_len: u16,
+}
+
+#[inline]
+fn make_key_rec(line: &[u8], key: &[u8], idx: u32, fold: bool) -> KeyRec {
+    let off = (key.as_ptr() as usize).wrapping_sub(line.as_ptr() as usize);
+    let len = key.len();
+    let (k_off, k_len) = if off < u16::MAX as usize && len < u16::MAX as usize && off + len <= line.len() {
+        (off as u16, len as u16)
+    } else {
+        (u16::MAX, u16::MAX)
+    };
+    let mut b = [0u8; 8];
+    let n = len.min(8);
+    if fold {
+        for i in 0..n {
+            b[i] = key[i].to_ascii_uppercase();
+        }
+    } else {
+        b[..n].copy_from_slice(&key[..n]);
+    }
+    KeyRec { prefix: u64::from_be_bytes(b), idx, k_off, k_len }
+}
+
+#[inline]
+fn cmp_fold_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let ca = a[i].to_ascii_uppercase();
+        let cb = b[i].to_ascii_uppercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn cmp_key_only(
+    lines: &[&[u8]],
+    a: KeyRec,
+    b: KeyRec,
+    key: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    fold: bool,
+) -> Ordering {
+    let mut ord = a.prefix.cmp(&b.prefix);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if a.k_len != u16::MAX && b.k_len != u16::MAX {
+        if a.k_len <= 8 || b.k_len <= 8 {
+            return a.k_len.cmp(&b.k_len);
+        }
+        let la = lines[a.idx as usize];
+        let lb = lines[b.idx as usize];
+        let sa = &la[a.k_off as usize + 8..a.k_off as usize + a.k_len as usize];
+        let sb = &lb[b.k_off as usize + 8..b.k_off as usize + b.k_len as usize];
+        ord = if fold { cmp_fold_bytes(sa, sb) } else { sa.cmp(sb) };
+    } else {
+        let mut ka = match key {
+            Some(ks) => extract_key(lines[a.idx as usize], ks, delim, ignore_blanks),
+            None => lines[a.idx as usize],
+        };
+        let mut kb = match key {
+            Some(ks) => extract_key(lines[b.idx as usize], ks, delim, ignore_blanks),
+            None => lines[b.idx as usize],
+        };
+        if ignore_blanks {
+            while ka.first().is_some_and(|c| *c == b' ' || *c == b'\t') { ka = &ka[1..]; }
+            while kb.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kb = &kb[1..]; }
+        }
+        ord = if fold { cmp_fold_bytes(ka, kb) } else { ka.cmp(kb) };
+    }
+    ord
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn cmp_key_rec(
+    lines: &[&[u8]],
+    a: KeyRec,
+    b: KeyRec,
+    key: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    fold: bool,
+    key_rev: bool,
+    stable: bool,
+    line_rev: bool,
+) -> Ordering {
+    let mut ord = cmp_key_only(lines, a, b, key, delim, ignore_blanks, fold);
+    if key_rev { ord = ord.reverse(); }
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if stable {
+        a.idx.cmp(&b.idx)
+    } else if line_rev {
+        lines[b.idx as usize].cmp(lines[a.idx as usize])
+    } else {
+        lines[a.idx as usize].cmp(lines[b.idx as usize])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn par_sort_key(
+    lines: &[&[u8]],
+    src: &mut [KeyRec],
+    tmp: &mut [KeyRec],
+    depth: u8,
+    key: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    fold: bool,
+    key_rev: bool,
+    stable: bool,
+    line_rev: bool,
+) {
+    if depth == 0 || src.len() < 32_768 {
+        src.sort_unstable_by(|&a, &b| cmp_key_rec(lines, a, b, key, delim, ignore_blanks, fold, key_rev, stable, line_rev));
+        return;
+    }
+    let mid = src.len() / 2;
+    let (sa, sb) = src.split_at_mut(mid);
+    let (ta, tb) = tmp.split_at_mut(mid);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| par_sort_key(lines, sb, tb, depth - 1, key, delim, ignore_blanks, fold, key_rev, stable, line_rev));
+        par_sort_key(lines, sa, ta, depth - 1, key, delim, ignore_blanks, fold, key_rev, stable, line_rev);
+        let _ = h.join();
+    });
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        if cmp_key_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, fold, key_rev, stable, line_rev) != Ordering::Greater {
+            tmp[k] = sa[i];
+            i += 1;
+        } else {
+            tmp[k] = sb[j];
+            j += 1;
+        }
+        k += 1;
+    }
+    let ra = sa.len() - i;
+    if ra > 0 { tmp[k..k + ra].copy_from_slice(&sa[i..]); k += ra; }
+    let rb = sb.len() - j;
+    if rb > 0 { tmp[k..k + rb].copy_from_slice(&sb[j..]); }
+    src.copy_from_slice(tmp);
+}
+
+fn par_sort_idx(src: &mut [usize], tmp: &mut [usize], depth: u8, cmp: &(dyn Fn(usize, usize) -> Ordering + Sync)) {
+    if depth == 0 || src.len() < 32_768 {
+        src.sort_by(|&a, &b| cmp(a, b));
+        return;
+    }
+    let mid = src.len() / 2;
+    let (sa, sb) = src.split_at_mut(mid);
+    let (ta, tb) = tmp.split_at_mut(mid);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| par_sort_idx(sb, tb, depth - 1, cmp));
+        par_sort_idx(sa, ta, depth - 1, cmp);
+        let _ = h.join();
+    });
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        if cmp(sa[i], sb[j]) != Ordering::Greater {
+            tmp[k] = sa[i];
+            i += 1;
+        } else {
+            tmp[k] = sb[j];
+            j += 1;
+        }
+        k += 1;
+    }
+    let ra = sa.len() - i;
+    if ra > 0 { tmp[k..k + ra].copy_from_slice(&sa[i..]); k += ra; }
+    let rb = sb.len() - j;
+    if rb > 0 { tmp[k..k + rb].copy_from_slice(&sb[j..]); }
+    src.copy_from_slice(tmp);
+}
+
 fn write_sort_out(out_file: Option<String>, io: &Io, cwd: &Path, f: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> i32 {
     if let Some(of) = out_file {
         let p = path::resolve(cwd, &of);
@@ -2135,9 +2413,16 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                 else { crate::applets::err_val(io, "sort", "invalid key", &(v)); return 2; }
             } else if a == "--field-separator" {
                 i += 1;
-                delim = args.get(i).and_then(|v| v.as_bytes().first().copied());
+                let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("sort: option '--field-separator' requires an argument\n"); return 2; };
+                if v == "\\0" { delim = Some(0); }
+                else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
+                else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
+                else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
             } else if let Some(v) = a.strip_prefix("--field-separator=") {
-                delim = v.as_bytes().first().copied();
+                if v == "\\0" { delim = Some(0); }
+                else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
+                else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
+                else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
             } else if a.starts_with("--buffer-size") || a.starts_with("--parallel") || a.starts_with("--temporary-directory") {
                 if !a.contains('=') { i += 1; }
             } else if !a.starts_with("--") {
@@ -2171,8 +2456,12 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                             break;
                         }
                         b't' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
-                            delim = v.as_bytes().first().copied();
+                            let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
+                            let Some(v) = v else { io.err("sort: option requires an argument -- 't'\n"); return 2; };
+                            if v == "\\0" { delim = Some(0); }
+                            else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
+                            else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
+                            else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
                             break;
                         }
                         b'o' => {
@@ -2326,42 +2615,76 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
     }
 
     if merge {
-        // GNU sort -m: k-way merge of already-sorted input files (preserving intra-file order)
+        // GNU sort -m: O(N log k) binary min-heap k-way merge streaming directly to output.
         let runs: Vec<Vec<&[u8]>> = bufs.iter().map(|b| split_records(b, sep)).collect();
         let mut pos = vec![0usize; runs.len()];
-        let mut merged: Vec<&[u8]> = Vec::with_capacity(runs.iter().map(Vec::len).sum());
-        loop {
-            if eff_limit.is_some_and(|k| merged.len() >= k) { break; }
-            let mut best: Option<usize> = None;
-            for r in 0..runs.len() {
-                if pos[r] >= runs[r].len() { continue; }
-                best = match best {
-                    None => Some(r),
-                    Some(b) => {
-                        if cmp_full(runs[r][pos[r]], runs[b][pos[b]]) == Ordering::Less {
-                            Some(r)
-                        } else {
-                            Some(b)
-                        }
-                    }
-                };
+        let mut heap: Vec<usize> = (0..runs.len()).filter(|&r| !runs[r].is_empty()).collect();
+        let heap_lt = |a: usize, b: usize, pos: &[usize]| -> bool {
+            match cmp_full(runs[a][pos[a]], runs[b][pos[b]]) {
+                Ordering::Less => true,
+                Ordering::Equal => a < b,
+                Ordering::Greater => false,
             }
-            let Some(b) = best else { break };
-            let line = runs[b][pos[b]];
-            pos[b] += 1;
-            if unique {
-                if let Some(&prev) = merged.last() {
-                    if cmp_keys(prev, line) == Ordering::Equal {
-                        continue;
-                    }
+        };
+        let sift_down = |heap: &mut [usize], mut i: usize, pos: &[usize]| {
+            let n = heap.len();
+            loop {
+                let l = (i << 1) + 1;
+                if l >= n { break; }
+                let r = l + 1;
+                let sm = if r < n && heap_lt(heap[r], heap[l], pos) { r } else { l };
+                if heap_lt(heap[sm], heap[i], pos) {
+                    heap.swap(i, sm);
+                    i = sm;
+                } else {
+                    break;
                 }
             }
-            merged.push(line);
+        };
+        for i in (0..heap.len() / 2).rev() {
+            sift_down(&mut heap, i, &pos);
         }
-        lines = merged;
+        return write_sort_out(out_file, io, cwd, &mut |w| {
+            let mut emitted = 0usize;
+            let mut prev: Option<&[u8]> = None;
+            while !heap.is_empty() {
+                if eff_limit.is_some_and(|k| emitted >= k) { break; }
+                let r = heap[0];
+                let line = runs[r][pos[r]];
+                pos[r] += 1;
+                if pos[r] < runs[r].len() {
+                    sift_down(&mut heap, 0, &pos);
+                } else {
+                    let last = heap.pop().unwrap();
+                    if !heap.is_empty() {
+                        heap[0] = last;
+                        sift_down(&mut heap, 0, &pos);
+                    }
+                }
+                if unique {
+                    if let Some(p) = prev {
+                        if cmp_keys(p, line) == Ordering::Equal {
+                            continue;
+                        }
+                    }
+                }
+                prev = Some(line);
+                w.write_all(line)?;
+                w.write_all(&[sep])?;
+                emitted += 1;
+            }
+            w.flush()
+        });
     } else {
         let width = keys.len().max(1);
         let single = keys.first().filter(|k| k.has_own_flags).map_or(&gflags, |k| &k.flags);
+        let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let par_depth = |n: usize| -> u8 {
+            if n >= 262_144 && avail >= 8 { 3 }
+            else if n >= 65_536 && avail >= 4 { 2 }
+            else if n >= 32_768 && avail >= 2 { 1 }
+            else { 0 }
+        };
         if width == 1 && single.numeric && lines.len() <= u32::MAX as usize {
             let mut recs: Vec<(u64, u32)> = Vec::with_capacity(lines.len());
             if let Some(k) = keys.first() {
@@ -2375,20 +2698,56 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                     recs.push((f64_sort_key(v, single.reverse), idx as u32));
                 }
             }
-            let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let depth = if recs.len() >= 262_144 && avail >= 8 { 3 }
-                else if recs.len() >= 65_536 && avail >= 4 { 2 }
-                else if recs.len() >= 32_768 && avail >= 2 { 1 }
-                else { 0 };
+            let depth = par_depth(recs.len());
+            let ks_ref = keys.first();
             if depth == 0 {
-                par_sort_num(&lines, &mut recs, &mut [], 0, stable, gflags.reverse);
+                par_sort_num(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
             } else {
                 let mut tmp = vec![(0u64, 0u32); recs.len()];
-                par_sort_num(&lines, &mut recs, &mut tmp, depth, stable, gflags.reverse);
+                par_sort_num(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
             }
-            if unique { recs.dedup_by(|a, b| a.0 == b.0); }
+            if unique {
+                recs.dedup_by(|a, b| a.0 == b.0 && cmp_num_key(&lines, a.1, b.1, ks_ref, delim, single.ignore_blanks) == Ordering::Equal);
+            }
             if let Some(k) = eff_limit { recs.truncate(k); }
             lines = recs.into_iter().map(|(_, i)| lines[i as usize]).collect();
+        } else if width == 1
+            && !single.numeric
+            && !single.general_num
+            && !single.human_num
+            && !single.month
+            && !single.random
+            && !single.version
+            && !single.dict_order
+            && !single.ignore_nonprinting
+            && lines.len() <= u32::MAX as usize
+        {
+            // Zero-alloc compact 16-byte KeyRec parallel sort for `-f`, `-b`, and single `-k` byte/folded keys.
+            let fold = single.ignore_case;
+            let ks_ref = keys.first();
+            let mut recs: Vec<KeyRec> = Vec::with_capacity(lines.len());
+            for (idx, &line) in lines.iter().enumerate() {
+                let mut kslice = match ks_ref {
+                    Some(k) => extract_key(line, k, delim, single.ignore_blanks),
+                    None => line,
+                };
+                if single.ignore_blanks {
+                    while kslice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kslice = &kslice[1..]; }
+                }
+                recs.push(make_key_rec(line, kslice, idx as u32, fold));
+            }
+            let depth = par_depth(recs.len());
+            if depth == 0 {
+                par_sort_key(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, fold, single.reverse, stable, gflags.reverse);
+            } else {
+                let mut tmp = vec![KeyRec { prefix: 0, idx: 0, k_off: 0, k_len: 0 }; recs.len()];
+                par_sort_key(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, fold, single.reverse, stable, gflags.reverse);
+            }
+            if unique {
+                recs.dedup_by(|a, b| cmp_key_only(&lines, *a, *b, ks_ref, delim, single.ignore_blanks, fold) == Ordering::Equal);
+            }
+            if let Some(k) = eff_limit { recs.truncate(k); }
+            lines = recs.into_iter().map(|r| lines[r.idx as usize]).collect();
         } else {
             let mut table = Vec::with_capacity(lines.len() * width);
             for &line in &lines {
@@ -2410,13 +2769,20 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                 }
                 Ordering::Equal
             };
-            let mut order: Vec<_> = (0..lines.len()).collect();
-            order.sort_by(|&i, &j| {
+            let cmp_all = |i: usize, j: usize| {
                 let ord = compare(i, j);
                 if ord != Ordering::Equal || stable { ord }
                 else if gflags.reverse { lines[j].cmp(lines[i]) }
                 else { lines[i].cmp(lines[j]) }
-            });
+            };
+            let mut order: Vec<_> = (0..lines.len()).collect();
+            let depth = par_depth(order.len());
+            if depth == 0 {
+                order.sort_by(|&i, &j| cmp_all(i, j));
+            } else {
+                let mut tmp = vec![0usize; order.len()];
+                par_sort_idx(&mut order, &mut tmp, depth, &cmp_all);
+            }
             if unique { order.dedup_by(|a, b| compare(*a, *b) == Ordering::Equal); }
             if let Some(k) = eff_limit { order.truncate(k); }
             lines = order.into_iter().map(|i| lines[i]).collect();
@@ -2551,7 +2917,22 @@ pub fn uniq_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         return 1;
     }
     let inp = files.first().map(|s| s.as_str()).unwrap_or("-");
-    let in_file = match open_in_file(inp, io, cwd, "uniq") { Ok(f) => f, Err(()) => return 1 };
+    let same_in_out = match files.get(1).map(|s| s.as_str()) {
+        Some(of) if of != "-" && inp != "-" => {
+            crate::applets::fs_ops::same_file_id(&path::resolve(cwd, inp), &path::resolve(cwd, of), true, true)
+        }
+        _ => false,
+    };
+    let mut mem_in: Option<(Vec<u8>, usize)> = if same_in_out {
+        match read_all_input(inp, io, cwd, "uniq") { Ok(b) => Some((b, 0)), Err(()) => return 1 }
+    } else {
+        None
+    };
+    let in_file = if mem_in.is_none() {
+        match open_in_file(inp, io, cwd, "uniq") { Ok(f) => Some(f), Err(()) => return 1 }
+    } else {
+        None
+    };
     let out_owned: Option<File> = match files.get(1).map(|s| s.as_str()) {
         Some(of) if of != "-" => {
             let p = path::resolve(cwd, of);
@@ -2567,7 +2948,7 @@ pub fn uniq_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         None => match io.fds[1].as_deref() { Some(f) => f, None => return 1 },
     };
     let mut out = BufWriter::with_capacity(64 * 1024, out_ref);
-    let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
+    let mut rd = in_file.as_ref().map(|f| BufReader::with_capacity(64 * 1024, f.as_file()));
     let sep = if zero { 0u8 } else { b'\n' };
     let sep_b = [sep];
 
@@ -2609,7 +2990,25 @@ pub fn uniq_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
 
     let mut wr: std::io::Result<()> = Ok(());
     loop {
-        match read_record(&mut rd, sep, &mut cur) {
+        let next_rec = if let Some((buf, pos)) = mem_in.as_mut() {
+            if *pos >= buf.len() {
+                Ok(None)
+            } else {
+                cur.clear();
+                if let Some(rel) = memchr::memchr(sep, &buf[*pos..]) {
+                    cur.extend_from_slice(&buf[*pos..*pos + rel]);
+                    *pos += rel + 1;
+                    Ok(Some(true))
+                } else {
+                    cur.extend_from_slice(&buf[*pos..]);
+                    *pos = buf.len();
+                    Ok(Some(false))
+                }
+            }
+        } else {
+            read_record(rd.as_mut().unwrap(), sep, &mut cur)
+        };
+        match next_rec {
             Ok(None) => break,
             Ok(Some(_)) => {}
             Err(e) => {
@@ -3544,6 +3943,9 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if !read_err && !buf.is_empty() {
                 if let Err(e) = out.write_all(&buf) { return finish_w(Err(e), st); }
             }
+            if !read_err && f == "-" {
+                let _ = fr.seek(SeekFrom::Start(len));
+            }
             continue;
         }
         let data = match read_contents(in_file.as_file(), f, io, "tac") { Ok(d) => d, Err(()) => { st = 1; continue; } };
@@ -4338,7 +4740,10 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut empty_str = String::new();
     let mut icase = false;
     let mut header = false;
-    let mut check_order = false;
+    let mut zero = false;
+    // 0 = GNU default (warn once per file on disorder after seeing unpairable, continue, exit 1),
+    // 1 = --check-order (always check, stop immediately), 2 = --nocheck-order (disabled).
+    let mut order_mode: u8 = 0;
     let mut fmt_spec: Option<String> = None;
     let mut files = Vec::new();
     let mut done = false;
@@ -4357,8 +4762,10 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         else if !done && a.starts_with('-') && a != "-" {
             if a == "--header" { header = true; }
             else if a == "--ignore-case" || a == "-i" { icase = true; }
-            else if a == "--check-order" { check_order = true; }
-            else if a == "--nocheck-order" { check_order = false; }
+            else if a == "--zero-terminated" || a == "-z" { zero = true; }
+            else if a == "--check-order" { order_mode = 1; }
+            else if a == "--nocheck-order" { order_mode = 2; }
+            else if a == "-iz" || a == "-zi" { icase = true; zero = true; }
             else if let Some((opt, val)) = ["-1", "-2", "-j"].into_iter().find_map(|p| a.strip_prefix(p).map(|v| (p, v))) {
                 let v = if !val.is_empty() { val } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
                 match parse_field_num(v) {
@@ -4500,16 +4907,18 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     };
 
+    let rec_sep = if zero { 0u8 } else { b'\n' };
+    let rec_sep_b = [rec_sep];
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut rd1 = BufReader::with_capacity(64 * 1024, in1.as_file());
     let mut rd2 = BufReader::with_capacity(64 * 1024, in2.as_file());
     let mut cur1 = Vec::new();
     let mut cur2 = Vec::new();
-    let mut has1 = match read_rec_err(&mut rd1, b'\n', &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
+    let mut has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
     let mut has2 = if files[0] == "-" && files[1] == "-" {
         false
     } else {
-        match read_rec_err(&mut rd2, b'\n', &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 }
+        match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 }
     };
     let (mut ln1, mut ln2) = (1usize, 1usize);
     let mut rng1: Vec<(usize, usize)> = Vec::new();
@@ -4555,7 +4964,7 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 };
                 out.write_all(val)?;
             }
-            return out.write_all(b"\n");
+            return out.write_all(&rec_sep_b);
         }
         out.write_all(key)?;
         if let Some(l1) = r1 {
@@ -4574,57 +4983,72 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             }
         }
-        out.write_all(b"\n")
+        out.write_all(&rec_sep_b)
     };
 
     if header && has1 && has2 {
         let k = join_key_slice(&cur1, f1, delim);
         if let Err(e) = write_pair(&mut out, Some(&cur1), Some(&cur2), k) { return finish_w(Err(e), 0); }
-        has1 = match read_rec_err(&mut rd1, b'\n', &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
-        has2 = match read_rec_err(&mut rd2, b'\n', &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+        has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+        has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
     }
 
     let mut prev1 = Vec::new();
     let mut prev2 = Vec::new();
     let (mut has_prev1, mut has_prev2) = (false, false);
+    let mut seen_unpairable = false;
+    let (mut warned1, mut warned2) = (false, false);
     let mut key1_buf = Vec::new();
     let mut key2_buf = Vec::new();
     let mut grp1: Vec<Vec<u8>> = Vec::new();
     let mut grp2: Vec<Vec<u8>> = Vec::new();
 
+    macro_rules! check_disorder {
+        ($file:expr, $ln:expr, $line:expr, $key:expr, $has_prev:expr, $prev:expr, $warned:expr) => {
+            if (order_mode == 1 || (order_mode == 0 && seen_unpairable))
+                && !$warned
+                && $has_prev
+                && cmp_k($key, &$prev) == Ordering::Less
+            {
+                let _ = out.flush();
+                io.errf(format_args!("join: {}:{}: is not sorted: {}\n", $file, $ln, String::from_utf8_lossy($line)));
+                $warned = true;
+                if order_mode == 1 {
+                    return 1;
+                }
+            }
+        };
+    }
+
     while has1 && has2 {
         let a = join_key_slice(&cur1, f1, delim);
         let b = join_key_slice(&cur2, f2, delim);
-        if check_order {
-            if has_prev1 && cmp_k(a, &prev1) == Ordering::Less {
-                let _ = out.flush();
-                io.errf(format_args!("join: {}:{} is not sorted\n", files[0], ln1));
-                return 1;
-            }
-            if has_prev2 && cmp_k(b, &prev2) == Ordering::Less {
-                let _ = out.flush();
-                io.errf(format_args!("join: {}:{} is not sorted\n", files[1], ln2));
-                return 1;
-            }
-        }
+        check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
+        check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
         match cmp_k(a, b) {
             Ordering::Less => {
+                seen_unpairable = true;
+                check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
+                check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
                 if unpair1 {
                     if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
                 }
                 prev1.clear();
                 prev1.extend_from_slice(a);
                 has_prev1 = true;
-                has1 = match read_rec_err(&mut rd1, b'\n', &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+                has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
             }
             Ordering::Greater => {
+                seen_unpairable = true;
+                check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
+                check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
                 if unpair2 {
                     if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
                 }
                 prev2.clear();
                 prev2.extend_from_slice(b);
                 has_prev2 = true;
-                has2 = match read_rec_err(&mut rd2, b'\n', &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+                has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
             }
             Ordering::Equal => {
                 key1_buf.clear();
@@ -4636,7 +5060,7 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     if g1 == grp1.len() { grp1.push(Vec::new()); }
                     std::mem::swap(&mut grp1[g1], &mut cur1);
                     g1 += 1;
-                    has1 = match read_rec_err(&mut rd1, b'\n', &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+                    has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
                     if !has1 || cmp_k(join_key_slice(&cur1, f1, delim), &key1_buf) != Ordering::Equal {
                         break;
                     }
@@ -4646,15 +5070,16 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     if g2 == grp2.len() { grp2.push(Vec::new()); }
                     std::mem::swap(&mut grp2[g2], &mut cur2);
                     g2 += 1;
-                    has2 = match read_rec_err(&mut rd2, b'\n', &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+                    has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
                     if !has2 || cmp_k(join_key_slice(&cur2, f2, delim), &key2_buf) != Ordering::Equal {
                         break;
                     }
                 }
                 if !only_unpair {
                     for x in 0..g1 {
+                        let k1 = join_key_slice(&grp1[x], f1, delim);
                         for y in 0..g2 {
-                            if let Err(e) = write_pair(&mut out, Some(&grp1[x]), Some(&grp2[y]), &key1_buf) {
+                            if let Err(e) = write_pair(&mut out, Some(&grp1[x]), Some(&grp2[y]), k1) {
                                 return finish_w(Err(e), 0);
                             }
                         }
@@ -4669,45 +5094,78 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     while has1 {
         let a = join_key_slice(&cur1, f1, delim);
-        if check_order && has_prev1 && cmp_k(a, &prev1) == Ordering::Less {
-            let _ = out.flush();
-            io.errf(format_args!("join: {}:{} is not sorted\n", files[0], ln1));
-            return 1;
-        }
+        check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
         if unpair1 {
             if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
         }
         prev1.clear();
         prev1.extend_from_slice(a);
         has_prev1 = true;
-        has1 = match read_rec_err(&mut rd1, b'\n', &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+        has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
     }
     while has2 {
         let b = join_key_slice(&cur2, f2, delim);
-        if check_order && has_prev2 && cmp_k(b, &prev2) == Ordering::Less {
-            let _ = out.flush();
-            io.errf(format_args!("join: {}:{} is not sorted\n", files[1], ln2));
-            return 1;
-        }
+        check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
         if unpair2 {
             if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
         }
         prev2.clear();
         prev2.extend_from_slice(b);
         has_prev2 = true;
-        has2 = match read_rec_err(&mut rd2, b'\n', &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+        has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
     }
-    finish_w(out.flush(), 0)
+    let st = if warned1 || warned2 {
+        let _ = out.flush();
+        io.err("join: input is not in sorted order\n");
+        1
+    } else {
+        0
+    };
+    finish_w(out.flush(), st)
 }
 
 // ========================================================================= split
 
 #[inline(never)]
 pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    enum ChunkMode {
+        Bytes(usize, Option<usize>),
+        Lines(usize, Option<usize>),
+        RoundRobin(usize, Option<usize>),
+    }
+    let parse_chunks = |spec: &str| -> Option<ChunkMode> {
+        let (kind, rest) = if let Some(r) = spec.strip_prefix("l/") {
+            (1u8, r)
+        } else if let Some(r) = spec.strip_prefix("r/") {
+            (2u8, r)
+        } else {
+            (0u8, spec)
+        };
+        let (pick, n) = if let Some((k_s, n_s)) = rest.split_once('/') {
+            let k = k_s.parse::<usize>().ok()?;
+            let n = n_s.parse::<usize>().ok()?;
+            if k == 0 || n == 0 || k > n { return None; }
+            (Some(k), n)
+        } else {
+            let n = rest.parse::<usize>().ok()?;
+            if n == 0 { return None; }
+            (None, n)
+        };
+        Some(match kind {
+            1 => ChunkMode::Lines(n, pick),
+            2 => ChunkMode::RoundRobin(n, pick),
+            _ => ChunkMode::Bytes(n, pick),
+        })
+    };
+
     let mut lines_per: Option<usize> = Some(1000);
     let mut bytes_per: Option<usize> = None;
+    let mut chunks_mode: Option<ChunkMode> = None;
     let mut numeric = false;
     let mut suf_len = 2usize;
+    let mut explicit_suf_len = false;
+    let mut suffix_start: Option<(usize, usize)> = None; // (start_val, raw_digit_len)
+    let mut elide_empty = false;
     let mut add_suf = String::new();
     let mut pos_args = Vec::new();
     let mut done = false;
@@ -4717,14 +5175,81 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
             if a == "-d" || a == "--numeric-suffixes" { numeric = true; }
+            else if let Some(v) = a.strip_prefix("--numeric-suffixes=") {
+                match v.parse::<usize>() {
+                    Ok(n) => { numeric = true; suffix_start = Some((n, v.len())); }
+                    Err(_) => { crate::applets::err_val(io, "split", "invalid start value for numerical suffix:", v); return 1; }
+                }
+            }
+            else if a == "-e" || a == "--elide-empty-files" { elide_empty = true; }
             else if let Some(v) = a.strip_prefix("--additional-suffix=") { add_suf = v.to_string(); }
-            else if a == "-l" || a == "--lines" { i += 1; lines_per = args.get(i).and_then(|v| v.parse().ok()); bytes_per = None; }
-            else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-l")) { lines_per = v.parse().ok(); bytes_per = None; }
-            else if a == "-b" || a == "--bytes" { i += 1; bytes_per = args.get(i).and_then(|v| parse_size_u64(v)).map(|x| x as usize); lines_per = None; }
-            else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-b")) { bytes_per = parse_size_u64(v).map(|x| x as usize); lines_per = None; }
-            else if a == "-a" || a == "--suffix-length" { i += 1; suf_len = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(2); }
-            else if let Some(v) = a.strip_prefix("--suffix-length=").or_else(|| a.strip_prefix("-a")) { suf_len = v.parse().unwrap_or(2); }
-            else { crate::applets::err_invalid_opt_str(io, "split", a); return 1; }
+            else if a == "-l" || a == "--lines" { i += 1; lines_per = args.get(i).and_then(|v| v.parse().ok()); bytes_per = None; chunks_mode = None; }
+            else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-l")) { lines_per = v.parse().ok(); bytes_per = None; chunks_mode = None; }
+            else if a == "-b" || a == "--bytes" { i += 1; bytes_per = args.get(i).and_then(|v| parse_size_u64(v)).map(|x| x as usize); lines_per = None; chunks_mode = None; }
+            else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-b")) { bytes_per = parse_size_u64(v).map(|x| x as usize); lines_per = None; chunks_mode = None; }
+            else if a == "-n" || a == "--number" {
+                i += 1;
+                let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 'n'\n"); return 1; };
+                match parse_chunks(v) {
+                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                    None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--number=").or_else(|| a.strip_prefix("-n")) {
+                match parse_chunks(v) {
+                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                    None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
+                }
+            }
+            else if a == "-a" || a == "--suffix-length" {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                    _ => { io.err("split: invalid suffix length\n"); return 1; }
+                }
+            }
+            else if let Some(v) = a.strip_prefix("--suffix-length=").or_else(|| a.strip_prefix("-a")) {
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                    _ => { crate::applets::err_val(io, "split", "invalid suffix length:", v); return 1; }
+                }
+            } else if !a.starts_with("--") {
+                let bs = a.as_bytes();
+                let mut k = 1;
+                while k < bs.len() {
+                    match bs[k] {
+                        b'd' => numeric = true,
+                        b'e' => elide_empty = true,
+                        b'l' => {
+                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
+                            lines_per = v.parse().ok(); bytes_per = None; chunks_mode = None;
+                            break;
+                        }
+                        b'b' => {
+                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
+                            bytes_per = parse_size_u64(v).map(|x| x as usize); lines_per = None; chunks_mode = None;
+                            break;
+                        }
+                        b'n' => {
+                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
+                            match parse_chunks(v) {
+                                Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                                None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
+                            }
+                            break;
+                        }
+                        b'a' => {
+                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
+                            match v.parse::<usize>() {
+                                Ok(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                                _ => { crate::applets::err_val(io, "split", "invalid suffix length:", v); return 1; }
+                            }
+                            break;
+                        }
+                        _ => { crate::applets::err_invalid_opt_str(io, "split", a); return 1; }
+                    }
+                    k += 1;
+                }
+            } else { crate::applets::err_invalid_opt_str(io, "split", a); return 1; }
         } else {
             pos_args.push(a.to_string());
         }
@@ -4736,26 +5261,199 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         io.err("split: invalid byte count\n");
         return 1;
     }
-    let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
-    let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
-    let make_suf = |mut n: usize| -> String {
-        let base = if numeric { 10 } else { 26 };
-        let mut chars = vec![if numeric { '0' } else { 'a' }; suf_len];
-        for idx in (0..suf_len).rev() {
+    let base: usize = if numeric { 10 } else { 26 };
+    let ch0 = if numeric { b'0' } else { b'a' };
+    let ch_last = if numeric { '9' } else { 'z' };
+    let start_val = suffix_start.map_or(0, |(v, _)| v);
+    if !explicit_suf_len {
+        if let Some((_, raw_len)) = suffix_start {
+            suf_len = suf_len.max(raw_len);
+        }
+        if let Some(cm) = &chunks_mode {
+            let n_chunks = match *cm {
+                ChunkMode::Bytes(n, None) | ChunkMode::Lines(n, None) | ChunkMode::RoundRobin(n, None) => n,
+                _ => 1,
+            };
+            let need = start_val.saturating_add(n_chunks);
+            while base.checked_pow(suf_len as u32).is_some_and(|cap| cap < need) {
+                suf_len += 1;
+            }
+        }
+    }
+    let suffix_auto = !explicit_suf_len && suffix_start.is_none() && chunks_mode.is_none();
+    let mut auto_prefix = String::new();
+    let mut cur_suf_len = suf_len;
+    let mut part = start_val;
+    let mut next_suf = || -> Result<String, i32> {
+        if suffix_auto {
+            let threshold = base.checked_pow((cur_suf_len - 1) as u32).and_then(|p| p.checked_mul(base - 1));
+            if threshold.is_some_and(|t| part >= t) {
+                auto_prefix.push(ch_last);
+                cur_suf_len += 1;
+                part = 0;
+            }
+        } else if base.checked_pow(cur_suf_len as u32).is_some_and(|cap| part >= cap) {
+            io.err("split: output file suffixes exhausted\n");
+            return Err(1);
+        }
+        let mut n = part;
+        part += 1;
+        let mut chars = vec![ch0 as char; cur_suf_len];
+        for idx in (0..cur_suf_len).rev() {
             let d = n % base;
             n /= base;
-            chars[idx] = ((if numeric { b'0' } else { b'a' }) + d as u8) as char;
+            chars[idx] = (ch0 + d as u8) as char;
         }
-        chars.into_iter().collect()
+        let mut s = String::with_capacity(auto_prefix.len() + cur_suf_len);
+        s.push_str(&auto_prefix);
+        for c in chars { s.push(c); }
+        Ok(s)
     };
-    let mut part = 0usize;
     let mut cur_name = String::new();
+
+    if let Some(cm) = chunks_mode {
+        match cm {
+            ChunkMode::RoundRobin(n_chunks, pick) => {
+                let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
+                let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
+                let mut line_buf = Vec::new();
+                if let Some(k) = pick {
+                    let Some(mut out) = out_writer(io) else { return 1 };
+                    let mut idx = 0usize;
+                    loop {
+                        match read_record_ex(&mut rd, b'\n', &mut line_buf, false) {
+                            Ok(None) => break,
+                            Ok(Some(_)) => {
+                                if idx % n_chunks + 1 == k {
+                                    if let Err(e) = out.write_all(&line_buf) { return finish_w(Err(e), 0); }
+                                }
+                                idx += 1;
+                            }
+                            Err(e) => { crate::applets::err_io(io, "split", inp, &e); return 1; }
+                        }
+                    }
+                    return finish_w(out.flush(), 0);
+                }
+                let mut names = Vec::with_capacity(n_chunks);
+                let mut outs: Vec<Option<File>> = Vec::with_capacity(n_chunks);
+                for _ in 0..n_chunks {
+                    let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
+                    let nm = format!("{}{}{}", prefix, suf, add_suf);
+                    let f = if elide_empty {
+                        None
+                    } else {
+                        match File::create(path::resolve(cwd, &nm)) {
+                            Ok(f) => Some(f),
+                            Err(e) => { crate::applets::err_io(io, "split", &nm, &e); return 1; }
+                        }
+                    };
+                    names.push(nm);
+                    outs.push(f);
+                }
+                let mut idx = 0usize;
+                loop {
+                    match read_record_ex(&mut rd, b'\n', &mut line_buf, false) {
+                        Ok(None) => break,
+                        Ok(Some(_)) => {
+                            let slot = idx % n_chunks;
+                            if outs[slot].is_none() {
+                                match File::create(path::resolve(cwd, &names[slot])) {
+                                    Ok(f) => outs[slot] = Some(f),
+                                    Err(e) => { crate::applets::err_io(io, "split", &names[slot], &e); return 1; }
+                                }
+                            }
+                            if let Err(e) = outs[slot].as_mut().unwrap().write_all(&line_buf) {
+                                crate::applets::err_io(io, "split", &names[slot], &e);
+                                return 1;
+                            }
+                            idx += 1;
+                        }
+                        Err(e) => { crate::applets::err_io(io, "split", inp, &e); return 1; }
+                    }
+                }
+                return 0;
+            }
+            ChunkMode::Bytes(n_chunks, pick) => {
+                let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
+                let total = data.len();
+                let chunk_sz = total / n_chunks;
+                let range_for = |k: usize| -> (usize, usize) {
+                    let s = (k - 1) * chunk_sz;
+                    let e = if k == n_chunks { total } else { k * chunk_sz };
+                    (s, e)
+                };
+                if let Some(k) = pick {
+                    let (s, e) = range_for(k);
+                    let Some(mut out) = out_writer(io) else { return 1 };
+                    if let Err(err) = out.write_all(&data[s..e]) { return finish_w(Err(err), 0); }
+                    return finish_w(out.flush(), 0);
+                }
+                for k in 1..=n_chunks {
+                    let (s, e) = range_for(k);
+                    if elide_empty && s == e {
+                        if next_suf().is_err() { return 1; }
+                        continue;
+                    }
+                    let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
+                    cur_name = format!("{}{}{}", prefix, suf, add_suf);
+                    let mut f = match File::create(path::resolve(cwd, &cur_name)) {
+                        Ok(f) => f,
+                        Err(e) => { crate::applets::err_io(io, "split", &cur_name, &e); return 1; }
+                    };
+                    if let Err(err) = f.write_all(&data[s..e]) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
+                }
+                return 0;
+            }
+            ChunkMode::Lines(n_chunks, pick) => {
+                let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
+                let total = data.len();
+                let chunk_sz = total / n_chunks;
+                let mut pos = 0usize;
+                let mut out_stdout = if pick.is_some() { out_writer(io) } else { None };
+                if pick.is_some() && out_stdout.is_none() { return 1; }
+                for k in 1..=n_chunks {
+                    let target_end = if k == n_chunks { total } else { k * chunk_sz };
+                    let start = pos;
+                    while pos < target_end && pos < total {
+                        if let Some(rel) = memchr::memchr(b'\n', &data[pos..]) {
+                            pos += rel + 1;
+                        } else {
+                            pos = total;
+                        }
+                    }
+                    let slice = &data[start..pos];
+                    if let Some(pk) = pick {
+                        if k == pk {
+                            let out = out_stdout.as_mut().unwrap();
+                            if let Err(err) = out.write_all(slice) { return finish_w(Err(err), 0); }
+                            return finish_w(out.flush(), 0);
+                        }
+                    } else if elide_empty && slice.is_empty() {
+                        if next_suf().is_err() { return 1; }
+                    } else {
+                        let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
+                        cur_name = format!("{}{}{}", prefix, suf, add_suf);
+                        let mut f = match File::create(path::resolve(cwd, &cur_name)) {
+                            Ok(f) => f,
+                            Err(e) => { crate::applets::err_io(io, "split", &cur_name, &e); return 1; }
+                        };
+                        if let Err(err) = f.write_all(slice) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
+                    }
+                }
+                return 0;
+            }
+        }
+    }
+
     let mut open_part = |cur_name: &mut String| -> Result<File, i32> {
-        *cur_name = format!("{}{}{}", prefix, make_suf(part), add_suf);
-        part += 1;
+        let suf = next_suf()?;
+        *cur_name = format!("{}{}{}", prefix, suf, add_suf);
         let p = path::resolve(cwd, cur_name);
         File::create(&p).map_err(|e| { crate::applets::err_io(io, "split", cur_name, &e); 1 })
     };
+
+    let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
+    let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
     if let Some(bp) = bytes_per {
         let mut cur_out: Option<File> = None;
         let mut rem_in_part = 0usize;
@@ -5549,6 +6247,10 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         i += 1;
     }
+    if strings_min.is_some() && !fmts.is_empty() {
+        io.err("od: no type may be specified when dumping strings\n");
+        return 1;
+    }
     if fmts.is_empty() && strings_min.is_none() { fmts.push(('o', 2, false)); }
     if files.is_empty() { files.push("-".into()); }
 
@@ -5560,6 +6262,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     // Stream across combined input operands without buffering entire files in RAM.
     let mut st = 0;
+    let mut opened_any = false;
     let mut file_idx = 0usize;
     let mut cur_file: Option<InFile<'_>> = None;
     let mut rbuf = vec![0u8; 64 * 1024];
@@ -5568,13 +6271,14 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     fn od_open_next<'a>(
         files: &[String], file_idx: &mut usize, cur_file: &mut Option<InFile<'a>>,
-        st: &mut i32, io: &'a Io, cwd: &Path,
+        st: &mut i32, opened_any: &mut bool, io: &'a Io, cwd: &Path,
     ) -> bool {
         while *file_idx < files.len() {
             let f = &files[*file_idx];
             *file_idx += 1;
             match open_in_file(f, io, cwd, "od") {
                 Ok(inf) => {
+                    *opened_any = true;
                     *cur_file = Some(inf);
                     return true;
                 }
@@ -5587,14 +6291,16 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     // Skip `skip` bytes across combined inputs (seeking on regular files when possible).
     let mut skipped = 0u64;
     while skipped < skip {
-        if cur_file.is_none() && !od_open_next(&files, &mut file_idx, &mut cur_file, &mut st, io, cwd) {
+        if cur_file.is_none() && !od_open_next(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, io, cwd) {
             break;
         }
         let rem = skip - skipped;
         let f_ref = cur_file.as_ref().unwrap().as_file();
         if let Some((cur, len)) = is_seekable_file(f_ref) {
-            let avail = len - cur;
+            let avail = len.saturating_sub(cur);
             if avail <= rem {
+                let mut fr = f_ref;
+                let _ = fr.seek(SeekFrom::Start(len));
                 skipped += avail;
                 cur_file = None;
                 continue;
@@ -5622,10 +6328,14 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         io.err("od: cannot skip past end of combined input\n");
         return 1;
     }
+    if cur_file.is_none() && file_idx == 0 {
+        od_open_next(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, io, cwd);
+    }
 
     let mut rem_limit = limit;
     fn od_refill<'a>(
         files: &[String], file_idx: &mut usize, cur_file: &mut Option<InFile<'a>>, st: &mut i32,
+        opened_any: &mut bool,
         rbuf: &mut [u8], rpos: &mut usize, rlen: &mut usize, rem_limit: &mut Option<u64>,
         io: &'a Io, cwd: &Path,
     ) -> bool {
@@ -5633,7 +6343,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         *rlen = 0;
         loop {
             if let Some(0) = *rem_limit { return false; }
-            if cur_file.is_none() && !od_open_next(files, file_idx, cur_file, st, io, cwd) {
+            if cur_file.is_none() && !od_open_next(files, file_idx, cur_file, st, opened_any, io, cwd) {
                 return false;
             }
             let want = match *rem_limit {
@@ -5672,7 +6382,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let mut cur_str: Vec<u8> = Vec::new();
         let mut str_start = skip;
         let mut cur_off = skip;
-        while rpos < rlen || od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
+        while rpos < rlen || od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
             for &b in &rbuf[rpos..rlen] {
                 if b == 0 {
                     if cur_str.len() >= min_len {
@@ -5733,7 +6443,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     loop {
         chunk.clear();
         while chunk.len() < width {
-            if rpos == rlen && !od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
+            if rpos == rlen && !od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
                 break;
             }
             let take = (width - chunk.len()).min(rlen - rpos);
@@ -5838,7 +6548,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             out.clear();
         }
     }
-    if addr_radix != 'n' {
+    if addr_radix != 'n' && opened_any {
         write_addr(&mut out, skip + off);
         out.push('\n');
     }

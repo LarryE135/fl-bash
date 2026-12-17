@@ -19,14 +19,30 @@ impl Work {
         Self(path)
     }
 
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.0.join(name), content).unwrap();
+    }
+
     fn check(&self, args: &[&str], status: i32, stdout: &str) -> Output {
-        let out = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
-            .args(args)
+        self.check_env(args, &[], status, stdout)
+    }
+
+    fn check_env(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        status: i32,
+        stdout: &str,
+    ) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_flash-sh"));
+        cmd.args(args)
             .env_remove("FLASH_SH_APPLET")
             .env("FLASH_SH_JQ", "builtin")
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
+            .current_dir(&self.0);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(status), "{args:?}: {out:?}");
         assert_eq!(out.stdout, stdout.as_bytes(), "{args:?}: {out:?}");
         out
@@ -1420,5 +1436,218 @@ echo
         ],
         0,
         "-20000 19999 0\n-10.5,-2,-0.0,0,1.2,1.25,9999999999999991,9999999999999999,\n1 z|2 b|2 a|\n1 z|2 b|\n",
+    );
+}
+
+#[test]
+fn v109_audit_regressions() {
+    let w = Work::new();
+
+    // 1. P0 & v1.0.9 regressions: uniq in-place, od -j shared stdin / -N 0 / -S conflict, tac >300 KiB + shared stdin
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a\na\nb\nb\n' > uip
+uniq uip uip
+tr '\n' ',' < uip; echo
+printf '0123456789' > odin
+{ od -j 20 -An -tx1 2>/dev/null; echo "odrc=$?"; cat; } < odin
+od -N 0 no_such_od_file 2>/dev/null; echo "odn0=$?"
+od no_such_od_file >od_out 2>/dev/null; echo "odmiss=$?:$(wc -c < od_out | tr -d ' ')"
+printf 'abc\0' | od -S 1 -tx1 >/dev/null 2>/dev/null; echo "odsc=$?"
+printf 'a\nb\n' > tsh
+{ tac - >/dev/null; cat; } < tsh; echo "tsh=done"
+awk 'BEGIN{for(i=1;i<=35000;i++) printf "line%06d\n", i}' > tac300k
+cmp <(tac tac300k) <(cat tac300k | tac); echo "tac300k=$?"
+"#,
+        ],
+        0,
+        "a,b,\nodrc=1\nodn0=1\nodmiss=1:0\nodsc=1\ntsh=done\ntac300k=0\n",
+    );
+
+    // 2. split: auto-extending suffix width, -a exhaustion, --numeric-suffixes=FROM, -e, -n chunks, bundled flags
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p sp1 sp2 sp3 sp4 sp5
+seq 1 92 | split -d -l 1 - sp1/d_
+ls sp1/d_89 sp1/d_9000 sp1/d_9001 >/dev/null && echo "dext=ok"
+seq 1 652 | split -l 1 - sp2/a_
+ls sp2/a_yz sp2/a_zaaa sp2/a_zaab >/dev/null && echo "aext=ok"
+seq 1 11 | split -d -a 1 -l 1 - sp3/x_ 2>/dev/null; echo "exh=$?"
+printf 'a\nb\n' | split --numeric-suffixes=5 -l 1 - sp4/n_
+ls sp4/n_05 sp4/n_06 >/dev/null && echo "nfrom=ok"
+printf 'abcdef' | split -n 2/3 -; echo
+printf 'a\nb\nc\n' | split -n l/2 - sp5/l_
+printf 'a\nb\nc\n' | split -n r/1/2 - | tr '\n' ','; echo
+printf '' | split -e -n 3 - sp5/e_
+echo "elide=$(ls sp5/e_* 2>/dev/null | wc -l | tr -d ' ')"
+"#,
+        ],
+        0,
+        "dext=ok\naext=ok\nexh=1\nnfrom=ok\ncd\na,c,\nelide=0\n",
+    );
+
+    // 3. diff: -q binary message, -ru subdir header, Myers shift_boundaries alignment, -q stdin/-i/-w streaming
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a\0b' > db1; printf 'a\0c' > db2
+diff -q db1 db2
+mkdir -p dr1 dr2; printf 'x\n' > dr1/f; printf 'y\n' > dr2/f
+diff -ru dr1 dr2 | head -n 1
+printf 'a\nb\nc\nb\nd\n' > dm1; printf 'a\nb\nd\n' > dm2
+diff -u dm1 dm2 | grep -E '^(@@|[-+][^-+])'
+printf 'Hello  World\n' > dn1; printf 'hello world\n' > dn2
+diff -q -i -b dn1 dn2; echo "qib=$?"
+printf 'Hello  World\n' | diff -q - dn1; echo "qst=$?"
+"#,
+        ],
+        0,
+        "Files db1 and db2 differ\ndiff -ru dr1/f dr2/f\n@@ -1,5 +1,3 @@\n-c\n-b\nqib=0\nqst=0\n",
+    );
+
+    // 4. sort & join: 64-bit -n / -nu, -g NaN/inf/non-num, -t multi-char reject, -f/-k2,2/-m; join -i / order check / -z
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '9007199254740993\n9007199254740992\n9007199254740994\n' | sort -n | tr '\n' ','
+echo
+printf '9007199254740993\n9007199254740992\n' | sort -nu | wc -l | tr -d ' '
+printf 'inf\n-inf\nNaN\nabc\n0\n-1\n1\n' | sort -g | tr '\n' ','
+echo
+printf 'a\n' | sort -t ab 2>/dev/null; echo "t2=$?"
+printf 'b\nA\nc\n' | sort -f | tr '\n' ','
+echo
+printf '1 z\n2 a\n3 m\n' | sort -k2,2 | tr '\n' '|'
+echo
+printf '1\n3\n' > sm1; printf '2\n4\n' > sm2; sort -m sm1 sm2 | tr '\n' ','
+echo
+printf 'Ab 1\n' > ji1; printf 'ab 2\n' > ji2; join -i ji1 ji2
+printf 'b 1\na 2\n' > ju1; printf 'a 3\nb 4\n' > ju2
+join ju1 ju2 >/dev/null 2>/dev/null; echo "ju=$?"
+join --nocheck-order ju1 ju2 >/dev/null 2>/dev/null; echo "jnc=$?"
+printf 'a 1\0b 2\0' > jz1; printf 'a x\0b y\0' > jz2; join -z jz1 jz2 | tr '\0' '|'
+echo
+"#,
+        ],
+        0,
+        "9007199254740992,9007199254740993,9007199254740994,\n2\nabc,NaN,-inf,-1,0,1,inf,\nt2=2\nA,b,c,\n2 a|3 m|1 z|\n1,2,3,4,\nAb 1 2\nju=1\njnc=0\na 1 x|b 2 y|\n",
+    );
+
+    // 5. sed, grep, awk, xargs, ls compatibility fixes
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'foo\nbar\n' | sed '/foo/i INS' | tr '\n' ','
+echo
+printf 'a\nb\n' | sed 'N;s/^b/B/M' | tr '\n' ','
+echo
+printf 'alpha' > sn1; printf 'beta\n' > sn2; sed 's/a/A/' sn1 sn2 | tr '\n' '|'
+echo
+printf '(alpha)\n-v\nuser@example.com\nc++\n$5\n' | grep -w '(alpha)'
+printf 'x -v y\n-vw\n' | grep -Fw -- '-v'
+printf 'a\nb\nc\n' | grep -A0 --no-group-separator -e a -e c | tr '\n' ','
+echo
+printf 'a\nb\nc\n' | grep -A0 --group-separator=SEP -e a -e c | tr '\n' ','
+echo
+printf 'a\nb\na\n' | grep -c '^a$'
+awk 'END{print "end"}' no_such_awk_f 2>/dev/null; echo "awkrc=$?"
+awk 'BEGIN{print 10000000000000000 + 0}'
+printf 'a:b c\n' | awk '{FS=":"; print $1, $2}'
+printf 'Hello\n' | awk 'BEGIN{IGNORECASE=1} /hello/{print index("Hello","LO"), split("aXb",p,"x")}'
+printf "'unclosed" | xargs echo nope 2>/dev/null; echo "xqu=$?"
+printf 'a\nb\n' > xa.txt; xargs -a xa.txt --max-args=1 echo | tr '\n' ','
+echo
+mkdir -p lsd; printf 'x' > lsd/a.txt; printf 'y' > lsd/b.log
+ls -m lsd; ls -Q lsd | tr '\n' ','; echo; ls -I '*.log' lsd
+"#,
+        ],
+        0,
+        "INS,foo,bar,\na,B,\nAlpha|betA|\n(alpha)\nx -v y\na,c,\na,SEP,c,\n2\nend\nawkrc=2\n10000000000000000\na:b c\n4 2\nxqu=1\na,b,\na.txt, b.log\n\"a.txt\",\"b.log\",\na.txt\n",
+    );
+
+    // 6. Shell language, error recovery (SC-01..21, R-01..12, F12), and fast expansion/regex
+    w.write("lib_sc.sh", "libfn() { printf '%s|%s|%s\n' \"${BASH_SOURCE[*]}\" \"${BASH_LINENO[*]}\" \"${FUNCNAME[*]}\"; caller 0; }\n");
+    w.write("env_hook.sh", "ENV_HOOK_VAR=loaded\n");
+    w.write(
+        "script_sc.sh",
+        r#"
+echo before
+x=$((1/0)) 2>/dev/null
+echo after:$?
+echo ${x!} 2>/dev/null
+echo after_badsubst:$?
+. ./lib_sc.sh
+libfn
+"#,
+    );
+    w.check(
+        &["script_sc.sh"],
+        0,
+        "before\nafter:1\nafter_badsubst:1\n./lib_sc.sh script_sc.sh|8 0|libfn main\n8 main script_sc.sh\n",
+    );
+    w.check(
+        &[
+            "-c",
+            r#"
+x=1; declare -n r=x; [[ -R r ]] && test -R r && echo "nref=ok"
+! [[ -R x ]] && ! test -R x && echo "plain=ok"
+f(){ echo "exp:$1"; }; export -f f; "$BASH" -c 'f ok'
+declare -f f | tr '\n' '|'
+echo
+g(){ local a=1; local | grep -q '^declare -x PATH=' && echo leaked || echo locals_only; }; g
+shopt -o -q pipefail; echo "po0=$?"; set -o pipefail; shopt -o -q pipefail; echo "po1=$?"
+set +o | grep -q '^set -o pipefail$' && echo "setpo=ok"
+set +B; echo {a,b}; set -B; echo {a,b}
+shopt -s xpg_echo; printf '<%s>\n' "$(echo 'a\tb')" | grep -q $'\t' && echo "xpg=ok"
+shopt -q globasciiranges; echo "gar=$?"
+[[ $PPID =~ ^[0-9]+$ && $SRANDOM =~ ^[0-9]+$ ]] && echo "vars=ok"
+[[ :$SHELLOPTS: == *:pipefail:* ]] && [[ -n $BASH_EXECUTION_STRING ]] && echo "opts=ok"
+SECONDS=100; (( SECONDS >= 100 )) && echo "sec=ok"
+(for i in 1 2; do echo $i; break abc 2>/dev/null; echo no; done; echo done); echo "brk=$?"
+for i in 1; do (break 2>/dev/null; echo sub_in); done
+declare -A h=(["a b"]="x y"); declare -p h
+times | wc -l | tr -d ' '
+trap 'echo "D:$BASH_COMMAND"' DEBUG; z=1; trap - DEBUG
+set -T; trap 'echo "R:$?"' RETURN; rf(){ return 4; }; rf; echo "rf=$?"; trap - RETURN; set +T
+echo one two >/dev/null; y=abc; echo "u=[$_]"
+command_not_found_handle(){ echo "cnf:$*"; return 127; }; no_such_cmd_xyz a b; echo "cnfrc=$?"
+printf 'hi\n' | { read -r -e -i init v; echo "ri=$v"; }
+trap 'echo hi' INT; trap -p INT | wc -l | tr -d ' '; trap - INT
+printf '%d' '' >/dev/null 2>/dev/null; echo "pf0=$?"
+s=abracadabra; echo "${s//a/X}|${s/#ab/Z}|${s/%ra/Q}|${s#*b}|${s%b*}|${s%%b*}|${s%*b}"
+shopt -u nocasematch; [[ abc =~ ^ABC$ ]]; echo "re0=$?"
+shopt -s nocasematch; [[ abc =~ ^ABC$ ]]; echo "re1=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "nref=ok\nplain=ok\nexp:ok\n",
+            "f () |{ |    echo \"exp:$1\"|}|\n",
+            "locals_only\npo0=1\npo1=0\nsetpo=ok\n",
+            "{a,b}\na b\nxpg=ok\ngar=0\nvars=ok\nopts=ok\nsec=ok\n",
+            "1\nbrk=2\nsub_in\n",
+            "declare -A h=([\"a b\"]=\"x y\" )\n",
+            "2\n",
+            "D:z=1\nD:trap - DEBUG\n",
+            "R:0\nrf=4\n",
+            "u=[]\n",
+            "cnf:no_such_cmd_xyz a b\ncnfrc=127\n",
+            "ri=hi\n1\npf0=1\n",
+            "XbrXcXdXbrX|Zracadabra|abracadabQ|racadabra|abracada|a|abracadabra\n",
+            "re0=1\nre1=0\n",
+        ),
+    );
+    w.check_env(
+        &["-c", "echo \"hook=$ENV_HOOK_VAR\""],
+        &[("BASH_ENV", "env_hook.sh")],
+        0,
+        "hook=loaded\n",
     );
 }

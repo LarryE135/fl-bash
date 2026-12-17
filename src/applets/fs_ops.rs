@@ -1929,6 +1929,8 @@ struct LsOpts {
     all: bool,
     almost_all: bool,
     long: bool,
+    comma: bool,
+    quote: bool,
     omit_owner: bool,
     omit_group: bool,
     numeric_ids: bool,
@@ -1943,6 +1945,25 @@ struct LsOpts {
     slash_dir: bool,
     group_dirs_first: bool,
     posix_blocks: bool,
+}
+
+fn push_ls_name(out: &mut String, name: &str, quote: bool) {
+    if !quote {
+        out.push_str(name);
+        return;
+    }
+    out.push('"');
+    for ch in name.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn ls_time_of(m: &fs::Metadata, kind: char) -> SystemTime {
@@ -2153,9 +2174,11 @@ fn fmt_ls_entry(
         ""
     };
     if !opts.long {
-        out.push_str(name);
+        push_ls_name(out, name, opts.quote);
         out.push_str(suffix);
-        out.push('\n');
+        if !opts.comma {
+            out.push('\n');
+        }
         return;
     }
     let _ = &ids;
@@ -2229,12 +2252,12 @@ fn fmt_ls_entry(
     } else {
         let _ = write!(out, " {} {:2} {:02}:{:02} ", MON[(mo - 1) as usize], d, h, mi);
     }
-    out.push_str(name);
+    push_ls_name(out, name, opts.quote);
     out.push_str(suffix);
     if ftype == 'l' && !opts.deref {
         if let Ok(t) = fs::read_link(p) {
             out.push_str(" -> ");
-            out.push_str(&t.to_string_lossy());
+            push_ls_name(out, &t.to_string_lossy(), opts.quote);
         }
     }
     out.push('\n');
@@ -2284,7 +2307,7 @@ fn sort_ls_names(names: &mut [String], opts: LsOpts) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool, out: &mut String, io: &Io, now_secs: i64, ids: &mut LsIdCache) -> i32 {
+fn list_dir(disp: &str, p: &Path, opts: LsOpts, ignores: &[crate::pattern::Pattern], show_hdr: bool, first: &mut bool, out: &mut String, io: &Io, now_secs: i64, ids: &mut LsIdCache) -> i32 {
     let rd = match fs::read_dir(p) {
         Ok(r) => r,
         Err(e) => {
@@ -2292,6 +2315,7 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
             return 2;
         }
     };
+    let is_ignored = |name: &str| ignores.iter().any(|pat| pat.matches(name));
     // Fast path: plain name-only listing needs zero per-entry metadata syscalls and zero PathBuf allocations.
     if !ls_needs_ft(opts) {
         let mut names: Vec<String> = Vec::new();
@@ -2302,6 +2326,9 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
         for ent in rd.flatten() {
             let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
             if !opts.all && !opts.almost_all && name.starts_with('.') {
+                continue;
+            }
+            if is_ignored(&name) {
                 continue;
             }
             names.push(name);
@@ -2315,11 +2342,19 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
             out.push_str(":\n");
         }
         *first = false;
-        let est: usize = names.iter().map(|s| s.len() + 1).sum();
+        let est: usize = names.iter().map(|s| s.len() + 2).sum();
         out.reserve(est);
-        for n in &names {
-            out.push_str(n);
-            out.push('\n');
+        if opts.comma {
+            for (idx, n) in names.iter().enumerate() {
+                if idx > 0 { out.push_str(", "); }
+                push_ls_name(out, n, opts.quote);
+            }
+            if !names.is_empty() { out.push('\n'); }
+        } else {
+            for n in &names {
+                push_ls_name(out, n, opts.quote);
+                out.push('\n');
+            }
         }
         return 0;
     }
@@ -2343,6 +2378,9 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
     for ent in rd.flatten() {
         let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
         if !opts.all && !opts.almost_all && name.starts_with('.') {
+            continue;
+        }
+        if is_ignored(&name) {
             continue;
         }
         // DirEntry::file_type() reads FindNextFileW attributes on Windows and d_type on Unix (zero extra syscalls).
@@ -2420,16 +2458,29 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
             .iter()
             .map(|e| if opts.posix_blocks { (e.size + 511) / 512 } else { (e.size + 1023) / 1024 })
             .sum();
-        let _ = writeln!(out, "total {}", total_blocks);
+        if opts.human {
+            let block_sz: u64 = if opts.posix_blocks { 512 } else { 1024 };
+            let _ = writeln!(out, "total {}", human_size(total_blocks.saturating_mul(block_sz)));
+        } else {
+            let _ = writeln!(out, "total {}", total_blocks);
+        }
     }
-    for e in &entries {
-        fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, ids);
+    if opts.comma && !opts.long {
+        for (idx, e) in entries.iter().enumerate() {
+            if idx > 0 { out.push_str(", "); }
+            fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, ids);
+        }
+        if !entries.is_empty() { out.push('\n'); }
+    } else {
+        for e in &entries {
+            fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, ids);
+        }
     }
     if opts.recursive {
         for e in &entries {
             if e.is_dir && e.name != "." && e.name != ".." {
                 let sub_disp = join_disp(disp, &e.name);
-                let r = list_dir(&sub_disp, &e.path, opts, true, first, out, io, now_secs, ids);
+                let r = list_dir(&sub_disp, &e.path, opts, ignores, true, first, out, io, now_secs, ids);
                 if r > st { st = r; }
             }
         }
@@ -2440,14 +2491,19 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, show_hdr: bool, first: &mut bool
 #[inline(never)]
 pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -> i32 {
     let mut opts = LsOpts {
-        all: false, almost_all: false, long: false, omit_owner: false, omit_group: false,
+        all: false, almost_all: false, long: false, comma: false, quote: false,
+        omit_owner: false, omit_group: false,
         numeric_ids: false, deref: false, recursive: false, reverse: false,
         sort_by: LsSort::Default, time_kind: 'm', human: false, dir_only: false,
         classify: false, slash_dir: false, group_dirs_first: false, posix_blocks,
     };
+    let mut ignore_pats: Vec<String> = Vec::new();
+    let mut hide_pats: Vec<String> = Vec::new();
     let mut targets = Vec::new();
     let mut done = false;
-    for a in args {
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = &args[idx];
         if !done && a == "--" {
             done = true;
         } else if !done && a.starts_with('-') && a.len() > 1 {
@@ -2460,8 +2516,21 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
                 "--directory" => opts.dir_only = true,
                 "--classify" => opts.classify = true,
                 "--dereference" => opts.deref = true,
+                "--quote-name" => opts.quote = true,
                 "--numeric-uid-gid" => { opts.long = true; opts.numeric_ids = true; }
                 "--group-directories-first" => opts.group_dirs_first = true,
+                "--ignore" => {
+                    idx += 1;
+                    let Some(v) = args.get(idx) else { crate::applets::err_opt_arg(io, "ls", "--ignore"); return 2; };
+                    ignore_pats.push(v.clone());
+                }
+                s if s.starts_with("--ignore=") => ignore_pats.push(s[9..].to_string()),
+                "--hide" => {
+                    idx += 1;
+                    let Some(v) = args.get(idx) else { crate::applets::err_opt_arg(io, "ls", "--hide"); return 2; };
+                    hide_pats.push(v.clone());
+                }
+                s if s.starts_with("--hide=") => hide_pats.push(s[7..].to_string()),
                 "--color=never" | "--color=auto" => {}
                 "--color" | "--color=always" => {
                     crate::applets::err_val(io, "ls", "unsupported option", &(a));
@@ -2476,17 +2545,22 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
                     return 2;
                 }
                 s if !s.starts_with("--") => {
-                    for c in s[1..].chars() {
+                    let cs: Vec<char> = s[1..].chars().collect();
+                    let mut ci = 0;
+                    while ci < cs.len() {
+                        let c = cs[ci];
                         match c {
                             'a' => opts.all = true,
                             'A' => opts.almost_all = true,
-                            'l' => opts.long = true,
-                            'g' => { opts.long = true; opts.omit_owner = true; }
-                            'o' => { opts.long = true; opts.omit_group = true; }
-                            'n' => { opts.long = true; opts.numeric_ids = true; }
+                            'l' => { opts.long = true; opts.comma = false; }
+                            'm' => { opts.comma = true; opts.long = false; }
+                            'Q' => opts.quote = true,
+                            'g' => { opts.long = true; opts.comma = false; opts.omit_owner = true; }
+                            'o' => { opts.long = true; opts.comma = false; opts.omit_group = true; }
+                            'n' => { opts.long = true; opts.comma = false; opts.numeric_ids = true; }
                             'G' => opts.omit_group = true,
                             'L' => opts.deref = true,
-                            '1' => {} // default output is already one entry per line
+                            '1' => { opts.long = false; opts.comma = false; }
                             'v' => opts.sort_by = LsSort::Version,
                             'X' => opts.sort_by = LsSort::Ext,
                             'u' => opts.time_kind = 'u',
@@ -2500,7 +2574,20 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
                             'd' => opts.dir_only = true,
                             'F' => opts.classify = true,
                             'p' => opts.slash_dir = true,
-                            'C' | 'x' | 'm' | 'q' | 'b' | 'i' | 's' | 'H' | 'k' => {
+                            'I' => {
+                                let v: String = if ci + 1 < cs.len() {
+                                    cs[ci + 1..].iter().collect()
+                                } else {
+                                    idx += 1;
+                                    match args.get(idx) {
+                                        Some(x) => x.clone(),
+                                        None => { crate::applets::err_opt_arg(io, "ls", "-I"); return 2; }
+                                    }
+                                };
+                                ignore_pats.push(v);
+                                break;
+                            }
+                            'C' | 'x' | 'q' | 'b' | 'i' | 's' | 'H' | 'k' => {
                                 io.errf(format_args!("ls: unsupported option '-{}'\n", c));
                                 return 2;
                             }
@@ -2509,6 +2596,7 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
                                 return 2;
                             }
                         }
+                        ci += 1;
                     }
                 }
                 _ => {
@@ -2519,6 +2607,11 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
         } else {
             targets.push(a.clone());
         }
+        idx += 1;
+    }
+    let mut compiled_ignores: Vec<crate::pattern::Pattern> = ignore_pats.iter().map(|p| crate::pattern::compile_str(p)).collect();
+    if !opts.all && !opts.almost_all {
+        compiled_ignores.extend(hide_pats.iter().map(|p| crate::pattern::compile_str(p)));
     }
     if opts.sort_by == LsSort::Default {
         opts.sort_by = if !opts.long && matches!(opts.time_kind, 'u' | 'c') {
@@ -2572,12 +2665,21 @@ pub fn ls_with_posix(args: &[String], io: &Io, cwd: &Path, posix_blocks: bool) -
     sort_ls_entries(&mut dirs, opts);
     let mut first = true;
     let mut ids = LsIdCache::default();
-    for e in &files {
-        fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, &mut ids);
+    if opts.comma && !opts.long && !files.is_empty() {
+        for (idx, e) in files.iter().enumerate() {
+            if idx > 0 { out.push_str(", "); }
+            fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, &mut ids);
+        }
+        out.push('\n');
         first = false;
+    } else {
+        for e in &files {
+            fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, now_secs, &mut ids);
+            first = false;
+        }
     }
     for e in &dirs {
-        let r = list_dir(&e.name, &e.path, opts, multi || !files.is_empty(), &mut first, &mut out, io, now_secs, &mut ids);
+        let r = list_dir(&e.name, &e.path, opts, &compiled_ignores, multi || !files.is_empty(), &mut first, &mut out, io, now_secs, &mut ids);
         if r > st { st = r; }
     }
     if !out.is_empty() && !io.out(&out) {

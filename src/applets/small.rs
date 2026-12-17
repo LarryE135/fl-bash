@@ -357,7 +357,7 @@ fn cmp_readers(
     let mut out = String::new();
     let (mut byte, mut line) = (0u64, 1u64);
     let mut differ = false;
-    let (mut b1, mut b2) = ([0u8; 8192], [0u8; 8192]);
+    let (mut b1, mut b2) = (vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]);
     let (mut p1, mut l1, mut p2, mut l2) = (0usize, 0usize, 0usize, 0usize);
     let mut last = 0u8;
     loop {

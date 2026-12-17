@@ -335,13 +335,24 @@ fn part_src(p: &WordPart, out: &mut String) {
             out.push('"');
         }
         WordPart::Param(pe) => {
-            out.push_str("${");
-            out.push_str(&pe.name);
-            out.push('}');
+            if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) {
+                out.push('$');
+                out.push_str(&pe.name);
+            } else {
+                out.push_str("${");
+                out.push_str(&pe.name);
+                out.push('}');
+            }
         }
         WordPart::CmdSub(_) => out.push_str("$(...)"),
         WordPart::ProcSub(_, r) => out.push_str(if *r { "<(...)" } else { ">(...)" }),
-        WordPart::Arith(_) => out.push_str("$((...))"),
+        WordPart::Arith(w) => {
+            out.push_str("$((");
+            for x in &w.parts {
+                part_src(x, out);
+            }
+            out.push_str("))");
+        }
         WordPart::Tilde(u) => {
             out.push('~');
             out.push_str(u);
@@ -357,8 +368,33 @@ pub fn word_src(w: &Word) -> String {
     s
 }
 
+fn assign_src(a: &Assign) -> String {
+    let mut s = a.name.clone();
+    if let Some(ref idx) = a.index {
+        s.push('[');
+        s.push_str(&word_src(idx));
+        s.push(']');
+    }
+    if a.append {
+        s.push('+');
+    }
+    s.push('=');
+    match &a.value {
+        AssignValue::Scalar(w) => s.push_str(&word_src(w)),
+        AssignValue::Array(ws) => {
+            s.push('(');
+            for (i, w) in ws.iter().enumerate() {
+                if i > 0 { s.push(' '); }
+                s.push_str(&word_src(w));
+            }
+            s.push(')');
+        }
+    }
+    s
+}
+
 pub fn simple_cmd_src(sc: &SimpleCmd) -> String {
-    let mut v: Vec<String> = sc.assigns.iter().map(|a| format!("{}=...", a.name)).collect();
+    let mut v: Vec<String> = sc.assigns.iter().map(assign_src).collect();
     v.extend(sc.words.iter().map(word_src));
     v.join(" ")
 }
@@ -367,7 +403,7 @@ pub fn command_src(c: &Command) -> String {
     match c {
         Command::Simple(sc) => simple_cmd_src(sc),
         Command::Compound(..) => "{ ... }".into(),
-        Command::FuncDef(n, _) => format!("{} () {{ ... }}", n),
+        Command::FuncDef(n, _, src) => format!("{} () {}", n, src),
     }
 }
 

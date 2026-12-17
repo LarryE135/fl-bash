@@ -24,6 +24,7 @@ struct Opts {
     text: bool,
     strip_trailing_cr: bool,
     labels: Vec<String>,
+    raw_opts: Vec<String>,
     ignore_ws_amount: bool,
     ignore_all_ws: bool,
     ignore_case: bool,
@@ -40,6 +41,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         text: false,
         strip_trailing_cr: false,
         labels: vec![],
+        raw_opts: vec![],
         ignore_ws_amount: false,
         ignore_all_ws: false,
         ignore_case: false,
@@ -55,6 +57,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         }
         if let Some(l) = a.strip_prefix("--label=") {
             o.labels.push(l.to_string());
+            o.raw_opts.push(a.clone());
         } else if a == "--label" || a == "-L" {
             i += 1;
             let Some(v) = args.get(i) else {
@@ -62,11 +65,14 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 return 2;
             };
             o.labels.push(v.clone());
+            o.raw_opts.push(a.clone());
+            o.raw_opts.push(v.clone());
         } else if a == "-u" || a == "--unified" {
             o.unified = Some(3);
+            o.raw_opts.push(a.clone());
         } else if let Some(n) = a.strip_prefix("--unified=") {
             match n.parse::<usize>() {
-                Ok(v) => o.unified = Some(v),
+                Ok(v) => { o.unified = Some(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
@@ -76,7 +82,11 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             i += 1;
             match args.get(i).map(|s| s.as_str()) {
                 Some(n) => match n.parse::<usize>() {
-                    Ok(v) => o.unified = Some(v),
+                    Ok(v) => {
+                        o.unified = Some(v);
+                        o.raw_opts.push(a.clone());
+                        o.raw_opts.push(n.to_string());
+                    }
                     Err(_) => {
                         io.errf(format_args!("diff: invalid context length '{}'\n", n));
                         return 2;
@@ -90,7 +100,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         } else if a.starts_with("-U") && a.len() > 2 {
             let n = &a[2..];
             match n.parse::<usize>() {
-                Ok(v) => o.unified = Some(v),
+                Ok(v) => { o.unified = Some(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
@@ -98,23 +108,33 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             }
         } else if a == "-q" || a == "--brief" {
             o.brief = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-r" || a == "--recursive" {
             o.recursive = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-N" || a == "--new-file" {
             o.new_file = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-a" || a == "--text" {
             o.text = true;
+            o.raw_opts.push(a.clone());
         } else if a == "--strip-trailing-cr" {
             o.strip_trailing_cr = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-b" || a == "--ignore-space-change" {
             o.ignore_ws_amount = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-w" || a == "--ignore-all-space" {
             o.ignore_all_ws = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-i" || a == "--ignore-case" {
             o.ignore_case = true;
+            o.raw_opts.push(a.clone());
         } else if a == "-B" || a == "--ignore-blank-lines" {
             o.ignore_blank = true;
+            o.raw_opts.push(a.clone());
         } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") && a.chars().skip(1).all(|c| "uqrNawbiB".contains(c)) {
+            o.raw_opts.push(a.clone());
             for c in a.chars().skip(1) {
                 match c {
                     'u' => o.unified = Some(3),
@@ -169,10 +189,17 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     } else {
         (a.to_string(), b.to_string())
     };
-    // Streaming constant-memory fastpath for `diff -q` with no line-normalization options.
+    // Streaming constant-memory fastpath for `diff -q` (files or one stdin `-`, with or without normalization).
     let has_norm = o.strip_trailing_cr || o.ignore_ws_amount || o.ignore_all_ws || o.ignore_case || o.ignore_blank;
-    if o.brief && !has_norm && a != "-" && b != "-" {
-        if let Some(rc) = brief_files_fast(&a, &b, o, io, cwd, out) {
+    if o.brief {
+        if a == "-" && b == "-" {
+            return 0;
+        }
+        if !has_norm {
+            if let Some(rc) = brief_files_fast(&a, &b, o, io, cwd, out) {
+                return rc;
+            }
+        } else if let Some(rc) = brief_norm_stream(&a, &b, o, io, cwd, out) {
             return rc;
         }
     }
@@ -200,7 +227,11 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     }
     let is_bin = !o.text && (ta[..ta.len().min(8192)].contains(&0) || tb[..tb.len().min(8192)].contains(&0));
     if is_bin {
-        let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+        if o.brief {
+            let _ = writeln!(out, "Files {} and {} differ", a, b);
+        } else {
+            let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+        }
         return 1;
     }
     if o.brief && !has_norm {
@@ -231,14 +262,12 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         return 0;
     }
     if !top {
-        let _ = writeln!(
-            out,
-            "diff -r{}{} {} {}",
-            if o.unified.is_some() { "u" } else { "" },
-            if o.new_file { "N" } else { "" },
-            a,
-            b
-        );
+        out.extend_from_slice(b"diff");
+        for opt in &o.raw_opts {
+            out.push(b' ');
+            out.extend_from_slice(opt.as_bytes());
+        }
+        let _ = writeln!(out, " {} {}", a, b);
     }
     if let Some(ctx) = o.unified {
         write_u_header(out, b"--- ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
@@ -370,25 +399,36 @@ fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, m
 }
 
 #[inline(never)]
+fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Option<std::fs::File>, (bool, String)> {
+    if p == "-" {
+        return match io.fds[0].as_deref() {
+            Some(f) => f.try_clone().map(Some).map_err(|e| (false, crate::shell::io_err_text(&e))),
+            None => Ok(None),
+        };
+    }
+    match std::fs::File::open(crate::path::resolve(cwd, p)) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && new_file => Ok(None),
+        Err(e) => Err((e.kind() == std::io::ErrorKind::NotFound, crate::shell::io_err_text(&e))),
+    }
+}
+
+#[inline(never)]
 fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
-    let pa = crate::path::resolve(cwd, a);
-    let pb = crate::path::resolve(cwd, b);
-    let (mut fa, a_miss) = match std::fs::File::open(&pa) {
-        Ok(f) => (Some(f), false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && o.new_file => (None, true),
-        Err(e) => {
-            io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e)));
+    let (mut fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
+        Ok(f) => { let miss = f.is_none() && a != "-"; (f, miss) }
+        Err((_, e)) => {
+            io.errf(format_args!("diff: {}: {}\n", a, e));
             return Some(2);
         }
     };
-    let (mut fb, _b_miss) = match std::fs::File::open(&pb) {
-        Ok(f) => (Some(f), false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && o.new_file && !a_miss => (None, true),
-        Err(e) => {
+    let (mut fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
+        Ok(f) => { let miss = f.is_none() && b != "-"; (f, miss) }
+        Err((_, e)) => {
             if a_miss {
                 io.errf(format_args!("diff: {}: No such file or directory\n", a));
             }
-            io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e)));
+            io.errf(format_args!("diff: {}: {}\n", b, e));
             return Some(2);
         }
     };
@@ -407,8 +447,6 @@ fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut V
     };
     let mut ba = vec![0u8; 64 * 1024];
     let mut bb = vec![0u8; 64 * 1024];
-    let mut first = true;
-    let mut is_bin = false;
     loop {
         let na = match read_chunk(&mut fa, &mut ba) {
             Ok(n) => n,
@@ -424,23 +462,123 @@ fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut V
                 return Some(2);
             }
         };
-        if first {
-            first = false;
-            if !o.text {
-                is_bin = memchr::memchr(0, &ba[..na.min(8192)]).is_some()
-                    || memchr::memchr(0, &bb[..nb.min(8192)]).is_some();
-            }
-        }
         if na != nb || ba[..na] != bb[..nb] {
-            if is_bin {
-                let _ = writeln!(out, "Binary files {} and {} differ", a, b);
-            } else {
-                let _ = writeln!(out, "Files {} and {} differ", a, b);
-            }
+            let _ = writeln!(out, "Files {} and {} differ", a, b);
             return Some(1);
         }
         if na == 0 {
             return Some(0);
+        }
+    }
+}
+
+/// Streaming constant-memory `diff -q` when line-normalization flags (`-i`/`-b`/`-w`/`-B`/`--strip-trailing-cr`) are active.
+#[inline(never)]
+fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
+    use std::io::BufRead;
+    let (fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
+        Ok(f) => { let miss = f.is_none() && a != "-"; (f, miss) }
+        Err((_, e)) => {
+            io.errf(format_args!("diff: {}: {}\n", a, e));
+            return Some(2);
+        }
+    };
+    let (fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
+        Ok(f) => { let miss = f.is_none() && b != "-"; (f, miss) }
+        Err((_, e)) => {
+            if a_miss {
+                io.errf(format_args!("diff: {}: No such file or directory\n", a));
+            }
+            io.errf(format_args!("diff: {}: {}\n", b, e));
+            return Some(2);
+        }
+    };
+    let mut ra = fa.map(|f| std::io::BufReader::with_capacity(64 * 1024, f));
+    let mut rb = fb.map(|f| std::io::BufReader::with_capacity(64 * 1024, f));
+    if !o.text {
+        let bin_a = ra.as_mut().and_then(|r| r.fill_buf().ok()).is_some_and(|s| memchr::memchr(0, &s[..s.len().min(8192)]).is_some());
+        let bin_b = rb.as_mut().and_then(|r| r.fill_buf().ok()).is_some_and(|s| memchr::memchr(0, &s[..s.len().min(8192)]).is_some());
+        if bin_a || bin_b {
+            // Binary inputs ignore text normalization flags and compare raw bytes.
+            let mut ba = vec![0u8; 64 * 1024];
+            let mut bb = vec![0u8; 64 * 1024];
+            let read_r = |opt: &mut Option<std::io::BufReader<std::fs::File>>, buf: &mut [u8]| -> Result<usize, std::io::Error> {
+                let Some(r) = opt.as_mut() else { return Ok(0); };
+                let mut got = 0;
+                while got < buf.len() {
+                    match r.read(&mut buf[got..]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(got)
+            };
+            loop {
+                let na = match read_r(&mut ra, &mut ba) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return Some(2); } };
+                let nb = match read_r(&mut rb, &mut bb) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return Some(2); } };
+                if na != nb || ba[..na] != bb[..nb] {
+                    let _ = writeln!(out, "Files {} and {} differ", a, b);
+                    return Some(1);
+                }
+                if na == 0 { return Some(0); }
+            }
+        }
+    }
+    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount;
+    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_case;
+    let next_line = |opt: &mut Option<std::io::BufReader<std::fs::File>>, raw: &mut Vec<u8>, norm: &mut Vec<u8>| -> Result<Option<bool>, std::io::Error> {
+        let Some(r) = opt.as_mut() else { return Ok(None); };
+        loop {
+            raw.clear();
+            let n = r.read_until(b'\n', raw)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let no_nl = if raw.last() == Some(&b'\n') {
+                raw.pop();
+                false
+            } else {
+                true
+            };
+            if o.strip_trailing_cr && raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            if o.ignore_blank && is_blank_line(raw, ws_blank) {
+                continue;
+            }
+            if transform {
+                normalize_into(raw, o, norm);
+            }
+            return Ok(Some(no_nl));
+        }
+    };
+    let (mut raw_a, mut raw_b) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    let (mut norm_a, mut norm_b) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    loop {
+        let la = match next_line(&mut ra, &mut raw_a, &mut norm_a) {
+            Ok(v) => v,
+            Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return Some(2); }
+        };
+        let lb = match next_line(&mut rb, &mut raw_b, &mut norm_b) {
+            Ok(v) => v,
+            Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return Some(2); }
+        };
+        match (la, lb) {
+            (None, None) => return Some(0),
+            (Some(na_nl), Some(nb_nl)) => {
+                let sa = if transform { norm_a.as_slice() } else { raw_a.as_slice() };
+                let sb = if transform { norm_b.as_slice() } else { raw_b.as_slice() };
+                if na_nl != nb_nl || sa != sb {
+                    let _ = writeln!(out, "Files {} and {} differ", a, b);
+                    return Some(1);
+                }
+            }
+            _ => {
+                let _ = writeln!(out, "Files {} and {} differ", a, b);
+                return Some(1);
+            }
         }
     }
 }
@@ -670,19 +808,23 @@ fn find_middle_snake(
     let delta = n - m;
     let odd = (delta & 1) != 0;
     let max_d = (n + m + 1) / 2;
+    // GNU diffutils too_expensive heuristic: stays exact optimal Myers for all edits with
+    // d < max(256, sqrt(n+m)), and bounds worst-case pathological inputs (reversals/repeats)
+    // to O((N+M) * sqrt(N+M)) instead of quadratic O((N+M)^2).
+    let too_expensive = (((n + m) as f64).sqrt() as isize).max(256);
     let off = max_d + 1;
     vf[off as usize] = 0;
     vb[off as usize] = 0;
 
     for d in 1..=max_d {
-        // Forward step d
-        let mut k = -d;
-        while k <= d {
+        // Forward step d (scan k descending to match GNU diff preference: deletions before insertions)
+        let mut k = d;
+        while k >= -d {
             let can_down = k < d && vf[(off + k + 1) as usize] >= 0 && (vf[(off + k + 1) as usize] - k) <= m;
             let can_right = k > -d && vf[(off + k - 1) as usize] >= 0 && vf[(off + k - 1) as usize] < n;
             if !can_down && !can_right {
                 vf[(off + k) as usize] = -1;
-                k += 2;
+                k -= 2;
                 continue;
             }
             let (prev_x, mut x) = if !can_right || (can_down && vf[(off + k - 1) as usize] < vf[(off + k + 1) as usize]) {
@@ -718,7 +860,7 @@ fn find_middle_snake(
                     }
                 }
             }
-            k += 2;
+            k -= 2;
         }
 
         // Backward step d
@@ -763,41 +905,93 @@ fn find_middle_snake(
             }
             kb += 2;
         }
+
+        if d >= too_expensive && d < max_d {
+            // Heuristic cutoff: split at the furthest-progress frontier point (maximizing x + y).
+            let mut best_f_sum = -1isize;
+            let mut best_fx = 0isize;
+            let mut best_fy = 0isize;
+            let mut k = d;
+            while k >= -d {
+                let x = vf[(off + k) as usize];
+                if x >= 0 && x <= n {
+                    let y = x - k;
+                    if y >= 0 && y <= m && x + y > 0 && x + y < n + m && x + y > best_f_sum {
+                        best_f_sum = x + y;
+                        best_fx = x;
+                        best_fy = y;
+                    }
+                }
+                k -= 2;
+            }
+            let mut best_b_sum = -1isize;
+            let mut best_bx = 0isize;
+            let mut best_by = 0isize;
+            let mut kb2 = d;
+            while kb2 >= -d {
+                let bx = vb[(off + kb2) as usize];
+                if bx >= 0 && bx <= n {
+                    let by = bx - kb2;
+                    if by >= 0 && by <= m && bx + by > 0 && bx + by < n + m && bx + by > best_b_sum {
+                        best_b_sum = bx + by;
+                        best_bx = bx;
+                        best_by = by;
+                    }
+                }
+                kb2 -= 2;
+            }
+            if best_f_sum >= best_b_sum && best_f_sum > 0 {
+                let (sx, sy) = (best_fx as usize, best_fy as usize);
+                return (sx, sy, sx, sy, 0, sx, sy);
+            }
+            if best_b_sum > 0 {
+                let (sx, sy) = ((n - best_bx) as usize, (m - best_by) as usize);
+                return (sx, sy, sx, sy, 0, sx, sy);
+            }
+        }
     }
     (0, 0, 0, 0, 0, a.len(), b.len())
 }
 
 #[inline(never)]
 fn lcs_rec(
-    a: &[u32],
-    b: &[u32],
-    a_off: usize,
-    b_off: usize,
+    mut a: &[u32],
+    mut b: &[u32],
+    mut a_off: usize,
+    mut b_off: usize,
     vf: &mut [isize],
     vb: &mut [isize],
     matches: &mut Vec<(usize, usize)>,
 ) {
-    let mut pre = 0usize;
-    let lim = a.len().min(b.len());
-    while pre < lim && a[pre] == b[pre] {
-        matches.push((a_off + pre, b_off + pre));
-        pre += 1;
-    }
-    let a = &a[pre..];
-    let b = &b[pre..];
-    let a_off = a_off + pre;
-    let b_off = b_off + pre;
-    if a.is_empty() || b.is_empty() {
-        return;
-    }
-    let mut suf = 0usize;
-    let lim2 = a.len().min(b.len());
-    while suf < lim2 && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
-        suf += 1;
-    }
-    let an = a.len() - suf;
-    let bn = b.len() - suf;
-    if an > 0 && bn > 0 {
+    // Iterative tail loop on the right subproblem keeps recursion depth bounded even on huge cuts.
+    let mut deferred_sufs: Vec<(usize, usize, usize)> = Vec::new();
+    loop {
+        let mut pre = 0usize;
+        let lim = a.len().min(b.len());
+        while pre < lim && a[pre] == b[pre] {
+            matches.push((a_off + pre, b_off + pre));
+            pre += 1;
+        }
+        a = &a[pre..];
+        b = &b[pre..];
+        a_off += pre;
+        b_off += pre;
+        if a.is_empty() || b.is_empty() {
+            break;
+        }
+        let mut suf = 0usize;
+        let lim2 = a.len().min(b.len());
+        while suf < lim2 && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+            suf += 1;
+        }
+        let an = a.len() - suf;
+        let bn = b.len() - suf;
+        if suf > 0 {
+            deferred_sufs.push((a_off + an, b_off + bn, suf));
+        }
+        if an == 0 || bn == 0 {
+            break;
+        }
         let a_mid = &a[..an];
         let b_mid = &b[..bn];
         let (la, lb, sx, sy, slen, ra, rb) = find_middle_snake(a_mid, b_mid, vf, vb);
@@ -808,11 +1002,18 @@ fn lcs_rec(
             matches.push((a_off + sx + t, b_off + sy + t));
         }
         if ra < an && rb < bn {
-            lcs_rec(&a_mid[ra..], &b_mid[rb..], a_off + ra, b_off + rb, vf, vb, matches);
+            a = &a_mid[ra..];
+            b = &b_mid[rb..];
+            a_off += ra;
+            b_off += rb;
+            continue;
         }
+        break;
     }
-    for t in 0..suf {
-        matches.push((a_off + an + t, b_off + bn + t));
+    for (sa, sb, suf) in deferred_sufs.into_iter().rev() {
+        for t in 0..suf {
+            matches.push((sa + t, sb + t));
+        }
     }
 }
 
@@ -865,41 +1066,126 @@ fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize) -> Vec<Edit> {
         lcs_rec(&fa_ids, &fb_ids, 0, 0, &mut vf, &mut vb, &mut matches);
     }
 
-    // Reconstruct canonical edit script (within each hunk, all Dels precede all Inss).
-    let mut all = Vec::with_capacity(a.len() + b.len() - matches.len());
+    // GNU diffutils shift_boundaries post-pass: coalesce adjacent runs and align boundaries cleanly.
+    let mut changed_a = vec![true; a.len()];
+    let mut changed_b = vec![true; b.len()];
     for i in 0..pre {
-        all.push(Edit::Eq(i, i));
+        changed_a[i] = false;
+        changed_b[i] = false;
     }
-    let (mut cur_a, mut cur_b) = (pre, pre);
-    for (fi, fj) in matches {
-        let oa = fa_pos[fi];
-        let ob = fb_pos[fj];
-        while cur_a < oa {
-            all.push(Edit::Del(cur_a));
-            cur_a += 1;
-        }
-        while cur_b < ob {
-            all.push(Edit::Ins(cur_b));
-            cur_b += 1;
-        }
-        all.push(Edit::Eq(oa, ob));
-        cur_a = oa + 1;
-        cur_b = ob + 1;
+    for &(fi, fj) in &matches {
+        changed_a[fa_pos[fi]] = false;
+        changed_b[fb_pos[fj]] = false;
     }
     let a_end = a.len() - suf;
     let b_end = b.len() - suf;
-    while cur_a < a_end {
-        all.push(Edit::Del(cur_a));
-        cur_a += 1;
-    }
-    while cur_b < b_end {
-        all.push(Edit::Ins(cur_b));
-        cur_b += 1;
-    }
     for i in 0..suf {
-        all.push(Edit::Eq(a_end + i, b_end + i));
+        changed_a[a_end + i] = false;
+        changed_b[b_end + i] = false;
+    }
+    shift_boundaries(&mut changed_a, a, &changed_b);
+    shift_boundaries(&mut changed_b, b, &changed_a);
+
+    // Reconstruct canonical edit script (within each hunk, all Dels precede all Inss).
+    let mut all = Vec::with_capacity(a.len() + b.len() - matches.len() - pre - suf);
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < a.len() || ib < b.len() {
+        while ia < a.len() && changed_a[ia] {
+            all.push(Edit::Del(ia));
+            ia += 1;
+        }
+        while ib < b.len() && changed_b[ib] {
+            all.push(Edit::Ins(ib));
+            ib += 1;
+        }
+        if ia < a.len() && ib < b.len() {
+            all.push(Edit::Eq(ia, ib));
+            ia += 1;
+            ib += 1;
+        }
     }
     all
+}
+
+/// GNU diffutils `shift_boundaries`: shift changed runs across identical boundary lines to
+/// merge adjacent hunks and prefer alignments paired with opposite-side changes (or furthest down).
+fn shift_boundaries(changed: &mut [bool], seq: &[u32], other: &[bool]) {
+    let n = changed.len();
+    let m = other.len();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n {
+        while i < n && !changed[i] {
+            while j < m && other[j] {
+                j += 1;
+            }
+            i += 1;
+            j += 1;
+        }
+        if i == n {
+            break;
+        }
+        let mut start = i;
+        while j < m && other[j] {
+            j += 1;
+        }
+        loop {
+            while i < n && changed[i] {
+                i += 1;
+            }
+            let run_len = i - start;
+            // Shift run upward as far as possible to catch merges with preceding runs.
+            while start > 0 && seq[start - 1] == seq[i - 1] {
+                start -= 1;
+                i -= 1;
+                changed[start] = true;
+                changed[i] = false;
+                while start > 0 && changed[start - 1] {
+                    start -= 1;
+                }
+                while j > 0 && other[j - 1] {
+                    j -= 1;
+                }
+                j -= 1;
+            }
+            let mut best_i = i;
+            let mut best_j = j;
+            let mut best_paired = j > 0 && other[j - 1];
+            // Shift run downward as far as possible, recording the last position paired with `other`.
+            while i < n && seq[start] == seq[i] {
+                changed[start] = false;
+                changed[i] = true;
+                start += 1;
+                i += 1;
+                while i < n && changed[i] {
+                    i += 1;
+                }
+                j += 1;
+                while j < m && other[j] {
+                    j += 1;
+                }
+                if j > 0 && other[j - 1] {
+                    best_i = i;
+                    best_j = j;
+                    best_paired = true;
+                }
+            }
+            if i - start > run_len {
+                // Coalesced with a following run; repeat from the enlarged run.
+                continue;
+            }
+            // If not at EOF and not paired with an opposite-side change, rewind to last paired spot.
+            if i < n && !(j > 0 && other[j - 1]) && best_paired {
+                while i > best_i {
+                    start -= 1;
+                    i -= 1;
+                    changed[start] = true;
+                    changed[i] = false;
+                }
+                j = best_j;
+            }
+            break;
+        }
+    }
 }
 
 fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>) {

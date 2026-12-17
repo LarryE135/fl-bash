@@ -140,7 +140,7 @@ impl Shell {
         let mut out = Vec::with_capacity(ws.len());
         for w in ws {
             // most words have no `{`: expand them in place instead of cloning the AST
-            if !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
+            if self.opts.nobraceexpand || !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
                 self.expand_word_into(w, io, &mut out)?;
                 continue;
             }
@@ -262,7 +262,7 @@ impl Shell {
                     if self.opts.failglob {
                         let pat: String = field.iter().map(|x| x.c).collect();
                         self.errf(io, format_args!("no match: {}", pat));
-                        return Err(Flow::Exit(1));
+                        return Err(Flow::CmdAbort(1));
                     }
                 }
                 out.push(field.iter().map(|x| x.c).collect());
@@ -273,28 +273,29 @@ impl Shell {
 
     /// Ordinary redirects require exactly one field. Avoid allocating an argv for
     /// literals and scalar quoted paths; never expand a side-effecting word twice.
-    pub fn expand_redirect<'a>(&mut self, w: &'a Word, io: &Io) -> Result<std::borrow::Cow<'a, str>, String> {
+    pub fn expand_redirect<'a>(&mut self, w: &'a Word, io: &Io) -> Result<std::borrow::Cow<'a, str>, crate::shell::RedirErr> {
+        use crate::shell::RedirErr;
         use std::borrow::Cow;
         match w.parts.as_slice() {
             [WordPart::SQ(s)] => return Ok(Cow::Borrowed(s)),
-            [WordPart::Lit(s)] if !s.contains('{') && !may_glob(s) => return Ok(Cow::Borrowed(s)),
+            [WordPart::Lit(s)] if (self.opts.nobraceexpand || !s.contains('{')) && !may_glob(s) => return Ok(Cow::Borrowed(s)),
             _ => {}
         }
-        let failed = |_| "redirection expansion failed".to_owned();
         if self.opts.posix {
-            let mut bws = brace_expand(w);
+            let mut bws = if self.opts.nobraceexpand { vec![w.clone()] } else { brace_expand(w) };
             if bws.len() != 1 {
-                return Err(format!("{}: ambiguous redirect", crate::jobs::word_src(w)));
+                return Err(RedirErr::Msg(format!("{}: ambiguous redirect", crate::jobs::word_src(w))));
             }
-            return self.expand_nosplit(&bws.pop().unwrap(), io).map(Cow::Owned).map_err(failed);
+            return self.expand_nosplit(&bws.pop().unwrap(), io).map(Cow::Owned).map_err(RedirErr::Flow);
         }
         if fast_ok(self, &w.parts, false)
-            && !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
-            return self.expand_nosplit(w, io).map(Cow::Owned).map_err(failed);
+            && (self.opts.nobraceexpand || !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))))
+        {
+            return self.expand_nosplit(w, io).map(Cow::Owned).map_err(RedirErr::Flow);
         }
-        let mut fields = self.expand_words(std::slice::from_ref(w), io).map_err(failed)?;
+        let mut fields = self.expand_words(std::slice::from_ref(w), io).map_err(RedirErr::Flow)?;
         if fields.len() != 1 {
-            return Err(format!("{}: ambiguous redirect", crate::jobs::word_src(w)));
+            return Err(RedirErr::Msg(format!("{}: ambiguous redirect", crate::jobs::word_src(w))));
         }
         Ok(Cow::Owned(fields.pop().unwrap()))
     }
@@ -449,14 +450,18 @@ impl Shell {
             if pl.cmds.len() == 1 && !pl.negate {
                 if let Command::Simple(sc) = &*pl.cmds[0] {
                     if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1 && sc.redirs[0].op == RedirOp::In {
-                        let result = self.expand_redirect(&sc.redirs[0].target, io).and_then(|t| {
-                            std::fs::read(path::resolve(&self.cwd, &t))
-                                .map_err(|e| format!("{}: {}", t, crate::shell::io_err_text(&e)))
-                        });
-                        return Ok(match result {
+                        let target = match self.expand_redirect(&sc.redirs[0].target, io) {
+                            Ok(t) => t,
+                            Err(crate::shell::RedirErr::Msg(e)) => {
+                                self.errmsg(io, &e);
+                                return Ok(self.finish_subst(vec![], 1, io));
+                            }
+                            Err(crate::shell::RedirErr::Flow(f)) => return Err(f),
+                        };
+                        return Ok(match std::fs::read(path::resolve(&self.cwd, &target)) {
                             Ok(b) => self.finish_subst(b, 0, io),
                             Err(e) => {
-                                self.errmsg(io, &e);
+                                self.errmsg(io, &format!("{}: {}", target, crate::shell::io_err_text(&e)));
                                 self.finish_subst(vec![], 1, io)
                             }
                         });
@@ -488,7 +493,7 @@ impl Shell {
         let mark = crate::shell::outsub_mark();
         let st = match sub.run_program(prog, &io2) {
             Ok(s) => s,
-            Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
             Err(_) => 0,
         };
         sub.status = st;
@@ -552,18 +557,17 @@ impl Shell {
             if let Some((n, star)) = self.list_ref(pe) { return Ok(self.list_value(n, star)); }
             return match self.scalar_value(name) {
                 Ok(v) => Ok(v.map_or(PVal::Unset, PVal::Str)),
-                Err(e) => { self.errmsg(io, &e); Err(Flow::Exit(1)) }
+                Err(e) => { self.errmsg(io, &e); Err(Flow::CmdAbort(1)) }
             };
         }
         let star = matches!(pe.sub, Subscript::Star);
-        if matches!(name, "FUNCNAME" | "BASH_SOURCE") {
-            let stack: &[String] = if name == "FUNCNAME" {
-                &self.func_names
-            } else {
-                self.rare.as_deref().map_or(&[], |r| r.source_stack.as_slice())
+        if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "DIRSTACK") {
+            let values = match name {
+                "FUNCNAME" => self.funcname_vec(),
+                "BASH_SOURCE" => self.bash_source_vec(),
+                "BASH_LINENO" => self.bash_lineno_vec(),
+                _ => self.dirstack_vec(),
             };
-            let mut values: Vec<_> = stack.iter().rev().cloned().collect();
-            if name == "FUNCNAME" && !values.is_empty() { values.push("main".into()); }
             if let Subscript::Index(w) = &pe.sub {
                 let i = self.arith_word(w, io)?;
                 let i = if i < 0 { values.len() as i64 + i } else { i };
@@ -613,12 +617,18 @@ impl Shell {
     fn expand_param(&mut self, pe: &ParamExp, dq: bool, acc: &mut Acc, io: &Io) -> R<()> {
         // special forms first
         match &pe.op {
+            ParamOp::BadSubst(raw) => {
+                self.errf(io, format_args!("{}: bad substitution", raw));
+                return Err(Flow::CmdAbort(1));
+            }
             ParamOp::Length => {
                 // A count needs neither cloned values nor associative key sorting.
                 let name = pe.name.as_str();
                 let n = if matches!(name, "@" | "*") {
                     self.pos.len()
-                } else if matches!(pe.sub, Subscript::At | Subscript::Star) && !matches!(name, "FUNCNAME" | "BASH_SOURCE") {
+                } else if matches!(pe.sub, Subscript::At | Subscript::Star)
+                    && !matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "DIRSTACK")
+                {
                     match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
                         Some(Value::Arr(m)) => m.len(),
                         Some(Value::Assoc(m)) => m.len(),
@@ -629,10 +639,24 @@ impl Shell {
                         Some(Value::Str(_) | Value::Int(_)) => 1,
                         None => 0,
                     }
+                } else if matches!(pe.sub, Subscript::None) && !self.has_nref && is_plain_scalar_name(name) {
+                    match self.lookup_raw(name).filter(|v| !v.unset).map(|v| &v.val) {
+                        Some(Value::Str(s)) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                        Some(Value::Int(n)) => n.to_string().len(),
+                        Some(Value::Arr(m)) => match m.get(&0) {
+                            Some(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                            None => { self.check_unset(pe, io)?; 0 }
+                        },
+                        Some(Value::Assoc(m)) => match m.get("0") {
+                            Some(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                            None => { self.check_unset(pe, io)?; 0 }
+                        },
+                        None => { self.check_unset(pe, io)?; 0 }
+                    }
                 } else {
                     match self.param_value(pe, io)? {
                         PVal::Unset => { self.check_unset(pe, io)?; 0 }
-                        PVal::Str(s) => s.chars().count(),
+                        PVal::Str(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
                         PVal::List(l, _) => l.len(),
                     }
                 };
@@ -812,6 +836,56 @@ impl Shell {
             ParamOp::IndirectOp(inner) => {
                 return self.expand_indirect_op(pe, inner, dq, acc, io);
             }
+            ParamOp::Substr(off, len)
+                if matches!(pe.sub, Subscript::None)
+                    && !self.has_nref
+                    && is_plain_scalar_name(&pe.name)
+                    && is_pure_arith_word(off)
+                    && len.as_ref().is_none_or(is_pure_arith_word) =>
+            {
+                if matches!(self.lookup_raw(&pe.name).filter(|v| !v.unset).map(|v| &v.val), Some(Value::Str(_))) {
+                    let o = self.arith_word(off, io)?;
+                    let (ascii, n) = match self.lookup_raw(&pe.name).map(|v| &v.val) {
+                        Some(Value::Str(s)) => {
+                            let a = s.is_ascii();
+                            (a, if a { s.len() as i64 } else { s.chars().count() as i64 })
+                        }
+                        _ => (true, 0),
+                    };
+                    if (o < 0 && n + o < 0) || o > n {
+                        acc.push_str("", dq, !dq);
+                        return Ok(());
+                    }
+                    let start = if o < 0 { n + o } else { o };
+                    let end = match len {
+                        Some(lw) => {
+                            let l = self.arith_word(lw, io)?;
+                            if l < 0 {
+                                if n + l < start {
+                                    self.errf(io, format_args!("{}: substring expression < 0", l));
+                                    return Err(Flow::CmdAbort(1));
+                                }
+                                n + l
+                            } else {
+                                (start + l).min(n)
+                            }
+                        }
+                        None => n,
+                    };
+                    let out = match self.lookup_raw(&pe.name).map(|v| &v.val) {
+                        Some(Value::Str(s)) => {
+                            if ascii {
+                                s[start as usize..end as usize].to_string()
+                            } else {
+                                s.chars().skip(start as usize).take((end - start) as usize).collect()
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    acc.push_str(&out, dq, !dq);
+                    return Ok(());
+                }
+            }
             _ => {}
         }
         let val = self.param_value(pe, io)?;
@@ -862,7 +936,7 @@ impl Shell {
                             };
                             if let Err(e) = r {
                                 self.errmsg(io, &e);
-                                return Err(Flow::Exit(1));
+                                return Err(Flow::CmdAbort(1));
                             }
                             acc.push_str(&v, dq, !dq);
                             return Ok(());
@@ -1011,7 +1085,7 @@ impl Shell {
             // under `set -u` is "!1: unbound variable"
             PVal::Unset if crate::parser::is_name(&pe.name) => {
                 self.errf(io, format_args!("{}: invalid indirect expansion", pe.name));
-                return Err(Flow::Exit(1));
+                return Err(Flow::CmdAbort(1));
             }
             PVal::Unset => return Ok(Ind::Unbound),
         };
@@ -1022,7 +1096,7 @@ impl Shell {
             Some(t) => Ok(Ind::Param(t)),
             None => {
                 self.errf(io, format_args!("{}: invalid variable name", target));
-                Err(Flow::Exit(1))
+                Err(Flow::CmdAbort(1))
             }
         }
     }
@@ -1061,7 +1135,7 @@ impl Shell {
                         PVal::Unset => String::new(),
                     };
                     self.errf(io, format_args!("{}: invalid variable name", shown_t));
-                    return Err(Flow::Exit(1));
+                    return Err(Flow::CmdAbort(1));
                 }
                 let assoc = matches!(self.lookup(&target_pe.name).map(|v| &v.val), Some(Value::Assoc(_)));
                 self.arith_ro += 1;
@@ -1122,7 +1196,7 @@ impl Shell {
                     }
                     ParamOp::Assign(..) if missing => {
                         self.errf(io, format_args!("{}: cannot assign in this way", shown));
-                        return Err(Flow::Exit(1));
+                        return Err(Flow::CmdAbort(1));
                     }
                     ParamOp::Error(..) if missing => {
                         let msg = self.expand_nosplit(w, io)?;
@@ -1255,19 +1329,39 @@ impl Shell {
             ParamOp::RemPrefix(longest, w) => {
                 let ext = self.opts.extglob();
                 let pat = self.expand_pattern_ext(w, ext, io)?;
-                let cs: Vec<char> = s.chars().collect();
-                match pat.match_prefix(&cs, *longest) {
-                    Some(n) => cs[n..].iter().collect(),
-                    None => s,
+                if s.len() <= 64 {
+                    let mut buf = ['\0'; 64];
+                    let mut n = 0;
+                    for c in s.chars() { buf[n] = c; n += 1; }
+                    match pat.match_prefix(&buf[..n], *longest) {
+                        Some(k) => buf[k..n].iter().collect(),
+                        None => s,
+                    }
+                } else {
+                    let cs: Vec<char> = s.chars().collect();
+                    match pat.match_prefix(&cs, *longest) {
+                        Some(n) => cs[n..].iter().collect(),
+                        None => s,
+                    }
                 }
             }
             ParamOp::RemSuffix(longest, w) => {
                 let ext = self.opts.extglob();
                 let pat = self.expand_pattern_ext(w, ext, io)?;
-                let cs: Vec<char> = s.chars().collect();
-                match pat.match_suffix(&cs, *longest) {
-                    Some(n) => cs[..n].iter().collect(),
-                    None => s,
+                if s.len() <= 64 {
+                    let mut buf = ['\0'; 64];
+                    let mut n = 0;
+                    for c in s.chars() { buf[n] = c; n += 1; }
+                    match pat.match_suffix(&buf[..n], *longest) {
+                        Some(k) => buf[..k].iter().collect(),
+                        None => s,
+                    }
+                } else {
+                    let cs: Vec<char> = s.chars().collect();
+                    match pat.match_suffix(&cs, *longest) {
+                        Some(n) => cs[..n].iter().collect(),
+                        None => s,
+                    }
                 }
             }
             ParamOp::Replace(mode, pw, rw) => {
@@ -1294,7 +1388,7 @@ impl Shell {
                         if l < 0 {
                             if n + l < start {
                                 self.errf(io, format_args!("{}: substring expression < 0", l));
-                                return Err(Flow::Exit(1));
+                                return Err(Flow::CmdAbort(1));
                             }
                             n + l
                         } else {
@@ -1540,6 +1634,23 @@ fn join_glob(base: &str, name: &str) -> String {
     }
 }
 
+fn is_plain_scalar_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && !matches!(
+            name,
+            "@" | "*" | "#" | "?" | "$" | "!" | "-" | "_"
+                | "RANDOM" | "SRANDOM" | "EPOCHSECONDS" | "EPOCHREALTIME"
+                | "SECONDS" | "LINENO" | "BASHPID" | "BASH_SUBSHELL" | "BASH_COMMAND"
+                | "SHELLOPTS" | "BASHOPTS" | "BASH_EXECUTION_STRING" | "DIRSTACK"
+                | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO"
+        )
+}
+
+fn is_pure_arith_word(w: &Word) -> bool {
+    matches!(w.parts.as_slice(), [WordPart::Lit(t)] if !t.contains('=') && !t.contains("++") && !t.contains("--"))
+}
+
 /// bash 5.2 `patsub_replacement`: unquoted `&` stands for the matched text; quoted `&` or `\&` is literal.
 fn append_replacement(o: &mut String, rep: &[(char, bool)], m: &[char], expand_amp: bool) {
     let mut i = 0;
@@ -1562,7 +1673,87 @@ fn append_replacement(o: &mut String, rep: &[(char, bool)], m: &[char], expand_a
     }
 }
 
+fn append_replacement_str(o: &mut String, rep: &[(char, bool)], rep_plain: Option<&str>, m: &str, expand_amp: bool) {
+    if let Some(p) = rep_plain {
+        o.push_str(p);
+        return;
+    }
+    let mut i = 0;
+    while i < rep.len() {
+        let (c, q) = rep[i];
+        if expand_amp && !q {
+            if c == '\\' && rep.get(i + 1).is_some_and(|&(n, nq)| !nq && (n == '&' || n == '\\')) {
+                o.push(rep[i + 1].0);
+                i += 2;
+                continue;
+            }
+            if c == '&' {
+                o.push_str(m);
+                i += 1;
+                continue;
+            }
+        }
+        o.push(c);
+        i += 1;
+    }
+}
+
 fn replace_pattern(s: &str, pat: &Pattern, pat_empty: bool, rep: &[(char, bool)], mode: u8, expand_amp: bool) -> String {
+    // Fast O(N) byte path for literal patterns (no glob magic, case-sensitive).
+    if !pat.has_magic() && !pat.nocase {
+        let needle = pat.literal();
+        let rep_plain: Option<String> = (!expand_amp).then(|| rep.iter().map(|&(c, _)| c).collect());
+        if mode == 2 {
+            if s.starts_with(&needle) {
+                let mut out = String::with_capacity(s.len());
+                append_replacement_str(&mut out, rep, rep_plain.as_deref(), &needle, expand_amp);
+                out.push_str(&s[needle.len()..]);
+                return out;
+            }
+            return s.to_owned();
+        }
+        if mode == 3 {
+            if s.ends_with(&needle) {
+                let mut out = String::with_capacity(s.len());
+                out.push_str(&s[..s.len() - needle.len()]);
+                append_replacement_str(&mut out, rep, rep_plain.as_deref(), &needle, expand_amp);
+                return out;
+            }
+            return s.to_owned();
+        }
+        if pat_empty || needle.is_empty() {
+            return s.to_owned();
+        }
+        if mode == 0 {
+            let Some(pos) = memchr::memmem::find(s.as_bytes(), needle.as_bytes()) else {
+                return s.to_owned();
+            };
+            let mut out = String::with_capacity(s.len());
+            out.push_str(&s[..pos]);
+            append_replacement_str(&mut out, rep, rep_plain.as_deref(), &needle, expand_amp);
+            out.push_str(&s[pos + needle.len()..]);
+            return out;
+        }
+        let mut iter = memchr::memmem::find_iter(s.as_bytes(), needle.as_bytes());
+        let Some(first) = iter.next() else {
+            return s.to_owned();
+        };
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0usize;
+        let mut pos = first;
+        loop {
+            out.push_str(&s[last..pos]);
+            append_replacement_str(&mut out, rep, rep_plain.as_deref(), &needle, expand_amp);
+            last = pos + needle.len();
+            match iter.next() {
+                Some(next_pos) => pos = next_pos,
+                None => break,
+            }
+        }
+        out.push_str(&s[last..]);
+        return out;
+    }
+
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     if mode == 3 {
@@ -1580,9 +1771,28 @@ fn replace_pattern(s: &str, pat: &Pattern, pat_empty: bool, rep: &[(char, bool)]
     if pat_empty {
         return s.to_owned();
     }
+    let has_ext = pat.has_ext();
+    let has_star = pat.has_star();
+    let fixed_len = if !has_ext && !has_star { Some(pat.len()) } else { None };
     let mut i = 0;
     while i < cs.len() {
-        if let Some(end) = (i..=cs.len()).rev().find(|&end| pat.match_chars(&cs[i..end])) {
+        let end_opt = if let Some(plen) = fixed_len {
+            if i + plen <= cs.len() && pat.match_chars(&cs[i..i + plen]) {
+                Some(i + plen)
+            } else {
+                None
+            }
+        } else if !has_ext {
+            let (m, exhausted) = pat.match_prefix_status(&cs[i..], true);
+            if m.is_none() && exhausted {
+                out.extend(&cs[i..]);
+                break;
+            }
+            m.map(|len| i + len)
+        } else {
+            (i..=cs.len()).rev().find(|&end| pat.match_chars(&cs[i..end]))
+        };
+        if let Some(end) = end_opt {
             append_replacement(&mut out, rep, &cs[i..end], expand_amp);
             if end > i {
                 i = end;
@@ -1849,7 +2059,7 @@ fn dquote(s: &str) -> String {
     o
 }
 
-fn quote_key(k: &str) -> String {
+pub(crate) fn quote_key(k: &str) -> String {
     if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.') {
         k.to_string()
     } else {

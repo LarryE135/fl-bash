@@ -26,7 +26,7 @@ fn run(src: &str) -> (String, i32) {
     sh.cwd = std::env::temp_dir();
     let code = match sh.run_source(src, &io) {
         Ok(s) => s,
-        Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
         Err(_) => 0,
     };
     sh.status = code;
@@ -226,8 +226,9 @@ fn bugfix_regressions() {
     assert_eq!(out("(trap 'echo BYE:$?' EXIT; exit 5)"), "BYE:5\n");
     assert_eq!(out("x=$(trap 'echo CS:$?' EXIT; exit 7); echo \"$x\""), "CS:7\n");
 
-    // FUNCNAME[0] and FUNCNAME[@]
-    assert_eq!(out("f() { echo \"${FUNCNAME[0]}:${FUNCNAME[1]}:${#FUNCNAME[@]}\"; }; f"), "f:main:2\n");
+    // FUNCNAME[0] and FUNCNAME[@] (matches Bash -c: no "main" frame; nested functions stack properly)
+    assert_eq!(out("f() { echo \"${FUNCNAME[0]}:${FUNCNAME[1]}:${#FUNCNAME[@]}\"; }; f"), "f::1\n");
+    assert_eq!(out("f() { g; }; g() { echo \"${FUNCNAME[0]}:${FUNCNAME[1]}:${#FUNCNAME[@]}\"; }; f"), "g:f:2\n");
 
     // SHLVL is set and numeric >= 1
     let (shlvl_out, rc) = run("echo $SHLVL");
@@ -335,7 +336,7 @@ fn run_with_err(src: &str, cwd: &std::path::Path) -> (Vec<u8>, String, i32) {
     sh.cwd = cwd.to_path_buf();
     let code = match sh.run_source(src, &io) {
         Ok(s) => s,
-        Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
         Err(_) => 0,
     };
     sh.status = code;

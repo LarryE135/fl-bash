@@ -132,24 +132,32 @@ fn main() {
         arg = args.next();
     }
     if let Some(t) = timeout { proc::start_timeout(t); }
+    let mut file_top = false;
     let src = if command {
         let Some(src) = arg else {
             eprintln!("flash-sh: -c: option requires an argument");
             std::process::exit(2);
         };
         if let Some(name) = args.next() { sh.arg0 = name; }
+        sh.rare.get_or_insert_with(Default::default).exec_string = Some(src.clone());
         src
     } else if from_stdin || arg.is_none() {
         use std::io::Read;
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
+        file_top = true;
         sh.pos.extend(arg);
         let mut b = vec![];
         let _ = std::io::stdin().read_to_end(&mut b);
         String::from_utf8_lossy(&b).into_owned()
     } else {
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
+        file_top = true;
         sh.arg0 = arg.unwrap();
-        sh.rare.get_or_insert_with(Default::default).source_stack.push(sh.arg0.clone());
+        sh.call_frames.push(shell::CallFrame::Script {
+            func: "main",
+            source: std::sync::Arc::from(sh.arg0.as_str()),
+            call_line: 0,
+        });
         match std::fs::read(path::resolve(&sh.cwd, &sh.arg0)) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {
@@ -159,15 +167,31 @@ fn main() {
         }
     };
     sh.pos.extend(args);
-    execute(sh, &src, &io);
+    execute(sh, &src, &io, file_top);
 }
 
-fn execute(mut sh: Shell, src: &str, io: &Io) -> ! {
+fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
     shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+    if !sh.opts.posix && !sh.opts.noexec {
+        if let Some(env_path) = sh.get_str("BASH_ENV").filter(|s| !s.is_empty()) {
+            let p = path::resolve(&sh.cwd, &env_path);
+            if let Ok(b) = std::fs::read(&p) {
+                let env_src = String::from_utf8_lossy(&b);
+                let env_src = env_src.strip_prefix('\u{feff}').unwrap_or(&env_src);
+                if let Err(Flow::Exit(s)) = sh.run_source_mode(env_src, io, true) {
+                    sh.status = s;
+                    let code = sh.run_exit_trap(io).unwrap_or(s);
+                    shell::flush_out();
+                    shell::flush_procsubs();
+                    std::process::exit(code);
+                }
+            }
+        }
+    }
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let code = match sh.run_source(src, io) {
+    let code = match sh.run_source_mode(src, io, file_top) {
         Ok(s) => s,
-        Err(Flow::Exit(s)) | Err(Flow::Return(s)) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
         Err(_) => sh.status,
     };
     sh.status = code;
@@ -331,5 +355,7 @@ fn run_standby() -> ! {
     let null_path = if path::IS_WIN { "NUL" } else { "/dev/null" };
     io.fds[0] = std::fs::File::open(null_path).ok().map(std::sync::Arc::new);
 
-    execute(Shell::new("flash-sh", vec![]), &cmd, &io);
+    let mut sh = Shell::new("flash-sh", vec![]);
+    sh.rare.get_or_insert_with(Default::default).exec_string = Some(cmd.clone());
+    execute(sh, &cmd, &io, false);
 }

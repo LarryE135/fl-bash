@@ -209,6 +209,18 @@ impl Pattern {
         self.toks.iter().any(|t| !matches!(t, P::Lit(_)))
     }
 
+    pub fn has_ext(&self) -> bool {
+        self.toks.iter().any(|t| matches!(t, P::Ext(..)))
+    }
+
+    pub fn has_star(&self) -> bool {
+        self.toks.iter().any(|t| matches!(t, P::Star))
+    }
+
+    pub fn len(&self) -> usize {
+        self.toks.len()
+    }
+
     pub fn literal(&self) -> String {
         self.toks
             .iter()
@@ -222,12 +234,101 @@ impl Pattern {
     }
 
     pub fn matches(&self, s: &str) -> bool {
+        if !self.has_ext() && s.is_ascii() {
+            return self.match_ascii_bytes(s.as_bytes());
+        }
         let v: Vec<char> = s.chars().collect();
         self.match_chars(&v)
     }
 
+    fn match_ascii_bytes(&self, s: &[u8]) -> bool {
+        let p = &self.toks;
+        let (mut pi, mut si) = (0usize, 0usize);
+        let mut star: Option<(usize, usize)> = None;
+        while si < s.len() {
+            if pi < p.len() {
+                let c = s[si] as char;
+                let ok = match &p[pi] {
+                    P::Lit(x) => *x == c || (self.nocase && x.is_ascii() && x.eq_ignore_ascii_case(&c)),
+                    P::Any => true,
+                    P::Class(neg, items) => class_match(*neg, items, c, self.nocase, self.c_locale),
+                    P::Ext(..) => false,
+                    P::Star => {
+                        star = Some((pi, si));
+                        pi += 1;
+                        continue;
+                    }
+                };
+                if ok {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+            }
+            if let Some((sp, ss)) = star {
+                pi = sp + 1;
+                si = ss + 1;
+                star = Some((sp, ss + 1));
+                continue;
+            }
+            return false;
+        }
+        while pi < p.len() && p[pi] == P::Star {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    #[inline]
+    fn seg_match(&self, seg: &[P], s: &[char]) -> bool {
+        seg.len() == s.len()
+            && seg.iter().zip(s).all(|(t, &c)| one(t, c, self.nocase, self.c_locale))
+    }
+
+    fn find_seg_first(&self, seg: &[P], s: &[char], from: usize) -> Option<usize> {
+        let m = seg.len();
+        if m == 0 {
+            return Some(from);
+        }
+        if from + m > s.len() {
+            return None;
+        }
+        let last_start = s.len() - m;
+        if let (P::Lit(c0), false) = (&seg[0], self.nocase) {
+            let c0 = *c0;
+            for pos in from..=last_start {
+                if s[pos] == c0 && (m == 1 || self.seg_match(&seg[1..], &s[pos + 1..pos + m])) {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
+        (from..=last_start).find(|&pos| self.seg_match(seg, &s[pos..pos + m]))
+    }
+
+    fn find_seg_last(&self, seg: &[P], s: &[char], lo: usize, hi_end: usize) -> Option<usize> {
+        let m = seg.len();
+        if m == 0 {
+            return Some(hi_end);
+        }
+        if lo + m > hi_end {
+            return None;
+        }
+        let max_start = hi_end - m;
+        if let (P::Lit(c0), false) = (&seg[0], self.nocase) {
+            let c0 = *c0;
+            for pos in (lo..=max_start).rev() {
+                if s[pos] == c0 && (m == 1 || self.seg_match(&seg[1..], &s[pos + 1..pos + m])) {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
+        (lo..=max_start).rev().find(|&pos| self.seg_match(seg, &s[pos..pos + m]))
+    }
+
     pub fn match_chars(&self, s: &[char]) -> bool {
-        if self.toks.iter().any(|t| matches!(t, P::Ext(..))) {
+        if self.has_ext() {
             return rmatch(&self.toks, s, self.nocase, self.c_locale);
         }
         let p = &self.toks;
@@ -268,21 +369,93 @@ impl Pattern {
         pi == p.len()
     }
 
+    /// For non-extglob star patterns: returns `(match_len, tail_exhausted)`.
+    /// When `tail_exhausted` is true, the segments after the first `*` cannot match anywhere
+    /// in the remaining suffix of `s`, so no later starting index can match either.
+    pub fn match_prefix_status(&self, s: &[char], longest: bool) -> (Option<usize>, bool) {
+        if self.has_ext() {
+            let m = if longest {
+                (0..=s.len()).rev().find(|&n| self.match_chars(&s[..n]))
+            } else {
+                (0..=s.len()).find(|&n| self.match_chars(&s[..n]))
+            };
+            return (m, false);
+        }
+        if !self.has_star() {
+            let l = self.toks.len();
+            if s.len() >= l && self.seg_match(&self.toks, &s[..l]) {
+                return (Some(l), false);
+            }
+            return (None, false);
+        }
+        let mut segs = self.toks.split(|t| *t == P::Star);
+        let seg0 = segs.next().unwrap_or(&[]);
+        if s.len() < seg0.len() || !self.seg_match(seg0, &s[..seg0.len()]) {
+            return (None, false);
+        }
+        let mut pos = seg0.len();
+        let rest: Vec<&[P]> = segs.collect();
+        let last_idx = rest.len() - 1;
+        for &seg in &rest[..last_idx] {
+            let Some(m) = self.find_seg_first(seg, s, pos) else {
+                return (None, true);
+            };
+            pos = m + seg.len();
+        }
+        let tail = rest[last_idx];
+        if tail.is_empty() {
+            return (Some(if longest { s.len() } else { pos }), false);
+        }
+        let hit = if longest {
+            self.find_seg_last(tail, s, pos, s.len())
+        } else {
+            self.find_seg_first(tail, s, pos)
+        };
+        match hit {
+            Some(m) => (Some(m + tail.len()), false),
+            None => (None, true),
+        }
+    }
+
     /// Length (in chars) of the shortest/longest prefix of `s` matching the pattern.
     pub fn match_prefix(&self, s: &[char], longest: bool) -> Option<usize> {
-        if longest {
-            (0..=s.len()).rev().find(|&n| self.match_chars(&s[..n]))
-        } else {
-            (0..=s.len()).find(|&n| self.match_chars(&s[..n]))
-        }
+        self.match_prefix_status(s, longest).0
     }
 
     /// Start index of the shortest/longest suffix matching.
     pub fn match_suffix(&self, s: &[char], longest: bool) -> Option<usize> {
+        if self.has_ext() {
+            return if longest {
+                (0..=s.len()).find(|&st| self.match_chars(&s[st..]))
+            } else {
+                (0..=s.len()).rev().find(|&st| self.match_chars(&s[st..]))
+            };
+        }
+        if !self.has_star() {
+            let l = self.toks.len();
+            return if s.len() >= l && self.seg_match(&self.toks, &s[s.len() - l..]) {
+                Some(s.len() - l)
+            } else {
+                None
+            };
+        }
+        let segs: Vec<&[P]> = self.toks.split(|t| *t == P::Star).collect();
+        let seg_last = segs[segs.len() - 1];
+        if s.len() < seg_last.len() || !self.seg_match(seg_last, &s[s.len() - seg_last.len()..]) {
+            return None;
+        }
+        let mut hi = s.len() - seg_last.len();
+        for &seg in segs[1..segs.len() - 1].iter().rev() {
+            hi = self.find_seg_last(seg, s, 0, hi)?;
+        }
+        let seg0 = segs[0];
+        if seg0.is_empty() {
+            return Some(if longest { 0 } else { hi });
+        }
         if longest {
-            (0..=s.len()).find(|&st| self.match_chars(&s[st..]))
+            self.find_seg_first(seg0, &s[..hi], 0)
         } else {
-            (0..=s.len()).rev().find(|&st| self.match_chars(&s[st..]))
+            self.find_seg_last(seg0, s, 0, hi)
         }
     }
 }

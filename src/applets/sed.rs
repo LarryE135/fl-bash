@@ -18,17 +18,19 @@ struct FastRegex {
     utf8: BytesRegex,
     raw_pat: String,
     icase: bool,
+    multiline: bool,
     bytes_re: OnceLock<Option<BytesRegex>>,
 }
 
 impl FastRegex {
-    fn new(rust_pat: String, icase: bool) -> Result<Self, String> {
+    fn new(rust_pat: String, icase: bool, multiline: bool) -> Result<Self, String> {
         let utf8 = RegexBuilder::new(&rust_pat)
             .case_insensitive(icase)
+            .multi_line(multiline)
             .dot_matches_new_line(true)
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { utf8, raw_pat: rust_pat, icase, bytes_re: OnceLock::new() })
+        Ok(Self { utf8, raw_pat: rust_pat, icase, multiline, bytes_re: OnceLock::new() })
     }
 
     #[inline]
@@ -40,6 +42,7 @@ impl FastRegex {
                 .get_or_init(|| {
                     RegexBuilder::new(&self.raw_pat)
                         .case_insensitive(self.icase)
+                        .multi_line(self.multiline)
                         .dot_matches_new_line(true)
                         .unicode(false)
                         .build()
@@ -245,6 +248,7 @@ struct BackrefRegex {
     num_groups: usize,
     num_reps: usize,
     icase: bool,
+    multiline: bool,
 }
 
 struct BrCompiler {
@@ -254,7 +258,7 @@ struct BrCompiler {
 }
 
 impl BrCompiler {
-    fn compile(node: BrNode, num_groups: usize, icase: bool) -> BackrefRegex {
+    fn compile(node: BrNode, num_groups: usize, icase: bool, multiline: bool) -> BackrefRegex {
         let mut c = Self { prog: Vec::new(), classes: Vec::new(), num_reps: 0 };
         c.emit(node);
         c.prog.push(BrInst::Match);
@@ -264,6 +268,7 @@ impl BrCompiler {
             num_groups,
             num_reps: c.num_reps,
             icase,
+            multiline,
         }
     }
 
@@ -340,13 +345,13 @@ struct BrParser {
 }
 
 impl BrParser {
-    fn parse(ere: &str, icase: bool) -> Result<BackrefRegex, String> {
+    fn parse(ere: &str, icase: bool, multiline: bool) -> Result<BackrefRegex, String> {
         let mut p = Self { cs: ere.chars().collect(), pos: 0, groups: 0, depth: 0 };
         let root = p.parse_alt()?;
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
         }
-        Ok(BrCompiler::compile(root, p.groups, icase))
+        Ok(BrCompiler::compile(root, p.groups, icase, multiline))
     }
 
     fn parse_alt(&mut self) -> Result<BrNode, String> {
@@ -750,13 +755,13 @@ impl BackrefRegex {
                     continue;
                 }
                 BrInst::AnchorStart => {
-                    if pos == 0 || hay[pos - 1] == b'\n' {
+                    if pos == 0 || (self.multiline && hay[pos - 1] == b'\n') {
                         pc += 1;
                         continue;
                     }
                 }
                 BrInst::AnchorEnd => {
-                    if pos == hay.len() || hay[pos] == b'\n' {
+                    if pos == hay.len() || (self.multiline && hay[pos] == b'\n') {
                         pc += 1;
                         continue;
                     }
@@ -932,20 +937,20 @@ fn has_unicode_posix_class(ere: &str) -> bool {
     ere.contains("[:") && CLS.iter().any(|c| ere.contains(c))
 }
 
-fn compile_sed_regex(pat: &str, ere: bool, icase: bool, c_locale: bool) -> Result<SedRegex, String> {
+fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_locale: bool) -> Result<SedRegex, String> {
     if pat.is_empty() {
         return Err("empty".into());
     }
     let expanded = unescape_sed_regex(pat);
     let e = if ere { expanded } else { bre_to_ere(&expanded) };
     if has_backref(&e) {
-        let br = BrParser::parse(&e, icase).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+        let br = BrParser::parse(&e, icase, multiline).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
         return Ok(SedRegex::Backref(Arc::new(br)));
     }
     let r = ere_to_rust(&e);
-    let fast = FastRegex::new(r, icase).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+    let fast = FastRegex::new(r, icase, multiline).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
     if !c_locale && has_unicode_posix_class(&e) {
-        if let Ok(br) = BrParser::parse(&e, icase) {
+        if let Ok(br) = BrParser::parse(&e, icase, multiline) {
             return Ok(SedRegex::UnicodeCls(Arc::new(fast), Arc::new(br)));
         }
     }
@@ -1153,14 +1158,19 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
         };
         let pat = parse_delimited(chars, pos, delim)?;
         let mut icase = false;
-        while *pos < chars.len() && matches!(chars[*pos], 'I' | 'i') {
-            icase = true;
-            *pos += 1;
+        let mut multiline = false;
+        // GNU sed regex address flags are uppercase I and M only (lowercase i is the insert command).
+        while *pos < chars.len() {
+            match chars[*pos] {
+                'I' => { icase = true; *pos += 1; }
+                'M' => { multiline = true; *pos += 1; }
+                _ => break,
+            }
         }
         let re = if pat.is_empty() {
             None
         } else {
-            Some(compile_sed_regex(&pat, ere, icase, c_locale)?)
+            Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale)?)
         };
         return Ok(Some(Addr::Regex(re)));
     }
@@ -1371,7 +1381,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 *pos += 1;
                 let pat = parse_delimited(chars, pos, delim)?;
                 let (repl, simple_repl) = parse_repl(chars, pos, delim)?;
-                let (mut global, mut print, mut icase, mut nth) = (false, false, false, 0usize);
+                let (mut global, mut print, mut icase, mut multiline, mut nth) = (false, false, false, false, 0usize);
                 let mut wfile = None;
                 while *pos < chars.len() && !matches!(chars[*pos], ';' | '\n' | '\r' | '}' | '#') {
                     let fc = chars[*pos];
@@ -1380,6 +1390,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                         'g' => global = true,
                         'p' => print = true,
                         'i' | 'I' => icase = true,
+                        'm' | 'M' => multiline = true,
                         '0'..='9' => {
                             nth = nth.saturating_mul(10).saturating_add((fc as u8 - b'0') as usize);
                         }
@@ -1397,7 +1408,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 let re = if pat.is_empty() {
                     None
                 } else {
-                    Some(compile_sed_regex(&pat, ere, icase, c_locale)?)
+                    Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale)?)
                 };
                 Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, wfile })
             }
@@ -2412,6 +2423,7 @@ fn try_fast_subst(
                     None
                 };
                 let mut scratch: Vec<u8> = if direct_stream { Vec::new() } else { Vec::with_capacity(4096) };
+                let mut unterminated_out = false;
 
                 for entry in files {
                     let mut raw_rd: File = match entry {
@@ -2461,6 +2473,12 @@ fn try_fast_subst(
                                 line_buf.resize(line_buf.len() * 2, 0);
                                 continue;
                             }
+                            if unterminated_out {
+                                if let Err(e) = out.write_all(b"\n") {
+                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                }
+                                unterminated_out = false;
+                            }
                             let chunk = &line_buf[..cut];
                             scratch.clear();
                             let mut last = 0usize;
@@ -2469,14 +2487,17 @@ fn try_fast_subst(
                                 scratch.extend_from_slice(rep);
                                 last = pos + pat.len();
                             }
-                            let wr = if last == 0 {
-                                out.write_all(chunk)
+                            let (wr, last_written) = if last == 0 {
+                                (out.write_all(chunk), chunk.last().copied())
                             } else {
                                 scratch.extend_from_slice(&chunk[last..]);
-                                out.write_all(&scratch)
+                                (out.write_all(&scratch), scratch.last().copied())
                             };
                             if let Err(e) = wr {
                                 return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                            }
+                            if eof && cut == valid {
+                                unterminated_out = last_written.is_some_and(|b| b != b'\n');
                             }
                             if cut < valid {
                                 line_buf.copy_within(cut..valid, 0);
@@ -2508,7 +2529,20 @@ fn try_fast_subst(
                         };
                         let Some(first_m) = re.captures_read(locs, sb) else {
                             if !quiet {
-                                if let Err(e) = out.write_all(sb).and_then(|_| if had_nl { out.write_all(b"\n") } else { Ok(()) }) {
+                                let res = (|| -> std::io::Result<()> {
+                                    if unterminated_out {
+                                        out.write_all(b"\n")?;
+                                        unterminated_out = false;
+                                    }
+                                    out.write_all(sb)?;
+                                    if had_nl {
+                                        out.write_all(b"\n")?;
+                                    } else if !sb.is_empty() {
+                                        unterminated_out = true;
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = res {
                                     return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                                 }
                             }
@@ -2516,17 +2550,29 @@ fn try_fast_subst(
                         };
                         if direct_stream {
                             let res: std::io::Result<()> = (|| {
+                                if unterminated_out {
+                                    out.write_all(b"\n")?;
+                                    unterminated_out = false;
+                                }
                                 let mut m = first_m;
                                 let mut write_pos = 0usize;
                                 let mut prev_match_end = 0usize;
                                 let mut prev_nonempty = false;
+                                let mut wrote_any = false;
                                 loop {
                                     let ms = m.start();
                                     let me = m.end();
                                     let skip_empty = ms == me && prev_nonempty && ms == prev_match_end;
                                     if !skip_empty {
-                                        out.write_all(&sb[write_pos..ms])?;
+                                        if ms > write_pos {
+                                            out.write_all(&sb[write_pos..ms])?;
+                                            wrote_any = true;
+                                        }
+                                        let pre_len = sc.repl.len();
                                         write_repl_locs(&sc.repl, locs, sb, out)?;
+                                        if pre_len > 0 {
+                                            wrote_any = true;
+                                        }
                                         prev_nonempty = me > ms;
                                         prev_match_end = me;
                                         write_pos = me;
@@ -2550,9 +2596,14 @@ fn try_fast_subst(
                                         None => break,
                                     }
                                 }
-                                out.write_all(&sb[write_pos..])?;
+                                if write_pos < sb.len() {
+                                    out.write_all(&sb[write_pos..])?;
+                                    wrote_any = true;
+                                }
                                 if had_nl {
                                     out.write_all(b"\n")?;
+                                } else if wrote_any {
+                                    unterminated_out = true;
                                 }
                                 Ok(())
                             })();
@@ -2608,14 +2659,38 @@ fn try_fast_subst(
                                 sb
                             };
                             if did && sc.print {
-                                // GNU sed: if auto-print will follow an unterminated line, separate with \n
-                                let nl_after_p = had_nl || (!quiet && !final_bytes.is_empty());
-                                if let Err(e) = out.write_all(final_bytes).and_then(|_| if nl_after_p { out.write_all(b"\n") } else { Ok(()) }) {
+                                let res = (|| -> std::io::Result<()> {
+                                    if unterminated_out {
+                                        out.write_all(b"\n")?;
+                                        unterminated_out = false;
+                                    }
+                                    out.write_all(final_bytes)?;
+                                    if had_nl {
+                                        out.write_all(b"\n")?;
+                                    } else if !final_bytes.is_empty() {
+                                        unterminated_out = true;
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = res {
                                     return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                                 }
                             }
                             if !quiet {
-                                if let Err(e) = out.write_all(final_bytes).and_then(|_| if had_nl { out.write_all(b"\n") } else { Ok(()) }) {
+                                let res = (|| -> std::io::Result<()> {
+                                    if unterminated_out {
+                                        out.write_all(b"\n")?;
+                                        unterminated_out = false;
+                                    }
+                                    out.write_all(final_bytes)?;
+                                    if had_nl {
+                                        out.write_all(b"\n")?;
+                                    } else if !final_bytes.is_empty() {
+                                        unterminated_out = true;
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = res {
                                     return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                                 }
                             }
@@ -2633,6 +2708,7 @@ fn try_fast_subst(
 
     let mut last_re: Option<SedRegex> = None;
     let mut pat = Vec::with_capacity(4096);
+    let mut unterminated = false;
     for entry in files {
         let mut rd: Box<dyn BufRead> = match entry {
             None => match stdin.take() {
@@ -2673,7 +2749,20 @@ fn try_fast_subst(
             });
             if !any_hit {
                 if !quiet {
-                    if let Err(e) = out.write_all(sb).and_then(|_| if had_nl { out.write_all(b"\n") } else { Ok(()) }) {
+                    let res = (|| -> std::io::Result<()> {
+                        if unterminated {
+                            out.write_all(b"\n")?;
+                            unterminated = false;
+                        }
+                        out.write_all(sb)?;
+                        if had_nl {
+                            out.write_all(b"\n")?;
+                        } else if !sb.is_empty() {
+                            unterminated = true;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
                         return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                     }
                 }
@@ -2681,7 +2770,6 @@ fn try_fast_subst(
             }
             pat.clear();
             pat.extend_from_slice(sb);
-            let mut unterminated = false;
             for c in cmds {
                 if let Action::Subst(sc) = &c.action {
                     match apply_subst(sc, &mut pat, &mut last_re) {
@@ -2712,10 +2800,13 @@ fn try_fast_subst(
                 let res = (|| -> std::io::Result<()> {
                     if unterminated {
                         out.write_all(b"\n")?;
+                        unterminated = false;
                     }
                     out.write_all(&pat)?;
                     if had_nl {
                         out.write_all(b"\n")?;
+                    } else if !pat.is_empty() {
+                        unterminated = true;
                     }
                     Ok(())
                 })();

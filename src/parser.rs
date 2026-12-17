@@ -30,6 +30,7 @@ pub struct Parser {
     pos: usize,
     pending: Vec<PendingHeredoc>,
     line_memo: (usize, usize),
+    extglob_memo: (usize, bool),
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
     in_cond: bool,
     depth: usize,
@@ -80,7 +81,7 @@ pub fn parse_subscript(src: &str) -> PResult<Word> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), in_cond: false, depth: 0 }
+        Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), extglob_memo: (0, false), in_cond: false, depth: 0 }
     }
 
     fn enter_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
@@ -94,7 +95,7 @@ impl Parser {
     }
 
     /// bash reads a script line by line, so `shopt -s extglob` only affects the lines after it.
-    fn extglob_ok(&self) -> bool {
+    fn extglob_ok(&mut self) -> bool {
         if self.in_cond || EXTGLOB.load(std::sync::atomic::Ordering::Relaxed) {
             return true;
         }
@@ -102,14 +103,37 @@ impl Parser {
         while ls > 0 && self.s[ls - 1] != '\n' {
             ls -= 1;
         }
-        let before: String = self.s[..ls].iter().collect();
-        let on = before.rfind("shopt -s extglob");
-        let off = before.rfind("shopt -u extglob");
-        match (on, off) {
-            (Some(a), Some(b)) => a > b,
-            (Some(_), None) => true,
-            _ => false,
+        let (mut prev_ls, mut state) = self.extglob_memo;
+        if ls < prev_ls {
+            prev_ls = 0;
+            state = false;
         }
+        if ls > prev_ls {
+            const PAT_ON: [char; 16] = ['s', 'h', 'o', 'p', 't', ' ', '-', 's', ' ', 'e', 'x', 't', 'g', 'l', 'o', 'b'];
+            const PAT_OFF: [char; 16] = ['s', 'h', 'o', 'p', 't', ' ', '-', 'u', ' ', 'e', 'x', 't', 'g', 'l', 'o', 'b'];
+            let slice = &self.s[prev_ls..ls];
+            if slice.len() >= 16 {
+                let end = slice.len() - 16;
+                let mut i = 0;
+                while i <= end {
+                    if slice[i] == 's' && slice[i + 1] == 'h' {
+                        let w = &slice[i..i + 16];
+                        if w == PAT_ON {
+                            state = true;
+                            i += 16;
+                            continue;
+                        } else if w == PAT_OFF {
+                            state = false;
+                            i += 16;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            self.extglob_memo = (ls, state);
+        }
+        state
     }
 
     fn line(&mut self) -> usize {
@@ -290,27 +314,32 @@ impl Parser {
             let cmd = self.parse_and_or()?;
             self.skip_blanks();
             let mut background = false;
-            match self.peek() {
+            let nl_after = match self.peek() {
                 Some('&') if self.peek_at(1) != Some('&') && self.peek_at(1) != Some('>') => {
                     self.pos += 1;
                     background = true;
+                    self.skip_blanks();
+                    matches!(self.peek(), Some('\n') | None)
                 }
                 Some(';') if self.peek_at(1) != Some(';') && self.peek_at(1) != Some('&') => {
                     self.pos += 1;
+                    self.skip_blanks();
+                    matches!(self.peek(), Some('\n') | None)
                 }
                 Some('\n') => {
                     self.eat_newline()?;
+                    true
                 }
-                None => {}
+                None => true,
                 _ => {
-                    items.push(ListItem { cmd: Arc::new(cmd), background });
+                    items.push(ListItem { cmd: Arc::new(cmd), background, nl_after: true });
                     if stop(self) || self.at_list_end() {
                         break;
                     }
                     return Err(self.unexpected());
                 }
-            }
-            items.push(ListItem { cmd: Arc::new(cmd), background });
+            };
+            items.push(ListItem { cmd: Arc::new(cmd), background, nl_after });
         }
         Ok(Program { items })
     }
@@ -487,8 +516,10 @@ impl Parser {
                 self.pos += 1;
             }
             self.skip_ws_nl()?;
+            let body_start = self.pos;
             let body = self.parse_command()?;
-            return Ok(Command::FuncDef(name, Arc::new(body)));
+            let body_src: String = self.s[body_start..self.pos].iter().collect();
+            return Ok(Command::FuncDef(name, Arc::new(body), Arc::from(body_src.trim())));
         }
         if self.at_any_keyword(&["then", "elif", "else", "fi", "do", "done", "esac", "}"]) {
             return Err(self.unexpected());
@@ -785,7 +816,7 @@ impl Parser {
     fn parse_cond_primary(&mut self) -> PResult<CondExpr> {
         let w1 = self.cond_word()?;
         if let Some(op) = w1.as_plain() {
-            if op.len() == 2 && op.starts_with('-') && "abcdefghknoprstuvwxzGLNOS".contains(&op[1..]) {
+            if op.len() == 2 && op.starts_with('-') && "abcdefghknoprstuvwxzGLNOSR".contains(&op[1..]) {
                 // unary operator, unless followed by a binary operator / end
                 let save = self.pos;
                 self.skip_blanks();
@@ -984,8 +1015,10 @@ impl Parser {
                             None => return Err(self.unexpected()),
                         };
                         self.skip_ws_nl()?;
+                        let body_start = self.pos;
                         let body = self.parse_command()?;
-                        return Ok(Command::FuncDef(name, Arc::new(body)));
+                        let body_src: String = self.s[body_start..self.pos].iter().collect();
+                        return Ok(Command::FuncDef(name, Arc::new(body), Arc::from(body_src.trim())));
                     }
                     self.pos = save;
                     return Err(self.unexpected());
@@ -1527,7 +1560,51 @@ impl Parser {
         self.enter_depth(|p| p.parse_brace_param_inner(mode))
     }
 
+    /// Consume through the matching `}` of a malformed `${...}` and defer the
+    /// `bad substitution` diagnostic to expansion time (matching Bash).
+    fn defer_bad_subst(&mut self, open_pos: usize) -> PResult<ParamExp> {
+        let mut depth = 1usize;
+        let mut sq = false;
+        let mut dq = false;
+        while self.pos < self.s.len() {
+            let c = self.s[self.pos];
+            self.pos += 1;
+            if sq {
+                if c == '\'' { sq = false; }
+                continue;
+            }
+            if c == '\\' && self.pos < self.s.len() {
+                self.pos += 1;
+                continue;
+            }
+            if dq {
+                if c == '"' { dq = false; }
+                else if c == '$' && self.peek() == Some('{') { self.pos += 1; depth += 1; }
+                continue;
+            }
+            match c {
+                '\'' => sq = true,
+                '"' => dq = true,
+                '$' if self.peek() == Some('{') => { self.pos += 1; depth += 1; }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let raw: String = self.s[open_pos..self.pos].iter().collect();
+                        return Ok(ParamExp {
+                            name: String::new(),
+                            sub: Subscript::None,
+                            op: ParamOp::BadSubst(format!("${{{}", raw)),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.err("bad substitution")
+    }
+
     fn parse_brace_param_inner(&mut self, mode: Mode) -> PResult<ParamExp> {
+        let open_pos = self.pos;
         let in_dq = matches!(mode, Mode::DQ | Mode::ParamDQ | Mode::Heredoc);
         let wmode = if in_dq { Mode::ParamDQ } else { Mode::Param };
         let mut prefix_op = None;
@@ -1569,7 +1646,7 @@ impl Parser {
                 self.pos += 1;
                 name = c.to_string();
             }
-            _ => return self.err("bad substitution"),
+            _ => return self.defer_bad_subst(open_pos),
         }
         let mut sub = Subscript::None;
         if self.peek() == Some('[') {
@@ -1583,7 +1660,7 @@ impl Parser {
             } else {
                 let ps = self.parse_parts(Mode::Param, &|p: &Parser| p.peek() == Some(']'))?;
                 if self.peek() != Some(']') {
-                    return self.err("bad substitution");
+                    return self.defer_bad_subst(open_pos);
                 }
                 self.pos += 1;
                 sub = Subscript::Index(Word { parts: ps });
@@ -1602,7 +1679,7 @@ impl Parser {
             if matches!(op, ParamOp::Indirect) && self.peek() != Some('}') {
                 indirect_op = true;
             } else if self.peek() != Some('}') {
-                return self.err("bad substitution");
+                return self.defer_bad_subst(open_pos);
             }
             if !indirect_op {
                 self.pos += 1;
@@ -1706,11 +1783,11 @@ impl Parser {
                     self.pos += 2;
                     ParamOp::Transform(c)
                 }
-                _ => return self.err("bad substitution"),
+                _ => return self.defer_bad_subst(open_pos),
             }
         };
         if self.peek() != Some('}') {
-            return self.err("bad substitution");
+            return self.defer_bad_subst(open_pos);
         }
         self.pos += 1;
         let op = if indirect_op { ParamOp::IndirectOp(Box::new(op)) } else { op };
