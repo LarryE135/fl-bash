@@ -343,6 +343,12 @@ impl Shell {
 
     /// RHS of =~ : quoted parts are matched literally.
     pub fn expand_regex(&mut self, w: &Word, io: &Io) -> R<String> {
+        // Fast path for unquoted simple variable `$r` / `${r}`: all expanded chars are unquoted.
+        if let [WordPart::Param(pe)] = w.parts.as_slice() {
+            if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) {
+                return self.expand_nosplit(w, io);
+            }
+        }
         let mut s = String::new();
         for (c, q) in self.expand_tagged(w, false, io)? {
             if q {
@@ -1356,42 +1362,34 @@ impl Shell {
         Ok(match op {
             ParamOp::Plain => s,
             ParamOp::RemPrefix(longest, w) => {
-                let ext = self.opts.extglob();
-                let pat = self.expand_pattern_ext(w, ext, io)?;
-                if s.len() <= 64 {
-                    let mut buf = ['\0'; 64];
-                    let mut n = 0;
-                    for c in s.chars() { buf[n] = c; n += 1; }
-                    match pat.match_prefix(&buf[..n], *longest) {
-                        Some(k) => buf[k..n].iter().collect(),
-                        None => s,
-                    }
-                } else {
-                    let cs: Vec<char> = s.chars().collect();
-                    match pat.match_prefix(&cs, *longest) {
-                        Some(n) => cs[n..].iter().collect(),
-                        None => s,
+                if let Some((pat_s, quoted)) = simple_pat_word(w) {
+                    match try_fast_rem_prefix(s, *longest, pat_s, quoted) {
+                        Ok(res) => return Ok(res),
+                        Err(orig) => {
+                            let ext = self.opts.extglob();
+                            let pat = self.expand_pattern_ext(w, ext, io)?;
+                            return Ok(apply_rem_prefix_pat(orig, &pat, *longest));
+                        }
                     }
                 }
+                let ext = self.opts.extglob();
+                let pat = self.expand_pattern_ext(w, ext, io)?;
+                apply_rem_prefix_pat(s, &pat, *longest)
             }
             ParamOp::RemSuffix(longest, w) => {
-                let ext = self.opts.extglob();
-                let pat = self.expand_pattern_ext(w, ext, io)?;
-                if s.len() <= 64 {
-                    let mut buf = ['\0'; 64];
-                    let mut n = 0;
-                    for c in s.chars() { buf[n] = c; n += 1; }
-                    match pat.match_suffix(&buf[..n], *longest) {
-                        Some(k) => buf[..k].iter().collect(),
-                        None => s,
-                    }
-                } else {
-                    let cs: Vec<char> = s.chars().collect();
-                    match pat.match_suffix(&cs, *longest) {
-                        Some(n) => cs[..n].iter().collect(),
-                        None => s,
+                if let Some((pat_s, quoted)) = simple_pat_word(w) {
+                    match try_fast_rem_suffix(s, *longest, pat_s, quoted) {
+                        Ok(res) => return Ok(res),
+                        Err(orig) => {
+                            let ext = self.opts.extglob();
+                            let pat = self.expand_pattern_ext(w, ext, io)?;
+                            return Ok(apply_rem_suffix_pat(orig, &pat, *longest));
+                        }
                     }
                 }
+                let ext = self.opts.extglob();
+                let pat = self.expand_pattern_ext(w, ext, io)?;
+                apply_rem_suffix_pat(s, &pat, *longest)
             }
             ParamOp::Replace(mode, pw, rw) => {
                 let pat_chars = self.expand_tagged(pw, true, io)?;
@@ -2264,4 +2262,166 @@ pub(crate) fn inert_parts(parts: &[WordPart]) -> bool {
         }
         WordPart::CmdSub(_) | WordPart::ProcSub(..) => false,
     })
+}
+
+fn simple_pat_word(w: &Word) -> Option<(&str, bool)> {
+    match w.parts.as_slice() {
+        [] => Some(("", true)),
+        [WordPart::Lit(s)] => Some((s.as_str(), false)),
+        [WordPart::SQ(s)] => Some((s.as_str(), true)),
+        [WordPart::DQ(ps)] => match ps.as_slice() {
+            [] => Some(("", true)),
+            [WordPart::Lit(s)] | [WordPart::SQ(s)] => Some((s.as_str(), true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn try_fast_rem_prefix(mut s: String, longest: bool, pat: &str, quoted: bool) -> Result<String, String> {
+    if quoted {
+        if !pat.is_empty() && s.starts_with(pat) {
+            let cut = pat.len();
+            if cut == s.len() {
+                return Ok(String::new());
+            }
+            if s.capacity() <= 256 {
+                s.drain(..cut);
+                return Ok(s);
+            }
+            return Ok(s[cut..].to_string());
+        }
+        return Ok(s);
+    }
+    let pb = pat.as_bytes();
+    if pb.iter().any(|&b| matches!(b, b'?' | b'[' | b'\\' | b'(')) {
+        return Err(s);
+    }
+    let Some(star) = memchr::memchr(b'*', pb) else {
+        return try_fast_rem_prefix(s, longest, pat, true);
+    };
+    if memchr::memchr(b'*', &pb[star + 1..]).is_some() {
+        return Err(s);
+    }
+    let head = &pat[..star];
+    let tail = &pat[star + 1..];
+    if !s.starts_with(head) {
+        return Ok(s);
+    }
+    let rest_off = head.len();
+    let cut = if tail.is_empty() {
+        if longest {
+            return Ok(String::new());
+        }
+        rest_off
+    } else {
+        let rest_b = &s.as_bytes()[rest_off..];
+        let found = match (tail.as_bytes(), longest) {
+            (&[b], true) => memchr::memrchr(b, rest_b),
+            (&[b], false) => memchr::memchr(b, rest_b),
+            (tb, true) => memchr::memmem::rfind(rest_b, tb),
+            (tb, false) => memchr::memmem::find(rest_b, tb),
+        };
+        match found {
+            Some(pos) => rest_off + pos + tail.len(),
+            None => return Ok(s),
+        }
+    };
+    if cut == 0 {
+        Ok(s)
+    } else if cut == s.len() {
+        Ok(String::new())
+    } else if s.capacity() <= 256 {
+        s.drain(..cut);
+        Ok(s)
+    } else {
+        Ok(s[cut..].to_string())
+    }
+}
+
+fn try_fast_rem_suffix(mut s: String, longest: bool, pat: &str, quoted: bool) -> Result<String, String> {
+    if quoted {
+        if !pat.is_empty() && s.ends_with(pat) {
+            s.truncate(s.len() - pat.len());
+        }
+        return Ok(s);
+    }
+    let pb = pat.as_bytes();
+    if pb.iter().any(|&b| matches!(b, b'?' | b'[' | b'\\' | b'(')) {
+        return Err(s);
+    }
+    let Some(star) = memchr::memchr(b'*', pb) else {
+        return try_fast_rem_suffix(s, longest, pat, true);
+    };
+    if memchr::memchr(b'*', &pb[star + 1..]).is_some() {
+        return Err(s);
+    }
+    let head = &pat[..star];
+    let tail = &pat[star + 1..];
+    if !s.ends_with(tail) {
+        return Ok(s);
+    }
+    let end = s.len() - tail.len();
+    let keep = if head.is_empty() {
+        if longest {
+            return Ok(String::new());
+        }
+        end
+    } else {
+        let prefix_b = &s.as_bytes()[..end];
+        let found = match (head.as_bytes(), longest) {
+            (&[b], true) => memchr::memchr(b, prefix_b),
+            (&[b], false) => memchr::memrchr(b, prefix_b),
+            (hb, true) => memchr::memmem::find(prefix_b, hb),
+            (hb, false) => memchr::memmem::rfind(prefix_b, hb),
+        };
+        match found {
+            Some(pos) => pos,
+            None => return Ok(s),
+        }
+    };
+    s.truncate(keep);
+    Ok(s)
+}
+
+fn apply_rem_prefix_pat(s: String, pat: &Pattern, longest: bool) -> String {
+    if s.len() <= 64 {
+        let mut buf = ['\0'; 64];
+        let mut n = 0;
+        for c in s.chars() {
+            buf[n] = c;
+            n += 1;
+        }
+        match pat.match_prefix(&buf[..n], longest) {
+            Some(k) => buf[k..n].iter().collect(),
+            None => s,
+        }
+    } else {
+        let cs: Vec<char> = s.chars().collect();
+        match pat.match_prefix(&cs, longest) {
+            Some(n) => cs[n..].iter().collect(),
+            None => s,
+        }
+    }
+}
+
+fn apply_rem_suffix_pat(s: String, pat: &Pattern, longest: bool) -> String {
+    if s.len() <= 64 {
+        let mut buf = ['\0'; 64];
+        let mut n = 0;
+        for c in s.chars() {
+            buf[n] = c;
+            n += 1;
+        }
+        match pat.match_suffix(&buf[..n], longest) {
+            Some(k) => buf[..k].iter().collect(),
+            None => s,
+        }
+    } else {
+        let cs: Vec<char> = s.chars().collect();
+        match pat.match_suffix(&cs, longest) {
+            Some(n) => cs[..n].iter().collect(),
+            None => s,
+        }
+    }
 }

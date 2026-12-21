@@ -2702,39 +2702,26 @@ impl Shell {
                             }
                         };
                         let nocase = self.opts.nocasematch;
-                        let compiled = cond_regex_get(re_raw, nocase);
-                        match compiled {
-                            Some(re) => {
-                                if re.captures_len() == 1 {
-                                    match re.find(&l) {
-                                        Some(m) => {
-                                            let _ = self.set_array("BASH_REMATCH", vec![m.as_str().to_string()]);
-                                            true
-                                        }
-                                        None => {
-                                            let _ = self.set_array("BASH_REMATCH", vec![]);
-                                            false
-                                        }
+                        if let Some(sr) = crate::applets::grep::parse_simple_re(re_raw) {
+                            if let Some(found) = sr.find(&l, nocase) {
+                                match found {
+                                    Some((s, e)) => {
+                                        let matched = if s == 0 && e == l.len() { l } else { l[s..e].to_string() };
+                                        let _ = self.set_array("BASH_REMATCH", vec![matched]);
+                                        true
                                     }
-                                } else {
-                                    match re.captures(&l) {
-                                        Some(c) => {
-                                            let v: Vec<String> =
-                                                (0..c.len()).map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string())).collect();
-                                            let _ = self.set_array("BASH_REMATCH", v);
-                                            true
-                                        }
-                                        None => {
-                                            let _ = self.set_array("BASH_REMATCH", vec![]);
-                                            false
-                                        }
+                                    None => {
+                                        let _ = self.set_array("BASH_REMATCH", vec![]);
+                                        false
                                     }
                                 }
+                            } else {
+                                let Some(m) = cond_regex_match(self, io, &l, re_raw, nocase) else { return Ok(None) };
+                                m
                             }
-                            None => {
-                                self.errf(io, format_args!("[[: invalid regular expression '{}'", re_raw));
-                                return Ok(None);
-                            }
+                        } else {
+                            let Some(m) = cond_regex_match(self, io, &l, re_raw, nocase) else { return Ok(None) };
+                            m
                         }
                     }
                     "<" => l < self.expand_nosplit(b, io)?,
@@ -4083,29 +4070,59 @@ impl Shell {
 thread_local! {
     /// emptied function-local variable tables, reused by call_function
     static FRAME_POOL: std::cell::RefCell<Vec<HashMap<String, Var>>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// small MRU cache for `[[ =~ ]]` compiled regexes (avoids recompiling and preserves DFA cache via Rc)
-    static COND_RE_CACHE: std::cell::RefCell<Vec<(String, bool, Option<std::rc::Rc<regex::Regex>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// bounded O(1) cache for `[[ =~ ]]` compiled regexes (avoids recompiling and preserves DFA cache via Rc)
+    static COND_RE_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<Option<std::rc::Rc<regex::Regex>>>> =
+        std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(2048));
 }
 
 fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<regex::Regex>> {
     COND_RE_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(k, nc, _)| *nc == nocase && k == raw) {
-            if pos > 0 {
-                let item = cache.remove(pos);
-                cache.insert(0, item);
-            }
-            return cache[0].2.clone();
+        if let Some(hit) = c.borrow().get(raw, nocase) {
+            return hit;
         }
         let pat = crate::applets::grep::ere_to_rust(raw);
         let src = if nocase { format!("(?i){}", pat) } else { pat };
         let compiled = regex::Regex::new(&src).ok().map(std::rc::Rc::new);
-        if cache.len() >= 16 {
-            cache.pop();
-        }
-        cache.insert(0, (raw.to_owned(), nocase, compiled.clone()));
+        c.borrow_mut().insert(raw, nocase, compiled.clone());
         compiled
     })
+}
+
+fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool) -> Option<bool> {
+    match cond_regex_get(re_raw, nocase) {
+        Some(re) => {
+            if re.captures_len() == 1 {
+                match re.find(l) {
+                    Some(m) => {
+                        let _ = sh.set_array("BASH_REMATCH", vec![m.as_str().to_string()]);
+                        Some(true)
+                    }
+                    None => {
+                        let _ = sh.set_array("BASH_REMATCH", vec![]);
+                        Some(false)
+                    }
+                }
+            } else {
+                match re.captures(l) {
+                    Some(c) => {
+                        let v: Vec<String> = (0..c.len())
+                            .map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string()))
+                            .collect();
+                        let _ = sh.set_array("BASH_REMATCH", v);
+                        Some(true)
+                    }
+                    None => {
+                        let _ = sh.set_array("BASH_REMATCH", vec![]);
+                        Some(false)
+                    }
+                }
+            }
+        }
+        None => {
+            sh.errf(io, format_args!("[[: invalid regular expression '{}'", re_raw));
+            None
+        }
+    }
 }
 
 static TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

@@ -288,9 +288,13 @@ thread_local! {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    keys: crate::shell::HashMap<Rc<str>, ()>,
 }
 
 impl<'a> Parser<'a> {
+    fn new(s: &'a [u8]) -> Self {
+        Self { s, i: 0, keys: crate::shell::HashMap::default() }
+    }
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
@@ -326,7 +330,7 @@ impl<'a> Parser<'a> {
                     if self.s.get(self.i) != Some(&b'"') {
                         return self.err("Object keys must be strings");
                     }
-                    let k = self.string()?;
+                    let k = self.key()?;
                     self.ws();
                     if self.s.get(self.i) != Some(&b':') {
                         return self.err("Objects must consist of key:value pairs");
@@ -397,7 +401,8 @@ impl<'a> Parser<'a> {
         let st = self.i;
         let s = self.s;
         let mut i = self.i;
-        if s.get(i) == Some(&b'-') {
+        let neg = s.get(i) == Some(&b'-');
+        if neg {
             i += 1;
         }
         let d0 = i;
@@ -407,7 +412,29 @@ impl<'a> Parser<'a> {
         if i == d0 {
             return self.err("Invalid numeric literal");
         }
-        if s.get(i) == Some(&b'.') {
+        let next = s.get(i).copied();
+        if next != Some(b'.') && !matches!(next, Some(b'e' | b'E')) {
+            if !self.is_token_end(i) {
+                return self.err("Invalid numeric literal");
+            }
+            let ndig = i - d0;
+            // Short canonical JSON integer (|n| < 10^15 < 2^53, no leading zero):
+            // exact in f64, prints and compares identically with `lit = None` (zero heap alloc).
+            if ndig <= 15 && (ndig == 1 || s[d0] != b'0') {
+                let mut n: i64 = 0;
+                for &b in &s[d0..i] {
+                    n = n * 10 + (b - b'0') as i64;
+                }
+                self.i = i;
+                let v = if neg { -(n as f64) } else { n as f64 };
+                return Ok(J::Num(v, None));
+            }
+            self.i = i;
+            let text = std::str::from_utf8(&s[st..i]).unwrap();
+            let v: f64 = text.parse().unwrap_or(f64::NAN);
+            return Ok(J::Num(v, Some(canonical_literal(text).into())));
+        }
+        if next == Some(b'.') {
             i += 1;
             let f0 = i;
             while i < s.len() && s[i].is_ascii_digit() {
@@ -445,9 +472,61 @@ impl<'a> Parser<'a> {
         self.i += 4;
         Ok(v)
     }
+    fn key(&mut self) -> Result<Rc<str>, String> {
+        let s = self.s;
+        let start = self.i + 1;
+        let mut j = start;
+        while j < s.len() {
+            let b = s[j];
+            if b == b'"' {
+                if let Ok(kstr) = std::str::from_utf8(&s[start..j]) {
+                    self.i = j + 1;
+                    if let Some((existing, _)) = self.keys.get_key_value(kstr) {
+                        return Ok(Rc::clone(existing));
+                    }
+                    let rc: Rc<str> = Rc::from(kstr);
+                    if self.keys.len() < 2048 {
+                        self.keys.insert(Rc::clone(&rc), ());
+                    }
+                    return Ok(rc);
+                }
+                break;
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            j += 1;
+        }
+        let rc = self.string()?;
+        if let Some((existing, _)) = self.keys.get_key_value(&rc) {
+            return Ok(Rc::clone(existing));
+        }
+        if self.keys.len() < 2048 {
+            self.keys.insert(Rc::clone(&rc), ());
+        }
+        Ok(rc)
+    }
     fn string(&mut self) -> Result<Rc<str>, String> {
-        self.i += 1; // opening quote
-        let mut out: Vec<u8> = vec![];
+        let s = self.s;
+        let start = self.i + 1; // after opening quote
+        let mut j = start;
+        while j < s.len() {
+            let b = s[j];
+            if b == b'"' {
+                self.i = j + 1;
+                return Ok(match std::str::from_utf8(&s[start..j]) {
+                    Ok(t) => Rc::from(t),
+                    Err(_) => String::from_utf8_lossy(&s[start..j]).into(),
+                });
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            j += 1;
+        }
+        self.i = j;
+        let mut out: Vec<u8> = Vec::with_capacity((j - start) + 16);
+        out.extend_from_slice(&s[start..j]);
         loop {
             let Some(&c) = self.s.get(self.i) else { return self.err("Unfinished string at EOF") };
             self.i += 1;
@@ -560,6 +639,9 @@ fn fmt_num(x: f64) -> String {
     if x == 0.0 {
         return if x.is_sign_negative() { "-0".into() } else { "0".into() };
     }
+    if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
+        return (x as i64).to_string();
+    }
     let s = format!("{:e}", x.abs()); // shortest round-trip: "1.5e16"
     let (m, e) = s.split_once('e').unwrap();
     let digits: String = m.chars().filter(|c| *c != '.').collect();
@@ -604,18 +686,34 @@ fn fmt_num(x: f64) -> String {
 
 fn put_str(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => { use std::fmt::Write as _; let _ = write!(out, "\\u{:04x}", c as u32); }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f {
+            if i > start {
+                out.push_str(&s[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\t' => out.push_str("\\t"),
+                b'\r' => out.push_str("\\r"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                _ => {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\u{:04x}", b);
+                }
+            }
+            start = i + 1;
         }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -630,6 +728,14 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize) {
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         J::Num(x, lit) => match lit {
             Some(l) if !x.is_nan() => out.push_str(l),
+            _ if x.is_finite() && x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 => {
+                if *x == 0.0 {
+                    out.push_str(if x.is_sign_negative() { "-0" } else { "0" });
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{}", *x as i64);
+                }
+            }
             _ => out.push_str(&fmt_num(*x)),
         },
         J::Str(s) => put_str(out, s),
@@ -1775,7 +1881,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                 let j = if a == "--arg" {
                     J::Str(val.as_str().into())
                 } else {
-                    let mut p = Parser { s: val.as_bytes(), i: 0 };
+                    let mut p = Parser::new(val.as_bytes());
                     match p.value(0).and_then(|v| {
                         p.ws();
                         if p.i < p.s.len() {
@@ -1901,7 +2007,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                     }
                 }
             };
-            let mut p = Parser { s: &data, i: 0 };
+            let mut p = Parser::new(&data);
             // a UTF-8 byte order mark is skipped
             if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 p.i = 3;
@@ -1997,7 +2103,7 @@ mod tests {
     }
 
     fn parse(src: &str) -> Result<J, String> {
-        Parser { s: src.as_bytes(), i: 0 }.value(0)
+        Parser::new(src.as_bytes()).value(0)
     }
 
     #[test]

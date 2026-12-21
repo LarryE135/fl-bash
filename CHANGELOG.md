@@ -2,6 +2,32 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.0] - 2026-12-21
+
+### Added & Fixed
+- **Real concurrency for `xargs -P` / `--max-procs` (`src/applets/xargs.rs`, `src/applets/find.rs`)**:
+  - Replaced single-threaded `-P` acceptance with a scoped worker pool (`std::thread::scope`, up to 256 workers for `-P 0`), atomic batch claiming, mutex-serialized `-t` tracing, and standard GNU `xargs` exit-status aggregation (`127`/`126`/`255 → 124`/`123`, aborting remaining batches on `126`/`127`/`255`).
+  - Flushed thread-local `OUTBUF` (`crate::shell::flush_out()`) after in-process `echo_direct` and stateless applet calls in `find::try_run_cmd_inproc` so worker threads never drop buffered stdout lines on exit.
+
+### Performance
+- **Dynamic regex fast paths & O(1) 2,048-entry cache (`src/applets/grep.rs`, `src/applets/awk.rs`, `src/shell.rs`, `src/expand.rs`)**:
+  - Added shared `SimpleRe` (`Exact`/`Prefix`/`Suffix`/`Contains` zero-compile matcher with ASCII `icase` guard) and `BoundedReCache<V>` (2,048-entry O(1) `FxHashMap<Rc<str>, V>` + FIFO ring partitioned by case-sensitivity so cache hits never allocate).
+  - Wired `awk` (`~`/`!~`/`match`/`sub`/`gsub`) and shell `[[ =~ ]]` (plus plain `$r` `expand_regex` fast path) to `SimpleRe` + `BoundedReCache(2048)` (`awk` 20k dynamic regex `526.3 → 37.5 ms`, **14.05×**; `shell` 20k dynamic regex `479.6 → 53.0 ms`, **9.05×**; 1,000-pattern complex regex cycles **6.3×–9.1×**).
+- **`awk` function dispatch, call frames, pure in-place append & output fast paths (`src/applets/awk.rs`)**:
+  - Replaced linear function-table scans and per-call `HashMap` frames with O(1) `Expr::Call` cached `Slot` + `Program::func_idx`, pooled flat `Frame::cells` indexed by `LOCAL_BIT | param_idx`, and fast paths for `length(...)` / `sprintf("%s", x)` (`awk` M=1024 hot-last × 200k `301.7 → 52.6 ms`, **5.73×**; recursive `fib(25)` **2.09×**).
+  - Added fixed-point purity analysis (`compute_func_purity`) enabling in-place `Rc::make_mut` self-concatenation for `s = s f()`, `a[k] = a[k] f()`, and `s = s sprintf(...)` while preserving aliasing and side-effect ordering (`s = s f()` 200k appends `925.9 → 67.1 ms`, **13.81×**).
+  - Rewrote `sprintf_into` on `&[u8]` with `memchr(b'%')` and bitmask flags, reused `Interp::fmt_buf`, added zero-split `push_expr_text` and `try_printf_simple` for literal `%s`/`%d`/`%i`/`%u`/`%%` formats, and streamed bare `print` directly (`awk printf` 200k rows `210.1 → 57.4 ms`, **3.66×**; `awk print $1, $3` 200k rows `143.3 → 50.8 ms`, **2.82×**).
+- **Common CLI & Agent workload fast paths (`src/applets/{sed,text,jq}.rs`, `src/expand.rs`)**:
+  - `sed`: added SIMD `memchr` chunked `try_fast_range_print` for `sed -n 'A,Bp'` / `'Np'` / `'A,+Np'` / `'A,$p'` with bulk writes, regular-file early stop, stdin EOF drain, and full multi-file/unterminated-line semantics (`sed -n '50000,60000p'` 150k lines `49.4 → 32.4 ms`, **1.53×**; `0.19×` GNU `sed`).
+  - `base64 -d` & `tr`: added 128 KiB 4-byte block LUT decoding for `base64 -d` (`64.7 → 39.0 ms`, **1.66×**) with strict padding validation fallback, plus specialized branch-free/`memchr` loops for `tr` translate-only, single-byte `-d` (`-d '\r'` `50.3 → 36.2 ms`, **1.39×**; `a-z A-Z` `52.8 → 34.9 ms`, **1.51×**), multi-byte `-d`, and `-s` squeeze-only.
+  - `jq`: added 2,048-entry bounded object-key interning (`Parser::key`), single-scan unescaped `Parser::string`, zero-alloc short-integer `Parser::number` (`<= 15` digits, exact in `f64`), and fast integer/unescaped-string output in `fmt_num`/`put_str`/`dump` (30k-object select+add `121.3 → 86.1 ms`, **1.41×**).
+  - Shell `${var#pat}` / `${var##pat}` / `${var%pat}` / `${var%%pat}`: added zero-`Pattern` UTF-8 byte-boundary `memchr`/`memmem` in-place `drain`/`truncate` fast paths for literals and single-`*` globs (50k path-manipulation loop `174.0 → 135.2 ms`, **1.29×**; `0.01×` Git Bash).
+- **Zero new Cargo dependencies** (17 Windows crates / 18 total in `Cargo.lock`); Windows x64 Dist (`BUILD_STD=1`): **2,076,672 B** (1.98 MiB).
+
+### Verification
+- Added integration tests `v1010_upstream_perf_and_compat_regressions` and `common_scenarios_fastpaths_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **80/80** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 32 integration, 0 warnings), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **908/908** `compat-edge --suite all` (`exact: 867`, **0 regressions**, Dist == Stable 908/908 parity), **886/886** `--no-inproc` (`exact: 853`, **0 regressions**), **460/490** local Windows Conformance (`new_fail: 0`), **10/10** `repro_v1010` + **13/13** paired `v1.0.10` Dist vs `v1.1.0` Dist A/B benchmarks all passing (`0.01×–0.66×` vs Git Bash / GNU).
+
 ## [1.0.10] - 2026-12-19
 
 ### Fixed

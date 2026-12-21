@@ -3928,9 +3928,19 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
 
     let mut inp = match io.fds[0].as_deref() { Some(f) => f, None => return 1 };
     let Some(mut out) = out_writer(io) else { return 1 };
-    let mut rbuf = vec![0u8; 64 * 1024];
-    let mut wbuf = Vec::with_capacity(64 * 1024);
-    let mut prev: Option<u8> = None;
+    let mut rbuf = vec![0u8; 128 * 1024];
+    let mut wbuf = if !delete && !squeeze { Vec::new() } else { vec![0u8; 128 * 1024] };
+    let mut prev: u16 = 256;
+    let single_del: Option<u8> = if delete && !squeeze {
+        let mut found: Option<u8> = None;
+        let mut count = 0usize;
+        for (idx, &d) in del_tbl.iter().enumerate() {
+            if d { found = Some(idx as u8); count += 1; }
+        }
+        if count == 1 { found } else { None }
+    } else {
+        None
+    };
 
     loop {
         let n = match inp.read(&mut rbuf) {
@@ -3939,20 +3949,73 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => { crate::applets::err_msg(io, "tr", &(io_err(&e))); return 1; }
         };
-        wbuf.clear();
-        for &b in &rbuf[..n] {
-            if delete && del_tbl[b as usize] {
-                continue;
+        if !delete && !squeeze {
+            for b in &mut rbuf[..n] {
+                *b = map[*b as usize];
             }
-            let c = if delete { b } else { map[b as usize] };
-            if squeeze && sq_tbl[c as usize] && prev == Some(c) {
-                continue;
+            if let Err(e) = out.write_all(&rbuf[..n]) {
+                return finish_w(Err(e), 0);
             }
-            prev = Some(c);
-            wbuf.push(c);
-        }
-        if let Err(e) = out.write_all(&wbuf) {
-            return finish_w(Err(e), 0);
+        } else if let Some(db) = single_del {
+            let src = &rbuf[..n];
+            let mut pos = 0usize;
+            let mut wlen = 0usize;
+            while let Some(rel) = memchr::memchr(db, &src[pos..]) {
+                if rel > 0 {
+                    wbuf[wlen..wlen + rel].copy_from_slice(&src[pos..pos + rel]);
+                    wlen += rel;
+                }
+                pos += rel + 1;
+            }
+            if pos < n {
+                let tail = n - pos;
+                wbuf[wlen..wlen + tail].copy_from_slice(&src[pos..n]);
+                wlen += tail;
+            }
+            if let Err(e) = out.write_all(&wbuf[..wlen]) {
+                return finish_w(Err(e), 0);
+            }
+        } else if delete && !squeeze {
+            let mut wlen = 0usize;
+            for &b in &rbuf[..n] {
+                if !del_tbl[b as usize] {
+                    wbuf[wlen] = b;
+                    wlen += 1;
+                }
+            }
+            if let Err(e) = out.write_all(&wbuf[..wlen]) {
+                return finish_w(Err(e), 0);
+            }
+        } else if !delete && !translating && squeeze {
+            let mut wlen = 0usize;
+            for &b in &rbuf[..n] {
+                if sq_tbl[b as usize] && prev == b as u16 {
+                    continue;
+                }
+                prev = b as u16;
+                wbuf[wlen] = b;
+                wlen += 1;
+            }
+            if let Err(e) = out.write_all(&wbuf[..wlen]) {
+                return finish_w(Err(e), 0);
+            }
+        } else {
+            let mut wlen = 0usize;
+            for &b in &rbuf[..n] {
+                if delete && del_tbl[b as usize] {
+                    continue;
+                }
+                let c = if delete { b } else { map[b as usize] };
+                if squeeze && sq_tbl[c as usize] && prev == c as u16 {
+                    continue;
+                }
+                prev = c as u16;
+                wbuf[wlen] = c;
+                wlen += 1;
+            }
+            if let Err(e) = out.write_all(&wbuf[..wlen]) {
+                return finish_w(Err(e), 0);
+            }
         }
     }
     finish_w(out.flush(), 0)
@@ -6371,8 +6434,8 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     let mut dec_tbl = [255u8; 256];
     for (idx, &c) in ENC.iter().enumerate() { dec_tbl[c as usize] = idx as u8; }
-    let mut in_buf = [0u8; 64 * 1024];
-    let mut decoded = Vec::with_capacity(48 * 1024);
+    let mut in_buf = vec![0u8; 128 * 1024];
+    let mut decoded = vec![0u8; (128 * 1024 / 4) * 3 + 4];
     let mut q = [0u8; 4];
     let mut qlen = 0usize;
     let mut pad_need = 0u8;
@@ -6389,8 +6452,38 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 return 1;
             }
         };
-        decoded.clear();
-        for &b in &in_buf[..n] {
+        let mut out_len = 0usize;
+        let mut pos = 0usize;
+        let buf = &in_buf[..n];
+        while pos < n {
+            // Fast 4-byte block decode loop when aligned (qlen == 0 && pad_need == 0)
+            if qlen == 0 && pad_need == 0 {
+                while pos + 4 <= n {
+                    let b0 = buf[pos];
+                    if b0 == b'\n' {
+                        pos += 1;
+                        continue;
+                    }
+                    let v0 = dec_tbl[b0 as usize];
+                    let v1 = dec_tbl[buf[pos + 1] as usize];
+                    let v2 = dec_tbl[buf[pos + 2] as usize];
+                    let v3 = dec_tbl[buf[pos + 3] as usize];
+                    if (v0 | v1 | v2 | v3) < 64 {
+                        decoded[out_len] = (v0 << 2) | (v1 >> 4);
+                        decoded[out_len + 1] = (v1 << 4) | (v2 >> 2);
+                        decoded[out_len + 2] = (v2 << 6) | v3;
+                        out_len += 3;
+                        pos += 4;
+                    } else {
+                        break;
+                    }
+                }
+                if pos >= n {
+                    break;
+                }
+            }
+            let b = buf[pos];
+            pos += 1;
             if b == b'\n' { continue; }
             if pad_need > 0 {
                 if b == b'=' {
@@ -6426,9 +6519,9 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 q[qlen] = v;
                 qlen += 1;
                 match qlen {
-                    2 => decoded.push((q[0] << 2) | (q[1] >> 4)),
-                    3 => decoded.push((q[1] << 4) | (q[2] >> 2)),
-                    4 => { decoded.push((q[2] << 6) | q[3]); qlen = 0; }
+                    2 => { decoded[out_len] = (q[0] << 2) | (q[1] >> 4); out_len += 1; }
+                    3 => { decoded[out_len] = (q[1] << 4) | (q[2] >> 2); out_len += 1; }
+                    4 => { decoded[out_len] = (q[2] << 6) | q[3]; out_len += 1; qlen = 0; }
                     _ => {}
                 }
             } else if !ignore_garbage {
@@ -6436,8 +6529,8 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 break;
             }
         }
-        if !decoded.is_empty() {
-            if let Err(e) = out.write_all(&decoded) {
+        if out_len > 0 {
+            if let Err(e) = out.write_all(&decoded[..out_len]) {
                 return finish_w(Err(e), if invalid { 1 } else { 0 });
             }
         }

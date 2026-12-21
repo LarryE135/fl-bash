@@ -2890,6 +2890,138 @@ fn try_fast_subst(
     })
 }
 
+/// Fast path for `sed -n 'A,Bp'` / `'Np'` / `'A,+Np'` / `'A,$p'` (single Print command,
+/// newline-delimited, no negation). Scans 128 KiB chunks with SIMD `memchr`, writes matching
+/// ranges in bulk, and stops reading early after line `end` when reading regular files.
+fn try_fast_range_print(
+    cmds: &[Cmd],
+    quiet: bool,
+    sep: u8,
+    files: &[Option<PathBuf>],
+    stdin: Option<File>,
+    out: &mut dyn Write,
+    io: &Io,
+    abort_on_read_err: bool,
+) -> Option<Result<i32, String>> {
+    if !quiet || sep != b'\n' || cmds.len() != 1 {
+        return None;
+    }
+    let c = &cmds[0];
+    if c.addr.negate || !matches!(c.action, Action::Print) {
+        return None;
+    }
+    let (start_line, end_line) = match (&c.addr.start, &c.addr.end) {
+        (Some(Addr::Line(a)), None) if *a >= 1 => (*a, *a),
+        (Some(Addr::Line(a)), Some(AddrEnd::Addr(Addr::Line(b)))) if *a >= 1 => (*a, (*b).max(*a)),
+        (Some(Addr::Line(a)), Some(AddrEnd::RelLines(n))) if *a >= 1 => (*a, a.saturating_add(*n)),
+        (Some(Addr::Line(a)), Some(AddrEnd::Addr(Addr::Last))) if *a >= 1 => (*a, usize::MAX),
+        _ => return None,
+    };
+
+    let mut stdin = stdin;
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut cur_line: usize = 1;
+    let mut unterminated_out = false;
+    let mut had_read_err = false;
+
+    for entry in files {
+        let (mut rd, is_file): (File, bool) = match entry {
+            None => match stdin.take() {
+                Some(f) => (f, false),
+                None => continue,
+            },
+            Some(p) => match File::open(p) {
+                Ok(f) => (f, true),
+                Err(e) => {
+                    let msg = sed_cant_read(p, &e);
+                    if abort_on_read_err {
+                        return Some(Err(msg));
+                    }
+                    io.errf(format_args!("sed: {}\n", msg));
+                    had_read_err = true;
+                    continue;
+                }
+            },
+        };
+        if cur_line > end_line && is_file {
+            // Regular file after range end: already verified openable; no need to read it.
+            continue;
+        }
+        let mut line_has_bytes = false;
+        'read_file: loop {
+            let n = match rd.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+            };
+            if cur_line > end_line {
+                // Draining stdin to EOF to match GNU sed without `q`.
+                continue;
+            }
+            let mut pos = 0usize;
+            if cur_line < start_line {
+                for rel in memchr::memchr_iter(b'\n', &buf[..n]) {
+                    cur_line += 1;
+                    pos = rel + 1;
+                    if cur_line == start_line {
+                        break;
+                    }
+                }
+                if cur_line < start_line {
+                    line_has_bytes = pos < n;
+                    continue;
+                }
+                if pos >= n {
+                    line_has_bytes = false;
+                    continue;
+                }
+            }
+            // Now cur_line is in start_line..=end_line and pos < n.
+            if unterminated_out {
+                if let Err(e) = out.write_all(b"\n") {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+                unterminated_out = false;
+            }
+            let emit_start = pos;
+            let mut hit_end = false;
+            let mut emit_end = n;
+            for rel in memchr::memchr_iter(b'\n', &buf[emit_start..n]) {
+                cur_line += 1;
+                if cur_line > end_line {
+                    emit_end = emit_start + rel + 1;
+                    hit_end = true;
+                    break;
+                }
+            }
+            if let Err(e) = out.write_all(&buf[emit_start..emit_end]) {
+                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+            }
+            if hit_end {
+                line_has_bytes = false;
+                if is_file {
+                    break 'read_file;
+                }
+            } else {
+                line_has_bytes = buf[n - 1] != b'\n';
+            }
+        }
+        if line_has_bytes {
+            if cur_line >= start_line && cur_line <= end_line {
+                unterminated_out = true;
+            }
+            cur_line += 1;
+        }
+    }
+
+    Some(match out.flush() {
+        Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+        Err(e) if is_broken_pipe(&e) => Ok(141),
+        Err(e) => Err(e.to_string()),
+    })
+}
+
 #[allow(dead_code)]
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     run_with_locale(args, io, cwd, false)
@@ -3068,7 +3200,9 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
             let mut out_buf: Vec<u8> = Vec::new();
             reset_cmds(&mut cmds);
             let mut unterminated = false;
-            let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true) {
+            let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true)
+                .or_else(|| try_fast_range_print(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
+            {
                 Some(res) => res,
                 None => run_stream(&mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated),
             };
@@ -3179,7 +3313,9 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
     }
 
     let mut unterminated_out = false;
-    let r = match try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false) {
+    let r = match try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
+        .or_else(|| try_fast_range_print(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
+    {
         Some(res) => res,
         None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out),
     };

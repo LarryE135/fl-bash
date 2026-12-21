@@ -31,6 +31,140 @@ fn rp(s: &str) -> std::path::PathBuf {
     CWD.with(|c| crate::path::resolve(&c.borrow(), s))
 }
 
+/// Fast zero-compile matcher for ERE patterns containing no regex metacharacters
+/// other than optional start (`^`) and/or end (`$`) anchors.
+#[derive(Clone, Copy)]
+pub enum SimpleRe<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+    Suffix(&'a str),
+    Contains(&'a str),
+}
+
+#[inline]
+pub fn parse_simple_re(pat: &str) -> Option<SimpleRe<'_>> {
+    let b = pat.as_bytes();
+    let anchored_start = b.first() == Some(&b'^');
+    let start = usize::from(anchored_start);
+    let anchored_end = b.len() > start && b.last() == Some(&b'$');
+    let end = if anchored_end { b.len() - 1 } else { b.len() };
+    let lit = &pat[start..end];
+    if lit.bytes().any(|c| {
+        matches!(
+            c,
+            b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'\\'
+        )
+    }) {
+        return None;
+    }
+    Some(match (anchored_start, anchored_end) {
+        (true, true) => SimpleRe::Exact(lit),
+        (true, false) => SimpleRe::Prefix(lit),
+        (false, true) => SimpleRe::Suffix(lit),
+        (false, false) => SimpleRe::Contains(lit),
+    })
+}
+
+impl<'a> SimpleRe<'a> {
+    /// Returns `Some(span)` when handled without compiling a full regex, or `None` when
+    /// Unicode case-folding requires falling back to `regex::Regex`.
+    #[inline]
+    pub fn find(&self, hay: &str, icase: bool) -> Option<Option<(usize, usize)>> {
+        let lit = match *self {
+            SimpleRe::Exact(s) | SimpleRe::Prefix(s) | SimpleRe::Suffix(s) | SimpleRe::Contains(s) => s,
+        };
+        if icase && (!hay.is_ascii() || !lit.is_ascii()) {
+            return None;
+        }
+        Some(match *self {
+            SimpleRe::Exact(s) => {
+                let ok = if icase { hay.eq_ignore_ascii_case(s) } else { hay == s };
+                if ok { Some((0, hay.len())) } else { None }
+            }
+            SimpleRe::Prefix(s) => {
+                let ok = if icase {
+                    hay.len() >= s.len() && hay.as_bytes()[..s.len()].eq_ignore_ascii_case(s.as_bytes())
+                } else {
+                    hay.starts_with(s)
+                };
+                if ok { Some((0, s.len())) } else { None }
+            }
+            SimpleRe::Suffix(s) => {
+                let ok = if icase {
+                    hay.len() >= s.len()
+                        && hay.as_bytes()[hay.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
+                } else {
+                    hay.ends_with(s)
+                };
+                if ok { Some((hay.len() - s.len(), hay.len())) } else { None }
+            }
+            SimpleRe::Contains(s) => {
+                if s.is_empty() {
+                    Some((0, 0))
+                } else if icase {
+                    hay.as_bytes()
+                        .windows(s.len())
+                        .position(|w| w.eq_ignore_ascii_case(s.as_bytes()))
+                        .map(|i| (i, i + s.len()))
+                } else {
+                    memchr::memmem::find(hay.as_bytes(), s.as_bytes()).map(|i| (i, i + s.len()))
+                }
+            }
+        })
+    }
+
+    #[inline]
+    pub fn is_match(&self, hay: &str, icase: bool) -> Option<bool> {
+        self.find(hay, icase).map(|m| m.is_some())
+    }
+}
+
+/// Bounded O(1) regex cache partitioned by case-sensitivity so cache hits never allocate.
+pub struct BoundedReCache<V> {
+    cs_map: rustc_hash::FxHashMap<std::rc::Rc<str>, V>,
+    cs_ring: std::collections::VecDeque<std::rc::Rc<str>>,
+    ci_map: rustc_hash::FxHashMap<std::rc::Rc<str>, V>,
+    ci_ring: std::collections::VecDeque<std::rc::Rc<str>>,
+    cap: usize,
+}
+
+impl<V: Clone> BoundedReCache<V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cs_map: rustc_hash::FxHashMap::default(),
+            cs_ring: std::collections::VecDeque::new(),
+            ci_map: rustc_hash::FxHashMap::default(),
+            ci_ring: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, src: &str, icase: bool) -> Option<V> {
+        let map = if icase { &self.ci_map } else { &self.cs_map };
+        map.get(src).cloned()
+    }
+
+    pub fn insert(&mut self, src: &str, icase: bool, val: V) {
+        let (map, ring) = if icase {
+            (&mut self.ci_map, &mut self.ci_ring)
+        } else {
+            (&mut self.cs_map, &mut self.cs_ring)
+        };
+        if map.contains_key(src) {
+            return;
+        }
+        if map.len() >= self.cap {
+            if let Some(old) = ring.pop_front() {
+                map.remove(&old);
+            }
+        }
+        let k: std::rc::Rc<str> = std::rc::Rc::from(src);
+        ring.push_back(k.clone());
+        map.insert(k, val);
+    }
+}
+
 /// POSIX ERE -> Rust regex syntax (bracket expressions, `\<` `\>`, literal `{`).
 pub fn ere_to_rust(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();

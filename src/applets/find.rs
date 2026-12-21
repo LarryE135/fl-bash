@@ -1143,7 +1143,11 @@ fn try_run_cmd_inproc(argv: &[String], dir: Option<&Path>) -> Option<i32> {
     match name {
         ":" | "true" => return Some(0),
         "false" => return Some(1),
-        "echo" => return Some(crate::builtins::echo_direct(&argv[1..], &crate::shell::Io::from_std())),
+        "echo" => {
+            let r = crate::builtins::echo_direct(&argv[1..], &crate::shell::Io::from_std());
+            crate::shell::flush_out();
+            return Some(r);
+        }
         _ => {}
     }
     if std::env::var_os("FLASH_SH_NO_APPLETS").is_some()
@@ -1161,7 +1165,11 @@ fn try_run_cmd_inproc(argv: &[String], dir: Option<&Path>) -> Option<i32> {
     let cwd = dir.map(|d| d.to_path_buf()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let tz = crate::applets::env_applet_ctx(name);
     let io = crate::shell::Io::from_std();
-    crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), &io)
+    let res = crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), &io);
+    if res.is_some() {
+        crate::shell::flush_out();
+    }
+    res
 }
 
 /// Run a command through a fresh flash-sh (or in-process for simple builtins/stateless applets)

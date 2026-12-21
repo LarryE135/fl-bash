@@ -1,5 +1,7 @@
-//! Self-written `xargs` subset: -0 -d -n -L -I -r -t (commands run through flash-sh).
+//! Self-written `xargs` subset: -0 -d -n -L -I -P -r -t (commands run through flash-sh).
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn split_default(s: &str, eof: Option<&str>) -> Result<Vec<String>, char> {
     let mut out = vec![];
@@ -131,6 +133,7 @@ pub fn main(args: Vec<String>) -> i32 {
     let mut maxn: Option<usize> = None;
     let mut maxl: Option<usize> = None;
     let mut maxs: Option<usize> = None;
+    let mut maxp: usize = 1;
     let mut repl: Option<String> = None;
     let mut eof_str: Option<String> = None;
     let mut arg_file: Option<String> = None;
@@ -241,16 +244,18 @@ pub fn main(args: Vec<String>) -> i32 {
             }
         } else if a == "--max-procs" || a.starts_with("--max-procs=") {
             match long_val(&mut i, "--max-procs") {
-                Some(v) => {
-                    if v.parse::<usize>().is_err() { bad_num("--max-procs", &v); return 1; }
-                }
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => maxp = n,
+                    Err(_) => { bad_num("--max-procs", &v); return 1; }
+                },
                 None => { req_arg("--max-procs"); return 1; }
             }
         } else if a.starts_with("-P") {
             match val(&mut i, "-P") {
-                Some(v) => {
-                    if v.parse::<usize>().is_err() { bad_num("-P", &v); return 1; }
-                }
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => maxp = n,
+                    Err(_) => { bad_num("-P", &v); return 1; }
+                },
                 None => { req_arg("P"); return 1; }
             }
         } else if a.starts_with("-E") {
@@ -292,11 +297,13 @@ pub fn main(args: Vec<String>) -> i32 {
     let (os_byte_max, os_win_max) = os_arg_limits();
     let limit = maxs.map_or(os_byte_max, |m| m.min(os_byte_max));
     let mut st = 0;
-    let run = |argv: Vec<String>, st: &mut i32| -> bool {
+    let mut queued: Vec<Vec<String>> = Vec::new();
+    let parallel = maxp != 1;
+    let run_one = |argv: &[String], st: &mut i32| -> bool {
         if trace {
             eprintln!("{}", argv.join(" "));
         }
-        let r = crate::applets::find::run_cmd(&argv);
+        let r = crate::applets::find::run_cmd(argv);
         if r == 127 || r == 126 {
             *st = r;
             return true;
@@ -310,6 +317,80 @@ pub fn main(args: Vec<String>) -> i32 {
             }
         }
         false
+    };
+    let finish = |batches: Vec<Vec<String>>, st: &mut i32| -> i32 {
+        if batches.is_empty() {
+            return *st;
+        }
+        if batches.len() == 1 {
+            run_one(&batches[0], st);
+            return *st;
+        }
+        const MAX_WORKERS: usize = 256;
+        let workers = (if maxp == 0 { MAX_WORKERS } else { maxp })
+            .min(batches.len())
+            .min(MAX_WORKERS)
+            .max(1);
+        let next = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let status = Mutex::new(*st);
+        let trace_lock = Mutex::new(());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let batches = &batches;
+                let next = &next;
+                let abort = &abort;
+                let status = &status;
+                let trace_lock = &trace_lock;
+                s.spawn(move || loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= batches.len() {
+                        break;
+                    }
+                    let argv = &batches[idx];
+                    if trace {
+                        let _g = trace_lock.lock().unwrap();
+                        eprintln!("{}", argv.join(" "));
+                    }
+                    let r = crate::applets::find::run_cmd(argv);
+                    if r == 127 || r == 126 {
+                        let mut g = status.lock().unwrap();
+                        if !abort.swap(true, Ordering::AcqRel) {
+                            *g = r;
+                        }
+                        break;
+                    } else if r == 255 {
+                        {
+                            let _g = trace_lock.lock().unwrap();
+                            eprintln!("xargs: {}: exited with status 255; aborting", argv.first().map_or("", String::as_str));
+                        }
+                        let mut g = status.lock().unwrap();
+                        if !abort.swap(true, Ordering::AcqRel) {
+                            *g = 124;
+                        }
+                        break;
+                    } else if r != 0 {
+                        let mut g = status.lock().unwrap();
+                        if *g == 0 {
+                            *g = 123;
+                        }
+                    }
+                });
+            }
+        });
+        *st = *status.lock().unwrap();
+        *st
+    };
+    let mut dispatch = |argv: Vec<String>, st: &mut i32| -> bool {
+        if parallel {
+            queued.push(argv);
+            false
+        } else {
+            run_one(&argv, st)
+        }
     };
     let quote_err = |qc: char| {
         let kind = if qc == '\'' { "single" } else { "double" };
@@ -332,11 +413,12 @@ pub fn main(args: Vec<String>) -> i32 {
                 eprintln!("xargs: argument line too long");
                 return 1;
             }
-            if run(argv, &mut st) {
+            if dispatch(argv, &mut st) {
                 break;
             }
         }
-        return st;
+        drop(dispatch);
+        return finish(queued, &mut st);
     }
     let base: usize = cmd.iter().map(|c| c.len() + 1).sum();
     let base_u16: usize = cmd_utf16_len(&cmd);
@@ -367,9 +449,10 @@ pub fn main(args: Vec<String>) -> i32 {
                 }
                 if lines.is_empty() {
                     if !noempty {
-                        run(cmd.clone(), &mut st);
+                        dispatch(cmd.clone(), &mut st);
                     }
-                    return st;
+                    drop(dispatch);
+                    return finish(queued, &mut st);
                 }
                 let l = l.max(1);
                 let mut li = 0;
@@ -412,8 +495,9 @@ pub fn main(args: Vec<String>) -> i32 {
                                     pk += 1;
                                     sub_n += 1;
                                 }
-                                if run(sub_argv, &mut st) {
-                                    return st;
+                                if dispatch(sub_argv, &mut st) {
+                                    drop(dispatch);
+                                    return finish(queued, &mut st);
                                 }
                             }
                             li += 1;
@@ -426,11 +510,13 @@ pub fn main(args: Vec<String>) -> i32 {
                         li += 1;
                         line_cnt += 1;
                     }
-                    if line_cnt > 0 && run(argv, &mut st) {
-                        return st;
+                    if line_cnt > 0 && dispatch(argv, &mut st) {
+                        drop(dispatch);
+                        return finish(queued, &mut st);
                     }
                 }
-                return st;
+                drop(dispatch);
+                return finish(queued, &mut st);
             }
             match split_default(&input, eof_str.as_deref()) {
                 Ok(v) => v,
@@ -440,9 +526,10 @@ pub fn main(args: Vec<String>) -> i32 {
     };
     if items.is_empty() {
         if !noempty {
-            run(cmd.clone(), &mut st);
+            dispatch(cmd.clone(), &mut st);
         }
-        return st;
+        drop(dispatch);
+        return finish(queued, &mut st);
     }
     let n = maxn.unwrap_or(usize::MAX).max(1);
     // -s: GNU counts every argument (command included) plus its terminating NUL;
@@ -469,9 +556,10 @@ pub fn main(args: Vec<String>) -> i32 {
             k += 1;
             taken += 1;
         }
-        if run(argv, &mut st) {
+        if dispatch(argv, &mut st) {
             break;
         }
     }
-    st
+    drop(dispatch);
+    finish(queued, &mut st)
 }

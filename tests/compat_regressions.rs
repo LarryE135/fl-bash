@@ -1865,3 +1865,281 @@ echo
         ),
     );
 }
+
+#[test]
+fn v1010_upstream_perf_and_compat_regressions() {
+    let w = Work::new();
+
+    // 1. xargs -P / --max-procs real concurrency + exit status semantics
+    let t0 = std::time::Instant::now();
+    w.check(
+        &[
+            "-c",
+            "printf '0.2\\n0.2\\n0.2\\n0.2\\n0.2\\n0.2\\n0.2\\n0.2\\n' | xargs -P 8 -I {} sleep {}",
+        ],
+        0,
+        "",
+    );
+    let elapsed_p8 = t0.elapsed();
+    assert!(
+        elapsed_p8 < std::time::Duration::from_millis(1300),
+        "xargs -P 8 with 8 x sleep 0.2 must execute concurrently (took {:?})",
+        elapsed_p8
+    );
+    w.check(
+        &[
+            "-c",
+            r#"
+seq 1 8 | xargs -P 0 -n 1 echo | sort -n | tr '\n' ','
+echo
+seq 1 6 | xargs --max-procs=3 -n 1 echo | sort -n | tr '\n' ','
+echo
+printf '0\n1\n0\n' | xargs -P 3 -I {} sh -c 'exit {}'; echo "st123=$?"
+printf '255\n0\n0\n' | xargs -P 2 -I {} sh -c 'exit {}' 2>/dev/null; echo "st124=$?"
+"#,
+        ],
+        0,
+        "1,2,3,4,5,6,7,8,\n1,2,3,4,5,6,\nst123=123\nst124=124\n",
+    );
+
+    // 2. awk dynamic regex fast paths (simple + complex cyclic) + IGNORECASE + match/sub/gsub
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{
+    for(i=0;i<300;i++){
+        r="^item" i "$"
+        if(("item" i) ~ r) exact++
+        if(("xitem" i) !~ r) neg++
+        rp="^item" i
+        if(("item" i "_tail") ~ rp) pref++
+        rs=i "$"
+        if(("head_" i) ~ rs) suf++
+        rc="it" i
+        if(("xxit" i "yy") ~ rc) cont++
+        rcx="^item(" i "|zz)[0-9]*$"
+        if(("item" i) ~ rcx) cpx++
+    }
+    print exact, neg, pref, suf, cont, cpx
+    print ("abc" ~ ""), ("" ~ "^$"), ("a" ~ "^$"), ("a\nb" ~ "^a$")
+    IGNORECASE=1
+    print ("AbC" ~ "^abc$"), ("abCdef" ~ "^abc"), ("xyzABC" ~ "abc$"), ("xxAbCyy" ~ "abc")
+    r_lit="abc"
+    print match("xxAbCyy", r_lit, m), RSTART, RLENGTH, m[0], m[0,"start"], m[0,"length"]
+    s="fooBarFOO"
+    n=gsub("foo", "[&]", s)
+    print n, s
+}'
+"#,
+        ],
+        0,
+        "300 300 300 300 300 300\n1 1 0 0\n1 1 1 1\n3 3 3 AbC 3 3\n2 [foo]Bar[FOO]\n",
+    );
+
+    // 3. Shell [[ =~ ]] dynamic regex fast paths, BASH_REMATCH, nocasematch, and >16 cyclic patterns
+    w.check(
+        &[
+            "-c",
+            r#"
+n=0
+for ((i=0;i<40;i++)); do
+    r="^item${i}$"
+    [[ item${i} =~ $r ]] && [[ "${BASH_REMATCH[0]}" == "item${i}" ]] && ((n++))
+done
+[[ nope =~ ^item0$ ]]; echo "n=$n rm=${#BASH_REMATCH[@]}"
+shopt -s nocasematch
+r="^AbC$"
+[[ aBc =~ $r ]]; echo "ic=$?:${BASH_REMATCH[0]}"
+r="([0-9]+)-([a-z]+)"
+[[ "x 42-Foo y" =~ $r ]]; echo "cap=$?:${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}"
+bad='['; [[ abc =~ $bad ]] 2>/dev/null; echo "bad=$?"
+"#,
+        ],
+        0,
+        "n=40 rm=0\nic=0:aBc\ncap=0:42-Foo|42|Foo\nbad=2\n",
+    );
+
+    // 4. awk O(1) function dispatch, pooled frames, local slots, recursion, array-ref, untyped-to-array, length
+    w.check(
+        &[
+            "-c",
+            r#"
+awk '
+function fib(n){ if (n < 2) return n; return fib(n-1) + fib(n-2) }
+function shadow(x, y){ x = x + 10; y = 99; return x + y }
+function mkarr(a){ a["k"] = "ok" }
+function sumarr(a,   k, t){ for (k in a) t += a[k]; return t }
+BEGIN{
+    x = 5; y = 7
+    print fib(10), shadow(1), x, y
+    mkarr(u)
+    print u["k"]
+    b[1]=10; b[2]=20; print sumarr(b), length(b), length("abcdef")
+}'
+"#,
+        ],
+        0,
+        "55 110 5 7\nok\n30 2 6\n",
+    );
+
+    // 5. awk in-place append for pure user functions vs impure side-effecting function + aliasing + sprintf
+    w.check(
+        &[
+            "-c",
+            r#"
+awk '
+function pure_a(){ return "a" }
+function pure_id(v){ return v }
+function impure_mut(){ s = "MUT"; return "X" }
+BEGIN{
+    s = ""
+    for(i=0;i<5000;i++) s = s pure_a()
+    a["k"] = ""
+    for(i=0;i<5000;i++) a["k"] = a["k"] pure_a()
+    t = "ab"
+    t = t pure_id(t)
+    sp = ""
+    for(i=0;i<100;i++) sp = sp sprintf("%s", "z")
+    s2 = "OLD"
+    s = "OLD"
+    s = s impure_mut()
+    print length(s2), length(a["k"]), t, length(sp), s
+}'
+"#,
+        ],
+        0,
+        "3 5000 abab 100 OLDX\n",
+    );
+}
+
+#[test]
+fn common_scenarios_fastpaths_regressions() {
+    let w = Work::new();
+
+    // 1. awk print / printf / sprintf fast paths (including side-effecting OFS, missing fields, formats)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a,b,10\nx,y,20\n' | awk -F, '{print $1, $3; printf "%s=%s|%d|%u|%%\n", $1, $9, $3, $3}'
+awk 'BEGIN{
+    OFS="-"
+    print "a", (OFS=":"), "b"
+    printf "%s %d %i %u %.2f [%4s] [%-4d] %%\n", "hi", -7, 3.9, 42, 3.14159, "ok", 9
+    print sprintf("%s:%d", "k", -0.0)
+}'
+printf 'hello\n\nworld\n' | awk '{print}'
+"#,
+        ],
+        0,
+        "a 10\na=|10|10|%\nx 20\nx=|20|20|%\na:::b\nhi -7 3 42 3.14 [  ok] [9   ] %\nk:0\nhello\n\nworld\n",
+    );
+
+    // 2. base64 -d block LUT + strict padding validation + -i ignore garbage
+    w.check(
+        &[
+            "-c",
+            r#"
+for s in "" "a" "ab" "abc" "abcd" "hello world 0123456789"; do
+    printf '%s' "$s" | base64 -w 4 | base64 -d
+    printf '|'
+done
+printf '\n'
+printf 'aGVs!@#bG8=\r\n' | base64 -di; printf '\n'
+printf 'AB==' | base64 -d >/dev/null 2>&1; echo "bad1=$?"
+printf 'YWJ=' | base64 -d >/dev/null 2>&1; echo "bad2=$?"
+printf 'A' | base64 -d >/dev/null 2>&1; echo "bad3=$?"
+"#,
+        ],
+        0,
+        "|a|ab|abc|abcd|hello world 0123456789|\nhello\nbad1=1\nbad2=1\nbad3=1\n",
+    );
+
+    // 3. tr specialized loops (translate-only, single-byte -d, multi-byte -d, squeeze-only, combined)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'Hello, World! 123\n' | tr 'a-z' 'A-Z'
+printf 'a\r\nb\r\nc\r' | tr -d '\r'; printf '\n'
+printf 'abcdefghi\n' | tr -d 'aei'
+printf 'banana\n' | tr -cd 'a'; printf '\n'
+printf '  a   b    c  \n' | tr -s ' '
+printf 'aa  bb   cc\n' | tr -ds 'a' ' '
+"#,
+        ],
+        0,
+        "HELLO, WORLD! 123\na\nb\nc\nbcdfgh\naaa\n a b c \n bb cc\n",
+    );
+
+    // 4. md5sum RFC 1321 vectors
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '' | md5sum | awk '{print $1}'
+printf 'abc' | md5sum | awk '{print $1}'
+"#,
+        ],
+        0,
+        "d41d8cd98f00b204e9800998ecf8427e\n900150983cd24fb0d6963f7d28e17f72\n",
+    );
+
+    // 5. Shell prefix/suffix parameter expansion fast paths
+    w.check(
+        &[
+            "-c",
+            r#"
+p='src/applets/awk.rs'
+echo "${p##*/}|${p#*/}|${p%/*}|${p%%/*}|${p%.rs}|${p%%.*}|${p#src/}"
+u='路径/目录/文件.tar.gz'
+echo "${u##*/}|${u#*/}|${u%.*}|${u%%.*}|${u%.gz}"
+o='abc'
+echo "${o#ab*bc}|${o%ab*bc}|${o#*}|${o##*}|${o%*}|${o%%*}"
+q='a*b.txt'
+echo "${q#"a*"}|${q%'*b.txt'}|${q#a?b}|${q%.[a-z][a-z][a-z]}"
+"#,
+        ],
+        0,
+        "awk.rs|applets/awk.rs|src/applets|src|src/applets/awk|src/applets/awk|applets/awk.rs\n文件.tar.gz|目录/文件.tar.gz|路径/目录/文件.tar|路径/目录/文件|路径/目录/文件.tar\nabc|abc|abc||abc|\nb.txt|a|.txt|a*b\n",
+    );
+
+    // 6. sed -n range print fast path (A,Bp, Np, b<a, A,+Np, A,$p, unterminated, stdin drain, missing file)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '1\n2\n3\n4\n5\n' > f.txt
+sed -n '2,4p' f.txt | tr '\n' ','; echo
+sed -n '3p' f.txt | tr '\n' ','; echo
+sed -n '4,2p' f.txt | tr '\n' ','; echo
+sed -n '2,+2p' f.txt | tr '\n' ','; echo
+sed -n '4,$p' f.txt | tr '\n' ','; echo
+sed -n '99,100p' f.txt | wc -l
+{ sed -n '2,3p'; cat; } < f.txt | tr '\n' ','; echo
+printf 'a\nb' > u1.txt
+printf 'c\n' > u2.txt
+printf '[%s]\n' "$(sed -n '2p' u1.txt)"
+sed -n '2,3p' u1.txt u2.txt | tr '\n' ',' ; echo
+sed -n '1,2p' f.txt no_such_file.txt 2>/dev/null | tr '\n' ','; echo "rc=${PIPESTATUS[0]}"
+"#,
+        ],
+        0,
+        "2,3,4,\n3,\n4,\n2,3,4,\n4,5,\n0\n2,3,\n[b]\nb,c,\n1,2,rc=2\n",
+    );
+
+    // 7. jq parser & fmt_num / put_str / dump fast paths
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '%s' '[{"a":1,"active":true,"score":10},{"a":2,"active":false,"score":99},{"a":3,"active":true,"score":-4}]' | jq -c '[.[] | select(.active) | .score] | add'
+printf '%s' '{"k":0,"nk":-0,"big":100000000000000000000,"f":1.50,"e":1e2,"s":"hi\"\\\n\u0001\u4e2d","a":1,"a":2}' | jq -c '.'
+printf '%s' '-0' | jq -c '[., -., length]'
+"#,
+        ],
+        0,
+        "6\n{\"k\":0,\"nk\":-0,\"big\":100000000000000000000,\"f\":1.50,\"e\":1E+2,\"s\":\"hi\\\"\\\\\\n\\u0001中\",\"a\":2}\n[-0,0,-0]\n",
+    );
+}
