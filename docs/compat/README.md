@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.1.0`**（提交 [`58c7a4c`](../../CHANGELOG.md)，Windows x64 正式版 `flash-sh.exe` SHA-256：`66367706530e358294119d8fd10847f969f5cc9b4371e5783487291ce759f43c`，`2,076,672 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
+> 当前最新版本：**`v1.1.1`**（提交 [`197f2d1`](../../CHANGELOG.md)，Windows x64 正式版 `flash-sh.exe` SHA-256：`2701276add6d9bc5b5b5b9069f511d05134f13290dc336455ae425b44899b70d`，`2,131,456 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -22,6 +22,10 @@
    - **`xargs -P` 真并发与动态正则/函数重构**：实现 `xargs -P` / `--max-procs` 真正多线程并发工作池（`-P 0` 上限 256 线程，`xargs -P8` `1,981.7 → 378.3 ms` **5.24×**）与 `find::try_run_cmd_inproc` 线程局部 `OUTBUF` flush；为 `awk` 与 Shell `[[ =~ ]]` 引入零编译 `SimpleRe` 快路径与 2,048 项 O(1) `BoundedReCache`（20k 动态正则提速 **9.05×–14.05×**，1k 复杂正则循环 **6.3×–9.1×**）；重构 `awk` 函数 O(1) 槽位分派与 `LOCAL_BIT` 扁平帧池（`M=1024` 提速 **5.73×**）、定点纯度分析支持 `s = s f()` / `a[k] = a[k] f()` / `s = s sprintf(...)` 原地追加（200k 提速 **13.81×**）以及 `print`/`printf`/`sprintf_into` 零分配快路径（200k 行提速 **2.82×–3.66×**）。
    - **高频 CLI / Agent 场景专项提速**：`sed -n 'A,Bp'`/`'Np'`/`'A,+Np'`/`'A,$p'` SIMD `memchr` 块扫描与普通文件早停（**1.53×**，0.19× GNU）；`base64 -d` 4 字节查表批解码（**1.66×**）与 `tr` 四条无分支/SIMD 热循环（**1.39×–1.51×**，并修复 `tr -cd` 单字符补集边界）；内置 `jq` 对象键驻留（2,048 上限）、无转义字符串与 15 位短整数零分配快路径（**1.41×**）；Shell `${var#pat}`/`${var%pat}` 单 `*` UTF-8 原地 `drain`/`truncate` 快路径（**1.29×**，0.01× Git Bash）。50 个常用场景（49 项有 Git Bash/GNU 对照）全部位于 **0.01×–0.48×**。
    - **全套验证**：零新增依赖，Rust 回归增至 **80/80**，`jq` **181/181**，Windows 专项 **30/30**，Linux 进程测试 **17/17**，standby **5/5**，`compat-edge --suite all` 908 项（`exact: 867`，Dist == Stable 908/908 一致）与 `--no-inproc` 886 项（`exact: 853`）均 **0 回归**，Windows CI Conformance **462/490（94.3%）**，Linux Conformance **485/490（99.0%）**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`2,076,672 B`（1.98 MiB）**。
+9. **`v1.1.1`**（正式版，提交 `197f2d1`，CI 全绿 `50754624753`）完成三轮深度边界兼容性补齐与高频管道热点优化，Linux Conformance 跃升至 **489/490（99.8%）**：
+   - **深度兼容性补齐**：新增 `grep` BRE/ERE/PCRE 反向引用 `\1..\9`（复用 `sed` 迭代堆栈回溯 VM，支持 `-i`/`-v`/`-o`/`-w`/`-x`/`-n`/`-c`/多 `-e`）；新增 `awk` gawk 时间与位运算内建（`systime`/`strftime`/`mktime`/`and`/`or`/`xor`/`compl`/`lshift`/`rshift`）、实时 `ARGV[1..ARGC]` 动态输入流、POSIX 最左最长 `FPAT`/`patsplit` 与 `sub`/`gsub` 非 `&` 前 `\\` 语义对齐；新增 `sed` GNU `r /dev/stdin` / `e` / `s///e` / `R` / `W`（修复 Conformance `p4-defer-sed-r-stdin` 与 `p4-defer-sed-e`）；新增 `diff -s` / `-I RE` / `-c`/`-C N` 上下文格式；新增内置 `jq` 高频数组与字符串过滤器（`sort`/`sort_by`/`group_by`/`unique`/`unique_by`/`reverse`/`min`/`max`/`flatten`/`any`/`all`/`first`/`last`/`nth`/`values`/`ascii_downcase`/`ascii_upcase`/`tonumber`/`startswith`/`endswith`/`ltrimstr`/`rtrimstr`/`split`/`join`/`contains`/`inside`，完整保留 10 项 `UNSUPPORTED` 护栏）；对齐 Bash 5.3 算术语法报错文案。
+   - **高频场景性能突破**：`awk split()` `OrdMap` 槽位原地复用 + 单字节/`" "` 快路径（200k **4.02×**，0.14× gawk）；`awk printf`/`sprintf` 借用 `&Val` + 24 字节栈缓冲零分配（200k **2.41×–3.00×**，0.21×–0.35× gawk）及借用键 `a[$k] += x`（**1.18×**）；`sed` 链式字面量多 `-e` 256 KiB 整块 SIMD 乒乓替换（150k **2.53×**，0.09× GNU）、通用多 `-e` 零分配逐行乒乓（**1.55×**）与 `/re/d`/`-n /re/p` 正则过滤快路径（**1.71×–1.84×**）；`sort -t, -kN,Nn` SIMD `memchr_iter` + 15 位无损整数免重析（200k **1.61×–2.15×**，0.26×–0.30× GNU）；`cut -c` ASCII 快路径（**1.58×**，0.09× GNU）、多文件 `head` 复用缓冲及 `jq` 单值就地对象构造（**1.15×**）。官方 `v1.1.0` Dist vs `v1.1.1` Dist 12 项配对 A/B 全部加速 **1.15×–4.02×**（0.09×–0.35× Git Bash）。
+   - **全套验证**：零新增依赖，Rust 回归增至 **83/83**，`jq` **181/181**，Windows 专项 **30/30**，Linux 进程测试 **17/17**，standby **5/5**，`compat-edge --suite all` 908 项（`exact: 867`）与 `--no-inproc` 886 项（`exact: 853`）均 **0 回归**，Windows CI Conformance **464/490（94.7%，+2）**（本地 Dist 462/490，+2），Linux Conformance **489/490（99.8%，+4）**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`2,131,456 B`（2.03 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 
@@ -66,7 +70,8 @@
 | `v1.0.8` | 8 | 0（908 项与 `--no-inproc` 0 回归；F01–F03 + 20 余组增量审计差异全修复，核心循环提速 1.3%–5.3%） | 772 / 785（Windows CI Conformance 462/490 · Linux 485/490） | 74 / 74 | `1,892,352 B` |
 | `v1.0.9` | 8 | 0（908 项 `exact 860→867` 与 `--no-inproc` 0 回归；线性 `diff`/流式 12 工具 + 独立审计 P0/Shell/Applet 全面修复 + 弱侧最高 96× 提速） | —（Windows CI Conformance 462/490 · Linux 485/490 · MCP 38/38） | 77 / 77 | `1,986,560 B` |
 | `v1.0.10` | 8 | 0（908 项 + 10 个专项扩展套件与 `--no-inproc` 0 回归；`xargs` 预算修复 & `awk`/`jq`/`xargs` 提速最高 411× + gawk 扩展 + 50 余项兼容修复） | 772 / 785（本地 Conformance 461/490 · CI 462/490 · Linux 485/490 · MCP 38/38） | 78 / 78 | `2,038,272 B` |
-| **`v1.1.0`** | **8** | **0（908 项与 `--no-inproc` 0 回归；`xargs -P` 真并发 + `awk`/Shell 动态正则/函数/输出提速最高 14.05× + `sed`/`tr`/`base64`/`jq`/参数展开 6 项常用场景提速）** | **—（Windows CI Conformance 462/490 · Linux 485/490 · MCP 38/38）** | **80 / 80** | **`2,076,672 B`** |
+| `v1.1.0` | 8 | 0（908 项与 `--no-inproc` 0 回归；`xargs -P` 真并发 + `awk`/Shell 动态正则/函数/输出提速最高 14.05× + `sed`/`tr`/`base64`/`jq`/参数展开 6 项常用场景提速） | —（Windows CI Conformance 462/490 · Linux 485/490 · MCP 38/38） | 80 / 80 | `2,076,672 B` |
+| **`v1.1.1`** | **8** | **0（908 项与 `--no-inproc` 0 回归；`grep` 反向引用/`awk` 时间与位运算+动态 `ARGV`/`sed` GNU `r`/`e`/`s///e`/`R`/`W`/`diff -s`/`-I`/`-c`/内置 `jq` 扩展 + `awk`/`sed`/`sort`/`cut`/`jq` 1.15×–4.02× 提速）** | **—（Windows CI Conformance 464/490 · Linux 489/490 · MCP 38/38）** | **83 / 83** | **`2,131,456 B`** |
 
 详细历轮排查过程见 [history.md](history.md)；v1.0.5 所有剩余差异的脚本、两端原始输出与根因分析见 [remaining-diffs.md](remaining-diffs.md)。
 
