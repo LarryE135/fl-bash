@@ -337,11 +337,13 @@ struct GrepRegex {
     src: String,
     bytes_only: bool,
     word: bool,
+    line_match: bool,
     bytes: std::sync::OnceLock<Option<Regex>>,
     utf8_ml: Option<Regex>,
     lit: Option<memchr::memmem::Finder<'static>>,
     exact_lit: bool,
     whole_buf_ok: bool,
+    backref: Option<Vec<crate::applets::sed::BackrefRegex>>,
 }
 
 #[inline]
@@ -437,7 +439,57 @@ impl GrepRegex {
         } else {
             None
         };
-        Ok(Self { utf8, src, bytes_only, word, bytes: std::sync::OnceLock::new(), utf8_ml, lit, exact_lit, whole_buf_ok })
+        Ok(Self { utf8, src, bytes_only, word, line_match: false, bytes: std::sync::OnceLock::new(), utf8_ml, lit, exact_lit, whole_buf_ok, backref: None })
+    }
+    fn from_backref(brs: Vec<crate::applets::sed::BackrefRegex>, word: bool, line_match: bool) -> Self {
+        let utf8 = Regex::new(r"\b\B").unwrap();
+        Self {
+            utf8,
+            src: String::new(),
+            bytes_only: false,
+            word,
+            line_match,
+            bytes: std::sync::OnceLock::new(),
+            utf8_ml: None,
+            lit: None,
+            exact_lit: false,
+            whole_buf_ok: false,
+            backref: Some(brs),
+        }
+    }
+    fn is_backref_match(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> bool {
+        if self.line_match {
+            brs.iter().any(|br| br.matches_full(line).unwrap_or(false))
+        } else {
+            brs.iter().any(|br| br.find_span_at(line, 0, self.word).ok().flatten().is_some())
+        }
+    }
+    fn find_backref_spans(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> Vec<(usize, usize)> {
+        if self.line_match {
+            return if brs.iter().any(|br| br.matches_full(line).unwrap_or(false)) {
+                vec![(0, line.len())]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut spans = Vec::new();
+        let mut pos = 0usize;
+        while pos <= line.len() {
+            let mut best: Option<(usize, usize)> = None;
+            for br in brs {
+                if let Ok(Some((s, e))) = br.find_span_at(line, pos, self.word) {
+                    best = match best {
+                        None => Some((s, e)),
+                        Some((bs, be)) if s < bs || (s == bs && e > be) => Some((s, e)),
+                        other => other,
+                    };
+                }
+            }
+            let Some((s, e)) = best else { break };
+            spans.push((s, e));
+            pos = if e > s { e } else { next_char_pos(line, s) };
+        }
+        spans
     }
     #[inline]
     fn pick(&self, line: &[u8]) -> &Regex {
@@ -470,6 +522,9 @@ impl GrepRegex {
         false
     }
     fn find_spans(&self, line: &[u8]) -> Vec<(usize, usize)> {
+        if let Some(ref brs) = self.backref {
+            return self.find_backref_spans(brs, line);
+        }
         let re = self.pick(line);
         if !self.word {
             return re.find_iter(line).map(|m| (m.start(), m.end())).collect();
@@ -490,6 +545,9 @@ impl GrepRegex {
     }
     #[inline]
     fn is_match_ascii(&self, line: &[u8], ascii_hint: bool) -> bool {
+        if let Some(ref brs) = self.backref {
+            return self.is_backref_match(brs, line);
+        }
         if self.word {
             return self.has_word_match(line);
         }
@@ -782,43 +840,69 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     }
     // An empty -f file means no patterns, not one empty pattern. A newline in
     // a command-line pattern separates alternatives, including empty ones.
-    let mut src = String::new();
-    if o.zero { src.push_str("(?s)"); }
-    if o.icase { src.push_str("(?i)"); }
-    if o.line { src.push_str("^(?:"); }
-    let multi = patterns.len() > 1 || patterns.first().is_some_and(|p| p.contains('\n'));
-    let mut first = true;
-    for p in patterns.iter().flat_map(|p| p.split('\n')) {
-        if !first { src.push('|'); }
-        first = false;
-        if multi { src.push_str("(?:"); }
-        match o.mode {
-            'F' => src.push_str(&regex::escape(p)),
-            'E' => src.push_str(&ere_to_rust(p)),
-            'P' => src.push_str(p),
-            _ => src.push_str(&ere_to_rust(&bre_to_ere(p))),
+    let pat_lines: Vec<&str> = patterns.iter().flat_map(|p| p.split('\n')).collect();
+    let use_backref = o.mode != 'F' && !pat_lines.is_empty() && pat_lines.iter().any(|p| match o.mode {
+        'E' => crate::applets::sed::has_backref(p),
+        'P' => !p.contains("(?") && crate::applets::sed::has_backref(p),
+        _ => crate::applets::sed::has_backref(&bre_to_ere(p)),
+    });
+    let re = if use_backref {
+        let mut brs = Vec::with_capacity(pat_lines.len());
+        for p in &pat_lines {
+            let ere = match o.mode {
+                'E' | 'P' => (*p).to_string(),
+                _ => bre_to_ere(p),
+            };
+            match crate::applets::sed::BackrefRegex::compile_ere(&ere, o.icase, false) {
+                Ok(br) => brs.push(br),
+                Err(e) => {
+                    eprintln!("grep: {}", e);
+                    return 2;
+                }
+            }
         }
-        if multi { src.push(')'); }
-    }
-    if first { src.push_str(r"\b\B"); }
-    if o.line { src.push_str(")$"); }
-    let bytes_only = !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
-        && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
-    let is_plain_lit = |p: &str| {
-        !p.is_empty()
-            && !p.contains('\r')
-            && p.bytes().all(|b| b >= 0x80 || b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'/' | b'=' | b',' | b' '))
-    };
-    let (lit, exact_lit) = if !multi && !o.icase && !o.word {
-        if let Some(p) = patterns.first() {
-            if !o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
-                (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), false)
-            } else if o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
-                (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), true)
-            } else if !o.line && o.mode != 'F' {
-                if let Some(inner) = p.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
-                    if is_plain_lit(inner) {
-                        (Some(memchr::memmem::Finder::new(inner.as_bytes()).into_owned()), true)
+        GrepRegex::from_backref(brs, o.word, o.line)
+    } else {
+        let mut src = String::new();
+        if o.zero { src.push_str("(?s)"); }
+        if o.icase { src.push_str("(?i)"); }
+        if o.line { src.push_str("^(?:"); }
+        let multi = patterns.len() > 1 || patterns.first().is_some_and(|p| p.contains('\n'));
+        let mut first = true;
+        for p in &pat_lines {
+            if !first { src.push('|'); }
+            first = false;
+            if multi { src.push_str("(?:"); }
+            match o.mode {
+                'F' => src.push_str(&regex::escape(p)),
+                'E' => src.push_str(&ere_to_rust(p)),
+                'P' => src.push_str(p),
+                _ => src.push_str(&ere_to_rust(&bre_to_ere(p))),
+            }
+            if multi { src.push(')'); }
+        }
+        if first { src.push_str(r"\b\B"); }
+        if o.line { src.push_str(")$"); }
+        let bytes_only = !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
+            && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
+        let is_plain_lit = |p: &str| {
+            !p.is_empty()
+                && !p.contains('\r')
+                && p.bytes().all(|b| b >= 0x80 || b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'/' | b'=' | b',' | b' '))
+        };
+        let (lit, exact_lit) = if !multi && !o.icase && !o.word {
+            if let Some(p) = patterns.first() {
+                if !o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
+                    (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), false)
+                } else if o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
+                    (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), true)
+                } else if !o.line && o.mode != 'F' {
+                    if let Some(inner) = p.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
+                        if is_plain_lit(inner) {
+                            (Some(memchr::memmem::Finder::new(inner.as_bytes()).into_owned()), true)
+                        } else {
+                            (None, false)
+                        }
                     } else {
                         (None, false)
                     }
@@ -830,18 +914,16 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
             }
         } else {
             (None, false)
-        }
-    } else {
-        (None, false)
-    };
-    let allow_whole = !o.zero && !o.invert && (!o.line || exact_lit) && !o.word && !o.icase && !o.initial_tab && !first;
-    let re = match GrepRegex::new(src, bytes_only, o.word, lit, exact_lit, allow_whole) {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = e.to_string();
-            let short = msg.lines().last().unwrap_or("invalid regular expression").trim().to_string();
-            eprintln!("grep: {}", short.trim_start_matches("error: "));
-            return 2;
+        };
+        let allow_whole = !o.zero && !o.invert && (!o.line || exact_lit) && !o.word && !o.icase && !o.initial_tab && !first;
+        match GrepRegex::new(src, bytes_only, o.word, lit, exact_lit, allow_whole) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let short = msg.lines().last().unwrap_or("invalid regular expression").trim().to_string();
+                eprintln!("grep: {}", short.trim_start_matches("error: "));
+                return 2;
+            }
         }
     };
     let implicit_dot = files.is_empty() && o.recursive;

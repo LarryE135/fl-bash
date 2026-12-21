@@ -284,7 +284,7 @@ fn lex(s: &str) -> (Vec<T>, Vec<u32>) {
             }
         }
         if !found {
-            out.push(T::Bad("syntax error: invalid arithmetic operator", c.len() as u32));
+            out.push(T::Bad("arithmetic syntax error: invalid arithmetic operator", c.len() as u32));
             break;
         }
     }
@@ -456,7 +456,7 @@ impl P {
                         let idx = self.subscript()?;
                         Ok(E::IncDec(true, o == "++", n, idx))
                     }
-                    _ => self.err("syntax error: operand expected"),
+                    _ => self.err("arithmetic syntax error: operand expected"),
                 }
             }
             _ => self.postfix(),
@@ -493,7 +493,7 @@ impl P {
                 self.bump()?;
                 Ok(e)
             }
-            _ => self.err("syntax error: operand expected"),
+            _ => self.err("arithmetic syntax error: operand expected"),
         }
     }
 }
@@ -530,7 +530,7 @@ pub fn compile(src: &str) -> Result<Option<Compiled>, String> {
         p.check_bad()?;
         let e = p.comma()?;
         if p.i < p.t.len() {
-            return p.err("syntax error in expression");
+            return p.err("arithmetic syntax error in expression");
         }
         Ok(e)
     })();
@@ -769,7 +769,7 @@ fn binop(op: &str, l: i64, r: i64) -> Result<i64, &'static str> {
         "&" => l & r,
         "^" => l ^ r,
         "|" => l | r,
-        _ => return Err("syntax error: invalid arithmetic operator"),
+        _ => return Err("arithmetic syntax error: invalid arithmetic operator"),
     })
 }
 

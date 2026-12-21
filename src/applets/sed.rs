@@ -113,7 +113,7 @@ impl SedRegex {
 }
 
 /// Detect `\1`..`\9` outside bracket expressions `[...]`.
-fn has_backref(ere: &str) -> bool {
+pub(crate) fn has_backref(ere: &str) -> bool {
     let cs: Vec<char> = ere.chars().collect();
     let mut i = 0;
     let mut in_br = false;
@@ -249,7 +249,7 @@ enum BrInst {
 }
 
 #[derive(Clone)]
-struct BackrefRegex {
+pub(crate) struct BackrefRegex {
     prog: Vec<BrInst>,
     classes: Vec<BrClass>,
     num_groups: usize,
@@ -637,6 +637,76 @@ struct BrChoice {
 }
 
 impl BackrefRegex {
+    pub(crate) fn compile_ere(ere: &str, icase: bool, multiline: bool) -> Result<Self, String> {
+        BrParser::parse(ere, icase, multiline)
+    }
+
+    pub(crate) fn find_span_at(&self, hay: &[u8], start: usize, word: bool) -> Result<Option<(usize, usize)>, String> {
+        let mut pos = start;
+        let mut steps = 0usize;
+        let ncaps = self.num_groups + 1;
+        let mut caps = vec![None; ncaps];
+        let mut cap_starts = vec![0usize; ncaps];
+        let mut reps = vec![0usize; self.num_reps];
+        let mut rep_pos = vec![usize::MAX; self.num_reps];
+        let mut trail: Vec<BrUndo> = Vec::new();
+        let mut choices: Vec<BrChoice> = Vec::new();
+        let anchored_start = matches!(self.prog.first(), Some(BrInst::AnchorStart));
+
+        loop {
+            if (!anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
+                && (!word || !prev_is_word(hay, pos))
+            {
+                if let Some(end) = self.exec_at(
+                    hay,
+                    pos,
+                    false,
+                    word,
+                    &mut steps,
+                    &mut caps,
+                    &mut cap_starts,
+                    &mut reps,
+                    &mut rep_pos,
+                    &mut trail,
+                    &mut choices,
+                )? {
+                    return Ok(Some((pos, end)));
+                }
+            }
+            if pos >= hay.len() {
+                return Ok(None);
+            }
+            let Some((_, adv)) = next_unit(hay, pos) else {
+                return Ok(None);
+            };
+            pos += adv;
+        }
+    }
+
+    pub(crate) fn matches_full(&self, hay: &[u8]) -> Result<bool, String> {
+        let mut steps = 0usize;
+        let ncaps = self.num_groups + 1;
+        let mut caps = vec![None; ncaps];
+        let mut cap_starts = vec![0usize; ncaps];
+        let mut reps = vec![0usize; self.num_reps];
+        let mut rep_pos = vec![usize::MAX; self.num_reps];
+        let mut trail: Vec<BrUndo> = Vec::new();
+        let mut choices: Vec<BrChoice> = Vec::new();
+        Ok(self.exec_at(
+            hay,
+            0,
+            true,
+            false,
+            &mut steps,
+            &mut caps,
+            &mut cap_starts,
+            &mut reps,
+            &mut rep_pos,
+            &mut trail,
+            &mut choices,
+        )?.is_some())
+    }
+
     /// Iterative heap-backed backtracking VM for patterns with `\1..\9`.
     /// Uses O(1) native call stack regardless of input line length and reports an explicit
     /// error when the backtracking step budget (2,000,000 steps) is exceeded.
@@ -657,6 +727,8 @@ impl BackrefRegex {
                 if let Some(end) = self.exec_at(
                     hay,
                     pos,
+                    false,
+                    false,
                     &mut steps,
                     &mut caps,
                     &mut cap_starts,
@@ -684,6 +756,8 @@ impl BackrefRegex {
         &self,
         hay: &[u8],
         start_pos: usize,
+        require_end: bool,
+        require_word_end: bool,
         steps: &mut usize,
         caps: &mut [Option<(usize, usize)>],
         cap_starts: &mut [usize],
@@ -708,7 +782,13 @@ impl BackrefRegex {
                 return Err("regular expression backtracking limit exceeded".into());
             }
             match self.prog[pc] {
-                BrInst::Match => return Ok(Some(pos)),
+                BrInst::Match => {
+                    if (!require_end || pos == hay.len())
+                        && (!require_word_end || !cur_is_word(hay, pos))
+                    {
+                        return Ok(Some(pos));
+                    }
+                }
                 BrInst::Jump(t) => {
                     pc = t;
                     continue;
@@ -888,6 +968,7 @@ struct SubstCmd {
     global: bool,
     nth: usize, // 0 = default (1st unless global), >=1 = specific occurrence
     print: bool,
+    exec: bool,
     wfile: Option<String>,
 }
 
@@ -915,7 +996,10 @@ enum Action {
     BranchIf(Option<String>, bool /* on_subst */),
     Label(String),
     WriteFile(String),
+    WriteFirst(String),
     ReadFile(String),
+    ReadLine(String),
+    Exec(Option<String>),
     List,
     Zap,
     Block(Vec<Cmd>),
@@ -1256,6 +1340,41 @@ fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
     s.trim_end().to_string()
 }
 
+fn read_exec_arg(chars: &[char], pos: &mut usize) -> Option<String> {
+    skip_spaces(chars, pos);
+    if *pos >= chars.len() || matches!(chars[*pos], '\n' | '\r' | ';' | '}') {
+        return None;
+    }
+    let mut s = String::new();
+    while *pos < chars.len() {
+        let c = chars[*pos];
+        if c == '\n' {
+            *pos += 1;
+            break;
+        }
+        if c == '\r' && *pos + 1 < chars.len() && chars[*pos + 1] == '\n' {
+            *pos += 2;
+            break;
+        }
+        if c == '\\' && *pos + 1 < chars.len() {
+            if chars[*pos + 1] == '\n' {
+                s.push('\n');
+                *pos += 2;
+                continue;
+            }
+            if chars[*pos + 1] == '\r' && *pos + 2 < chars.len() && chars[*pos + 2] == '\n' {
+                s.push('\n');
+                *pos += 3;
+                continue;
+            }
+        }
+        s.push(c);
+        *pos += 1;
+    }
+    let t = s.trim_end().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
 fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
     if depth >= 128 {
         return Err("too many nested `{' blocks".into());
@@ -1366,7 +1485,10 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 Action::BranchIf(if l.is_empty() { None } else { Some(l) }, cmd_ch == 't')
             }
             'w' => Action::WriteFile(read_word_arg(chars, pos)),
+            'W' => Action::WriteFirst(read_word_arg(chars, pos)),
             'r' => Action::ReadFile(read_word_arg(chars, pos)),
+            'R' => Action::ReadLine(read_word_arg(chars, pos)),
+            'e' => Action::Exec(read_exec_arg(chars, pos)),
             'y' => {
                 if *pos >= chars.len() {
                     return Err("unterminated `y' command".into());
@@ -1390,7 +1512,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 *pos += 1;
                 let pat = parse_delimited(chars, pos, delim)?;
                 let (repl, simple_repl) = parse_repl(chars, pos, delim)?;
-                let (mut global, mut print, mut icase, mut multiline, mut nth) = (false, false, false, false, 0usize);
+                let (mut global, mut print, mut exec, mut icase, mut multiline, mut nth) = (false, false, false, false, false, 0usize);
                 let mut saw_num = false;
                 let mut in_num = false;
                 let mut wfile = None;
@@ -1428,6 +1550,10 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             in_num = true;
                             nth = nth.saturating_mul(10).saturating_add((fc as u8 - b'0') as usize);
                         }
+                        'e' => {
+                            exec = true;
+                            in_num = false;
+                        }
                         'w' => {
                             let f = read_word_arg(chars, pos);
                             if !f.is_empty() {
@@ -1451,7 +1577,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                     validate_subst_backrefs(&repl, &compiled)?;
                     Some(compiled)
                 };
-                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, wfile })
+                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, exec, wfile })
             }
             ';' | '\n' | '\r' => Action::Nop,
             other => return Err(format!("unknown command: `{}'", other)),
@@ -2016,8 +2142,10 @@ struct ExecState<'a> {
     last_re: Option<SedRegex>,
     appends: Vec<PendingAppend>,
     wfiles: Vec<(String, BufWriter<File>)>,
+    rfiles: Vec<(String, Option<BufReader<File>>)>,
     out: &'a mut dyn Write,
     src: &'a mut LineSource<'a>,
+    io: &'a Io,
     cwd: PathBuf,
 }
 
@@ -2122,6 +2250,14 @@ impl<'a> ExecState<'a> {
                 Action::Subst(sc) => {
                     if apply_subst(sc, &mut self.pat, &mut self.last_re)? {
                         self.subst_made = true;
+                        if sc.exec {
+                            let cmd_str = String::from_utf8_lossy(&self.pat).into_owned();
+                            let mut out_b = self.run_sed_exec(&cmd_str)?;
+                            if out_b.last() == Some(&self.sep) {
+                                out_b.pop();
+                            }
+                            self.pat = out_b;
+                        }
                         if sc.print {
                             let p = self.pat.clone();
                             let hs = self.had_sep;
@@ -2263,10 +2399,81 @@ impl<'a> ExecState<'a> {
                     let p = self.pat.clone();
                     self.write_to_file(f, &p)?;
                 }
+                Action::WriteFirst(f) => {
+                    let first = match memchr::memchr(self.sep, &self.pat) {
+                        Some(end) => self.pat[..end].to_vec(),
+                        None => self.pat.clone(),
+                    };
+                    self.write_to_file(f, &first)?;
+                }
                 Action::ReadFile(f) => {
-                    let p = path::resolve(&self.cwd, f);
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        self.appends.push(PendingAppend::Raw(bytes));
+                    if f == "/dev/stdin" {
+                        if let Some(ref fd0) = self.io.fds[0] {
+                            let mut bytes = Vec::new();
+                            let mut r = &**fd0;
+                            let _ = r.read_to_end(&mut bytes);
+                            if !bytes.is_empty() {
+                                self.appends.push(PendingAppend::Raw(bytes));
+                            }
+                        }
+                    } else {
+                        let p = path::resolve(&self.cwd, f);
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            self.appends.push(PendingAppend::Raw(bytes));
+                        }
+                    }
+                }
+                Action::ReadLine(f) => {
+                    let ridx = match self.rfiles.iter().position(|(k, _)| k == f) {
+                        Some(i) => i,
+                        None => {
+                            let reader = if f == "/dev/stdin" {
+                                self.io.fds[0].as_deref().and_then(|fd| fd.try_clone().ok()).map(BufReader::new)
+                            } else {
+                                File::open(path::resolve(&self.cwd, f)).ok().map(BufReader::new)
+                            };
+                            self.rfiles.push((f.clone(), reader));
+                            self.rfiles.len() - 1
+                        }
+                    };
+                    if let Some(ref mut br) = self.rfiles[ridx].1 {
+                        let mut line = Vec::new();
+                        match br.read_until(b'\n', &mut line) {
+                            Ok(0) => {
+                                self.rfiles[ridx].1 = None;
+                            }
+                            Ok(_) => {
+                                if line.last() == Some(&b'\n') {
+                                    line.pop();
+                                }
+                                self.appends.push(PendingAppend::Line(line));
+                            }
+                            Err(_) => {
+                                self.rfiles[ridx].1 = None;
+                            }
+                        }
+                    }
+                }
+                Action::Exec(cmd_opt) => {
+                    let cmd_str = match cmd_opt {
+                        Some(s) => s.clone(),
+                        None => String::from_utf8_lossy(&self.pat).into_owned(),
+                    };
+                    let out_b = self.run_sed_exec(&cmd_str)?;
+                    if cmd_opt.is_some() {
+                        if !out_b.is_empty() {
+                            if self.unterminated_out {
+                                self.out.write_all(&[self.sep]).map_err(|e| e.to_string())?;
+                                self.unterminated_out = false;
+                            }
+                            self.out.write_all(&out_b).map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        let mut out_b = out_b;
+                        if out_b.last() == Some(&self.sep) {
+                            out_b.pop();
+                        }
+                        self.pat = out_b;
                     }
                 }
                 Action::List => {
@@ -2293,6 +2500,28 @@ impl<'a> ExecState<'a> {
             idx += 1;
         }
         Ok(Flow::Next)
+    }
+
+    fn run_sed_exec(&mut self, cmd_str: &str) -> Result<Vec<u8>, String> {
+        let _ = self.out.flush();
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut c = std::process::Command::new(exe);
+        c.arg("-c").arg(cmd_str).current_dir(&self.cwd);
+        c.env_remove("FLASH_SH_APPLET");
+        crate::umask::apply_to_command(&mut c);
+        use std::process::Stdio;
+        c.stdin(match &self.io.fds[0] {
+            Some(f) => Stdio::from(f.try_clone().map_err(|e| e.to_string())?),
+            None => Stdio::null(),
+        });
+        c.stdout(Stdio::piped());
+        c.stderr(match &self.io.fds[2] {
+            Some(f) => Stdio::from(f.try_clone().map_err(|e| e.to_string())?),
+            None => Stdio::null(),
+        });
+        crate::proc::configure(&mut c);
+        let output = c.output().map_err(|e| e.to_string())?;
+        Ok(output.stdout)
     }
 }
 
@@ -2324,8 +2553,10 @@ fn run_stream(
         last_re: None,
         appends: Vec::new(),
         wfiles: Vec::new(),
+        rfiles: Vec::new(),
         out,
         src: &mut src,
+        io,
         cwd,
     };
     while let Some((line, had_sep, is_last, fname)) = st.src.next_line()? {
@@ -2458,7 +2689,7 @@ fn try_fast_subst(
             return None;
         }
         match &c.action {
-            Action::Subst(sc) if matches!(sc.re, Some(SedRegex::Fast(_))) && sc.wfile.is_none() => {}
+            Action::Subst(sc) if matches!(sc.re, Some(SedRegex::Fast(_))) && sc.wfile.is_none() && !sc.exec => {}
             _ => return None,
         }
     }
@@ -2773,6 +3004,428 @@ fn try_fast_subst(
         }
     }
 
+    // Whole-chunk SIMD `memmem` fast path for chained unconditional literal `s/pat/rep/g`
+    // (e.g. `sed -e 's/INFO/OK/g' -e 's/world/earth/g'`). Cuts strictly on `\n` (or EOF)
+    // and requires `!rep.contains(&b'\n')` so line boundaries stay invariant across steps.
+    let multi_lit: Option<Vec<(memchr::memmem::Finder<'_>, &[u8], &[u8])>> = if !quiet {
+        let mut steps = Vec::with_capacity(cmds.len());
+        let mut ok = true;
+        for c in cmds {
+            if let Action::Subst(sc) = &c.action {
+                let fast = match sc.re.as_ref().unwrap() {
+                    SedRegex::Fast(f) => f,
+                    _ => unreachable!(),
+                };
+                if !sc.print
+                    && sc.nth <= 1
+                    && sc.global
+                    && !fast.icase
+                    && !fast.raw_pat.is_empty()
+                    && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
+                {
+                    if let Some(rep) = sc.simple_repl.as_deref().filter(|r| !r.contains(&b'\n')) {
+                        steps.push((
+                            memchr::memmem::Finder::new(fast.raw_pat.as_bytes()),
+                            fast.raw_pat.as_bytes(),
+                            rep,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            ok = false;
+            break;
+        }
+        if ok { Some(steps) } else { None }
+    } else {
+        None
+    };
+
+    if let Some(ref steps) = multi_lit {
+        if line_buf.len() < 256 * 1024 {
+            line_buf.resize(256 * 1024, 0);
+        }
+        let mut buf_a: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut buf_b: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut unterminated_out = false;
+        #[derive(Clone, Copy)]
+        enum ChunkBuf { In, A, B }
+
+        for entry in files {
+            let mut raw_rd: File = match entry {
+                None => match stdin.take() {
+                    Some(f) => f,
+                    None => continue,
+                },
+                Some(p) => match File::open(p) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let msg = sed_cant_read(p, &e);
+                        if abort_on_read_err {
+                            return Some(Err(msg));
+                        }
+                        io.errf(format_args!("sed: {}\n", msg));
+                        had_read_err = true;
+                        continue;
+                    }
+                },
+            };
+            let mut valid = 0usize;
+            let mut eof = false;
+            while !eof || valid > 0 {
+                while !eof && valid < line_buf.len() {
+                    match raw_rd.read(&mut line_buf[valid..]) {
+                        Ok(0) => eof = true,
+                        Ok(n) => valid += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                    }
+                }
+                if valid == 0 {
+                    break;
+                }
+                let cut = if eof {
+                    valid
+                } else if let Some(nl) = memchr::memrchr(b'\n', &line_buf[..valid]) {
+                    nl + 1
+                } else {
+                    0
+                };
+                if cut == 0 {
+                    line_buf.resize(line_buf.len() * 2, 0);
+                    continue;
+                }
+                if unterminated_out {
+                    if let Err(e) = out.write_all(b"\n") {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                    unterminated_out = false;
+                }
+                let mut cur_buf = ChunkBuf::In;
+                for &(ref finder, pat_b, rep) in steps {
+                    let (src, dst, next_buf): (&[u8], &mut Vec<u8>, ChunkBuf) = match cur_buf {
+                        ChunkBuf::In => (&line_buf[..cut], &mut buf_a, ChunkBuf::A),
+                        ChunkBuf::A => (&buf_a, &mut buf_b, ChunkBuf::B),
+                        ChunkBuf::B => (&buf_b, &mut buf_a, ChunkBuf::A),
+                    };
+                    if let Some(first) = finder.find(src) {
+                        dst.clear();
+                        dst.extend_from_slice(&src[..first]);
+                        dst.extend_from_slice(rep);
+                        let base = first + pat_b.len();
+                        let mut last = base;
+                        for rel in finder.find_iter(&src[base..]) {
+                            let pos = base + rel;
+                            dst.extend_from_slice(&src[last..pos]);
+                            dst.extend_from_slice(rep);
+                            last = pos + pat_b.len();
+                        }
+                        dst.extend_from_slice(&src[last..]);
+                        cur_buf = next_buf;
+                    }
+                }
+                let final_chunk: &[u8] = match cur_buf {
+                    ChunkBuf::In => &line_buf[..cut],
+                    ChunkBuf::A => &buf_a,
+                    ChunkBuf::B => &buf_b,
+                };
+                if let Err(e) = out.write_all(final_chunk) {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+                if eof && cut == valid {
+                    unterminated_out = final_chunk.last().copied().is_some_and(|b| b != b'\n');
+                }
+                if cut < valid {
+                    line_buf.copy_within(cut..valid, 0);
+                }
+                valid -= cut;
+            }
+        }
+        return Some(match out.flush() {
+            Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+            Err(e) if is_broken_pipe(&e) => Ok(141),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+
+    // Zero-allocation line-by-line ping-pong fast path for multi-command `s/.../.../` scripts
+    // without `\u`/`\U`/`\l`/`\L` case conversion (covers regexes, `-n`, `p`, `nth`, `!global`, `\1`/`&`).
+    let all_no_case = cmds.iter().all(|c| {
+        matches!(&c.action, Action::Subst(sc) if !sc.repl.iter().any(|p| matches!(p, SubstRepl::Case(_))))
+    });
+    if all_no_case {
+        struct MultiStep<'a> {
+            sc: &'a SubstCmd,
+            fast: &'a FastRegex,
+            lit: Option<(memchr::memmem::Finder<'a>, &'a [u8])>,
+            utf8_locs: CaptureLocations,
+            raw_locs: Option<CaptureLocations>,
+        }
+        let mut steps: Vec<MultiStep<'_>> = Vec::with_capacity(cmds.len());
+        for c in cmds {
+            if let Action::Subst(sc) = &c.action {
+                let fast = match sc.re.as_ref().unwrap() {
+                    SedRegex::Fast(f) => f,
+                    _ => unreachable!(),
+                };
+                let lit = if !fast.icase
+                    && !fast.raw_pat.is_empty()
+                    && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
+                {
+                    Some((memchr::memmem::Finder::new(fast.raw_pat.as_bytes()), fast.raw_pat.as_bytes()))
+                } else {
+                    None
+                };
+                let utf8_locs = fast.utf8.capture_locations();
+                steps.push(MultiStep { sc, fast, lit, utf8_locs, raw_locs: None });
+            }
+        }
+        #[derive(Clone, Copy)]
+        enum LineBuf { In, Pat, Scratch }
+        let mut pat = Vec::with_capacity(4096);
+        let mut scratch = Vec::with_capacity(4096);
+        let mut unterminated = false;
+
+        for entry in files {
+            let mut rd: Box<dyn BufRead> = match entry {
+                None => match stdin.take() {
+                    Some(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                    None => continue,
+                },
+                Some(p) => match File::open(p) {
+                    Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                    Err(e) => {
+                        let msg = sed_cant_read(p, &e);
+                        if abort_on_read_err {
+                            return Some(Err(msg));
+                        }
+                        io.errf(format_args!("sed: {}\n", msg));
+                        had_read_err = true;
+                        continue;
+                    }
+                },
+            };
+            loop {
+                line_buf.clear();
+                match rd.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                }
+                let had_nl = line_buf.last() == Some(&b'\n');
+                if had_nl {
+                    line_buf.pop();
+                }
+                let mut cur_buf = LineBuf::In;
+                for step in &mut steps {
+                    let (src, dst, next_buf): (&[u8], &mut Vec<u8>, LineBuf) = match cur_buf {
+                        LineBuf::In => (line_buf.as_slice(), &mut pat, LineBuf::Pat),
+                        LineBuf::Pat => (pat.as_slice(), &mut scratch, LineBuf::Scratch),
+                        LineBuf::Scratch => (scratch.as_slice(), &mut pat, LineBuf::Pat),
+                    };
+                    let sc = step.sc;
+                    let want_nth = if sc.nth > 0 { sc.nth } else { 1 };
+                    let did = if let (Some((ref finder, pat_b)), Some(rep)) = (&step.lit, sc.simple_repl.as_deref()) {
+                        let mut idx = 0usize;
+                        let mut write_pos = 0usize;
+                        let mut search_pos = 0usize;
+                        let mut changed = false;
+                        while let Some(rel) = finder.find(&src[search_pos..]) {
+                            let ms = search_pos + rel;
+                            let me = ms + pat_b.len();
+                            idx += 1;
+                            if idx == want_nth || (sc.global && idx >= want_nth) {
+                                if !changed {
+                                    dst.clear();
+                                    changed = true;
+                                }
+                                dst.extend_from_slice(&src[write_pos..ms]);
+                                dst.extend_from_slice(rep);
+                                write_pos = me;
+                                if !sc.global {
+                                    break;
+                                }
+                            }
+                            search_pos = me;
+                        }
+                        if changed {
+                            dst.extend_from_slice(&src[write_pos..]);
+                        }
+                        changed
+                    } else if let Some(rep) = sc.simple_repl.as_deref() {
+                        let is_utf8 = src.is_ascii() || std::str::from_utf8(src).is_ok();
+                        let re = if is_utf8 { &step.fast.utf8 } else { step.fast.pick(src) };
+                        if let Some(first_m) = re.find(src) {
+                            let mut m = first_m;
+                            let mut write_pos = 0usize;
+                            let mut prev_match_end = 0usize;
+                            let mut idx = 0usize;
+                            let mut changed = false;
+                            let mut prev_nonempty = false;
+                            loop {
+                                let ms = m.start();
+                                let me = m.end();
+                                let skip_empty = ms == me && prev_nonempty && ms == prev_match_end;
+                                if !skip_empty {
+                                    idx += 1;
+                                    prev_nonempty = me > ms;
+                                    prev_match_end = me;
+                                    if idx == want_nth || (sc.global && idx >= want_nth) {
+                                        if !changed {
+                                            dst.clear();
+                                            changed = true;
+                                        }
+                                        dst.extend_from_slice(&src[write_pos..ms]);
+                                        dst.extend_from_slice(rep);
+                                        write_pos = me;
+                                        if !sc.global {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let next_pos = if ms == me {
+                                    match advance_after_empty(src, me, is_utf8) {
+                                        Some(np) => np,
+                                        None => break,
+                                    }
+                                } else {
+                                    me
+                                };
+                                if next_pos > src.len() {
+                                    break;
+                                }
+                                match re.find_at(src, next_pos) {
+                                    Some(nm) => m = nm,
+                                    None => break,
+                                }
+                            }
+                            if changed {
+                                dst.extend_from_slice(&src[write_pos..]);
+                            }
+                            changed
+                        } else {
+                            false
+                        }
+                    } else {
+                        let is_utf8 = src.is_ascii() || std::str::from_utf8(src).is_ok();
+                        let (re, locs) = if is_utf8 {
+                            (&step.fast.utf8, &mut step.utf8_locs)
+                        } else {
+                            let r = step.fast.pick(src);
+                            let l = step.raw_locs.get_or_insert_with(|| r.capture_locations());
+                            (r, l)
+                        };
+                        if let Some(first_m) = re.captures_read(locs, src) {
+                            let mut m = first_m;
+                            let mut write_pos = 0usize;
+                            let mut prev_match_end = 0usize;
+                            let mut idx = 0usize;
+                            let mut changed = false;
+                            let mut prev_nonempty = false;
+                            loop {
+                                let ms = m.start();
+                                let me = m.end();
+                                let skip_empty = ms == me && prev_nonempty && ms == prev_match_end;
+                                if !skip_empty {
+                                    idx += 1;
+                                    prev_nonempty = me > ms;
+                                    prev_match_end = me;
+                                    if idx == want_nth || (sc.global && idx >= want_nth) {
+                                        if !changed {
+                                            dst.clear();
+                                            changed = true;
+                                        }
+                                        dst.extend_from_slice(&src[write_pos..ms]);
+                                        let _ = write_repl_locs(&sc.repl, locs, src, dst);
+                                        write_pos = me;
+                                        if !sc.global {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let next_pos = if ms == me {
+                                    match advance_after_empty(src, me, is_utf8) {
+                                        Some(np) => np,
+                                        None => break,
+                                    }
+                                } else {
+                                    me
+                                };
+                                if next_pos > src.len() {
+                                    break;
+                                }
+                                match re.captures_read_at(locs, src, next_pos) {
+                                    Some(nm) => m = nm,
+                                    None => break,
+                                }
+                            }
+                            if changed {
+                                dst.extend_from_slice(&src[write_pos..]);
+                            }
+                            changed
+                        } else {
+                            false
+                        }
+                    };
+                    if did {
+                        cur_buf = next_buf;
+                        if sc.print {
+                            let out_b: &[u8] = match cur_buf {
+                                LineBuf::In => line_buf.as_slice(),
+                                LineBuf::Pat => pat.as_slice(),
+                                LineBuf::Scratch => scratch.as_slice(),
+                            };
+                            let res = (|| -> std::io::Result<()> {
+                                if unterminated {
+                                    out.write_all(b"\n")?;
+                                    unterminated = false;
+                                }
+                                out.write_all(out_b)?;
+                                if had_nl {
+                                    out.write_all(b"\n")?;
+                                } else if !out_b.is_empty() {
+                                    unterminated = true;
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = res {
+                                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                            }
+                        }
+                    }
+                }
+                if !quiet {
+                    let out_b: &[u8] = match cur_buf {
+                        LineBuf::In => line_buf.as_slice(),
+                        LineBuf::Pat => pat.as_slice(),
+                        LineBuf::Scratch => scratch.as_slice(),
+                    };
+                    let res = (|| -> std::io::Result<()> {
+                        if unterminated {
+                            out.write_all(b"\n")?;
+                            unterminated = false;
+                        }
+                        out.write_all(out_b)?;
+                        if had_nl {
+                            out.write_all(b"\n")?;
+                        } else if !out_b.is_empty() {
+                            unterminated = true;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                }
+            }
+        }
+        return Some(match out.flush() {
+            Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+            Err(e) if is_broken_pipe(&e) => Ok(141),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+
     let mut last_re: Option<SedRegex> = None;
     let mut pat = Vec::with_capacity(4096);
     let mut unterminated = false;
@@ -3022,6 +3675,117 @@ fn try_fast_range_print(
     })
 }
 
+/// Fast path for `sed '/re/d'`, `sed '/re/!d'`, `sed -n '/re/p'`, `sed -n '/re/!p'`
+/// (single regex-addressed Delete/Print, newline-delimited). Reuses a single line buffer
+/// and uses SIMD `memchr::memmem::Finder` for literal ASCII patterns.
+fn try_fast_regex_filter(
+    cmds: &[Cmd],
+    quiet: bool,
+    sep: u8,
+    files: &[Option<PathBuf>],
+    stdin: Option<File>,
+    out: &mut dyn Write,
+    io: &Io,
+    abort_on_read_err: bool,
+) -> Option<Result<i32, String>> {
+    if sep != b'\n' || cmds.len() != 1 {
+        return None;
+    }
+    let c = &cmds[0];
+    if c.addr.end.is_some() {
+        return None;
+    }
+    let emit_on_match = match (&c.action, quiet) {
+        (Action::Delete, false) => c.addr.negate,
+        (Action::Print, true) => !c.addr.negate,
+        _ => return None,
+    };
+    let Some(Addr::Regex(Some(SedRegex::Fast(f)))) = &c.addr.start else {
+        return None;
+    };
+    enum FastMatcher<'a> {
+        Lit(memchr::memmem::Finder<'a>),
+        Re(&'a FastRegex),
+    }
+    let lit_pat: Option<&str> = if !f.icase && !f.multiline {
+        match crate::applets::grep::parse_simple_re(&f.raw_pat) {
+            Some(crate::applets::grep::SimpleRe::Contains(s)) if !s.is_empty() && s.is_ascii() => Some(s),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let matcher = match lit_pat {
+        Some(s) => FastMatcher::Lit(memchr::memmem::Finder::new(s.as_bytes())),
+        None => FastMatcher::Re(f.as_ref()),
+    };
+
+    let mut stdin = stdin;
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut unterminated_out = false;
+    let mut had_read_err = false;
+
+    for entry in files {
+        let mut rd: Box<dyn BufRead> = match entry {
+            None => match stdin.take() {
+                Some(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                None => continue,
+            },
+            Some(p) => match File::open(p) {
+                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                Err(e) => {
+                    let msg = sed_cant_read(p, &e);
+                    if abort_on_read_err {
+                        return Some(Err(msg));
+                    }
+                    io.errf(format_args!("sed: {}\n", msg));
+                    had_read_err = true;
+                    continue;
+                }
+            },
+        };
+        loop {
+            line_buf.clear();
+            match rd.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+            }
+            let had_nl = line_buf.last() == Some(&b'\n');
+            let sb = if had_nl { &line_buf[..line_buf.len() - 1] } else { &line_buf[..] };
+            let matched = match &matcher {
+                FastMatcher::Lit(finder) => finder.find(sb).is_some(),
+                FastMatcher::Re(re) => re.pick(sb).is_match(sb),
+            };
+            if matched == emit_on_match {
+                let res = (|| -> std::io::Result<()> {
+                    if unterminated_out {
+                        out.write_all(b"\n")?;
+                        unterminated_out = false;
+                    }
+                    if had_nl {
+                        out.write_all(&line_buf)?;
+                    } else {
+                        out.write_all(sb)?;
+                        if !sb.is_empty() {
+                            unterminated_out = true;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+            }
+        }
+    }
+    Some(match out.flush() {
+        Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+        Err(e) if is_broken_pipe(&e) => Ok(141),
+        Err(e) => Err(e.to_string()),
+    })
+}
+
 #[allow(dead_code)]
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     run_with_locale(args, io, cwd, false)
@@ -3202,6 +3966,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
             let mut unterminated = false;
             let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true)
                 .or_else(|| try_fast_range_print(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
+                .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
             {
                 Some(res) => res,
                 None => run_stream(&mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated),
@@ -3315,6 +4080,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
     let mut unterminated_out = false;
     let r = match try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
         .or_else(|| try_fast_range_print(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
+        .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
     {
         Some(res) => res,
         None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out),

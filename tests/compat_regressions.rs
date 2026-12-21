@@ -2143,3 +2143,393 @@ printf '%s' '-0' | jq -c '[., -., length]'
         "6\n{\"k\":0,\"nk\":-0,\"big\":100000000000000000000,\"f\":1.50,\"e\":1E+2,\"s\":\"hi\\\"\\\\\\n\\u0001中\",\"a\":2}\n[-0,0,-0]\n",
     );
 }
+
+#[test]
+fn v111_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. Bash 5.3 arithmetic syntax error wording
+    w.check(
+        &[
+            "-c",
+            r#"
+{ let 'x=1+'; echo "rc=$?"; [[ 1+ -eq 1 ]]; echo "rc=$?"; (echo $((1 2))); (echo $((1 @ 2))); } 2>&1 | sed 's/^[^:]*: line [0-9]*: //'
+"#,
+        ],
+        0,
+        "let: x=1+: arithmetic syntax error: operand expected (error token is \"+\")\nrc=1\n[[: 1+: arithmetic syntax error: operand expected (error token is \"+\")\nrc=1\n1 2: arithmetic syntax error in expression (error token is \"2\")\n1 @ 2: arithmetic syntax error: invalid arithmetic operator (error token is \"@ 2\")\n",
+    );
+
+    // 2. sed r /dev/stdin, e [cmd], R, W, and regex filter fast paths (/re/d, /re/!d, -n /re/p, -n /re/!p)
+    w.check(
+        &[
+            "-c",
+            r#"
+echo x > sx.txt
+seq 1 4 | { read -r a; sed 'r /dev/stdin' sx.txt; read -r b; echo "r:$a:[$b]"; }
+seq 1 4 | { read -r a; sed '1e read q; echo q=$q' sx.txt; read -r b; echo "e:$a:$b"; }
+printf 'echo from_pat\n' | sed 'e'
+printf 'L1\nL2\n' > sr.txt
+printf 'A\nB\nC\n' | sed 'R sr.txt'
+printf 'first\nsecond\n' | sed -n 'N;W sw.out'; cat sw.out
+printf 'ok1\nERR1\nok2\nERR2' > rf.txt
+sed '/ERR/d' rf.txt | tr '\n' ','; echo
+sed '/ERR/!d' rf.txt | tr '\n' ','; echo
+sed -n '/ERR/p' rf.txt | tr '\n' ','; echo
+sed -n '/^ok/p' rf.txt | tr '\n' ','; echo
+sed -n '/ERR/!p' rf.txt | tr '\n' ','; echo
+"#,
+        ],
+        0,
+        "x\n2\n3\n4\nr:1:[]\nq=2\nx\ne:1:3\nfrom_pat\nA\nL1\nB\nL2\nC\nfirst\nok1,ok2,\nERR1,ERR2\nERR1,ERR2\nok1,ok2,\nok1,ok2,\n",
+    );
+
+    // 3. awk FPAT & patsplit POSIX leftmost-longest alternation + split() fast path + a[$k] += x
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '1,"hello, world",3\n' | awk 'BEGIN{FPAT="([^,]+)|(\"[^\"]+\")"} {print NF, "<"$1">", "<"$2">", "<"$3">"}'
+awk 'BEGIN{
+  n = patsplit("1,\"a,b\",3", p, "([^,]+)|(\"[^\"]+\")", seps)
+  print n, p[1], p[2], p[3], "|" seps[1] "|"
+  n = split("a,,b,", x, ",")
+  print n, "["x[1]"]["x[2]"]["x[3]"]["x[4]"]"
+  a[1] = "p:q:r"
+  n = split(a[1], a, ":")
+  print n, a[1], a[2], a[3]
+  n = split("  foo   bar\tbaz ", w, " ")
+  print n, w[1], w[2], w[3]
+  IGNORECASE = 1
+  n = split("aXbXc", ci, "x")
+  print n, ci[1], ci[2], ci[3]
+}'
+printf 'k1,10\nk2,5\nk1,7\n' | awk -F, '{a[$1]+=$2} END{print a["k1"], a["k2"]}'
+"#,
+        ],
+        0,
+        "3 <1> <\"hello, world\"> <3>\n3 1 \"a,b\" 3 |,|\n4 [a][][b][]\n3 p q r\n3 foo bar baz\n3 a b c\n17 5\n",
+    );
+
+    // 4. cut -c ASCII fast path & UTF-8 fallback + head reusable buffer across multiple files & stdin seek-back
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'abcdefg\n中文测试123\n' | cut -c2-4
+printf '1\n2\n3\n' > h1.txt
+printf 'a\nb\nc\n' > h2.txt
+head -q -n 2 h1.txt h2.txt | tr '\n' ','; echo
+{ head -n 2; cat; } < h1.txt | tr '\n' ','; echo
+"#,
+        ],
+        0,
+        "bcd\n文测试\n1,2,a,b,\n1,2,3,\n",
+    );
+
+    // 5. jq F::Object in-place fast path, empty, Cartesian product, computed key, pretty-print
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '%s\n%s\n' '{"id":1,"score":10,"extra":true}' '{"id":2,"score":20,"extra":false}' | FLASH_SH_JQ=builtin jq -c '{id, score}'
+printf '{"k":"foo","v":9}' | FLASH_SH_JQ=builtin jq -c '{(.k): .v}'
+printf 'null' | FLASH_SH_JQ=builtin jq -c '{a: empty, b: 1}'
+printf 'null' | FLASH_SH_JQ=builtin jq -c '{a: (1,2), b: (3,4)}' | tr '\n' '|' ; echo
+"#,
+        ],
+        0,
+        "{\"id\":1,\"score\":10}\n{\"id\":2,\"score\":20}\n{\"foo\":9}\n{\"a\":1,\"b\":3}|{\"a\":1,\"b\":4}|{\"a\":2,\"b\":3}|{\"a\":2,\"b\":4}|\n",
+    );
+}
+
+#[test]
+fn v111_deep_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. awk dynamic ARGV/ARGC mutation + split() sequential reuse & alias safety
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'f1_line\n' > af1.txt
+printf 'f2_line\n' > af2.txt
+awk 'BEGIN{ARGV[1]=""} {print FILENAME ":" $0}' af1.txt af2.txt
+awk 'BEGIN{delete ARGV[1]} {print FILENAME ":" $0}' af1.txt af2.txt
+awk 'BEGIN{ARGV[1]="af2.txt"; ARGC=2} {print FILENAME ":" $0}'
+printf 'from_stdin\n' | awk 'BEGIN{ARGV[1]=""} {print FILENAME ":" $0}' af1.txt
+printf 'from_stdin\n' | awk '{print x ":" $0}' x=42
+awk 'BEGIN{
+  n1 = split("10,20,30,40", a, ",")
+  saved = a[1]
+  n2 = split("5,6,7,8", a, ",")
+  print n1, n2, saved, a[1] + 100, a[4]
+  n3 = split("99,88", a, ",")
+  print n3, length(a), ("3" in a), a[1], a[2]
+  a["extra"] = "z"
+  n4 = split("p:q:r:s:t", a, ":")
+  print n4, length(a), ("extra" in a), a[5]
+  n5 = split("", a, ",")
+  print n5, length(a)
+}'
+"#,
+        ],
+        0,
+        concat!(
+            "af2.txt:f2_line\n",
+            "af2.txt:f2_line\n",
+            "af2.txt:f2_line\n",
+            "-:from_stdin\n",
+            "42:from_stdin\n",
+            "4 4 10 105 8\n",
+            "2 2 0 99 88\n",
+            "5 5 0 t\n",
+            "0 0\n",
+        ),
+    );
+
+    // 2. grep BRE/ERE backreferences with -i, -v, -o, -w, -x, -n, -c, multi -e, invalid \2
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'aa\nab\nbb\naba\n' | grep '\(.\)\1' | tr '\n' ','; echo
+printf 'aa\nab\nbb\naba\n' | grep -E '(.)\1' | tr '\n' ','; echo
+printf 'aA\nab\nBb\n' | grep -iE '(.)\1' | tr '\n' ','; echo
+printf 'aa\nab\nbb\n' | grep -vE '(.)\1'
+printf '11aa22\n' | grep -oE -e '([a-z])\1' -e '([0-9])\1' | tr '\n' ','; echo
+printf 'foo aa bar\naaa\n_aa_\n-aa-\n' | grep -wE '(.)\1' | tr '\n' '|'; echo
+printf 'aa\naaa\nabab\naba\n' | grep -xE '(.*)\1' | tr '\n' ','; echo
+printf 'ab\n' | grep -xE 'a|ab'
+printf 'one\ntwo two\nthree\n' | grep -nE '([a-z]+) \1'
+printf 'aa\nab\nbb\n' | grep -cE '(.)\1'
+printf 'aa\n' | grep -E '(.)\2' 2>/dev/null; echo "bad=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "aa,bb,\n",
+            "aa,bb,\n",
+            "aA,Bb,\n",
+            "ab\n",
+            "11,aa,22,\n",
+            "foo aa bar|-aa-|\n",
+            "aa,abab,\n",
+            "ab\n",
+            "2:two two\n",
+            "2\n",
+            "bad=2\n",
+        ),
+    );
+
+    // 3. diff -s / --report-identical-files / -qs / -rs / -sb / stdin
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'hello\n' > ds1.txt
+printf 'hello\n' > ds2.txt
+printf 'hello   \n' > ds3.txt
+diff -s ds1.txt ds2.txt
+diff --report-identical-files -q ds1.txt ds2.txt
+diff -sb ds1.txt ds3.txt
+diff -s - - </dev/null
+mkdir -p dd1 dd2
+printf 'same\n' > dd1/a; printf 'same\n' > dd2/a
+printf 'left\n' > dd1/b; printf 'right\n' > dd2/b
+diff -rqs dd1 dd2; echo "rc=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "Files ds1.txt and ds2.txt are identical\n",
+            "Files ds1.txt and ds2.txt are identical\n",
+            "Files ds1.txt and ds3.txt are identical\n",
+            "Files - and - are identical\n",
+            "Files dd1/a and dd2/a are identical\n",
+            "Files dd1/b and dd2/b differ\n",
+            "rc=1\n",
+        ),
+    );
+
+    // 4. sort -t, numeric exact/inexact ties & multi-key mixed exact/inexact PreKey::Num
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'r1,b,10\nr2,a,10\nr3,b,2\nr4,a,20\n' | sort -t, -k3,3n | tr '\n' '|' ; echo
+printf 'r1,b,10\nr2,a,10\nr3,b,2\nr4,a,20\n' | sort -t, -k2,2 -k3,3nr | tr '\n' '|' ; echo
+printf 'k,1000000000000000\nk,1000000000000000.1\nk,999999999999999.9\n' | sort -t, -k1,1 -k2,2n | tr '\n' '|' ; echo
+printf 'a,10000000000000000\nb,10000000000000001\n' | sort -u -t, -k2,2n | wc -l | tr -d ' '
+printf 'a,10\nb,10\nc,2\n' | sort -u -t, -k2,2n | tr '\n' '|' ; echo
+"#,
+        ],
+        0,
+        concat!(
+            "r3,b,2|r1,b,10|r2,a,10|r4,a,20|\n",
+            "r4,a,20|r2,a,10|r1,b,10|r3,b,2|\n",
+            "k,999999999999999.9|k,1000000000000000|k,1000000000000000.1|\n",
+            "2\n",
+            "c,2|a,10|\n",
+        ),
+    );
+
+    // 5. sed multi-command fast paths (whole-chunk chained literal g + ping-pong regex/nth/print/capture)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'foo world\nbar\n' | sed -e 's/foo/bar/g' -e 's/bar/BAZ/g' -e 's/world/EARTH/g' | tr '\n' '|' ; echo
+printf 'foo' > sm1.txt; printf 'bar' > sm2.txt
+sed -e 's/foo/FOO/g' -e 's/bar/BAR/g' sm1.txt sm2.txt | tr '\n' '|' ; echo
+printf 'a a a\nb b\n' | sed -e 's/a/X/2' -e 's/X/Y/g' | tr '\n' '|' ; echo
+printf 'num 123\ntext\n' | sed -n -e 's/[0-9]\+/[&]/p' -e 's/\[123\]/OK/p' | tr '\n' '|' ; echo
+printf 'ab\n' | sed -e 's/^/[/g' -e 's/$/]/g'
+"#,
+        ],
+        0,
+        concat!(
+            "BAZ EARTH|BAZ|\n",
+            "FOO|BAR\n",
+            "a Y a|b b|\n",
+            "num [123]|num OK|\n",
+            "[ab]\n",
+        ),
+    );
+}
+
+#[test]
+fn v111_r3_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. awk sprintf/printf zero-alloc integer/string formatting + bitwise + systime/strftime/mktime + sub backslash fix
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{
+  printf "[%04d][%-5d][%+05d][%#x][%#06X][%o][%4.2s][%-4s]\n", 42, -7, 9, 255, 10, 64, "hello", "hi"
+  print sprintf("%s:%04d:%#x", "grp1", 7, 31)
+  print and(12, 10), and(15, 7, 3), or(1, 2, 4), xor(12, 10), compl(0), and(compl(1), 7), lshift(1, 4), rshift(32, 2)
+  t = mktime("2023 11 14 22 13 20", 1)
+  print t, strftime("%Y-%m-%d %H:%M:%S", t, 1), mktime("bad"), (systime() > 1700000000)
+  s1 = "abc"; sub(/b/, "\\\\", s1)
+  s2 = "abc"; sub(/b/, "\\&", s2)
+  s3 = "abc"; sub(/b/, "\\\\&", s3)
+  s4 = "abc"; sub(/b/, "\\\\\\&", s4)
+  print s1, s2, s3, s4
+}'
+"#,
+        ],
+        0,
+        concat!(
+            "[0042][-7   ][+0009][0xff][0X000A][100][  he][hi  ]\n",
+            "grp1:0007:0x1f\n",
+            "8 3 7 6 9007199254740991 6 16 8\n",
+            "1700000000 2023-11-14 22:13:20 -1 1\n",
+            "a\\\\c a&c a\\bc a\\&c\n",
+        ),
+    );
+
+    // 2. sed GNU s///e evaluation flag (with & without hit, combined with -n / p)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'hello\nnope\nworld\n' | sed -e 's/hello/echo [HI_1]/e' -e 's/world/echo [HI_2]/e'
+printf 'hello\nnope\n' | sed -n 's/hello/echo EVAL_P/ep'
+"#,
+        ],
+        0,
+        "[HI_1]\nnope\n[HI_2]\nEVAL_P\n",
+    );
+
+    // 3. diff -I (--ignore-matching-lines) and -c / -C N (context diff format)
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'ts: 100\nbody\n' > di1; printf 'ts: 200\nbody\n' > di2
+diff -I '^ts:' di1 di2; echo "i0=$?"
+diff -q -I '^ts:' di1 di2; echo "iq=$?"
+diff -s -I '^ts:' di1 di2
+printf 'ts: 100\nleft\n' > di3; printf 'ts: 200\nright\n' > di4
+diff -I '^ts:' -u di3 di4 | grep -E '^(@@|[-+][^-+])'; echo "i1=${PIPESTATUS[0]}"
+printf 'a\nb\nc\nd\n' > dc1; printf 'a\nB\nc\nd\ne\n' > dc2
+diff -c dc1 dc2 | sed '1,2s/\t.*//'
+printf 'a\nb\nc\n' > dd1; printf 'a\nc\n' > dd2
+diff -c dd1 dd2 | sed '1,2s/\t.*//'
+diff -C 1 dd2 dd1 | sed '1,2s/\t.*//'
+"#,
+        ],
+        0,
+        concat!(
+            "i0=0\n",
+            "iq=0\n",
+            "Files di1 and di2 are identical\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-ts: 100\n",
+            "-left\n",
+            "+ts: 200\n",
+            "+right\n",
+            "i1=1\n",
+            "*** dc1\n",
+            "--- dc2\n",
+            "***************\n",
+            "*** 1,4 ****\n",
+            "  a\n",
+            "! b\n",
+            "  c\n",
+            "  d\n",
+            "--- 1,5 ----\n",
+            "  a\n",
+            "! B\n",
+            "  c\n",
+            "  d\n",
+            "+ e\n",
+            "*** dd1\n",
+            "--- dd2\n",
+            "***************\n",
+            "*** 1,3 ****\n",
+            "  a\n",
+            "- b\n",
+            "  c\n",
+            "--- 1,2 ----\n",
+            "*** dd2\n",
+            "--- dd1\n",
+            "***************\n",
+            "*** 1,2 ****\n",
+            "--- 1,3 ----\n",
+            "  a\n",
+            "+ b\n",
+            "  c\n",
+        ),
+    );
+
+    // 4. jq built-in array & string filters (sort/sort_by/group_by/unique/unique_by/min/max/flatten/reverse/any/all/split/join/etc.)
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+printf '[3,1,2,1]' | jq -c '[sort, unique, reverse, min, max, first, last, nth(2)]'
+printf '[{"k":"b","v":2},{"k":"a","v":3},{"k":"b","v":1}]' | jq -c '[(sort_by(.k, .v) | map(.v)), (group_by(.k) | map(length)), (unique_by(.k) | map(.k)), min_by(.v).v, max_by(.v).v]'
+printf '[[1,[2,3]],[4]]' | jq -c '[flatten, flatten(1)]'
+printf '[1,2,3]' | jq -c '[any(. > 2), all(. > 0), all(. > 1)]'
+printf '"Hello,World"' | jq -c '[ascii_downcase, ascii_upcase, startswith("He"), endswith("ld"), ltrimstr("Hello,"), rtrimstr(",World"), (split(",") | join("-"))]'
+printf '["42", 7]' | jq -c 'map(tonumber)'
+printf '{"a":1,"b":[2,3]}' | jq -c '[contains({"b":[3]}), ([3] | inside([2,3])), ([9] | inside([2,3])), contains({"a":2})]'
+"#,
+        ],
+        0,
+        concat!(
+            "[[1,1,2,3],[1,2,3],[1,2,1,3],1,3,3,1,2]\n",
+            "[[3,1,2],[1,2],[\"a\",\"b\"],1,3]\n",
+            "[[1,2,3,4],[1,[2,3],4]]\n",
+            "[true,true,false]\n",
+            "[\"hello,world\",\"HELLO,WORLD\",true,true,\"World\",\"Hello\",\"Hello-World\"]\n",
+            "[42,7]\n",
+            "[true,true,false,false]\n",
+        ),
+    );
+}

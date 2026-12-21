@@ -573,6 +573,8 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut st = 0;
     let mut header = show_hdr.then_some(true);
+    let mut hbuf: Vec<u8> = Vec::new();
+    let multi_files = files.len() > 1;
     for f in files {
         let file = match range_input(f, io, cwd, "head", &mut out, &mut header, !neg && count == 0) {
             Ok(Some(file)) => file,
@@ -714,27 +716,38 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 })();
                 return Ok(wr);
             }
-            let mut rd = BufReader::with_capacity(64 * 1024, fref);
+            if hbuf.is_empty() {
+                hbuf.resize(if multi_files { 8 * 1024 } else { 64 * 1024 }, 0);
+            }
+            let mut fr = fref;
+            let mut seek_back: i64 = 0;
             let wr = (|| -> std::io::Result<()> {
                 while left > 0 {
-                    let buf = rd.fill_buf()?;
-                    if buf.is_empty() { break; }
-                    let mut take = buf.len();
-                    for pos in memchr::memchr_iter(sep, buf) {
+                    let n = match fr.read(&mut hbuf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let chunk = &hbuf[..n];
+                    let mut take = n;
+                    for pos in memchr::memchr_iter(sep, chunk) {
                         left -= 1;
-                        if left == 0 { take = pos + 1; break; }
+                        if left == 0 {
+                            take = pos + 1;
+                            break;
+                        }
                     }
-                    out.write_all(&buf[..take])?;
-                    rd.consume(take);
+                    out.write_all(&chunk[..take])?;
+                    if left == 0 && take < n {
+                        seek_back = (n - take) as i64;
+                        break;
+                    }
                 }
                 Ok(())
             })();
-            if f == "-" {
-                let unread = rd.buffer().len() as i64;
-                if unread > 0 {
-                    let mut fr = fref;
-                    let _ = fr.seek(SeekFrom::Current(-unread));
-                }
+            if f == "-" && seek_back > 0 {
+                let _ = fr.seek(SeekFrom::Current(-seek_back));
             }
             Ok(wr)
         })();
@@ -1596,14 +1609,15 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
     if let Some(d) = delim {
         let mut field_no = 0usize;
         let mut st = 0usize;
-        for (i, &b) in line.iter().enumerate() {
-            if b == d {
-                if field_no == sidx { start_span = Some((st, i)); }
-                if eidx == Some(field_no) { end_span = Some((st, i)); }
-                if field_no >= stop_at { break; }
+        for i in memchr::memchr_iter(d, line) {
+            if field_no == sidx { start_span = Some((st, i)); }
+            if eidx == Some(field_no) { end_span = Some((st, i)); }
+            if field_no >= stop_at {
                 field_no += 1;
-                st = i + 1;
+                break;
             }
+            field_no += 1;
+            st = i + 1;
         }
         if start_span.is_none() && field_no == sidx {
             start_span = Some((st, line.len()));
@@ -1654,6 +1668,44 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
         },
     };
     if start >= end { b"" } else { &line[start..end] }
+}
+
+#[inline]
+fn leading_num_exact(b: &[u8]) -> (f64, bool) {
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
+    let start = i;
+    let neg = i < b.len() && b[i] == b'-';
+    if neg { i += 1; }
+    let dig_start = i;
+    let mut int_val: u64 = 0;
+    let mut dot = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            if !dot && i - dig_start < 15 {
+                int_val = int_val * 10 + (c - b'0') as u64;
+            }
+            i += 1;
+        } else if c == b'.' && !dot {
+            dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !dot {
+        let ndig = i - dig_start;
+        if ndig == 0 {
+            return (0.0, true);
+        }
+        if ndig <= 15 {
+            let v = int_val as f64;
+            return (if neg { -v } else { v }, true);
+        }
+    }
+    let n = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    (n, false)
 }
 
 fn leading_num(b: &[u8]) -> (f64, usize) {
@@ -1759,11 +1811,15 @@ fn cmp_num_key(lines: &[&[u8]], ia: u32, ib: u32, key: Option<&KeySpec>, delim: 
 fn cmp_num_rec(
     lines: &[&[u8]], a: (u64, u32), b: (u64, u32),
     key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
-    key_rev: bool, stable: bool, line_rev: bool,
+    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool,
 ) -> Ordering {
     a.0.cmp(&b.0).then_with(|| {
-        let ord = cmp_num_key(lines, a.1, b.1, key, delim, ignore_blanks);
-        let ord = if key_rev { ord.reverse() } else { ord };
+        let ord = if all_exact {
+            Ordering::Equal
+        } else {
+            let o = cmp_num_key(lines, a.1, b.1, key, delim, ignore_blanks);
+            if key_rev { o.reverse() } else { o }
+        };
         if ord != Ordering::Equal {
             ord
         } else if stable {
@@ -1779,23 +1835,23 @@ fn cmp_num_rec(
 fn par_sort_num(
     lines: &[&[u8]], src: &mut [(u64, u32)], tmp: &mut [(u64, u32)], depth: u8,
     key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
-    key_rev: bool, stable: bool, line_rev: bool,
+    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool,
 ) {
     if depth == 0 || src.len() < 32_768 {
-        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, key, delim, ignore_blanks, key_rev, stable, line_rev));
+        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact));
         return;
     }
     let mid = src.len() / 2;
     let (sa, sb) = src.split_at_mut(mid);
     let (ta, tb) = tmp.split_at_mut(mid);
     std::thread::scope(|s| {
-        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev));
-        par_sort_num(lines, sa, ta, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev);
+        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact));
+        par_sort_num(lines, sa, ta, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact);
         let _ = h.join();
     });
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while i < sa.len() && j < sb.len() {
-        if cmp_num_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, key_rev, stable, line_rev) != Ordering::Greater {
+        if cmp_num_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact) != Ordering::Greater {
             tmp[k] = sa[i];
             i += 1;
         } else {
@@ -2019,7 +2075,7 @@ pub fn cmp_file_version(a: &[u8], b: &[u8]) -> Ordering {
 /// Pre-computed Schwartzian sort key (computed once per line instead of O(N log N) times).
 enum PreKey<'a> {
     Raw(&'a [u8]),
-    Num(f64, &'a [u8]),
+    Num(f64, &'a [u8], bool),
     GenNum(u8, f64),
     Month(u8),
     Rand(u64, &'a [u8]),
@@ -2034,7 +2090,8 @@ impl<'a> PreKey<'a> {
             while slice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { slice = &slice[1..]; }
         }
         if fl.numeric {
-            PreKey::Num(leading_num(slice).0, slice)
+            let (v, exact) = leading_num_exact(slice);
+            PreKey::Num(v, slice, exact)
         } else if fl.general_num {
             let (cls, v) = parse_general_num(slice);
             PreKey::GenNum(cls, v)
@@ -2064,8 +2121,10 @@ impl<'a> PreKey<'a> {
     fn cmp_with(&self, other: &Self, reverse: bool) -> Ordering {
         let ord = match (self, other) {
             (PreKey::Raw(a), PreKey::Raw(b)) => a.cmp(b),
-            (PreKey::Num(a, sa), PreKey::Num(b, sb)) => {
-                a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| cmp_num_str(sa, sb))
+            (PreKey::Num(a, sa, ea), PreKey::Num(b, sb, eb)) => {
+                a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| {
+                    if *ea && *eb { Ordering::Equal } else { cmp_num_str(sa, sb) }
+                })
             }
             (PreKey::GenNum(ca, a), PreKey::GenNum(cb, b)) => {
                 ca.cmp(cb).then_with(|| if *ca == 2 { a.partial_cmp(b).unwrap_or(Ordering::Equal) } else { Ordering::Equal })
@@ -2751,27 +2810,34 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
         };
         if width == 1 && single.numeric && lines.len() <= u32::MAX as usize {
             let mut recs: Vec<(u64, u32)> = Vec::with_capacity(lines.len());
+            let mut all_exact = true;
             if let Some(k) = keys.first() {
                 for (idx, &line) in lines.iter().enumerate() {
-                    let v = leading_num(extract_key(line, k, delim, single.ignore_blanks)).0;
+                    let (v, ex) = leading_num_exact(extract_key(line, k, delim, single.ignore_blanks));
+                    all_exact &= ex;
                     recs.push((f64_sort_key(v, single.reverse), idx as u32));
                 }
             } else {
                 for (idx, &line) in lines.iter().enumerate() {
-                    let v = leading_num(line).0;
+                    let (v, ex) = leading_num_exact(line);
+                    all_exact &= ex;
                     recs.push((f64_sort_key(v, single.reverse), idx as u32));
                 }
             }
             let depth = par_depth(recs.len());
             let ks_ref = keys.first();
             if depth == 0 {
-                par_sort_num(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
+                par_sort_num(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact);
             } else {
                 let mut tmp = vec![(0u64, 0u32); recs.len()];
-                par_sort_num(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
+                par_sort_num(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact);
             }
             if unique {
-                recs.dedup_by(|a, b| a.0 == b.0 && cmp_num_key(&lines, a.1, b.1, ks_ref, delim, single.ignore_blanks) == Ordering::Equal);
+                if all_exact {
+                    recs.dedup_by(|a, b| a.0 == b.0);
+                } else {
+                    recs.dedup_by(|a, b| a.0 == b.0 && cmp_num_key(&lines, a.1, b.1, ks_ref, delim, single.ignore_blanks) == Ordering::Equal);
+                }
             }
             if let Some(k) = eff_limit { recs.truncate(k); }
             lines = recs.into_iter().map(|(_, i)| lines[i as usize]).collect();
@@ -3555,7 +3621,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
                         write_byte_ranges(&buf, &ranges, odel, &mut out)?;
                         out.write_all(&[sep])
                     }
-                    'c' if c_locale => {
+                    'c' if c_locale || buf.is_ascii() => {
                         write_byte_ranges(&buf, &ranges, odel, &mut out)?;
                         out.write_all(&[sep])
                     }

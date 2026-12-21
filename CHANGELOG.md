@@ -2,6 +2,41 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.1] - 2026-12-21
+
+### Added & Fixed
+- **Bash 5.3 arithmetic diagnostics (`src/arith.rs`)**:
+  - Aligned arithmetic syntax error strings with Bash 5.3 (`arithmetic syntax error: operand expected`, `arithmetic syntax error in expression`, `arithmetic syntax error: invalid arithmetic operator`).
+- **GNU `sed` extensions (`src/applets/sed.rs`)**:
+  - Added `r /dev/stdin` (reading from live `io.fds[0]`), GNU `e [command]` (`Action::Exec`), GNU `s///e` evaluation flag, GNU `R filename` (line-by-line read), and GNU `W filename` (first-line write), fixing local Conformance cases `p4-defer-sed-r-stdin` and `p4-defer-sed-e`.
+- **`grep` backreferences `\1`..`\9` (`src/applets/grep.rs`, `src/applets/sed.rs`)**:
+  - Shared `sed`'s bounded iterative heap-stack `BackrefRegex` engine with `grep` (supporting BRE `\(.\)\1`, ERE `(.)\1`, PCRE `(.)\1`, `-i`, `-v`, `-o`, `-w`, `-x`, `-n`, `-c`, multiple `-e` independent capture groups, and exit `2` on invalid backreferences) with zero overhead on non-backreference patterns.
+- **`awk` gawk time/bitwise built-ins, dynamic `ARGV`/`ARGC`, POSIX `FPAT` & `sub` escapes (`src/applets/awk.rs`)**:
+  - Added `systime()`, `strftime([fmt [, ts [, utc]]])` (reusing `sys_ops` timezone/date engine with `ENVIRON["TZ"]`), `mktime(datespec [, utc])`, and bitwise `and`/`or`/`xor` (variadic 2+ args), `compl`, `lshift`, `rshift`.
+  - Replaced static input file list with live `ARGV[1..ARGC]` iteration (supporting `ARGV[i] = ""`, `delete ARGV[i]`, dynamic `ARGC` mutation, `var=value` assignments, and single stdin fallback).
+  - Fixed POSIX ERE leftmost-longest top-level `|` alternation in `FPAT` and `patsplit`, and aligned `sub`/`gsub` `\\` replacement rules with POSIX/gawk (`\\` collapses only before `&`).
+- **`diff` `-s`, `-I RE`, and `-c` / `-C N` context format (`src/applets/diff.rs`)**:
+  - Added `-s` / `--report-identical-files`, `-I RE` / `--ignore-matching-lines=RE` (multiple patterns, BRE + `-i`, integrated with `-q`/`-s`/`-u`/`-c`/normal), and POSIX context diff `-c` / `-C N` / `--context[=N]`.
+- **Built-in `jq` high-frequency array & string filters (`src/applets/jq.rs`)**:
+  - Added `sort`, `sort_by(f)`, `group_by(f)`, `unique`, `unique_by(f)`, `reverse`, `min`/`max`/`min_by(f)`/`max_by(f)`, `flatten`/`flatten(n)`, `any`/`all` (0-arg & 1-arg), `first`/`last`/`nth(n)`, `values`, `ascii_downcase`/`ascii_upcase`, `tonumber`, `startswith`/`endswith`, `ltrimstr`/`rtrimstr`, `split`/`join`, and `contains`/`inside` (preserving all 10 intentional `UNSUPPORTED` guardrails in `tests/jq/run.py`).
+
+### Performance
+- **`awk` `split()`, `printf`/`sprintf`, and associative accumulation (`src/applets/awk.rs`)**:
+  - Added sequential slot reuse (`OrdMap::seq_len` + `Rc::get_mut` copy-on-write buffer reuse) and single-byte/`" "` fast path in `split()` (`awk split()` CSV 200k `392.9 → 97.6 ms`, **4.02×**, `0.14×` gawk).
+  - Rewrote `sprintf_into` to borrow `&Val` (zero clones) and format integers/strings/floats directly via stack buffers, extended `try_printf_simple` to `%[-+ #0]*[0-9]*[diuxXo]` across both `printf` and `sprintf`, and reused `Interp::fmt_args` (`awk printf "%s:%04d\n"` 200k `186.2 → 62.1 ms`, **3.00×**; `awk sprintf("%s:%04d")` 200k `217.3 → 90.1 ms`, **2.41×**).
+  - Added borrowed-key `a[$k] += x` accumulation (`awk` 50-group 200k `59.0 → 49.9 ms`, **1.18×**).
+- **`sed` regex filters & multi-`-e` substitutions (`src/applets/sed.rs`)**:
+  - Added `try_fast_regex_filter` for `/re/d`, `/re/!d`, `-n '/re/p'`, `-n '/re/!p'` with SIMD `memmem` for literal patterns (`sed '/ERROR/d'` 150k `60.9 → 33.1 ms`, **1.84×**; `sed -n '/ERROR/p'` 150k `52.6 → 30.8 ms`, **1.71×**).
+  - Added 256 KiB whole-chunk SIMD ping-pong fast path for chained literal `s/a/b/g` (`sed -e 's/INFO/OK/g' -e 's/world/earth/g'` 150k `79.3 → 31.3 ms`, **2.53×**, `0.09×` GNU `sed`) and zero-allocation line-by-line ping-pong fast path for general multi-`-e` substitutions (multi-`-e` regex 150k `99.6 → 64.1 ms`, **1.55×**).
+- **`sort`, `cut`, `head`, and `jq` hot paths (`src/applets/{text,jq}.rs`)**:
+  - Switched `sort` delimited key scan to SIMD `memchr_iter` and added lossless 15-digit `leading_num_exact` tie-break bypass (`sort -u -t, -k3,3n` 200k `98.2 → 45.6 ms`, **2.15×**; `sort -t, -k3,3n` 200k `91.8 → 57.0 ms`, **1.61×**).
+  - Added ASCII fast path for `cut -c` (`cut -c1-20` 150k `61.3 → 38.7 ms`, **1.58×**, `0.09×` GNU `cut`), reusable buffer across multi-file `head`, and in-place single-value `JObj` construction + slice-copy indent in `jq` (`jq -c '{id,score}'` 50k `115.0 → 99.8 ms`, **1.15×**).
+- **Zero new Cargo dependencies** (17 Windows crates / 18 total in `Cargo.lock`); Windows x64 Dist (`BUILD_STD=1`): **2,131,456 B** (2.03 MiB).
+
+### Verification
+- Added integration tests `v111_compat_and_perf_regressions`, `v111_deep_compat_and_perf_regressions`, and `v111_r3_compat_and_perf_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **83/83** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 35 integration, 0 warnings), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **908/908** `compat-edge --suite all` (`exact: 867`, **0 regressions**), **886/886** `--no-inproc` (`exact: 853`, **0 regressions**), **462/490** local Windows Dist Conformance (**+2 fixed** vs `v1.1.0` Dist, `new_fail: 0`), and **12/12** paired `v1.1.0` Dist vs `v1.1.1` Dist A/B benchmarks all accelerated (**1.15×–4.02×**, `0.09×–0.35×` vs Git Bash / GNU).
+
 ## [1.1.0] - 2026-12-21
 
 ### Added & Fixed
