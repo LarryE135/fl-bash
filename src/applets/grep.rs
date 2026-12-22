@@ -343,7 +343,215 @@ struct GrepRegex {
     lit: Option<memchr::memmem::Finder<'static>>,
     exact_lit: bool,
     whole_buf_ok: bool,
+    whole_only_ok: bool,
+    posix_alts: Option<Vec<Regex>>,
     backref: Option<Vec<crate::applets::sed::BackrefRegex>>,
+}
+
+/// Expand top-level and non-repeated parenthesized alternations in a POSIX ERE into individual
+/// candidate ERE patterns (up to `max` branches) while keeping capture group numbering intact.
+/// Returns `None` if there is no `|`, if any alternation is inside a repeating quantifier
+/// (`*`, `+`, `{`), or if the expansion exceeds `max`.
+pub(crate) fn expand_posix_alts(ere: &str, max: usize) -> Option<Vec<String>> {
+    if !ere.contains('|') {
+        return None;
+    }
+    let expanded = expand_alts_rec(ere, max)?;
+    if expanded.len() <= 1 { None } else { Some(expanded) }
+}
+
+fn split_top_alts(s: &str) -> Vec<&str> {
+    let bs = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b'[' && bs.get(i + 1) == Some(&b':') {
+                i += 2;
+                while i + 1 < bs.len() && !(bs[i] == b':' && bs[i + 1] == b']') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(i + 1) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if bs.get(i + 1) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'|' if depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn expand_alts_rec(s: &str, max: usize) -> Option<Vec<String>> {
+    let top = split_top_alts(s);
+    if top.len() > 1 {
+        let mut out = Vec::new();
+        for branch in top {
+            let sub = expand_alts_rec(branch, max)?;
+            if out.len() + sub.len() > max {
+                return None;
+            }
+            out.extend(sub);
+        }
+        return Some(out);
+    }
+    if !s.contains('|') {
+        return Some(vec![s.to_string()]);
+    }
+    let bs = s.as_bytes();
+    let mut acc: Vec<String> = vec![String::new()];
+    let mut lit_start = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b'[' && bs.get(i + 1) == Some(&b':') {
+                i += 2;
+                while i + 1 < bs.len() && !(bs[i] == b':' && bs[i + 1] == b']') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            if bs.get(i + 1) == Some(&b'^') {
+                i += 1;
+            }
+            if bs.get(i + 1) == Some(&b']') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            // Find matching ')'
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut ic = false;
+            while j < bs.len() && depth > 0 {
+                let c = bs[j];
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if ic {
+                    if c == b'[' && bs.get(j + 1) == Some(&b':') {
+                        j += 2;
+                        while j + 1 < bs.len() && !(bs[j] == b':' && bs[j + 1] == b']') {
+                            j += 1;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if c == b']' {
+                        ic = false;
+                    }
+                } else {
+                    match c {
+                        b'[' => {
+                            ic = true;
+                            if bs.get(j + 1) == Some(&b'^') { j += 1; }
+                            if bs.get(j + 1) == Some(&b']') { j += 1; }
+                        }
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            let close = j - 1;
+            let inner = &s[i + 1..close];
+            if inner.contains('|') {
+                // Reject (?...) special groups or repeating quantifiers (*, +, {) on alternating groups.
+                if inner.starts_with('?') {
+                    return None;
+                }
+                let q = bs.get(j).copied();
+                if matches!(q, Some(b'*' | b'+' | b'{')) {
+                    return None;
+                }
+                let has_opt = q == Some(b'?');
+                let suffix = if has_opt { ")?" } else { ")" };
+                let end_pos = if has_opt { j + 1 } else { j };
+                let prefix = &s[lit_start..i];
+                let inner_alts = expand_alts_rec(inner, max)?;
+                if acc.len().saturating_mul(inner_alts.len()) > max {
+                    return None;
+                }
+                let mut next = Vec::with_capacity(acc.len() * inner_alts.len());
+                for base in &acc {
+                    for ia in &inner_alts {
+                        let mut item = String::with_capacity(base.len() + prefix.len() + ia.len() + 3);
+                        item.push_str(base);
+                        item.push_str(prefix);
+                        item.push('(');
+                        item.push_str(ia);
+                        item.push_str(suffix);
+                        next.push(item);
+                    }
+                }
+                acc = next;
+                lit_start = end_pos;
+                i = end_pos;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if lit_start < s.len() {
+        let tail = &s[lit_start..];
+        for item in &mut acc {
+            item.push_str(tail);
+        }
+    }
+    Some(acc)
 }
 
 #[inline]
@@ -414,6 +622,7 @@ impl GrepRegex {
         lit: Option<memchr::memmem::Finder<'static>>,
         exact_lit: bool,
         allow_whole: bool,
+        posix_alts: Option<Vec<Regex>>,
     ) -> Result<Self, regex::Error> {
         let utf8 = regex::bytes::RegexBuilder::new(&src)
             .multi_line(false)
@@ -430,6 +639,13 @@ impl GrepRegex {
                 )
             });
         let whole_buf_ok = allow_whole && (lit.is_some() || can_ml);
+        let whole_only_ok = whole_buf_ok
+            && posix_alts.is_none()
+            && !exact_lit
+            && !src.contains('^')
+            && !src.contains('$')
+            && !utf8.is_match(b"\n")
+            && !src.as_bytes().iter().any(|&b| b < 0x20);
         let utf8_ml = if whole_buf_ok && lit.is_none() && (src.contains('^') || src.contains('$')) {
             regex::bytes::RegexBuilder::new(&src)
                 .multi_line(true)
@@ -439,7 +655,7 @@ impl GrepRegex {
         } else {
             None
         };
-        Ok(Self { utf8, src, bytes_only, word, line_match: false, bytes: std::sync::OnceLock::new(), utf8_ml, lit, exact_lit, whole_buf_ok, backref: None })
+        Ok(Self { utf8, src, bytes_only, word, line_match: false, bytes: std::sync::OnceLock::new(), utf8_ml, lit, exact_lit, whole_buf_ok, whole_only_ok, posix_alts, backref: None })
     }
     fn from_backref(brs: Vec<crate::applets::sed::BackrefRegex>, word: bool, line_match: bool) -> Self {
         let utf8 = Regex::new(r"\b\B").unwrap();
@@ -454,6 +670,8 @@ impl GrepRegex {
             lit: None,
             exact_lit: false,
             whole_buf_ok: false,
+            whole_only_ok: false,
+            posix_alts: None,
             backref: Some(brs),
         }
     }
@@ -524,6 +742,36 @@ impl GrepRegex {
     fn find_spans(&self, line: &[u8]) -> Vec<(usize, usize)> {
         if let Some(ref brs) = self.backref {
             return self.find_backref_spans(brs, line);
+        }
+        if let Some(ref alts) = self.posix_alts {
+            let mut spans = Vec::new();
+            let mut pos = 0usize;
+            while pos <= line.len() {
+                let mut best: Option<(usize, usize)> = None;
+                for alt in alts {
+                    let mut p = pos;
+                    while p <= line.len() {
+                        let Some(m) = alt.find_at(line, p) else { break };
+                        let (s, e) = (m.start(), m.end());
+                        if self.word && (is_word_before(line, s) || is_word_after(line, e)) {
+                            p = next_char_pos(line, s);
+                            continue;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some((bs, be)) => s < bs || (s == bs && e > be),
+                        };
+                        if better {
+                            best = Some((s, e));
+                        }
+                        break;
+                    }
+                }
+                let Some((s, e)) = best else { break };
+                spans.push((s, e));
+                pos = if e > s { e } else { next_char_pos(line, s) };
+            }
+            return spans;
         }
         let re = self.pick(line);
         if !self.word {
@@ -916,7 +1164,53 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
             (None, false)
         };
         let allow_whole = !o.zero && !o.invert && (!o.line || exact_lit) && !o.word && !o.icase && !o.initial_tab && !first;
-        match GrepRegex::new(src, bytes_only, o.word, lit, exact_lit, allow_whole) {
+        // POSIX ERE/BRE leftmost-longest alternation for `-o` / `--color`: expand `|` branches
+        // into separate compiled candidates so `a|aa` or `a(b|bc)` picks the longest match at
+        // the leftmost start position instead of Rust regex's Perl leftmost-first branch.
+        let posix_alts = if (o.only || o.color) && !matches!(o.mode, 'F' | 'P') && !first {
+            let mut branches: Vec<String> = Vec::new();
+            let mut ok = true;
+            for p in &pat_lines {
+                let ere = if o.mode == 'E' { (*p).to_string() } else { bre_to_ere(p) };
+                if let Some(exp) = expand_posix_alts(&ere, 64) {
+                    if branches.len() + exp.len() > 64 {
+                        ok = false;
+                        break;
+                    }
+                    branches.extend(exp);
+                } else {
+                    if branches.len() + 1 > 64 {
+                        ok = false;
+                        break;
+                    }
+                    branches.push(ere);
+                }
+            }
+            if ok && branches.len() > 1 {
+                let mut compiled = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let mut bsrc = String::new();
+                    if o.zero { bsrc.push_str("(?s)"); }
+                    if o.icase { bsrc.push_str("(?i)"); }
+                    if o.line { bsrc.push_str("^(?:"); }
+                    bsrc.push_str(&ere_to_rust(&b));
+                    if o.line { bsrc.push_str(")$"); }
+                    match regex::bytes::RegexBuilder::new(&bsrc).multi_line(false).unicode(!bytes_only).build() {
+                        Ok(r) => compiled.push(r),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok { Some(compiled) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match GrepRegex::new(src, bytes_only, o.word, lit, exact_lit, allow_whole, posix_alts) {
             Ok(r) => r,
             Err(e) => {
                 let msg = e.to_string();
@@ -1515,9 +1809,13 @@ fn grep_stream(
         && !o.quiet && o.max.is_none();
     let whole_buf_mode = !binary && re.whole_buf_ok && !o.has_context && !o.only && !o.color
         && !o.byte_offset && o.max.is_none() && !o.list_non;
+    let whole_only_mode = !binary && o.only && !o.invert && !o.color && !o.has_context
+        && !o.byte_offset && !o.number && !show_name && !o.zero && o.max.is_none()
+        && !o.count && !o.list && !o.list_non && !o.quiet && re.whole_only_ok;
     let whole_file = rd.is_whole();
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_ascii = true;
+    let mut only_buf: Vec<u8> = if whole_only_mode { Vec::with_capacity(64 * 1024 + 256) } else { Vec::new() };
     if !skip_scan {
         loop {
             let avail = match rd.fill_buf() {
@@ -1529,6 +1827,91 @@ fn grep_stream(
             let chunk_ascii = re.lit.is_some() || re.bytes_only || avail.is_ascii();
             let mut pos = 0usize;
             let mut stop: Option<Result<bool, ()>> = None;
+
+            // Whole-buffer SIMD fast path for `grep -o` (streams 256 KiB chunks directly via
+            // `find_iter` without per-line splitting or per-line Vec allocation).
+            if whole_only_mode {
+                if !carry.is_empty() {
+                    if let Some(rel) = memchr::memchr(b'\n', avail) {
+                        carry.extend_from_slice(&avail[..rel]);
+                        let nread = carry.len() + 1;
+                        let asc = carry_ascii && chunk_ascii;
+                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        carry.clear();
+                        carry_ascii = true;
+                        pos = rel + 1;
+                        match act {
+                            Ok(LineAct::Continue) => {}
+                            Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                            Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                            Err(()) => { stop = Some(Err(())); }
+                        }
+                    } else {
+                        carry_ascii &= chunk_ascii;
+                        carry.extend_from_slice(avail);
+                        pos = avail.len();
+                    }
+                }
+                if stop.is_none() && pos < avail.len() && carry.is_empty() {
+                    let slice = &avail[pos..];
+                    let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+                    if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
+                        if let Some(last_nl) = memchr::memrchr(b'\n', slice) {
+                            let complete = &slice[..=last_nl];
+                            only_buf.clear();
+                            if let Some(ref finder) = re.lit {
+                                let needle = finder.needle();
+                                for _ in finder.find_iter(complete) {
+                                    state.count += 1;
+                                    only_buf.extend_from_slice(needle);
+                                    only_buf.push(b'\n');
+                                    if only_buf.len() >= 64 * 1024 {
+                                        if out.write_all(&only_buf).is_err() {
+                                            stop = Some(Err(()));
+                                            break;
+                                        }
+                                        only_buf.clear();
+                                        *any_printed = true;
+                                    }
+                                }
+                            } else {
+                                for m in re.utf8.find_iter(complete) {
+                                    state.count += 1;
+                                    only_buf.extend_from_slice(m.as_bytes());
+                                    only_buf.push(b'\n');
+                                    if only_buf.len() >= 64 * 1024 {
+                                        if out.write_all(&only_buf).is_err() {
+                                            stop = Some(Err(()));
+                                            break;
+                                        }
+                                        only_buf.clear();
+                                        *any_printed = true;
+                                    }
+                                }
+                            }
+                            if stop.is_none() && !only_buf.is_empty() {
+                                if out.write_all(&only_buf).is_err() {
+                                    stop = Some(Err(()));
+                                } else {
+                                    *any_printed = true;
+                                }
+                                only_buf.clear();
+                            }
+                            pos += last_nl + 1;
+                            if stop.is_none() && pos < avail.len() {
+                                carry_ascii = chunk_ascii;
+                                carry.extend_from_slice(&avail[pos..]);
+                                pos = avail.len();
+                            }
+                            rd.consume(pos);
+                            if let Some(Err(())) = stop {
+                                return Err(());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
 
             // Whole-buffer SIMD fast path: scan entire newline-terminated chunk without
             // splitting non-matching lines; computes line numbers only on matching hits.

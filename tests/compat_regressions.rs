@@ -2533,3 +2533,370 @@ printf '{"a":1,"b":[2,3]}' | jq -c '[contains({"b":[3]}), ([3] | inside([2,3])),
         ),
     );
 }
+
+#[test]
+fn v112_perf_goal_regressions() {
+    let w = Work::new();
+
+    // 1. awk: dense integer arrays (order, holes, leading-zero string keys, split reuse),
+    //    fixed-point %.2f tie-breaking, substr/index/tolower/toupper, ERE gsub, field comparisons.
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN {
+  for (i = 0; i < 5; i++) a[i] = i * 10
+  delete a[2]
+  a[2] = 99
+  s = ""; for (k in a) s = s k ":" a[k] ","
+  print "dense_hole=" length(a) "|" s
+
+  b[1] = "one"; b["01"] = "z1"
+  print "lead0=" length(b) "|" b[1] "|" b["01"]
+
+  c[5] = "e"; c[2] = "b"; c[8] = "h"
+  s = ""; for (k in c) s = s k ","
+  print "ooo=" s
+
+  split("10,20,30,40", sp, ",")
+  print "sp1=" length(sp) ":" sp[3]
+  split("7,8", sp, ",")
+  print "sp2=" length(sp) ":" sp[2] ":" (3 in sp)
+  sp["x"] = 99
+  print "sp3=" length(sp) ":" sp[1] ":" sp["x"]
+  split("", sp, ",")
+  print "sp4=" length(sp)
+
+  printf "fp=%.2f|%.2f|%.2f|%.2f|%+07.2f|%-7.2f|\n", 0.295, 0.285, 1.255, 0.005, 3.5, 3.5
+  idx = 2; st = "abcdef"
+  print "sub_ord=" substr(st, idx++, idx) ":" idx
+  print "utf8=" index("αβγδ", "γ") "|" tolower("ÄÖÜABC") "|" toupper("äöüabc")
+}'
+printf 'INFO a INFO\nWARN b\n10,20\n,nonnum\n' | awk -F, '
+  { gsub(/INFO/, "OK"); print "g:" $0 }
+  $1 > 5 { print "gt:" $1 }
+  $2 == "nonnum" { print "eq:" $2 }
+  $9 > 0 { print "bad9" }
+'
+"#,
+        ],
+        0,
+        concat!(
+            "dense_hole=5|0:0,1:10,3:30,4:40,2:99,\n",
+            "lead0=2|one|z1\n",
+            "ooo=5,2,8,\n",
+            "sp1=4:30\n",
+            "sp2=2:8:0\n",
+            "sp3=3:7:99\n",
+            "sp4=0\n",
+            "fp=0.29|0.28|1.25|0.01|+003.50|3.50   |\n",
+            "sub_ord=bcd:3\n",
+            "utf8=3|äöüabc|ÄÖÜABC\n",
+            "g:OK a OK\n",
+            "gt:OK a OK\n",
+            "g:WARN b\n",
+            "gt:WARN b\n",
+            "g:10,20\n",
+            "gt:10\n",
+            "g:,nonnum\n",
+            "eq:nonnum\n",
+        ),
+    );
+
+    // 2. sed: ASCII & Unicode y/// (dup first-wins, multi-file unterminated), single-match lit,
+    //    ^/$ anchors, chunk-safe regex & fixed-prefix capture, dot/POSIX newline safety, addressed s///.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a世b界c\n' | sed 'y/abc/XYZ/'
+printf 'aba\n' | sed 'y/aa/bc/'
+printf 'αβ\n' | sed 'y/αβ/ΑΒ/'
+printf 'ab' > yf1; printf 'cd\n' > yf2; sed 'y/abcd/ABCD/' yf1 yf2
+printf 'INFO 1 INFO\nWARN 2\n' | sed 's/INFO/OK/'
+printf 'a\n\nb' | sed 's/^/>/'; printf '\n'
+printf 'a\n\nb' | sed 's/$/</'; printf '\n'
+printf 'req=12 req=34\nnone\n' | sed -E 's/req=([0-9]+)/id=\1/'
+printf 'req=12 req=34\n' | sed -E 's/req=([0-9]+)/id=\1/g'
+printf 'a12b a34b\n' | sed -E 's/a([0-9]+)b/[\1]/g'
+printf 'L1:err here\nL2:keep\n' | sed 's/:err.*/:OK/'
+printf 'a  b\nc\td\n' | sed -E 's/[[:space:]]+/_/g'
+printf 'ERROR world world\nINFO world\n' | sed '/ERROR/s/world/EARTH/g'
+printf 'ERROR world\nINFO world\n' | sed '/ERROR/!s/world/MOON/g'
+"#,
+        ],
+        0,
+        concat!(
+            "X世Y界Z\n",
+            "bbb\n",
+            "ΑΒ\n",
+            "AB\nCD\n",
+            "OK 1 INFO\nWARN 2\n",
+            ">a\n>\n>b\n",
+            "a<\n<\nb<\n",
+            "id=12 req=34\nnone\n",
+            "id=12 id=34\n",
+            "[12] [34]\n",
+            "L1:OK\nL2:keep\n",
+            "a_b\nc_d\n",
+            "ERROR EARTH EARTH\nINFO world\n",
+            "ERROR world\nINFO MOON\n",
+        ),
+    );
+
+    // 3. read multi-variable fast path (single non-ws IFS, trailing single delim, ws IFS, UTF-8, readonly).
+    w.check(
+        &[
+            "-c",
+            r#"
+for line in '1,2,' '1,2,,' '1,2,3,' ',2' ',' ',,' '1' 'α,β,γ'; do
+  IFS=, read -r a b <<< "$line"
+  printf '[%s|%s]\n' "$a" "$b"
+done
+read -r x y z <<< '  p   q   r  s  '
+printf '[%s|%s|%s]\n' "$x" "$y" "$z"
+(readonly rv=orig; IFS=, read -r a rv <<< '1,2' 2>/dev/null; echo "ro=$?:$a:$rv")
+"#,
+        ],
+        0,
+        concat!(
+            "[1|2]\n",
+            "[1|2,,]\n",
+            "[1|2,3,]\n",
+            "[|2]\n",
+            "[|]\n",
+            "[|]\n",
+            "[1|]\n",
+            "[α|β,γ]\n",
+            "[p|q|r  s]\n",
+            "ro=1:1:orig\n",
+        ),
+    );
+
+    // 4. command substitution fast path (echo, printf, basename, dirname, pwd) + side-effect/subshell guardrails.
+    w.check(
+        &[
+            "-c",
+            r#"
+v=42
+echo "$(echo "hi $v")|$(echo -n ok)|$(basename /a/b/file.txt .txt)|$(dirname /a/b/file.txt)"
+echo "$(printf '%s=%04d' key 7)|$(printf '%d' -0)|$(printf '%d' 010)|$(printf '%-4s' x)"
+x=1; y=$(printf '%n' x); echo "pctn=$x:$y"
+echo "sub=$BASH_SUBSHELL:$(echo $BASH_SUBSHELL)"
+echo prev >/dev/null; echo "last=$(echo foo bar):$_"
+a=0; b=$(echo $((a=99))); echo "arith=$a:$b"
+declare -n nr=v; echo "nref=$(echo $nr)"
+echo() { printf 'OV:%s\n' "$*"; }; echo "fn=$(echo hi)"; unset -f echo
+(set -u; u=$(echo "$UNSET_VAR_V112" 2>/dev/null); echo "nu=$?")
+"#,
+        ],
+        0,
+        concat!(
+            "hi 42|ok|file|/a/b\n",
+            "key=0007|0|8|x   \n",
+            "pctn=1:\n",
+            "sub=0:1\n",
+            "last=foo bar:prev\n",
+            "arith=0:99\n",
+            "nref=42\n",
+            "OV:fn=OV:hi\n",
+            "nu=1\n",
+        ),
+    );
+
+    // 5. jq fast paths ({id,score}, leaf index, map(.score+=1), group_by+add, join) + sort 2-key ties & high precision.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+printf '{"id":1,"score":5,"x":9}\n{"id":2,"score":10,"x":8}\n' | jq -c '{id, score}'
+printf '5\n' | jq -c '{a: .x?}'
+printf '[{"score":1},{"x":2}]' | jq -c 'map(.score += 1)'
+printf '[{"k":"b","v":2},{"k":"a","v":3},{"k":"b","v":4}]' | jq -c 'group_by(.k) | map({k: .[0].k, t: (map(.v) | add)})'
+printf '[1, -0, 2.5, null, true, "hi"]' | jq -r 'join(",")'
+printf 'a,g2,10\nb,g1,10000000000000000001\nc,g1,10000000000000000002\nd,g2,2\ne,g2,10.0\nonly1\n' | sort -t, -k2,2 -k3,3nr
+"#,
+        ],
+        0,
+        concat!(
+            "{\"id\":1,\"score\":5}\n",
+            "{\"id\":2,\"score\":10}\n",
+            "[{\"score\":2},{\"x\":2,\"score\":1}]\n",
+            "[{\"k\":\"a\",\"t\":3},{\"k\":\"b\",\"t\":6}]\n",
+            "1,-0,2.5,,true,hi\n",
+            "only1\n",
+            "c,g1,10000000000000000002\n",
+            "b,g1,10000000000000000001\n",
+            "a,g2,10\n",
+            "e,g2,10.0\n",
+            "d,g2,2\n",
+        ),
+    );
+}
+
+#[test]
+fn v112_perf_r2_and_compat_regressions() {
+    let w = Work::new();
+
+    // 1. awk: -0.0 formatting, gsub/gensub empty-match, POSIX leftmost-longest alternation,
+    //    length(toupper/tolower/substr) including Unicode expansion (ß -> SS), index, and a[$1]=$2.
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{printf "%.2f|%.0f|%.2e|%.2g|%d\n", -0.0, -0.0, -0.0, -0.0, -0.0}'
+awk 'BEGIN{s="ab"; n=gsub(/x*/, "-", s); print n, s; t="a"; m=gsub(/a*/, "X", t); print m, t}'
+awk 'BEGIN{print gensub(/x*/, "-", "g", "ab")}'
+printf 'aa\nabcd\n' | awk '{print match($0, /a|aa|ab|abcd/), RSTART, RLENGTH}'
+printf 'aa\n' | awk '{s=$0; sub(/(a|aa)/, "<&>", s); print s; print gensub(/(a|aa)/, "<\\1>", "g", $0)}'
+printf 'id1,grp4,10,HelloWorld\nid2,grp9,20,ß\n' | awk -F, '{print length(toupper($2)), length(tolower($4)), length(toupper($4)), length(substr($4,2,5)), index($0,"grp4")}'
+printf 'k1,v1\nk2,v2\n' > j1.csv
+printf 'k1,w1\nk3,w3\nk2,w2\n' > j2.csv
+awk -F, 'NR==FNR{a[$1]=$2; next} $1 in a{print $1, a[$1], $2}' j1.csv j2.csv
+"#,
+        ],
+        0,
+        concat!(
+            "-0.00|-0|-0.00e+00|-0|0\n",
+            "3 -a-b-\n",
+            "1 X\n",
+            "-a-b-\n",
+            "1 1 2\n",
+            "1 1 4\n",
+            "<aa>\n",
+            "<aa>\n",
+            "4 10 10 5 5\n",
+            "4 1 2 0 0\n",
+            "k1 v1 w1\n",
+            "k2 v2 w2\n",
+        ),
+    );
+
+    // 2. sed & grep: POSIX leftmost-longest alternation + grep -o whole-buf fast path.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'aa\nabcd\n' | sed -E 's/(a|aa)/<\1>/g'
+printf 'aa\nabcd\n' | sed -E 's/a|aa|ab|abcd/[&]/g'
+printf 'aa\nabcd\n' | sed -E '/a/s/a|aa/X/g'
+printf 'aa\nabcd\n' | grep -Eo 'a|aa|ab|abcd'
+printf 'abc\n' | grep -Eo 'a(b|bc)'
+printf 'user=u1 user=u22\nno match\nuser=u333' | grep -oE 'user=u[0-9]+'
+"#,
+        ],
+        0,
+        concat!(
+            "<aa>\n<a>bcd\n",
+            "[aa]\n[abcd]\n",
+            "X\nXbcd\n",
+            "aa\nabcd\n",
+            "abc\n",
+            "user=u1\nuser=u22\nuser=u333\n",
+        ),
+    );
+
+    // 3. read readonly variable semantics (status 2 for non-last, 1 for last/only/-a, no `read: ` prefix).
+    w.check(
+        &[
+            "-c",
+            r#"
+(readonly a=old; b=prev; read -r a b <<< 'x y' 2>e1; rc=$?; err=$(<e1); echo "nonlast=$rc:$a:$b"; case "$err" in *"read: "*) echo BAD_PFX;; *"a: readonly variable"*) echo OK_ERR;; esac)
+(readonly b=old; a=prev; read -r a b <<< 'x y' 2>e2; rc=$?; err=$(<e2); echo "last=$rc:$a:$b"; case "$err" in *"read: "*) echo BAD_PFX;; *"b: readonly variable"*) echo OK_ERR;; esac)
+(readonly arr=old; read -r -a arr <<< 'x y' 2>e3; rc=$?; err=$(<e3); echo "arr=$rc"; case "$err" in *"read: "*) echo BAD_PFX;; *"arr: readonly variable"*) echo OK_ERR;; esac)
+(read -r 1bad <<< 'x' 2>e4; rc=$?; err=$(<e4); echo "inv=$rc"; case "$err" in *"read: \`1bad': not a valid identifier"*) echo OK_INV;; esac)
+"#,
+        ],
+        0,
+        concat!(
+            "nonlast=2:old:prev\n",
+            "OK_ERR\n",
+            "last=1:x:old\n",
+            "OK_ERR\n",
+            "arr=1\n",
+            "OK_ERR\n",
+            "inv=1\n",
+            "OK_INV\n",
+        ),
+    );
+
+    // 4. [[ =~ ]] POSIX leftmost-longest alternation + BASH_REMATCH in-place reuse & truncation.
+    w.check(
+        &[
+            "-c",
+            r#"
+[[ aa =~ (a|aa) ]]; echo "${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ abcd =~ (ab|abc|abcd) ]]; echo "${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ foobar =~ foo(ba|bar)? ]]; echo "${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ a1b2 =~ (a)([0-9])(b)([0-9]) ]]; echo "len=${#BASH_REMATCH[@]}:${BASH_REMATCH[4]}"
+[[ user=u42 =~ user=u([0-9]+) ]]; echo "len=${#BASH_REMATCH[@]}:${BASH_REMATCH[1]}:${BASH_REMATCH[4]}"
+[[ nomatch =~ xyz ]]; echo "len=${#BASH_REMATCH[@]}"
+"#,
+        ],
+        0,
+        concat!(
+            "aa:aa\n",
+            "abcd:abcd\n",
+            "foobar:bar\n",
+            "len=5:2\n",
+            "len=2:42:\n",
+            "len=0\n",
+        ),
+    );
+
+    // 5. Unterminated heredoc EOF warning in both -n (noexec) and normal execution.
+    let o_n = w.check(&["-n", "-c", "cat <<END\nbody\n"], 0, "");
+    let err_n = String::from_utf8_lossy(&o_n.stderr);
+    assert!(
+        err_n.contains("line 2: warning: here-document at line 1 delimited by end-of-file (wanted `END')"),
+        "unexpected -n heredoc stderr: {err_n:?}"
+    );
+    let o_r = w.check(&["-c", "cat <<END\nbody\n"], 0, "body\n");
+    let err_r = String::from_utf8_lossy(&o_r.stderr);
+    assert!(
+        err_r.contains("line 2: warning: here-document at line 1 delimited by end-of-file (wanted `END')"),
+        "unexpected run heredoc stderr: {err_r:?}"
+    );
+
+    // 6. Live < <(cmd) process substitution streaming pipe + read -t timeout (142).
+    w.check(
+        &[
+            "-c",
+            r#"
+read -r -t 0.05 x < <(sleep 0.3)
+echo "timeout_rc=$? x=<$x>"
+cat < <(printf 'line1\nline2\n')
+"#,
+        ],
+        0,
+        "timeout_rc=142 x=<>\nline1\nline2\n",
+    );
+
+    // 7. cut UTF-8 / field fast paths, fold chunked fast path, and tr -s single-byte squeeze.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '你好世界abcdef\nshort\ncafé résumé' | cut -c1-4,7-9 --output-delimiter='|'
+printf 'a,b,c,d\nno_delim\ne,f,g\n' | cut -d, -f1,3 -s
+printf 'abcdefghij\n12345' | fold -w 4
+printf 'hello world foo bar\n' | fold -s -w 10
+printf 'a\tb\bc\rd\n' | fold -w 8
+printf '   a   b    c   \n' | tr -s ' '
+"#,
+        ],
+        0,
+        concat!(
+            "你好世界|cde\n",
+            "shor\n",
+            "café|ésu\n",
+            "a,c\n",
+            "e,g\n",
+            "abcd\nefgh\nij\n1234\n5",
+            "hello \nworld foo \nbar\n",
+            "a\t\nb\x08c\rd\n",
+            " a b c \n",
+        ),
+    );
+}

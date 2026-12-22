@@ -450,7 +450,8 @@ impl Shell {
     }
 
     pub fn command_subst(&mut self, prog: &Program, io: &Io) -> R<String> {
-        // $(< file)
+        // $(< file) and pure side-effect-free single commands: $(echo ...), $(printf ...),
+        // $(basename ...), $(dirname ...), $(pwd) — run in memory without pipe/thread/subshell clone.
         if prog.items.len() == 1 && !prog.items[0].background && prog.items[0].cmd.rest.is_empty() {
             let pl = &prog.items[0].cmd.first;
             if pl.cmds.len() == 1 && !pl.negate {
@@ -471,6 +472,9 @@ impl Shell {
                                 self.finish_subst(vec![], 1, io)
                             }
                         });
+                    }
+                    if let Some(res) = self.try_fast_cmdsub(sc, io)? {
+                        return Ok(res);
                     }
                 }
             }
@@ -527,6 +531,107 @@ impl Shell {
             if path::IS_WIN && buf.last() == Some(&b'\r') { buf.pop(); }
         }
         String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    fn try_fast_cmdsub(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<String>> {
+        if !sc.assigns.is_empty()
+            || !sc.redirs.is_empty()
+            || sc.words.is_empty()
+            || self.opts.xtrace
+            || self.opts.nounset
+            || self.opts.noexec
+            || self.opts.failglob
+            || !self.traps.is_empty()
+            || self.rare.as_deref().is_some_and(|r| !r.subshell_traps.is_empty())
+            || self.has_nref
+        {
+            return Ok(None);
+        }
+        let cmd: &str = match sc.words[0].parts.as_slice() {
+            [WordPart::Lit(s)] | [WordPart::SQ(s)] => s.as_str(),
+            _ => return Ok(None),
+        };
+        if !matches!(cmd, "echo" | "printf" | "basename" | "dirname" | "pwd") {
+            return Ok(None);
+        }
+        if !self.funcs.is_empty() && self.funcs.contains_key(cmd) {
+            return Ok(None);
+        }
+        if !sc.words[1..].iter().all(word_is_pure_for_cmdsub) {
+            return Ok(None);
+        }
+        if matches!(cmd, "basename" | "dirname") {
+            if !crate::fast::enabled()
+                || !matches!(self.resolve_command(cmd), crate::shell::Resolved::Applet)
+                || self.get_str("POSIXLY_CORRECT").is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let args = self.expand_words(&sc.words[1..], io)?;
+        match cmd {
+            "echo" => {
+                let out = crate::builtins::echo_bytes(&args, self.opts.xpg_echo);
+                Ok(Some(self.finish_subst(out, 0, io)))
+            }
+            "printf" => {
+                if let Some((out, st)) = crate::builtins::printf_capture(self, &args, io) {
+                    Ok(Some(self.finish_subst(out, st, io)))
+                } else {
+                    Ok(None)
+                }
+            }
+            "pwd" => {
+                if args.is_empty() || (args.len() == 1 && (args[0] == "-L" || args[0] == "-P")) {
+                    let phys = args.first().is_some_and(|a| a == "-P");
+                    let p = if phys {
+                        std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone())
+                    } else {
+                        self.cwd.clone()
+                    };
+                    let mut out = path::to_posix(&p).into_bytes();
+                    out.push(b'\n');
+                    Ok(Some(self.finish_subst(out, 0, io)))
+                } else {
+                    Ok(None)
+                }
+            }
+            "basename" => {
+                if (args.len() == 1 || args.len() == 2) && !(args[0].starts_with('-') && args[0].len() > 1) {
+                    let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
+                    let mut b = if norm.is_empty() {
+                        String::new()
+                    } else {
+                        let t = norm.trim_end_matches('/');
+                        if t.is_empty() {
+                            "/".to_string()
+                        } else {
+                            t.rsplit('/').next().unwrap_or(t).to_string()
+                        }
+                    };
+                    if let Some(suf) = args.get(1) {
+                        if !suf.is_empty() && b.len() > suf.len() && b.ends_with(suf.as_str()) {
+                            b.truncate(b.len() - suf.len());
+                        }
+                    }
+                    b.push('\n');
+                    Ok(Some(self.finish_subst(b.into_bytes(), 0, io)))
+                } else {
+                    Ok(None)
+                }
+            }
+            "dirname" => {
+                if args.len() == 1 && !(args[0].starts_with('-') && args[0].len() > 1) {
+                    let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
+                    let mut out = crate::fast::dirname_of(&norm);
+                    out.push('\n');
+                    Ok(Some(self.finish_subst(out.into_bytes(), 0, io)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     // A quoted scalar nameref to a[@] can expand to zero or many fields.
@@ -2423,5 +2528,53 @@ fn apply_rem_suffix_pat(s: String, pat: &Pattern, longest: bool) -> String {
             Some(n) => cs[..n].iter().collect(),
             None => s,
         }
+    }
+}
+
+fn word_is_pure_for_cmdsub(w: &Word) -> bool {
+    w.parts.iter().all(word_part_is_pure_for_cmdsub)
+}
+
+fn word_part_is_pure_for_cmdsub(p: &WordPart) -> bool {
+    match p {
+        WordPart::Lit(_) | WordPart::SQ(_) | WordPart::Tilde(_) => true,
+        WordPart::DQ(parts) => parts.iter().all(word_part_is_pure_for_cmdsub),
+        WordPart::Param(pe) => {
+            if matches!(
+                pe.name.as_str(),
+                "BASH_SUBSHELL"
+                    | "BASHPID"
+                    | "RANDOM"
+                    | "LINENO"
+                    | "SECONDS"
+                    | "PIPESTATUS"
+                    | "_"
+                    | "BASH_COMMAND"
+                    | "FUNCNAME"
+                    | "BASH_LINENO"
+                    | "BASH_SOURCE"
+                    | "SHLVL"
+                    | "EPOCHSECONDS"
+                    | "EPOCHREALTIME"
+            ) {
+                return false;
+            }
+            if !matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star) {
+                return false;
+            }
+            match &pe.op {
+                ParamOp::Plain | ParamOp::Length | ParamOp::Keys | ParamOp::Transform(_) => true,
+                ParamOp::Default(_, w)
+                | ParamOp::Alt(_, w)
+                | ParamOp::RemPrefix(_, w)
+                | ParamOp::RemSuffix(_, w) => word_is_pure_for_cmdsub(w),
+                ParamOp::Replace(_, pat, rep) => {
+                    word_is_pure_for_cmdsub(pat) && word_is_pure_for_cmdsub(rep)
+                }
+                ParamOp::Case(_, _, opt) => opt.as_ref().is_none_or(word_is_pure_for_cmdsub),
+                _ => false,
+            }
+        }
+        WordPart::CmdSub(_) | WordPart::ProcSub(_, _) | WordPart::Arith(_) => false,
     }
 }

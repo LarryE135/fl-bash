@@ -2431,6 +2431,207 @@ fn par_sort_key(
     src.copy_from_slice(tmp);
 }
 
+#[derive(Clone, Copy)]
+struct Key2Rec {
+    k1: u64,
+    k2: u64,
+    idx: u32,
+    off1: u16,
+    len1: u16,
+    off2: u16,
+    len2: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Key2Cfg<'a> {
+    ks1: &'a KeySpec,
+    ks2: &'a KeySpec,
+    delim: Option<u8>,
+    num1: bool,
+    num2: bool,
+    fold1: bool,
+    fold2: bool,
+    blanks1: bool,
+    blanks2: bool,
+    rev1: bool,
+    rev2: bool,
+    exact1: bool,
+    exact2: bool,
+    stable: bool,
+    line_rev: bool,
+}
+
+#[inline]
+fn pack_text_key(line: &[u8], key: &[u8], fold: bool) -> (u64, u16, u16) {
+    let len = key.len();
+    let (k_off, k_len) = if len == 0 {
+        (0u16, 0u16)
+    } else {
+        let off = (key.as_ptr() as usize).wrapping_sub(line.as_ptr() as usize);
+        if off < u16::MAX as usize && len < u16::MAX as usize && off + len <= line.len() {
+            (off as u16, len as u16)
+        } else {
+            (u16::MAX, u16::MAX)
+        }
+    };
+    let mut b = [0u8; 8];
+    let n = len.min(8);
+    if fold {
+        for i in 0..n {
+            b[i] = key[i].to_ascii_uppercase();
+        }
+    } else {
+        b[..n].copy_from_slice(&key[..n]);
+    }
+    (u64::from_be_bytes(b), k_off, k_len)
+}
+
+#[inline]
+fn extract_two_delim_fields<'a>(line: &'a [u8], d: u8, f1: usize, f2: usize) -> (&'a [u8], &'a [u8]) {
+    let stop = f1.max(f2);
+    let mut s1: &'a [u8] = b"";
+    let mut s2: &'a [u8] = b"";
+    let mut found1 = false;
+    let mut found2 = false;
+    let mut field_no = 0usize;
+    let mut st = 0usize;
+    for pos in memchr::memchr_iter(d, line) {
+        if field_no == f1 {
+            s1 = &line[st..pos];
+            found1 = true;
+        }
+        if field_no == f2 {
+            s2 = &line[st..pos];
+            found2 = true;
+        }
+        if field_no >= stop {
+            return (s1, s2);
+        }
+        field_no += 1;
+        st = pos + 1;
+    }
+    if !found1 && field_no == f1 {
+        s1 = &line[st..];
+    }
+    if !found2 && field_no == f2 {
+        s2 = &line[st..];
+    }
+    (s1, s2)
+}
+
+#[inline(always)]
+fn cmp_key2_slot(
+    lines: &[&[u8]],
+    ia: u32,
+    ib: u32,
+    ka: u64,
+    kb: u64,
+    off_a: u16,
+    len_a: u16,
+    off_b: u16,
+    len_b: u16,
+    ks: &KeySpec,
+    delim: Option<u8>,
+    is_num: bool,
+    fold: bool,
+    blanks: bool,
+    rev: bool,
+    all_exact: bool,
+) -> Ordering {
+    if is_num {
+        let ord = ka.cmp(&kb);
+        if ord != Ordering::Equal || all_exact {
+            return ord;
+        }
+        let c = cmp_num_key(lines, ia, ib, Some(ks), delim, blanks);
+        return if rev { c.reverse() } else { c };
+    }
+    let mut ord = ka.cmp(&kb);
+    if ord == Ordering::Equal {
+        if len_a != u16::MAX && len_b != u16::MAX {
+            if len_a <= 8 || len_b <= 8 {
+                ord = len_a.cmp(&len_b);
+            } else {
+                let la = lines[ia as usize];
+                let lb = lines[ib as usize];
+                let sa = &la[off_a as usize + 8..off_a as usize + len_a as usize];
+                let sb = &lb[off_b as usize + 8..off_b as usize + len_b as usize];
+                ord = if fold { cmp_fold_bytes(sa, sb) } else { sa.cmp(sb) };
+            }
+        } else {
+            let mut sa = extract_key(lines[ia as usize], ks, delim, blanks);
+            let mut sb = extract_key(lines[ib as usize], ks, delim, blanks);
+            if blanks {
+                while sa.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sa = &sa[1..]; }
+                while sb.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sb = &sb[1..]; }
+            }
+            ord = if fold { cmp_fold_bytes(sa, sb) } else { sa.cmp(sb) };
+        }
+    }
+    if rev { ord.reverse() } else { ord }
+}
+
+#[inline(always)]
+fn cmp_key2_only(lines: &[&[u8]], a: Key2Rec, b: Key2Rec, cfg: &Key2Cfg<'_>) -> Ordering {
+    let o1 = cmp_key2_slot(
+        lines, a.idx, b.idx, a.k1, b.k1, a.off1, a.len1, b.off1, b.len1,
+        cfg.ks1, cfg.delim, cfg.num1, cfg.fold1, cfg.blanks1, cfg.rev1, cfg.exact1,
+    );
+    if o1 != Ordering::Equal {
+        return o1;
+    }
+    cmp_key2_slot(
+        lines, a.idx, b.idx, a.k2, b.k2, a.off2, a.len2, b.off2, b.len2,
+        cfg.ks2, cfg.delim, cfg.num2, cfg.fold2, cfg.blanks2, cfg.rev2, cfg.exact2,
+    )
+}
+
+#[inline(always)]
+fn cmp_key2_rec(lines: &[&[u8]], a: Key2Rec, b: Key2Rec, cfg: &Key2Cfg<'_>) -> Ordering {
+    let ord = cmp_key2_only(lines, a, b, cfg);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if cfg.stable {
+        a.idx.cmp(&b.idx)
+    } else if cfg.line_rev {
+        lines[b.idx as usize].cmp(lines[a.idx as usize])
+    } else {
+        lines[a.idx as usize].cmp(lines[b.idx as usize])
+    }
+}
+
+fn par_sort_key2(lines: &[&[u8]], src: &mut [Key2Rec], tmp: &mut [Key2Rec], depth: u8, cfg: &Key2Cfg<'_>) {
+    if depth == 0 || src.len() < 32_768 {
+        src.sort_unstable_by(|&a, &b| cmp_key2_rec(lines, a, b, cfg));
+        return;
+    }
+    let mid = src.len() / 2;
+    let (sa, sb) = src.split_at_mut(mid);
+    let (ta, tb) = tmp.split_at_mut(mid);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| par_sort_key2(lines, sb, tb, depth - 1, cfg));
+        par_sort_key2(lines, sa, ta, depth - 1, cfg);
+        let _ = h.join();
+    });
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        if cmp_key2_rec(lines, sa[i], sb[j], cfg) != Ordering::Greater {
+            tmp[k] = sa[i];
+            i += 1;
+        } else {
+            tmp[k] = sb[j];
+            j += 1;
+        }
+        k += 1;
+    }
+    let ra = sa.len() - i;
+    if ra > 0 { tmp[k..k + ra].copy_from_slice(&sa[i..]); k += ra; }
+    let rb = sb.len() - j;
+    if rb > 0 { tmp[k..k + rb].copy_from_slice(&sb[j..]); }
+    src.copy_from_slice(tmp);
+}
+
 fn par_sort_idx(src: &mut [usize], tmp: &mut [usize], depth: u8, cmp: &(dyn Fn(usize, usize) -> Ordering + Sync)) {
     if depth == 0 || src.len() < 32_768 {
         src.sort_by(|&a, &b| cmp(a, b));
@@ -2875,6 +3076,89 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
             }
             if unique {
                 recs.dedup_by(|a, b| cmp_key_only(&lines, *a, *b, ks_ref, delim, single.ignore_blanks, fold) == Ordering::Equal);
+            }
+            if let Some(k) = eff_limit { recs.truncate(k); }
+            lines = recs.into_iter().map(|r| lines[r.idx as usize]).collect();
+        } else if keys.len() == 2 && lines.len() <= u32::MAX as usize && {
+            let fl1 = if keys[0].has_own_flags { &keys[0].flags } else { &gflags };
+            let fl2 = if keys[1].has_own_flags { &keys[1].flags } else { &gflags };
+            let ok = |fl: &SortFlags| {
+                !fl.general_num && !fl.human_num && !fl.month && !fl.random
+                    && !fl.version && !fl.dict_order && !fl.ignore_nonprinting
+            };
+            ok(fl1) && ok(fl2)
+        } {
+            // Compact 32-byte inline 2-key parallel sort (eliminates 40B PreKey table & dyn Fn).
+            let ks1 = &keys[0];
+            let ks2 = &keys[1];
+            let fl1 = if ks1.has_own_flags { &ks1.flags } else { &gflags };
+            let fl2 = if ks2.has_own_flags { &ks2.flags } else { &gflags };
+            let simple_delim_pair = delim.filter(|_| {
+                ks1.start_char == 0 && ks1.end_char == 0 && ks1.end_field == Some(ks1.start_field)
+                    && ks2.start_char == 0 && ks2.end_char == 0 && ks2.end_field == Some(ks2.start_field)
+            });
+            let f1 = ks1.start_field.saturating_sub(1);
+            let f2 = ks2.start_field.saturating_sub(1);
+            let mut recs: Vec<Key2Rec> = Vec::with_capacity(lines.len());
+            let mut exact1 = true;
+            let mut exact2 = true;
+            for (idx, &line) in lines.iter().enumerate() {
+                let (mut s1, mut s2) = if let Some(d) = simple_delim_pair {
+                    extract_two_delim_fields(line, d, f1, f2)
+                } else {
+                    (
+                        extract_key(line, ks1, delim, fl1.ignore_blanks),
+                        extract_key(line, ks2, delim, fl2.ignore_blanks),
+                    )
+                };
+                if fl1.ignore_blanks {
+                    while s1.first().is_some_and(|c| *c == b' ' || *c == b'\t') { s1 = &s1[1..]; }
+                }
+                if fl2.ignore_blanks {
+                    while s2.first().is_some_and(|c| *c == b' ' || *c == b'\t') { s2 = &s2[1..]; }
+                }
+                let (k1, off1, len1) = if fl1.numeric {
+                    let (v, ex) = leading_num_exact(s1);
+                    exact1 &= ex;
+                    (f64_sort_key(v, fl1.reverse), 0, 0)
+                } else {
+                    pack_text_key(line, s1, fl1.ignore_case)
+                };
+                let (k2, off2, len2) = if fl2.numeric {
+                    let (v, ex) = leading_num_exact(s2);
+                    exact2 &= ex;
+                    (f64_sort_key(v, fl2.reverse), 0, 0)
+                } else {
+                    pack_text_key(line, s2, fl2.ignore_case)
+                };
+                recs.push(Key2Rec { k1, k2, idx: idx as u32, off1, len1, off2, len2 });
+            }
+            let cfg = Key2Cfg {
+                ks1,
+                ks2,
+                delim,
+                num1: fl1.numeric,
+                num2: fl2.numeric,
+                fold1: fl1.ignore_case,
+                fold2: fl2.ignore_case,
+                blanks1: fl1.ignore_blanks,
+                blanks2: fl2.ignore_blanks,
+                rev1: fl1.reverse,
+                rev2: fl2.reverse,
+                exact1,
+                exact2,
+                stable,
+                line_rev: gflags.reverse,
+            };
+            let depth = par_depth(recs.len());
+            if depth == 0 {
+                par_sort_key2(&lines, &mut recs, &mut [], 0, &cfg);
+            } else {
+                let mut tmp = vec![Key2Rec { k1: 0, k2: 0, idx: 0, off1: 0, len1: 0, off2: 0, len2: 0 }; recs.len()];
+                par_sort_key2(&lines, &mut recs, &mut tmp, depth, &cfg);
+            }
+            if unique {
+                recs.dedup_by(|a, b| cmp_key2_only(&lines, *a, *b, &cfg) == Ordering::Equal);
             }
             if let Some(k) = eff_limit { recs.truncate(k); }
             lines = recs.into_iter().map(|r| lines[r.idx as usize]).collect();
@@ -3372,23 +3656,146 @@ fn normalize_ranges(mut ranges: Vec<(usize, Option<usize>)>, complement: bool) -
     comp
 }
 
-fn write_byte_ranges(buf: &[u8], ranges: &[(usize, Option<usize>)], odel: &[u8], out: &mut impl Write) -> std::io::Result<()> {
-    let mut first = true;
-    let len = buf.len();
-    for &(lo, hi) in ranges {
-        let s = lo - 1;
-        if s >= len { break; }
-        let e = hi.map_or(len, |h| h.min(len));
-        if s >= e { continue; }
-        if !first && !odel.is_empty() { out.write_all(odel)?; }
-        out.write_all(&buf[s..e])?;
-        first = false;
-    }
-    Ok(())
-}
-
 fn in_ranges(idx1: usize, ranges: &[(usize, Option<usize>)]) -> bool {
     ranges.iter().any(|&(lo, hi)| idx1 >= lo && hi.map_or(true, |h| idx1 <= h))
+}
+
+#[inline]
+fn push_byte_ranges_vec(line: &[u8], ranges: &[(usize, Option<usize>)], odel: &[u8], dst: &mut Vec<u8>) {
+    let len = line.len();
+    let mut first = true;
+    for &(lo, hi_opt) in ranges {
+        if lo > len {
+            break;
+        }
+        let s = lo - 1;
+        let e = hi_opt.map_or(len, |h| h.min(len));
+        if s >= e {
+            continue;
+        }
+        if !first && !odel.is_empty() {
+            dst.extend_from_slice(odel);
+        }
+        dst.extend_from_slice(&line[s..e]);
+        first = false;
+    }
+}
+
+/// Span-based UTF-8 character range cutter: counts UTF-8 lead bytes `(b & 0xC0) != 0x80` directly,
+/// stops as soon as the final range ends, and copies each contiguous selected span in one slice.
+#[inline]
+fn push_utf8_char_ranges_vec(line: &[u8], ranges: &[(usize, Option<usize>)], odel: &[u8], dst: &mut Vec<u8>) {
+    if ranges.is_empty() || line.is_empty() {
+        return;
+    }
+    let mut first = true;
+    let mut ri = 0usize;
+    let mut in_span = false;
+    let mut span_start = 0usize;
+    let mut char_pos = 0usize;
+    for (idx, &b) in line.iter().enumerate() {
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        char_pos += 1;
+        if in_span {
+            if ranges[ri].1.is_some_and(|h| char_pos > h) {
+                if !first && !odel.is_empty() {
+                    dst.extend_from_slice(odel);
+                }
+                dst.extend_from_slice(&line[span_start..idx]);
+                first = false;
+                in_span = false;
+                ri += 1;
+                if ri >= ranges.len() {
+                    return;
+                }
+            } else {
+                continue;
+            }
+        }
+        while ri < ranges.len() && ranges[ri].1.is_some_and(|h| char_pos > h) {
+            ri += 1;
+        }
+        if ri >= ranges.len() {
+            return;
+        }
+        if char_pos >= ranges[ri].0 {
+            span_start = idx;
+            in_span = true;
+        }
+    }
+    if in_span {
+        if !first && !odel.is_empty() {
+            dst.extend_from_slice(odel);
+        }
+        dst.extend_from_slice(&line[span_start..]);
+    }
+}
+
+#[inline]
+fn push_field_ranges_vec(
+    line: &[u8],
+    delim: u8,
+    ranges: &[(usize, Option<usize>)],
+    max_field: Option<usize>,
+    odel: &[u8],
+    only_delim: bool,
+    zero: bool,
+    had_sep: bool,
+    sep: u8,
+    dst: &mut Vec<u8>,
+) {
+    let Some(first_d) = memchr::memchr(delim, line) else {
+        if !only_delim {
+            dst.extend_from_slice(line);
+            dst.push(sep);
+        }
+        return;
+    };
+    let mut first = true;
+    let mut wrote_any = false;
+    let mut fidx = 1usize;
+    let mut st = 0usize;
+    let mut pos = first_d;
+    loop {
+        if in_ranges(fidx, ranges) {
+            if !first {
+                dst.extend_from_slice(odel);
+                wrote_any = true;
+            }
+            if pos > st {
+                dst.extend_from_slice(&line[st..pos]);
+                wrote_any = true;
+            }
+            first = false;
+        }
+        if max_field.is_some_and(|mf| fidx >= mf) {
+            break;
+        }
+        st = pos + 1;
+        fidx += 1;
+        match memchr::memchr(delim, &line[st..]) {
+            Some(rel) => pos = st + rel,
+            None => {
+                if in_ranges(fidx, ranges) {
+                    if !first {
+                        dst.extend_from_slice(odel);
+                        wrote_any = true;
+                    }
+                    if line.len() > st {
+                        dst.extend_from_slice(&line[st..]);
+                        wrote_any = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if zero && !had_sep && !only_delim && !wrote_any && line.last() == Some(&delim) {
+        return;
+    }
+    dst.push(sep);
 }
 
 #[inline(never)]
@@ -3607,85 +4014,94 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
             if let Err(e) = r { return finish_w(Err(e), st); }
             continue;
         }
-        let mut br = BufReader::with_capacity(64 * 1024, in_file.as_file());
-        let mut buf = Vec::new();
-        loop {
-            let had_sep = match read_record(&mut br, sep, &mut buf) {
-                Ok(None) => break,
-                Ok(Some(hs)) => hs,
-                Err(e) => { crate::applets::err_io(io, "cut", f, &e); st = 1; break; }
-            };
-            let r = (|| -> std::io::Result<()> {
-                match mode {
-                    'b' => {
-                        write_byte_ranges(&buf, &ranges, odel, &mut out)?;
-                        out.write_all(&[sep])
-                    }
-                    'c' if c_locale || buf.is_ascii() => {
-                        write_byte_ranges(&buf, &ranges, odel, &mut out)?;
-                        out.write_all(&[sep])
-                    }
-                    'c' => {
-                        match std::str::from_utf8(&buf) {
-                            Ok(s) => {
-                                let mut cbuf = [0u8; 4];
-                                let mut first = true;
-                                let mut ri = 0usize;
-                                let mut in_cur = false;
-                                for (idx, ch) in s.chars().enumerate() {
-                                    let pos = idx + 1;
-                                    while ri < ranges.len() && ranges[ri].1.is_some_and(|h| pos > h) {
-                                        ri += 1;
-                                        in_cur = false;
-                                    }
-                                    if ri >= ranges.len() { break; }
-                                    if pos >= ranges[ri].0 {
-                                        if !in_cur && !first && !odel.is_empty() {
-                                            out.write_all(odel)?;
-                                        }
-                                        out.write_all(ch.encode_utf8(&mut cbuf).as_bytes())?;
-                                        first = false;
-                                        in_cur = true;
-                                    }
-                                }
-                            }
-                            Err(_) => write_byte_ranges(&buf, &ranges, odel, &mut out)?,
-                        }
-                        out.write_all(&[sep])
-                    }
-                    _ => {
-                        if memchr::memchr(delim, &buf).is_none() {
-                            if !only_delim {
-                                out.write_all(&buf)?;
-                                out.write_all(&[sep])?;
-                            }
-                            return Ok(());
-                        }
-                        let mut first = true;
-                        let mut wrote_any = false;
-                        for (idx, field) in buf.split(|&b| b == delim).enumerate() {
-                            if in_ranges(idx + 1, &ranges) {
-                                if !first {
-                                    out.write_all(odel)?;
-                                    wrote_any = true;
-                                }
-                                if !field.is_empty() {
-                                    out.write_all(field)?;
-                                    wrote_any = true;
-                                }
-                                first = false;
-                            }
-                        }
-                        // GNU cut -z without -s omits trailing NUL when EOF immediately follows a delimiter
-                        // and no selected field had any output bytes.
-                        if zero && !had_sep && !only_delim && !wrote_any && buf.last() == Some(&delim) {
-                            return Ok(());
-                        }
-                        out.write_all(&[sep])
+        // 256 KiB chunked streaming path for `-b`, `-c` (ASCII & UTF-8 span slicing), and `-f`.
+        let max_field = ranges.last().and_then(|r| r.1);
+        let mut raw_rd = in_file.as_file();
+        let mut chunk_buf = vec![0u8; 256 * 1024];
+        let mut scratch = Vec::with_capacity(256 * 1024);
+        let mut valid = 0usize;
+        let mut eof = false;
+        while !eof || valid > 0 {
+            while !eof && valid < chunk_buf.len() {
+                match raw_rd.read(&mut chunk_buf[valid..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => valid += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        crate::applets::err_io(io, "cut", f, &e);
+                        st = 1;
+                        eof = true;
+                        valid = 0;
+                        break;
                     }
                 }
-            })();
-            if let Err(e) = r { return finish_w(Err(e), st); }
+            }
+            if valid == 0 {
+                break;
+            }
+            let cut_at = if eof {
+                valid
+            } else if let Some(nl) = memchr::memrchr(sep, &chunk_buf[..valid]) {
+                nl + 1
+            } else {
+                chunk_buf.resize(chunk_buf.len() * 2, 0);
+                continue;
+            };
+            let chunk = &chunk_buf[..cut_at];
+            scratch.clear();
+            let chunk_ascii = mode == 'c' && !c_locale && chunk.is_ascii();
+            let chunk_utf8 = mode == 'c' && !c_locale && !chunk_ascii && std::str::from_utf8(chunk).is_ok();
+            let mut start = 0usize;
+            for nl in memchr::memchr_iter(sep, chunk) {
+                let line = &chunk[start..nl];
+                match mode {
+                    'b' => {
+                        push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        scratch.push(sep);
+                    }
+                    'c' => {
+                        if c_locale || chunk_ascii || line.is_ascii() {
+                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
+                            push_utf8_char_ranges_vec(line, &ranges, odel, &mut scratch);
+                        } else {
+                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        }
+                        scratch.push(sep);
+                    }
+                    _ => push_field_ranges_vec(line, delim, &ranges, max_field, odel, only_delim, zero, true, sep, &mut scratch),
+                }
+                start = nl + 1;
+            }
+            if start < chunk.len() {
+                let line = &chunk[start..];
+                match mode {
+                    'b' => {
+                        push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        scratch.push(sep);
+                    }
+                    'c' => {
+                        if c_locale || chunk_ascii || line.is_ascii() {
+                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
+                            push_utf8_char_ranges_vec(line, &ranges, odel, &mut scratch);
+                        } else {
+                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
+                        }
+                        scratch.push(sep);
+                    }
+                    _ => push_field_ranges_vec(line, delim, &ranges, max_field, odel, only_delim, zero, false, sep, &mut scratch),
+                }
+            }
+            if !scratch.is_empty() {
+                if let Err(e) = out.write_all(&scratch) {
+                    return finish_w(Err(e), st);
+                }
+            }
+            if cut_at < valid {
+                chunk_buf.copy_within(cut_at..valid, 0);
+            }
+            valid -= cut_at;
         }
     }
     finish_w(out.flush(), st)
@@ -4007,6 +4423,16 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
     } else {
         None
     };
+    let single_sq: Option<u8> = if !delete && !translating && squeeze {
+        let mut found: Option<u8> = None;
+        let mut count = 0usize;
+        for (idx, &sq) in sq_tbl.iter().enumerate() {
+            if sq { found = Some(idx as u8); count += 1; }
+        }
+        if count == 1 { found } else { None }
+    } else {
+        None
+    };
 
     loop {
         let n = match inp.read(&mut rbuf) {
@@ -4049,6 +4475,25 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                     wlen += 1;
                 }
             }
+            if let Err(e) = out.write_all(&wbuf[..wlen]) {
+                return finish_w(Err(e), 0);
+            }
+        } else if let Some(sb) = single_sq {
+            let mut prev_is_sb = prev == sb as u16;
+            let mut wlen = 0usize;
+            for &b in &rbuf[..n] {
+                if b == sb {
+                    if prev_is_sb {
+                        continue;
+                    }
+                    prev_is_sb = true;
+                } else {
+                    prev_is_sb = false;
+                }
+                wbuf[wlen] = b;
+                wlen += 1;
+            }
+            prev = if prev_is_sb { sb as u16 } else { 256 };
             if let Err(e) = out.write_all(&wbuf[..wlen]) {
                 return finish_w(Err(e), 0);
             }
@@ -5159,44 +5604,104 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
     if files.is_empty() { files.push("-".into()); }
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut st = 0;
-    let mut line_buf = Vec::new();
-    for f in &files {
-        let in_file = match open_in_file(f, io, cwd, "fold") { Ok(x) => x, Err(()) => { st = 1; continue; } };
-        let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
+    let mut chunk_buf = vec![0u8; 256 * 1024];
+    let mut scratch = Vec::with_capacity(256 * 1024 + 4096);
+    let fold_line = |mut cur: &[u8], dst: &mut Vec<u8>| {
+        if by_bytes || memchr::memchr3(b'\t', b'\r', 0x08, cur).is_none() {
+            if !spaces {
+                while cur.len() > width {
+                    dst.extend_from_slice(&cur[..width]);
+                    dst.push(b'\n');
+                    cur = &cur[width..];
+                }
+                dst.extend_from_slice(cur);
+            } else {
+                while cur.len() > width {
+                    let split_at = memchr::memrchr(b' ', &cur[..width]).map_or(width, |sp| sp + 1);
+                    dst.extend_from_slice(&cur[..split_at]);
+                    dst.push(b'\n');
+                    cur = &cur[split_at..];
+                }
+                dst.extend_from_slice(cur);
+            }
+            return;
+        }
         loop {
-            let has_nl = match read_record(&mut rd, b'\n', &mut line_buf) {
-                Ok(None) => break,
-                Ok(Some(h)) => h,
-                Err(e) => { crate::applets::err_io(io, "fold", f, &e); st = 1; break; }
-            };
-            let mut cur = line_buf.as_slice();
-            loop {
-                if cur.len() <= width && (by_bytes || memchr::memchr(b'\t', cur).is_none()) {
-                    if let Err(e) = out.write_all(cur) { return finish_w(Err(e), st); }
+            if cur.len() <= width && memchr::memchr(b'\t', cur).is_none() {
+                dst.extend_from_slice(cur);
+                break;
+            }
+            let mut col = 0usize;
+            let mut split_at = cur.len();
+            let mut last_sp = None;
+            for (idx, &b) in cur.iter().enumerate() {
+                let adv = if b == b'\t' { 8 - (col % 8) } else if b == 0x08 || b == b'\r' { 0 } else { 1 };
+                if col + adv > width && idx > 0 {
+                    split_at = if spaces { last_sp.unwrap_or(idx) } else { idx };
                     break;
                 }
-                let mut col = 0usize;
-                let mut split_at = cur.len();
-                let mut last_sp = None;
-                for (idx, &b) in cur.iter().enumerate() {
-                    let adv = if by_bytes { 1 } else if b == b'\t' { 8 - (col % 8) } else if b == 0x08 || b == b'\r' { 0 } else { 1 };
-                    if col + adv > width && idx > 0 {
-                        split_at = if spaces { last_sp.unwrap_or(idx) } else { idx };
+                if b == b'\r' { col = 0; }
+                else if b == 0x08 { col = col.saturating_sub(1); }
+                else { col += adv; }
+                if b == b' ' || b == b'\t' { last_sp = Some(idx + 1); }
+            }
+            dst.extend_from_slice(&cur[..split_at]);
+            if split_at >= cur.len() { break; }
+            dst.push(b'\n');
+            cur = &cur[split_at..];
+        }
+    };
+    for f in &files {
+        let in_file = match open_in_file(f, io, cwd, "fold") { Ok(x) => x, Err(()) => { st = 1; continue; } };
+        let mut raw_rd = in_file.as_file();
+        let mut valid = 0usize;
+        let mut eof = false;
+        while !eof || valid > 0 {
+            while !eof && valid < chunk_buf.len() {
+                match raw_rd.read(&mut chunk_buf[valid..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => valid += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        crate::applets::err_io(io, "fold", f, &e);
+                        st = 1;
+                        eof = true;
+                        valid = 0;
                         break;
                     }
-                    if !by_bytes && b == b'\r' { col = 0; }
-                    else if !by_bytes && b == 0x08 { col = col.saturating_sub(1); }
-                    else { col += adv; }
-                    if b == b' ' || b == b'\t' { last_sp = Some(idx + 1); }
                 }
-                if let Err(e) = out.write_all(&cur[..split_at]) { return finish_w(Err(e), st); }
-                if split_at >= cur.len() { break; }
-                if let Err(e) = out.write_all(b"\n") { return finish_w(Err(e), st); }
-                cur = &cur[split_at..];
             }
-            if has_nl {
-                if let Err(e) = out.write_all(b"\n") { return finish_w(Err(e), st); }
+            if valid == 0 {
+                break;
             }
+            let cut_at = if eof {
+                valid
+            } else if let Some(nl) = memchr::memrchr(b'\n', &chunk_buf[..valid]) {
+                nl + 1
+            } else {
+                chunk_buf.resize(chunk_buf.len() * 2, 0);
+                continue;
+            };
+            let chunk = &chunk_buf[..cut_at];
+            scratch.clear();
+            let mut start = 0usize;
+            for nl in memchr::memchr_iter(b'\n', chunk) {
+                fold_line(&chunk[start..nl], &mut scratch);
+                scratch.push(b'\n');
+                start = nl + 1;
+            }
+            if start < chunk.len() {
+                fold_line(&chunk[start..], &mut scratch);
+            }
+            if !scratch.is_empty() {
+                if let Err(e) = out.write_all(&scratch) {
+                    return finish_w(Err(e), st);
+                }
+            }
+            if cut_at < valid {
+                chunk_buf.copy_within(cut_at..valid, 0);
+            }
+            valid -= cut_at;
         }
     }
     finish_w(out.flush(), st)

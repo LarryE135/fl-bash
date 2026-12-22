@@ -1725,9 +1725,20 @@ impl Shell {
 
     /// Run a script source string, optionally with script-file top-level recovery semantics.
     pub fn run_source_mode(&mut self, src: &str, io: &Io, file_top: bool) -> R<i32> {
-        match crate::parser::parse_script(src) {
-            Ok(_) if self.opts.noexec => Ok(0),
-            Ok(p) => self.run_program_top(&p, io, file_top),
+        match crate::parser::parse_script_with_warnings(src) {
+            Ok((p, warnings)) => {
+                for (wline, wmsg) in warnings {
+                    let saved = self.line;
+                    self.line = wline;
+                    self.errmsg(io, &wmsg);
+                    self.line = saved;
+                }
+                if self.opts.noexec {
+                    Ok(0)
+                } else {
+                    self.run_program_top(&p, io, file_top)
+                }
+            }
             Err(e) => {
                 let saved = self.line;
                 self.line = e.line;
@@ -3619,6 +3630,50 @@ impl Shell {
             } else {
                 0
             };
+            // Live streaming pipe for `< <(cmd)` input redirection: avoids blocking until EOF
+            // into a temp file, enabling `read -t` timeout (rc=142) and streaming pipelines.
+            if r.op == RedirOp::In {
+                if let [WordPart::ProcSub(prog, true)] = r.target.parts.as_slice() {
+                    if r.fd_var.is_some() {
+                        fd = out.alloc_fd();
+                    }
+                    let (rd, wr) = make_pipe().map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
+                    flush_out();
+                    builtins::hand_off(&out);
+                    let mut sub = self.subshell_clone();
+                    sub.jobs.inherit(&self.jobs);
+                    sub.paren_sub = true;
+                    sub.opts.errexit &= sub.opts.inherit_errexit;
+                    let mut io_w = out.clone();
+                    io_w.fds[1] = Some(Arc::new(wr));
+                    let prog = Arc::clone(prog);
+                    std::thread::spawn(move || {
+                        let _um = crate::umask::scope(sub.umask);
+                        TOP_IO.with(|t| *t.borrow_mut() = Some(io_w.clone()));
+                        let mark = outsub_mark();
+                        let st = match sub.run_program(&prog, &io_w) {
+                            Ok(s) => s,
+                            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+                            Err(_) => 0,
+                        };
+                        sub.status = st;
+                        let _ = sub.run_exit_trap(&io_w);
+                        run_outsubs_since(mark, true);
+                        flush_out();
+                        drop(io_w);
+                        drop(sub);
+                    });
+                    let rd = Arc::new(rd);
+                    out.set_fd(fd, Some(rd.clone()));
+                    if let Some(var) = &r.fd_var {
+                        self.set_var(var, fd.to_string())?;
+                        if !self.opts.varredir_close {
+                            self.persist_fd(fd, rd);
+                        }
+                    }
+                    continue;
+                }
+            }
             let target = self.expand_redirect(&r.target, &out)?;
             if let Some(var) = &r.fd_var {
                 if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) && target == "-" {
@@ -4067,52 +4122,167 @@ impl Shell {
     }
 }
 
+struct CondRegex {
+    re: regex::Regex,
+    posix_alts: Option<Vec<regex::Regex>>,
+}
+
 thread_local! {
     /// emptied function-local variable tables, reused by call_function
     static FRAME_POOL: std::cell::RefCell<Vec<HashMap<String, Var>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// bounded O(1) cache for `[[ =~ ]]` compiled regexes (avoids recompiling and preserves DFA cache via Rc)
-    static COND_RE_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<Option<std::rc::Rc<regex::Regex>>>> =
+    static COND_RE_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<Option<std::rc::Rc<CondRegex>>>> =
         std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(2048));
 }
 
-fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<regex::Regex>> {
+fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
     COND_RE_CACHE.with(|c| {
         if let Some(hit) = c.borrow().get(raw, nocase) {
             return hit;
         }
         let pat = crate::applets::grep::ere_to_rust(raw);
         let src = if nocase { format!("(?i){}", pat) } else { pat };
-        let compiled = regex::Regex::new(&src).ok().map(std::rc::Rc::new);
+        let compiled = regex::Regex::new(&src).ok().map(|re| {
+            let posix_alts = crate::applets::grep::expand_posix_alts(raw, 64).and_then(|branches| {
+                let mut v = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let bp = crate::applets::grep::ere_to_rust(&b);
+                    let bs = if nocase { format!("(?i){}", bp) } else { bp };
+                    v.push(regex::Regex::new(&bs).ok()?);
+                }
+                Some(v)
+            });
+            std::rc::Rc::new(CondRegex { re, posix_alts })
+        });
         c.borrow_mut().insert(raw, nocase, compiled.clone());
         compiled
     })
 }
 
+fn set_rematch_from_captures(sh: &mut Shell, c: &regex::Captures<'_>) {
+    if let Some(Var { val: Value::Arr(arr), readonly: false, case: 0, nref: false, unset, .. }) =
+        sh.lookup_mut("BASH_REMATCH")
+    {
+        *unset = false;
+        let n = c.len();
+        for i in 0..n {
+            let text = c.get(i).map_or("", |m| m.as_str());
+            if let Some(slot) = arr.get_mut(&i) {
+                slot.clear();
+                slot.push_str(text);
+            } else {
+                arr.insert(i, text.to_string());
+            }
+        }
+        if arr.len() > n {
+            arr.split_off(&n);
+        }
+        return;
+    }
+    let v: Vec<String> = (0..c.len())
+        .map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string()))
+        .collect();
+    let _ = sh.set_array("BASH_REMATCH", v);
+}
+
+fn set_rematch_single(sh: &mut Shell, s: &str) {
+    if let Some(Var { val: Value::Arr(arr), readonly: false, case: 0, nref: false, unset, .. }) =
+        sh.lookup_mut("BASH_REMATCH")
+    {
+        *unset = false;
+        if let Some(slot) = arr.get_mut(&0) {
+            slot.clear();
+            slot.push_str(s);
+        } else {
+            arr.insert(0, s.to_string());
+        }
+        if arr.len() > 1 {
+            arr.split_off(&1);
+        }
+        return;
+    }
+    let _ = sh.set_array("BASH_REMATCH", vec![s.to_string()]);
+}
+
+fn clear_rematch(sh: &mut Shell) {
+    if let Some(Var { val: Value::Arr(arr), readonly: false, case: 0, nref: false, unset, .. }) =
+        sh.lookup_mut("BASH_REMATCH")
+    {
+        *unset = false;
+        arr.clear();
+        return;
+    }
+    let _ = sh.set_array("BASH_REMATCH", vec![]);
+}
+
+fn posix_caps_better(cand: &regex::Captures<'_>, best: &regex::Captures<'_>) -> bool {
+    let cm0 = cand.get(0).unwrap();
+    let bm0 = best.get(0).unwrap();
+    if cm0.start() != bm0.start() {
+        return cm0.start() < bm0.start();
+    }
+    if cm0.end() != bm0.end() {
+        return cm0.end() > bm0.end();
+    }
+    let n = cand.len().min(best.len());
+    for i in 1..n {
+        match (cand.get(i), best.get(i)) {
+            (Some(cm), Some(bm)) => {
+                let clen = cm.end() - cm.start();
+                let blen = bm.end() - bm.start();
+                if clen != blen {
+                    return clen > blen;
+                }
+            }
+            (Some(_), None) => return true,
+            (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+    }
+    false
+}
+
 fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool) -> Option<bool> {
     match cond_regex_get(re_raw, nocase) {
-        Some(re) => {
-            if re.captures_len() == 1 {
-                match re.find(l) {
-                    Some(m) => {
-                        let _ = sh.set_array("BASH_REMATCH", vec![m.as_str().to_string()]);
+        Some(cr) => {
+            if let Some(ref alts) = cr.posix_alts {
+                let mut best: Option<regex::Captures<'_>> = None;
+                for alt in alts {
+                    if let Some(c) = alt.captures(l) {
+                        if best.as_ref().is_none_or(|b| posix_caps_better(&c, b)) {
+                            best = Some(c);
+                        }
+                    }
+                }
+                match best {
+                    Some(c) => {
+                        set_rematch_from_captures(sh, &c);
                         Some(true)
                     }
                     None => {
-                        let _ = sh.set_array("BASH_REMATCH", vec![]);
+                        clear_rematch(sh);
+                        Some(false)
+                    }
+                }
+            } else if cr.re.captures_len() == 1 {
+                match cr.re.find(l) {
+                    Some(m) => {
+                        set_rematch_single(sh, m.as_str());
+                        Some(true)
+                    }
+                    None => {
+                        clear_rematch(sh);
                         Some(false)
                     }
                 }
             } else {
-                match re.captures(l) {
+                match cr.re.captures(l) {
                     Some(c) => {
-                        let v: Vec<String> = (0..c.len())
-                            .map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string()))
-                            .collect();
-                        let _ = sh.set_array("BASH_REMATCH", v);
+                        set_rematch_from_captures(sh, &c);
                         Some(true)
                     }
                     None => {
-                        let _ = sh.set_array("BASH_REMATCH", vec![]);
+                        clear_rematch(sh);
                         Some(false)
                     }
                 }

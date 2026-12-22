@@ -22,6 +22,7 @@ struct PendingHeredoc {
     delim: String,
     strip_tabs: bool,
     quoted: bool,
+    line: usize,
     slot: Arc<OnceLock<Word>>,
 }
 
@@ -29,6 +30,7 @@ pub struct Parser {
     s: Vec<char>,
     pos: usize,
     pending: Vec<PendingHeredoc>,
+    warnings: Vec<(usize, String)>,
     line_memo: (usize, usize),
     extglob_memo: (usize, bool),
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
@@ -55,17 +57,29 @@ pub fn is_name(s: &str) -> bool {
 }
 
 pub fn parse_script(src: &str) -> PResult<Program> {
+    parse_script_with_warnings(src).map(|(prog, _)| prog)
+}
+
+pub fn parse_script_with_warnings(src: &str) -> PResult<(Program, Vec<(usize, String)>)> {
     let mut p = Parser::new(src);
     let prog = p.parse_list(&|_| false)?;
     p.skip_ws_nl()?;
     if p.pos < p.s.len() {
         return Err(p.unexpected());
     }
-    if let Some(h) = p.pending.first() {
-        // here-doc at end of input with no newline: body is empty
-        let _ = h.slot.set(Word { parts: vec![] });
+    if !p.pending.is_empty() {
+        let pend = std::mem::take(&mut p.pending);
+        let warn_line = p.eof_warn_line();
+        for h in pend {
+            // here-doc at end of input with no newline: body is empty
+            let _ = h.slot.set(Word { parts: vec![] });
+            p.warnings.push((
+                warn_line,
+                format!("warning: here-document at line {} delimited by end-of-file (wanted `{}')", h.line, h.delim),
+            ));
+        }
     }
-    Ok(prog)
+    Ok((prog, p.warnings))
 }
 
 /// The subscript text of an indirect target (`${!x}` with `x='arr[SUB]'`), read as one word
@@ -81,7 +95,16 @@ pub fn parse_subscript(src: &str) -> PResult<Word> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { s: src.chars().collect(), pos: 0, pending: vec![], line_memo: (0, 1), extglob_memo: (0, false), in_cond: false, depth: 0 }
+        Parser {
+            s: src.chars().collect(),
+            pos: 0,
+            pending: vec![],
+            warnings: vec![],
+            line_memo: (0, 1),
+            extglob_memo: (0, false),
+            in_cond: false,
+            depth: 0,
+        }
     }
 
     fn enter_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
@@ -146,6 +169,14 @@ impl Parser {
         }
         self.line_memo = (self.pos, line);
         line
+    }
+
+    fn eof_warn_line(&mut self) -> usize {
+        let mut ln = self.line();
+        if self.pos > 0 && self.s.get(self.pos - 1) == Some(&'\n') && ln > 1 {
+            ln -= 1;
+        }
+        ln
     }
 
     fn err<T>(&mut self, msg: &str) -> PResult<T> {
@@ -263,7 +294,13 @@ impl Parser {
                 body.push_str(if crlf { cmp } else { &line });
                 body.push('\n');
             }
-            let _ = found; // bash only warns when the delimiter is missing
+            if !found {
+                let warn_line = self.eof_warn_line();
+                self.warnings.push((
+                    warn_line,
+                    format!("warning: here-document at line {} delimited by end-of-file (wanted `{}')", h.line, h.delim),
+                ));
+            }
             let w = if h.quoted {
                 Word { parts: vec![WordPart::SQ(body)] }
             } else {
@@ -978,7 +1015,8 @@ impl Parser {
                     let quoted = target.parts.iter().any(|p| !matches!(p, WordPart::Lit(_)));
                     let delim = word_raw_text(&target.parts);
                     let slot = Arc::new(OnceLock::new());
-                    self.pending.push(PendingHeredoc { delim, strip_tabs: strip, quoted, slot: slot.clone() });
+                    let line = self.line();
+                    self.pending.push(PendingHeredoc { delim, strip_tabs: strip, quoted, line, slot: slot.clone() });
                     return Ok(Redir { fd, fd_var, op: op.clone(), target, heredoc: Some(slot) });
                 }
                 return Ok(Redir { fd, fd_var, op: op.clone(), target, heredoc: None });

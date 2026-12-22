@@ -2,6 +2,36 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.2] - 2026-12-22
+
+### Added & Fixed
+- **POSIX ERE leftmost-longest alternation across `[[ =~ ]]`, `grep`, `awk`, and `sed` (`src/applets/{grep,awk,sed}.rs`, `src/shell.rs`)**:
+  - Added shared `expand_posix_alts` (expanding top-level and non-repeated parenthesized alternations while preserving capture group indices, zero overhead when patterns contain no `|`), fixing `compat-edge` cases `test/regex-longest`, `tools/grep-leftmost`, `par-awk/longest-regular-expression-alternative`, and `par-sed/longest-regular-expression-alternative` (lifting `module-awk-sed` to **16/16 exact**).
+- **`read` readonly variable semantics (`src/builtins.rs`)**:
+  - Aligned `read` error diagnostics and exit status on readonly variables with Bash 5.3: omits the `read: ` prefix (`NAME: readonly variable`) and returns **`2`** when a non-last variable is readonly (**`1`** on last/single variable or `-a`), fixing `vars/readonly-read`.
+- **Unterminated here-document EOF warnings (`src/parser.rs`, `src/shell.rs`)**:
+  - Added `parse_script_with_warnings` and emitted `line N: warning: here-document at line M delimited by end-of-file (wanted \`DELIM')` on stderr in both `-n` (noexec) and normal execution, fixing `parse/noexec-heredoc`.
+- **Live streaming `< <(cmd)` input process substitution (`src/shell.rs`)**:
+  - Switched `RedirOp::In` on `<(cmd)` to a live OS pipe + background writer thread instead of buffering to a temporary file, enabling true streaming and fixing `io/read-timeout-subst` (`read -r -t 0.05 x < <(sleep 0.3)` returns `142` immediately).
+- **`awk` `-0.0` formatting and empty-match `gsub`/`gensub` fixes (`src/applets/awk.rs`)**:
+  - Preserved negative zero sign (`v.is_sign_negative() && !v.is_nan()`) across `%.2f`/`%.0f`/`%.2e`/`%.2g` while keeping `%d` unsigned (`0`).
+  - Fixed `gsub` / `gensub` empty-match skip logic via explicit `prev_nonempty` tracking (`gsub(/x*/, "-", "ab")` now yields `3 -a-b-` matching gawk).
+
+### Performance
+- **`awk` dense integer arrays, fixed-float formatting, field comparison, and string built-ins (`src/applets/awk.rs`)**:
+  - Added dense integer array backing in `OrdMap` + `split()` slot reuse (`awk` 300k array insert/sum **3.86×**, `split()` **1.42×**), stack-buffered `push_float_fixed_fast` (`printf %.2f` 300k **2.78×**), zero-clone `with_expr_str` / `try_cmp_field` / `SimpleRe` ERE `gsub`/`~`/`/pat/` (`filter+proj` **1.43×**, `gsub` **1.39×**), lazy `get_field` + zero-clone `a[$1] = $2` hash join (**1.24×**), zero-alloc `length(toupper/tolower/substr)` (Unicode-safe for expansions like `ß -> SS`, **3.68×–3.77×**), and SIMD first-byte `index()` for short literals.
+- **`sed` chunked pipelines & ASCII `y///` LUT (`src/applets/sed.rs`)**:
+  - Added 256-byte ASCII `TransMap` LUT + chunked `try_fast_trans` (`sed y/a-z/A-Z/` 300k **8.60×**), chunked `/addr/s/pat/rep/[g]` (**3.00×**), whole-chunk `s/lit/rep/` 1st-match (**1.55×**), `s/^//` & `s/$//` (**1.45×**), chunk-safe regex `find_iter` (**1.51×**), and pure-DFA `single_fixed_capture_offsets` (**1.88×**).
+- **Shell `$(...)`, `read`, `printf`, and `[[ =~ ]]` (`src/expand.rs`, `src/builtins.rs`, `src/shell.rs`)**:
+  - Added in-memory pure `try_fast_cmdsub` for `$(echo/printf/basename/dirname/pwd)` (**5.11×–5.48×**), zero-alloc multi-var `read` (**1.88×**, `70×` vs Git Bash), `try_format_printf_fast` (**1.43×**), and in-place `BASH_REMATCH` reuse.
+- **`grep -o`, `fold`, `cut`, `sort` 2-key, `tr -s`, `jq`, and `md5sum` (`src/applets/{grep,text,jq}.rs`, `Cargo.toml`)**:
+  - Added 256 KiB chunked `whole_only_mode` for `grep -o` (**1.80×**), chunked SIMD `fold` (**1.82×**), chunked span-based UTF-8 `cut -c` (**1.82×** in UTF-8 locale) & `max_field` early-stop `cut -f` (**1.10×**), 32-byte inline parallel 2-key `Key2Rec` sort (**1.40×**), single-byte `tr -s` fast path (**1.03×**), `jq` leaf filter / `Rc::make_mut` / zero-clone `map`/`add`/`join` / `SortKey` optimizations (**1.10×–1.16×**), and `[profile.release.package.md-5] opt-level = 3`.
+- **Zero new Cargo dependencies** (17 Windows crates / 18 total in `Cargo.lock`); Windows x64 Dist (`BUILD_STD=1`): **2,209,792 B** (2.11 MiB).
+
+### Verification
+- Added integration tests `v112_perf_goal_regressions` and `v112_perf_r2_and_compat_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **85/85** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 37 integration, 0 warnings), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (`exact: 867 → 872` **+5 fixed**, `stderr-presence: 1 → 0`, `behavior: 10 → 6`, **0 regressions**), **886/886** `--no-inproc` (`exact: 853 → 857` **+4 fixed**, **0 regressions**), **462/490** local Windows Dist Conformance (0 regressions), and **34/34** paired `v1.1.1` Dist vs `v1.1.2` Dist A/B benchmarks (0 mismatches, up to **8.60×** faster; **1.98×–70.41×** vs Git Bash / GNU).
+
 ## [1.1.1] - 2026-12-21
 
 ### Added & Fixed

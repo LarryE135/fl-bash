@@ -572,7 +572,7 @@ pub fn echo_direct(args: &[String], io: &Io) -> i32 {
     echo_impl(None, args, false, io)
 }
 
-fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i32 {
+pub fn echo_bytes(args: &[String], init_esc: bool) -> Vec<u8> {
     let mut newline = true;
     let mut esc = init_esc;
     let mut i = 0;
@@ -612,6 +612,11 @@ fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i3
     if newline && !stop {
         out.push(b'\n');
     }
+    out
+}
+
+fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i32 {
+    let out = echo_bytes(args, init_esc);
     if let Some(s) = sh {
         write_stdout(s, "echo", io, &out)
     } else if out.is_empty() || io.write(1, &out) {
@@ -1061,6 +1066,58 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 }
 
 // ---------------------------------------------------------------- printf
+
+/// In-memory `printf` capture for pure command substitutions `$(printf fmt args...)` (no `-v`, no `%n`).
+/// Returns `None` if `-v`, `%n`, or an invalid option is present (caller falls back to full subshell).
+pub fn printf_capture(sh: &mut Shell, args: &[String], io: &Io) -> Option<(Vec<u8>, i32)> {
+    let mut args = args;
+    while let Some(a) = args.first().map(|s| s.as_str()) {
+        if a == "--" {
+            args = &args[1..];
+            break;
+        }
+        if !a.starts_with('-') || a.len() == 1 {
+            break;
+        }
+        return None;
+    }
+    if args.is_empty() {
+        return None;
+    }
+    // `%n` mutates a shell variable; never run that on the parent shell.
+    let fb = args[0].as_bytes();
+    let mut p = 0;
+    while p < fb.len() {
+        if fb[p] == b'\\' {
+            p += 2;
+            continue;
+        }
+        if fb[p] == b'%' {
+            p += 1;
+            if p < fb.len() && fb[p] == b'%' {
+                p += 1;
+                continue;
+            }
+            while p < fb.len() && matches!(fb[p], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'' | b'1'..=b'9' | b'.' | b'*' | b'h' | b'l' | b'L' | b'j' | b'z' | b't') {
+                p += 1;
+            }
+            if p < fb.len() && fb[p] == b'(' {
+                if let Some(rel) = fb[p..].iter().position(|&c| c == b')') {
+                    p += rel + 1;
+                }
+            }
+            if p < fb.len() && fb[p] == b'n' {
+                return None;
+            }
+        }
+        p += 1;
+    }
+    let (out, st, errs) = format_printf_bytes(sh, &args[0], &args[1..]);
+    for e in errs {
+        sh.err_kv(io, "printf", &(e));
+    }
+    Some((out, st))
+}
 
 fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let mut args = args;
@@ -1694,8 +1751,186 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
     o
 }
 
+/// Fast zero-temporary-allocation formatter for common ASCII `printf` formats containing only
+/// literals, `\n`/`\t`/`\r`/`\\`, `%%`, `%[-][width]s`, and `%[-+ 0][width][diu]` with plain
+/// decimal arguments. Returns `None` to fall back to the full general `format_printf_bytes`.
+fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
+    if !fmt.is_ascii() {
+        return None;
+    }
+    let fb = fmt.as_bytes();
+    // Validate format string first so we never return partial output on fallback.
+    let mut p = 0usize;
+    let mut has_spec = false;
+    while p < fb.len() {
+        match fb[p] {
+            b'\\' => {
+                p += 1;
+                if p >= fb.len() || !matches!(fb[p], b'n' | b't' | b'r' | b'\\') {
+                    return None;
+                }
+                p += 1;
+            }
+            b'%' => {
+                p += 1;
+                if p >= fb.len() {
+                    return None;
+                }
+                if fb[p] == b'%' {
+                    p += 1;
+                    continue;
+                }
+                while p < fb.len() && matches!(fb[p], b'-' | b'+' | b' ' | b'0') {
+                    p += 1;
+                }
+                let ws = p;
+                while p < fb.len() && fb[p].is_ascii_digit() {
+                    p += 1;
+                }
+                if p - ws > 4 {
+                    return None;
+                }
+                if p >= fb.len() || !matches!(fb[p], b's' | b'd' | b'i' | b'u') {
+                    return None;
+                }
+                has_spec = true;
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+    let mut out = Vec::with_capacity(fb.len() + args.iter().map(|a| a.len()).sum::<usize>() + 8);
+    let mut ai = 0usize;
+    loop {
+        let start_ai = ai;
+        let mut i = 0usize;
+        while i < fb.len() {
+            if fb[i] == b'\\' {
+                out.push(match fb[i + 1] {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    _ => b'\\',
+                });
+                i += 2;
+                continue;
+            }
+            if fb[i] != b'%' {
+                let st = i;
+                i += 1;
+                while i < fb.len() && fb[i] != b'%' && fb[i] != b'\\' {
+                    i += 1;
+                }
+                out.extend_from_slice(&fb[st..i]);
+                continue;
+            }
+            i += 1;
+            if fb[i] == b'%' {
+                out.push(b'%');
+                i += 1;
+                continue;
+            }
+            let (mut left, mut plus, mut space, mut zero) = (false, false, false, false);
+            while matches!(fb[i], b'-' | b'+' | b' ' | b'0') {
+                match fb[i] {
+                    b'-' => left = true,
+                    b'+' => plus = true,
+                    b' ' => space = true,
+                    _ => zero = true,
+                }
+                i += 1;
+            }
+            let mut width = 0usize;
+            while fb[i].is_ascii_digit() {
+                width = width * 10 + (fb[i] - b'0') as usize;
+                i += 1;
+            }
+            let conv = fb[i];
+            i += 1;
+            let arg = args.get(ai).map(String::as_str);
+            ai += 1;
+            match conv {
+                b's' => {
+                    if zero || plus || space {
+                        return None;
+                    }
+                    let s = arg.unwrap_or("");
+                    if !s.is_ascii() {
+                        return None;
+                    }
+                    let sb = s.as_bytes();
+                    let pad = width.saturating_sub(sb.len());
+                    if !left && pad > 0 {
+                        out.resize(out.len() + pad, b' ');
+                    }
+                    out.extend_from_slice(sb);
+                    if left && pad > 0 {
+                        out.resize(out.len() + pad, b' ');
+                    }
+                }
+                b'd' | b'i' | b'u' => {
+                    let s = arg.unwrap_or("0");
+                    if s.is_empty() {
+                        return None;
+                    }
+                    let sb = s.as_bytes();
+                    let (neg, digs) = if sb[0] == b'-' {
+                        if conv == b'u' {
+                            return None;
+                        }
+                        (true, &sb[1..])
+                    } else {
+                        (false, sb)
+                    };
+                    // Reject -0, leading zeros (octal), whitespace, +, hex, or >18 digits -> general path.
+                    if digs.is_empty()
+                        || digs.len() > 18
+                        || (neg && digs == b"0")
+                        || (digs.len() > 1 && digs[0] == b'0')
+                        || !digs.iter().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let sign: Option<u8> = if neg {
+                        Some(b'-')
+                    } else if conv != b'u' && plus {
+                        Some(b'+')
+                    } else if conv != b'u' && space {
+                        Some(b' ')
+                    } else {
+                        None
+                    };
+                    let body_len = usize::from(sign.is_some()) + digs.len();
+                    let pad = width.saturating_sub(body_len);
+                    if !left && pad > 0 && !zero {
+                        out.resize(out.len() + pad, b' ');
+                    }
+                    if let Some(sg) = sign {
+                        out.push(sg);
+                    }
+                    if !left && pad > 0 && zero {
+                        out.resize(out.len() + pad, b'0');
+                    }
+                    out.extend_from_slice(digs);
+                    if left && pad > 0 {
+                        out.resize(out.len() + pad, b' ');
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !has_spec || ai >= args.len() || ai == start_ai {
+            break;
+        }
+    }
+    Some(out)
+}
+
 /// Byte-accurate printf formatter. Returns (raw output bytes, status, error messages).
 fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, i32, Vec<String>) {
+    if let Some(fast) = try_format_printf_fast(fmt, args) {
+        return (fast, 0, Vec::new());
+    }
     let f: Vec<char> = fmt.chars().collect();
     let mut c_locale: Option<bool> = None;
     let mut out: Vec<u8> = Vec::new();
@@ -4725,12 +4960,138 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
         }
         if let Err(e) = r {
-            if !e.is_empty() {
-                sh.err_kv(io, "read", &(e));
-            }
-            return 1;
+            return report_read_assign_err(sh, io, &e, false);
         }
         return status;
+    }
+
+    // Fast multi-variable path when no -a array, no backslash escapes, and not -N exact mode:
+    // avoids String/Vec<bool>/Vec<char>/Vec<String> allocations and reuses READ_LINE_BUF.
+    if arr.is_none() && escaped_positions.is_empty() && !exact && first_name.is_some() {
+        enum FastIfs {
+            SingleNonWs(u8),
+            WsOnly(bool, bool, bool),
+            Other,
+        }
+        let fast_ifs = {
+            let ifs = sh.ifs_str();
+            if ifs.len() == 1 {
+                let b = ifs.as_bytes()[0];
+                if b < 0x80 && !matches!(b, b' ' | b'\t' | b'\n') {
+                    FastIfs::SingleNonWs(b)
+                } else if matches!(b, b' ' | b'\t' | b'\n') {
+                    FastIfs::WsOnly(b == b' ', b == b'\t', b == b'\n')
+                } else {
+                    FastIfs::Other
+                }
+            } else if !ifs.is_empty() && ifs.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\n') {
+                FastIfs::WsOnly(ifs.contains(' '), ifs.contains('\t'), ifs.contains('\n'))
+            } else {
+                FastIfs::Other
+            }
+        };
+        if !matches!(fast_ifs, FastIfs::Other) {
+            if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
+                buf.pop();
+            }
+            let total = 1 + extra_names.len();
+            let mut err_ret: Option<i32> = None;
+            {
+                let line_cow: std::borrow::Cow<'_, str> = match std::str::from_utf8(&buf) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                    Err(_) => String::from_utf8_lossy(&buf),
+                };
+                let line_s: &str = &line_cow;
+                let bytes = line_s.as_bytes();
+                let mut pos = 0usize;
+                match fast_ifs {
+                    FastIfs::SingleNonWs(sep) => {
+                        for idx in 0..total {
+                            let name = if idx == 0 { first_name.unwrap() } else { extra_names[idx - 1] };
+                            let field = if pos >= bytes.len() {
+                                ""
+                            } else if idx + 1 == total {
+                                match memchr::memchr(sep, &bytes[pos..]) {
+                                    None => &line_s[pos..],
+                                    Some(rel) => {
+                                        let j = pos + rel;
+                                        if j + 1 == bytes.len() {
+                                            &line_s[pos..j]
+                                        } else {
+                                            &line_s[pos..]
+                                        }
+                                    }
+                                }
+                            } else {
+                                match memchr::memchr(sep, &bytes[pos..]) {
+                                    Some(rel) => {
+                                        let f = &line_s[pos..pos + rel];
+                                        pos += rel + 1;
+                                        f
+                                    }
+                                    None => {
+                                        let f = &line_s[pos..];
+                                        pos = bytes.len();
+                                        f
+                                    }
+                                }
+                            };
+                            let r = if name.contains('[') {
+                                read_assign_elem(sh, name, field.to_string(), io)
+                            } else {
+                                sh.set_var_str(name, field)
+                            };
+                            if let Err(e) = r {
+                                err_ret = Some(report_read_assign_err(sh, io, &e, idx + 1 < total));
+                                break;
+                            }
+                        }
+                    }
+                    FastIfs::WsOnly(sp, tb, nl) => {
+                        let is_ws = |b: u8| (b == b' ' && sp) || (b == b'\t' && tb) || (b == b'\n' && nl);
+                        while pos < bytes.len() && is_ws(bytes[pos]) {
+                            pos += 1;
+                        }
+                        for idx in 0..total {
+                            let name = if idx == 0 { first_name.unwrap() } else { extra_names[idx - 1] };
+                            let field = if pos >= bytes.len() {
+                                ""
+                            } else if idx + 1 == total {
+                                let mut end = bytes.len();
+                                while end > pos && is_ws(bytes[end - 1]) {
+                                    end -= 1;
+                                }
+                                &line_s[pos..end]
+                            } else {
+                                let st = pos;
+                                while pos < bytes.len() && !is_ws(bytes[pos]) {
+                                    pos += 1;
+                                }
+                                let f = &line_s[st..pos];
+                                while pos < bytes.len() && is_ws(bytes[pos]) {
+                                    pos += 1;
+                                }
+                                f
+                            };
+                            let r = if name.contains('[') {
+                                read_assign_elem(sh, name, field.to_string(), io)
+                            } else {
+                                sh.set_var_str(name, field)
+                            };
+                            if let Err(e) = r {
+                                err_ret = Some(report_read_assign_err(sh, io, &e, idx + 1 < total));
+                                break;
+                            }
+                        }
+                    }
+                    FastIfs::Other => unreachable!(),
+                }
+            }
+            if buf.capacity() <= 64 * 1024 {
+                READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
+            }
+            return err_ret.unwrap_or(status);
+        }
     }
 
     // General path: multiple variables, -a array, or backslash-escaped positions.
@@ -4745,17 +5106,12 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if exact && arr.is_none() && first_name.is_some() {
         let first = first_name.unwrap();
         if let Err(e) = read_assign(sh, first, line, io) {
-            if !e.is_empty() {
-                sh.err_kv(io, "read", &(e));
-            }
-            return 1;
+            return report_read_assign_err(sh, io, &e, !extra_names.is_empty());
         }
-        for n in extra_names {
+        let n_extra = extra_names.len();
+        for (idx, n) in extra_names.into_iter().enumerate() {
             if let Err(e) = read_assign(sh, n, String::new(), io) {
-                if !e.is_empty() {
-                sh.err_kv(io, "read", &(e));
-            }
-                return 1;
+                return report_read_assign_err(sh, io, &e, idx + 1 < n_extra);
             }
         }
         return status;
@@ -4768,7 +5124,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         if let Some(v) = sh.lookup(a) {
             if v.readonly {
-                sh.errf(io, format_args!("read: {}: readonly variable", a));
+                sh.errf(io, format_args!("{}: readonly variable", a));
                 return 1;
             }
             if matches!(v.val, Value::Assoc(_)) {
@@ -4790,8 +5146,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         }
         if let Err(e) = sh.set_array(a, fields) {
-            sh.err_kv(io, "read", &e);
-            return 1;
+            return report_read_assign_err(sh, io, &e, false);
         }
         return status;
     }
@@ -4803,16 +5158,28 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     names.push(first_name.unwrap());
     names.extend(extra_names);
     let fields = split_ifs_esc(&line, &esc, &ifs, names.len());
+    let total = names.len();
     for (k, n) in names.iter().enumerate() {
         let v = fields.get(k).cloned().unwrap_or_default();
         if let Err(e) = read_assign(sh, n, v, io) {
-            if !e.is_empty() {
-                sh.err_kv(io, "read", &(e));
-            }
-            return 1;
+            return report_read_assign_err(sh, io, &e, k + 1 < total);
         }
     }
     status
+}
+
+/// Report a `read` variable assignment error matching GNU bash:
+/// readonly errors print without the `read: ` prefix and return 2 on a non-last variable (1 on last/single).
+fn report_read_assign_err(sh: &Shell, io: &Io, e: &str, non_last: bool) -> i32 {
+    let is_ro = e.ends_with(": readonly variable");
+    if !e.is_empty() {
+        if is_ro {
+            sh.errmsg(io, e);
+        } else {
+            sh.err_kv(io, "read", e);
+        }
+    }
+    if is_ro && non_last { 2 } else { 1 }
 }
 
 /// Assign one `read` variable: a name, or `name[SUB]` through `read_assign_elem`.
