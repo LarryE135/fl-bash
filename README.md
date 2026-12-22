@@ -14,9 +14,9 @@
 
 ## 核心特性
 
-- **单文件静态产物（约 2.11 MiB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **17 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
+- **单文件静态产物（约 2.17 MiB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **17 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
   - 标准 stable 构建（`cargo build --release`）：约 2.6 MB
-  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**2.11 MiB**（`v1.1.2` 实测 `2,209,792 B`）
+  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**2.17 MiB**（`v1.1.3` 实测 `2,271,232 B`）
 - **高兼容 Bash 语法子集**：管道、重定向、Heredoc 与 Here-string、进程替换 `<(cmd)`、命令替换 `$(...)`、参数展开（`${var:-x}` / `${#v}` / `${v%x}` / `${v//a/b}` / `${v:1:2}` / `${v@a}`）、算术展开 `$((...))`、索引与关联数组、函数与 `local` / `readonly -f` / `export -f`、`[[ ]]` 与 `=~` 正则、`trap`、`set -euo pipefail`、`shopt`、`read`（无过读管道/文件）、`mapfile` / `readarray`、`eval`、`source`、`getopts`、`time`。
 - **全内置就地执行 Applet**（常用文本/文件管道不再反复创建子进程，含 `xargs`/`find -exec` 进程内快路径）：
   - 文本与流处理：`sed`（`regex::bytes` + 迭代堆栈回溯 VM，支持 GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin` 与 GBK/原始字节安全）、`awk` / `gawk`（POSIX + `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`systime`/`strftime`/`mktime`/位运算/`IGNORECASE`/动态 `ARGV` 等常用 gawk 扩展，原地追加无二次退化，原始字节/GBK 安全）、`grep` / `egrep` / `fgrep`（含 `\1..\9` 反向引用）、`jq`（1.7 常用子集，含 `sort_by`/`group_by`/`unique_by`/`flatten`/`split`/`join`/`contains` 与哈希宽对象索引，181/181 用例通过）、`diff`（线性空间 Myers，支持 `-u`/`-c`/`-q`/`-s`/`-r`/`-N`/`-I`）、`sort`（多线程并行与最小堆流式 `-m`）、`uniq`、`cut`、`tr`、`wc`、`head`、`tail`、`tac`、`paste`、`comm`、`nl`、`fold`、`join`、`split`、`od`、`shuf`、`cat`、`tee`、`seq`、`expr`、`yes`。
@@ -74,9 +74,9 @@
 
 ### 下载预编译二进制（Windows x64）
 
-如需接入 MCP，请从 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `fl-bash-mcp-1.1.2-win32-x64.zip`，按照包内 README 配置（需要 Node.js 22.15+）。独立运行解释器无需 Node.js。
+如需接入 MCP，请从 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `fl-bash-mcp-1.1.3-win32-x64.zip`，按照包内 README 配置（需要 Node.js 22.15+）。独立运行解释器无需 Node.js。
 
-前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.1.2-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
+前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.1.3-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
 
 ```powershell
 .\flash-sh.exe --version
@@ -102,7 +102,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### 体积优化发行构建（Nightly + `rust-src`，约 2.11 MiB）
+### 体积优化发行构建（Nightly + `rust-src`，约 2.17 MiB）
 
 ```bash
 # 需安装：rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src
@@ -115,7 +115,7 @@ BUILD_STD=1 ./build-dist.sh x86_64-pc-windows-gnu
 
 ## 运行测试
 
-脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)；`v1.1.2` 全套件兼容性实测情况、脱敏日志、剩余差异与跨设备续测指南见 [docs/compat/README.md](docs/compat/README.md)。
+脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)；`v1.1.3` 全套件兼容性实测情况、脱敏日志、剩余差异与跨设备续测指南见 [docs/compat/README.md](docs/compat/README.md)。
 
 ```bash
 # Rust 单元与回归测试

@@ -1569,7 +1569,7 @@ ls -m lsd; ls -Q lsd | tr '\n' ','; echo; ls -I '*.log' lsd
 "#,
         ],
         0,
-        "INS,foo,bar,\na,B,\nAlpha|betA|\n(alpha)\nx -v y\na,c,\na,SEP,c,\n2\nend\nawkrc=2\n10000000000000000\na:b c\n4 2\nxqu=1\na,b,\na.txt, b.log\n\"a.txt\",\"b.log\",\na.txt\n",
+        "INS,foo,bar,\na,B,\nAlpha|betA|\n(alpha)\nx -v y\na,c,\na,SEP,c,\n2\nawkrc=2\n10000000000000000\na:b c\n4 2\nxqu=1\na,b,\na.txt, b.log\n\"a.txt\",\"b.log\",\na.txt\n",
     );
 
     // 6. Shell language, error recovery (SC-01..21, R-01..12, F12), and fast expansion/regex
@@ -2897,6 +2897,883 @@ printf '   a   b    c   \n' | tr -s ' '
             "hello \nworld foo \nbar\n",
             "a\t\nb\x08c\rd\n",
             " a b c \n",
+        ),
+    );
+}
+
+#[test]
+fn v113_deep_common_perf_regressions() {
+    let w = Work::new();
+
+    // 1. seq -f integer fast path & general format batching (crossing 10^6 %g boundary, signs, width, #, %%).
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -f 'item_%06g' 999998 1000002
+seq -s ',' -f '%+06g' -2 1 2
+seq -s ',' -f '%-6g' -2 1 2
+seq -s ',' -f '% 6g' -2 1 2
+seq -s ',' -f '%#.0f' 1 2
+seq -s ',' -f '%.0f%%' 1 2
+seq -s ',' -f '%.2f' 1 2
+"#,
+        ],
+        0,
+        concat!(
+            "item_999998\n",
+            "item_999999\n",
+            "item_01e+06\n",
+            "item_01e+06\n",
+            "item_01e+06\n",
+            "-00002,-00001,+00000,+00001,+00002\n",
+            "-2    ,-1    ,0     ,1     ,2     \n",
+            "    -2,    -1,     0,     1,     2\n",
+            "1.,2.\n",
+            "1%,2%\n",
+            "1.00,2.00\n",
+        ),
+    );
+
+    // 2. od byte/LUT stack formatting, chunked duplicate '*' compression, -v, -j/-N, big-endian, multi-format & -tx1z.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'hello\x00\x01\xff' | od -An -tx1
+printf 'ABCD' | od -An --endian=big -tx2
+printf 'ABCD' | od -An -to2
+printf 'ABCD' | od -An -td1
+printf 'ABCD' | od -An -tu4
+printf 'A\n\t\x7f' | od -An -tc
+printf 'hi\n' | od -tx1z
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' | od -tx1
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' | od -v -An -tx1
+printf '0123456789' | od -j 2 -N 4 -An -tx1
+"#,
+        ],
+        0,
+        concat!(
+            " 68 65 6c 6c 6f 00 01 ff\n",
+            " 4142 4344\n",
+            " 041101 042103\n",
+            "   65   66   67   68\n",
+            " 1145258561\n",
+            "   A  \\n  \\t 177\n",
+            "0000000 68 69 0a                                         >hi.<\n",
+            "0000003\n",
+            "0000000 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41\n",
+            "*\n",
+            "0000060\n",
+            " 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41\n",
+            " 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41\n",
+            " 32 33 34 35\n",
+        ),
+    );
+
+    // 3. wc LUT word counting (ASCII, UTF-8, C locale 0xa0 POSIX vs non-POSIX) & parallel multi-file ordering (>= 32 files + errors).
+    let mut wc_args = Vec::new();
+    for i in 0..40 {
+        let name = format!("wc_{:02}.txt", i);
+        if i == 17 {
+            // Leave missing to verify error ordering in parallel path.
+            wc_args.push(name);
+            continue;
+        }
+        let body = "one two three\n".repeat(i % 5 + 1);
+        w.write(&name, &body);
+        wc_args.push(name);
+    }
+    fs::create_dir(w.0.join("wc_dir")).unwrap();
+    wc_args.insert(30, "wc_dir".to_string());
+    let wc_cmd = format!(
+        r#"
+printf '  hello   world\tfoo\nbar\nbaz  ' | wc -lwc
+printf '你好 世界  test\n' | wc -w
+printf 'a\xa0b\n' | LC_ALL=C wc -w
+printf 'a\xa0b\n' | LC_ALL=C POSIXLY_CORRECT=1 wc -w
+wc -l {} 2>wc_err.txt
+rc=$?
+echo "wc_rc=$rc"
+grep -c 'wc_17.txt' wc_err.txt
+grep -c 'wc_dir' wc_err.txt
+"#,
+        wc_args.join(" ")
+    );
+    let out_wc = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["-c", &wc_cmd])
+        .env_remove("FLASH_SH_APPLET")
+        .env("FLASH_SH_JQ", "builtin")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(out_wc.status.code(), Some(0));
+    let wc_s = String::from_utf8_lossy(&out_wc.stdout);
+    let mut wc_lines = wc_s.lines();
+    assert_eq!(wc_lines.next().unwrap().split_whitespace().collect::<Vec<_>>(), vec!["2", "5", "29"]);
+    assert_eq!(wc_lines.next().unwrap().trim(), "3");
+    assert_eq!(wc_lines.next().unwrap().trim(), "2");
+    assert_eq!(wc_lines.next().unwrap().trim(), "1");
+    // Verify exact ordering for parallel wc -l output (40 files + 1 dir + total, skipping missing wc_17.txt).
+    let mut expected_total = 0usize;
+    for item in &wc_args {
+        if item == "wc_17.txt" {
+            continue;
+        }
+        let line = wc_lines.next().unwrap();
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if item == "wc_dir" {
+            assert_eq!(parts, vec!["0", "wc_dir"]);
+        } else {
+            let idx: usize = item[3..5].parse().unwrap();
+            let n = idx % 5 + 1;
+            expected_total += n;
+            assert_eq!(parts, vec![n.to_string().as_str(), item.as_str()]);
+        }
+    }
+    assert_eq!(
+        wc_lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+        vec![expected_total.to_string().as_str(), "total"]
+    );
+    assert_eq!(wc_lines.next().unwrap(), "wc_rc=1");
+    assert_eq!(wc_lines.next().unwrap(), "1");
+    assert_eq!(wc_lines.next().unwrap(), "1");
+
+    // 4. awk asort/asorti fast paths, multi-field print, tolower/toupper/substr/gensub direct output & pattern-only print.
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN {
+    a["x"] = 10; a["y"] = 2; a["z"] = "100"; a["w"] = "abc"
+    n = asort(a, b)
+    for (i = 1; i <= n; i++) printf "%s%s", b[i], (i < n ? "," : "\n")
+    printf "orig_x=%s\n", a["x"]
+    m = asort(a, c, "@val_num_desc")
+    for (i = 1; i <= m; i++) printf "%s%s", c[i], (i < m ? "," : "\n")
+    k = asorti(a, d, "@ind_str_asc")
+    for (i = 1; i <= k; i++) printf "%s%s", d[i], (i < k ? "," : "\n")
+}'
+printf 'a,b,c,d,e\nx,y\n\n' | awk -F, -v OFS='|' '{print $1, $4, $2}'
+printf 'Hello_WORLD\nÄöÜ\n' | awk '{print tolower($0) "|" toupper($0)}'
+printf 'abcdefghij\n你好世界xyz\n' | awk '{print substr($0, 2, 4) "|" substr($0, -3, 2) "|" substr($0, 2, 0)}'
+printf 'req=123 req=456\naaa\n' | awk '{print gensub(/req=([0-9]+)/, "id=\\1(&)", 1) "|" gensub(/req=([0-9]+)/, "id=\\1", "g") "|" gensub(/(a|aa)/, "[\\1]", 1)}'
+printf 'keep1\nskip\nkeep2\n' | awk -v ORS=';' '/keep/'
+echo
+"#,
+        ],
+        0,
+        concat!(
+            "2,10,100,abc\n",
+            "orig_x=10\n",
+            "100,10,2,abc\n",
+            "w,x,y,z\n",
+            "a|d|b\n",
+            "x||y\n",
+            "||\n",
+            "hello_world|HELLO_WORLD\n",
+            "äöü|ÄÖÜ\n",
+            "bcde|ab|\n",
+            "好世界x|你好|\n",
+            "id=123(req=123) req=456|id=123 id=456|req=123 req=456\n",
+            "aaa|aaa|[aa]a\n",
+            "keep1;keep2;\n",
+        ),
+    );
+
+    // 5. sed multi -e fixed-capture & chunked output batching (including -n + p, multi-group, unterminated EOF).
+    w.write("sed1.txt", "req=100 usr=alice\nreq=200 usr=bob");
+    w.write("sed2.txt", "req=300 usr=carol\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+sed -E -e 's/req=([0-9]+)/id=\1/' -e 's/usr=([a-z]+)/u:\1/' sed1.txt sed2.txt
+printf 'ab12\nxx\ncd34' | sed -n -E -e 's/([a-z]+)([0-9]+)/\2-\1/p'
+"#,
+        ],
+        0,
+        concat!(
+            "id=100 u:alice\n",
+            "id=200 u:bob\n",
+            "id=300 u:carol\n",
+            "12-ab\n",
+            "34-cd",
+        ),
+    );
+
+    // 6. grep -C/-B/-A whole_ctx_skip across >300 KiB chunks (with carry!), adjacent matches, -- separators, -n, -E, and CRLF.
+    let mut big = Vec::with_capacity(340 * 1024);
+    big.extend_from_slice(b"line00001 HIT_START\n");
+    for i in 2..=5000 {
+        let line = match i {
+            4200 => format!("line{:05} HIT_FAR\n", i),
+            4202 => format!("line{:05} HIT_NEAR\n", i),
+            4999 => format!("line{:05} HIT_TAIL\n", i),
+            _ => format!("line{:05} filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n", i),
+        };
+        big.extend_from_slice(line.as_bytes());
+    }
+    fs::write(w.0.join("ctx_big.txt"), &big).unwrap();
+    w.write("ctx_crlf.txt", "a1\r\na2\r\nMATCH\r\na4\r\na5\r\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+grep -n -C 1 HIT ctx_big.txt
+echo "---"
+grep -n -E -C 1 'HIT_(FAR|TAIL)' ctx_big.txt
+echo "---"
+grep -C 1 MATCH ctx_crlf.txt | tr -d '\r'
+"#,
+        ],
+        0,
+        concat!(
+            "1:line00001 HIT_START\n",
+            "2-line00002 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "--\n",
+            "4199-line04199 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "4200:line04200 HIT_FAR\n",
+            "4201-line04201 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "4202:line04202 HIT_NEAR\n",
+            "4203-line04203 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "--\n",
+            "4998-line04998 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "4999:line04999 HIT_TAIL\n",
+            "5000-line05000 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "---\n",
+            "4199-line04199 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "4200:line04200 HIT_FAR\n",
+            "4201-line04201 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "--\n",
+            "4998-line04998 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "4999:line04999 HIT_TAIL\n",
+            "5000-line05000 filler_padding_text_0123456789abcdefghijklmnopqrstuvwxyz\n",
+            "---\n",
+            "a2\n",
+            "MATCH\n",
+            "a4\n",
+        ),
+    );
+
+    // 7. Shell param // + case fast paths, cached [[ == glob ]] & case, and assoc write/read guardrails.
+    w.check(
+        &[
+            "-c",
+            r#"
+s='a_b_c_a'
+echo "${s//_/-}|${s/_/-}|${s/#a/Z}|${s/%a/Z}|${s/#/PRE_}|${s/%/_SUF}"
+echo "${s//a/[&]}"
+shopt -s nocasematch
+echo "${s//A/X}"
+shopt -u nocasematch
+t='abCd'; u='äÖ'
+echo "${t^^}|${t^}|${t,,}|${t,}|${t~~}|${t~}|${u^^}|${u,,}"
+v='Item_42_End'
+[[ $v == *_[0-9]*_End ]] && echo G1
+[[ $v == *_[0-9]*_end ]] || echo G2
+shopt -s nocasematch
+[[ $v == *_[0-9]*_end ]] && echo G3
+[[ $v == 'item_42_end' ]] && echo G4
+case $v in *_[0-9]*_end) echo C1;; esac
+shopt -u nocasematch
+case $v in 'Item_42_End') echo C2;; esac
+declare -A m; sum=0
+for ((i=1; i<=5; i++)); do m[k$i]=$i; ((sum += m[k$i])); done
+m[k1]+=9
+echo "sum=$sum k1=${m[k1]}"
+declare -Ai mi; mi[x]='2+3'; echo "mi=${mi[x]}"
+(declare -r -A ro=([a]=1); ro[a]=2) 2>/dev/null
+echo "ro_rc=$?"
+(set -u; declare -A umap=([a]=1); echo $((umap[missing])) 2>/dev/null; echo "SHOULD_NOT_PRINT") 2>/dev/null
+echo "u_nonzero=$(($? != 0))"
+"#,
+        ],
+        0,
+        concat!(
+            "a-b-c-a|a-b_c_a|Z_b_c_a|a_b_c_Z|PRE_a_b_c_a|a_b_c_a_SUF\n",
+            "[a]_b_c_[a]\n",
+            "X_b_c_X\n",
+            "ABCD|AbCd|abcd|abCd|ABcD|AbCd|ÄÖ|äö\n",
+            "G1\n",
+            "G2\n",
+            "G3\n",
+            "G4\n",
+            "C1\n",
+            "C2\n",
+            "sum=15 k1=19\n",
+            "mi=5\n",
+            "ro_rc=1\n",
+            "u_nonzero=1\n",
+        ),
+    );
+
+    // 8. jq JSON_ESC_LUT escapes, duplicate keys, object pooling on NDJSON, select+bin fast path & error propagation.
+    w.write(
+        "jq_in.jsonl",
+        concat!(
+            "{\"a\":1,\"a\":2,\"s\":\"q\\\"b\\\\n\\nt\\tr\\r\\u0000\\u001f\\u007f\"}\n",
+            "{\"id\":1,\"status\":200}\n",
+            "{\"id\":2,\"status\":500}\n",
+        ),
+    );
+    w.check(
+        &[
+            "-c",
+            r#"
+jq -c 'select(.status == 500 or .a == 2)' jq_in.jsonl
+printf '{"id":1,"x":10}\n{"id":2,"x":20}\n' | jq '.'
+printf '42\n' | jq -c 'select(.status == 500)' 2>jq_err.txt
+echo "jq_err_rc=$?"
+grep -c 'Cannot index number' jq_err.txt
+"#,
+        ],
+        0,
+        concat!(
+            "{\"a\":2,\"s\":\"q\\\"b\\\\n\\nt\\tr\\r\\u0000\\u001f\\u007f\"}\n",
+            "{\"id\":2,\"status\":500}\n",
+            "{\n  \"id\": 1,\n  \"x\": 10\n}\n",
+            "{\n  \"id\": 2,\n  \"x\": 20\n}\n",
+            "jq_err_rc=5\n",
+            "1\n",
+        ),
+    );
+}
+
+#[test]
+fn v113_compat_audit_fl01_fl22_regressions() {
+    let w = Work::new();
+    std::fs::create_dir_all(w.0.join("dir_arg")).unwrap();
+    std::fs::create_dir_all(w.0.join("tree/real/leaf")).unwrap();
+    w.write("a.txt", "a\n");
+    w.write("b.txt", "b\n");
+    w.write("na.txt", "A\nb");
+    w.write("nb.txt", "C\n");
+    w.write("c.awk", "C\n");
+
+    // FL-01 (sed dir -> exit 4, missing -> exit 2), FL-08 (paste -s dir blank record),
+    // FL-09 (sed multi-file unterminated emptied line), FL-12 (cut bare '-').
+    w.check(
+        &[
+            "-c",
+            r#"
+sed -n '1p' dir_arg 2>/dev/null; echo "sed_dir_1p=$?"
+sed 's/a/x/' dir_arg 2>/dev/null; echo "sed_dir_s=$?"
+sed -n '1p' a.txt dir_arg b.txt 2>/dev/null; echo "sed_dir_mid=$?"
+sed -n '1p' no_such_sed_file 2>/dev/null; echo "sed_miss=$?"
+paste -s a.txt dir_arg b.txt 2>/dev/null; echo "paste_s_rc=$?"
+sed -e 's/b//g' -e 's/q/r/g' na.txt nb.txt | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+printf 'one:two\n' | cut -c - 2>/dev/null; echo "cut_c=$?"
+printf 'one:two\n' | cut -d : -f - 2>/dev/null; echo "cut_f=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "sed_dir_1p=4\n",
+            "sed_dir_s=4\n",
+            "a\n",
+            "sed_dir_mid=4\n",
+            "sed_miss=2\n",
+            "a\n\nb\n",
+            "paste_s_rc=1\n",
+            "41 0a 0a 43 0a\n",
+            "cut_c=1\n",
+            "cut_f=1\n",
+        ),
+    );
+
+    // FL-02 (xargs -P 2 flushes queued batches before failing on quote/-s error),
+    // FL-03 (grep -P lazy+backref & grep -E -o leftmost-longest backref).
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a\n"b\n' | xargs -P 2 -L 1 printf '<%s>\n' 2>/dev/null; echo "xargs_q=$?"
+printf 'aa\nbbbbbbbbbb\n' | xargs -P 2 -s 18 -n 1 printf '<%s>\n' 2>/dev/null; echo "xargs_s=$?"
+printf 'zzz\n' | grep -P '(a+?)\1'; echo "grep_p_nm=$?"
+printf 'aaaa\n' | grep -P -o '(a+?)\1'
+printf 'aaaa\n' | grep -E -o '(a|aa)\1'
+"#,
+        ],
+        0,
+        concat!(
+            "<a>\n",
+            "xargs_q=1\n",
+            "<aa>\n",
+            "xargs_s=1\n",
+            "grep_p_nm=1\n",
+            "aa\naa\n",
+            "aaaa\n",
+        ),
+    );
+
+    // FL-04 (diff -i must not fold -I; diff -C 3 -I keeps change markers inside emitted hunk).
+    w.write("di1", "foo\n");
+    w.write("di2", "FOO\n");
+    w.write("di3", "foo\nbar\n");
+    w.write("di4", "FOO\nbar\n");
+    w.write("dc1", "x\nIGN1\ny\n");
+    w.write("dc2", "x\nIGN2\nY\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+diff -i -I '^FOO$' di3 di4 >/dev/null; echo "di_match=$?"
+diff -C 3 -I '^IGN' dc1 dc2 | grep '^! '
+"#,
+        ],
+        0,
+        concat!(
+            "di_match=0\n",
+            "! IGN1\n",
+            "! y\n",
+            "! IGN2\n",
+            "! Y\n",
+        ),
+    );
+
+    // FL-05 (awk implicit stdin ignores later ARGV additions; missing file is fatal, skips END).
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'I\n' | awk 'BEGIN{ARGC=2} NR==1{ARGV[2]="c.awk";ARGC=3} {print}'
+printf 'I\n' | awk 'NR==1{ARGV[2]="c.awk";ARGC=3} {print}' -
+awk 'BEGIN{print "B"} {print} END{print "E"}' no_such_awk_file a.txt 2>/dev/null; echo "awk_miss=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "I\n",
+            "I\nC\n",
+            "B\n",
+            "awk_miss=2\n",
+        ),
+    );
+
+    // FL-06 (jq nth(-1), any/all short-circuit, nested contains type mismatch -> false).
+    w.check(
+        &[
+            "-c",
+            r#"
+jq -n '[1,2,3] | nth(-1)'
+jq -n '[0] | any((true, 1/0))'
+jq -n '[0] | all((false, 1/0))'
+jq -n '{"a":"1"} | contains({"a":1})'
+jq -n '1 | contains("x")' 2>/dev/null; echo "jq_top=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "3\n",
+            "true\n",
+            "false\n",
+            "false\n",
+            "jq_top=5\n",
+        ),
+    );
+
+    // FL-07 (globstar non-existent prefix), FL-10 (sort -nu locale decimal/thousands),
+    // FL-14 (mapfile into declare -ai), FL-16 (date DST gap + %::z/%:::z + negative sub-ns),
+    // FL-17 (printf %, %c '', %.0f >2^53).
+    w.check(
+        &[
+            "-c",
+            r#"
+shopt -s globstar nullglob
+set -- tree/**/missing/**
+echo "glob_n=$#"
+printf '1,2 A\n1,15 B\n' | LC_ALL=de_DE.utf8 sort -nu
+printf '1,500\n2\n' | LC_ALL=en_US.utf8 sort -n
+declare -ai ma
+mapfile -t ma <<< $'2+3\n4*2'
+echo "ma=${ma[0]},${ma[1]}"
+TZ=America/New_York date -d '2024-03-10 02:30:00 tomorrow' '+%F %T %z' 2>/dev/null; echo "dst_gap=$?"
+TZ=America/New_York date -d '2024-03-10 01:30:00 tomorrow' '+%F %T %z'
+TZ=UTC0 date -d '2000-01-02' '+%:z %::z %:::z'
+TZ=UTC0 date -d '@-0.0000000009' '+%s %N'
+printf '%' 2>/dev/null; echo "pf_pct=$?"
+printf 'A%cB' '' | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+LC_ALL=C printf '%.0f\n' 9007199254740993
+"#,
+        ],
+        0,
+        concat!(
+            "glob_n=0\n",
+            "1,15 B\n1,2 A\n",
+            "2\n1,500\n",
+            "ma=5,8\n",
+            "dst_gap=1\n",
+            "2024-03-11 01:30:00 -0400\n",
+            "+00:00 +00:00:00 +00\n",
+            "-1 999999999\n",
+            "pf_pct=1\n",
+            "41 00 42\n",
+            "9007199254740993\n",
+        ),
+    );
+
+    // FL-13 (arith comma side effect + subscript syntax error in -c & file mode),
+    // FL-18 (lastpipe ERR trap & set -e EXIT PIPESTATUS),
+    // FL-19 (read -a / scalar declare -i error in -c & file mode + raw non-UTF-8 bytes).
+    w.check(
+        &[
+            "-c",
+            r#"
+a=9; ((a=1,2 +)) 2>/dev/null; echo "comma=$?,$a"
+a=9; (((a=1,2+))) 2>/dev/null; echo "pcomma=$?,$a"
+(a=(9); if ((a[+]=2)); then echo Y; else echo N; fi; echo AFTER) 2>/dev/null; echo "sub_c=$?"
+shopt -s lastpipe
+trap 'printf "ERR %s [%s]\n" "$?" "${PIPESTATUS[*]}"' ERR
+: | false
+printf 'after1 %s [%s]\n' "$?" "${PIPESTATUS[*]}"
+! : | false
+printf 'after2 %s [%s]\n' "$?" "${PIPESTATUS[*]}"
+trap - ERR
+(declare -ai ra; if read -a ra <<< '2+'; then echo OK; else echo FAIL; fi; echo CONT) 2>/dev/null; echo "read_ai_c=$?"
+printf 'a b\377c\n' | { IFS= read -r x; printf '%s' "$x"; } | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+printf 'a b\377c\n' | { read -a arr; printf '%s|%s' "${arr[0]}" "${arr[1]}"; } | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+"#,
+        ],
+        0,
+        concat!(
+            "comma=1,1\n",
+            "pcomma=1,1\n",
+            "sub_c=1\n",
+            "ERR 1 [1]\n",
+            "ERR 1 [0 1]\n",
+            "after1 1 [0 1]\n",
+            "ERR 1 [1]\n",
+            "after2 0 [0 1]\n",
+            "read_ai_c=1\n",
+            "61 20 62 ff 63\n",
+            "61 7c 62 ff 63\n",
+        ),
+    );
+    w.write(
+        "file_modes.sh",
+        concat!(
+            "a=(9)\n",
+            "if ((a[+]=2)); then echo Y; else echo N; fi\n",
+            "echo AFTER_SUB\n",
+            "declare -ai ra\n",
+            "if read -a ra <<< '2+'; then echo OK; else echo FAIL; fi\n",
+            "echo AFTER_READ\n",
+        ),
+    );
+    let out = w.check(&["file_modes.sh"], 0, "AFTER_SUB\nAFTER_READ\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("((:"), "subscript error should not have ((: prefix: {stderr}");
+    assert!(stderr.contains("read:"), "read int-array error should have read: prefix: {stderr}");
+
+    // FL-20 (seq -f exact decimal, >2^53 ints including %f/%.2Lf, -w leading zeros),
+    // FL-21 (split mode conflict, invalid counts, -n balanced remainder),
+    // FL-22 (join -t '' whole-line & -e on empty key/field).
+    w.write("j1", "a,1\n\nb,2\n");
+    w.write("j2", "a,1\n\nb,2\n");
+    w.write("j3", ",x\n");
+    w.write("j4", ",y\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -f '%.1f' 0 0.1 0.3
+seq -f '%.0f' 9007199254740991 9007199254740995
+seq -f '%.2Lf' 9007199254740992 9007199254740994
+seq -f '[%f]' 18446744073709551614 18446744073709551615
+seq -w 001 003
+printf 'a\nb\n' | split -l 1 -b 1 - sp_ 2>/dev/null; echo "sp_conf=$?"
+printf 'a\nb\n' | split -l wat - sp_ 2>/dev/null; echo "sp_bad=$?"
+printf 'abcdefg' | split -n 3 - spn_ && printf '%s:%s:%s\n' "$(cat spn_aa)" "$(cat spn_ab)" "$(cat spn_ac)"
+join -t '' j1 j2
+join -t , -e EMPTY -o 0,1.2,2.2 j3 j4
+"#,
+        ],
+        0,
+        concat!(
+            "0.0\n0.1\n0.2\n0.3\n",
+            "9007199254740991\n9007199254740992\n9007199254740993\n9007199254740994\n9007199254740995\n",
+            "9007199254740992.00\n9007199254740993.00\n9007199254740994.00\n",
+            "[18446744073709551614.000000]\n[18446744073709551615.000000]\n",
+            "001\n002\n003\n",
+            "sp_conf=1\n",
+            "sp_bad=1\n",
+            "abc:de:fg\n",
+            "a,1\n\nb,2\n",
+            "EMPTY,x,y\n",
+        ),
+    );
+
+    // FL-15 (find -L -maxdepth N symlink loop detection before print; find -H/-L root -xtype l/d).
+    std::fs::create_dir_all(w.0.join("ftree/a")).unwrap();
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(".", w.0.join("ftree/a/self")).is_ok()
+        && std::os::unix::fs::symlink("ftree", w.0.join("flink")).is_ok();
+    #[cfg(windows)]
+    let link_ok = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(w.0.join("ftree/a/self"))
+        .arg(w.0.join("ftree/a"))
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(w.0.join("flink"))
+            .arg(w.0.join("ftree"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if link_ok {
+        w.check(
+            &[
+                "-c",
+                r#"
+find -L ftree -maxdepth 2 -print 2>loop.err; echo "loop_rc=$?"
+grep -c 'File system loop detected' loop.err
+printf 'H-l=%s H-d=%s L-l=%s P-d=%s\n' \
+  "$(find -H flink -maxdepth 0 -xtype l)" \
+  "$(find -H flink -maxdepth 0 -xtype d)" \
+  "$(find -L flink -maxdepth 0 -xtype l)" \
+  "$(find -P flink -maxdepth 0 -xtype d)"
+"#,
+            ],
+            0,
+            concat!(
+                "ftree\n",
+                "ftree/a\n",
+                "loop_rc=1\n",
+                "1\n",
+                "H-l=flink H-d= L-l=flink P-d=flink\n",
+            ),
+        );
+        let _ = std::fs::remove_dir(w.0.join("ftree/a/self")).or_else(|_| std::fs::remove_file(w.0.join("ftree/a/self")));
+        let _ = std::fs::remove_dir(w.0.join("flink")).or_else(|_| std::fs::remove_file(w.0.join("flink")));
+    }
+}
+
+#[test]
+fn v113_deep_compat_wave2_regressions() {
+    let w = Work::new();
+
+    // 1. date: -f batch mode (file, stdin, invalid continuation, NUL truncation, -f/-d conflict, @comma epoch).
+    std::fs::write(w.0.join("dates_ok.txt"), b"@0\0ignored\nnot-a-date\n@1\n").unwrap();
+    w.check(
+        &[
+            "-c",
+            r#"
+TZ=UTC0 date -f dates_ok.txt '+%s.%N' 2>/dev/null; echo "f_rc=$?"
+printf '@0\n@2\n' | TZ=UTC0 date -f - '+%s'
+TZ=UTC0 date -d @0 -f dates_ok.txt '+%s' 2>/dev/null; echo "conf_rc=$?"
+TZ=UTC0 date -d '@12,03' '+%s|%3N'
+TZ=UTC0 date -d '@-12,03' '+%s|%3N'
+"#,
+        ],
+        0,
+        concat!(
+            "0.000000000\n",
+            "1.000000000\n",
+            "f_rc=1\n",
+            "0\n2\n",
+            "conf_rc=1\n",
+            "12|030\n",
+            "-13|970\n",
+        ),
+    );
+
+    // 2. awk: redirected getline leaves NR/FNR intact; runtime ARGV/ARGC expansion after stdin fallback.
+    std::fs::write(w.0.join("a.txt"), b"A1\nA2\n").unwrap();
+    std::fs::write(w.0.join("c.txt"), b"C1\nC2\n").unwrap();
+    w.check(
+        &[
+            "-c",
+            r#"
+awk '{if (NR==1) { getline x < "c.txt"; printf "G:%d:%d:%s\n", NR, FNR, x } printf "R:%d:%d:%s\n", NR, FNR, $0}' a.txt
+printf 'I1\nI2\n' | awk '{if (NR==1) { ARGV[2]="c.txt"; if (ARGC<3) ARGC=3 } printf "%s:%d:%d:%s\n", FILENAME, FNR, NR, $0}'
+printf 'I1\n' | awk 'BEGIN{ARGC=0} {if (NR==1) { ARGV[2]="c.txt"; ARGC=3 } printf "%s:%d:%s\n", FILENAME, NR, $0}' a.txt
+printf 'I1\n' | awk 'BEGIN{delete ARGV[1]} {if (NR==1) { ARGV[2]="c.txt"; ARGC=3 } printf "%s:%d:%s\n", FILENAME, NR, $0}' a.txt
+"#,
+        ],
+        0,
+        concat!(
+            "G:1:1:C1\n",
+            "R:1:1:A1\n",
+            "R:2:2:A2\n",
+            "-:1:1:I1\n",
+            "-:2:2:I2\n",
+            "c.txt:1:3:C1\n",
+            "c.txt:2:4:C2\n",
+            "-:1:I1\n",
+            "c.txt:2:C1\n",
+            "c.txt:3:C2\n",
+            "-:1:I1\n",
+        ),
+    );
+
+    // 3. seq: -0.0 sign preservation (with and without -w) and inf bounds.
+    w.check(
+        &[
+            "-c",
+            r#"
+seq -- -0.0 0.5 0.5
+seq -w -- -0.0 0.5 1.0
+seq -- inf 2; echo "inf_rc=$?"
+"#,
+        ],
+        0,
+        "-0.0\n0.5\n-0.0\n00.5\n01.0\ninf_rc=0\n",
+    );
+
+    // 4. join: multi-char -t, C vs UTF-8 multibyte -t, POSIX isblank, --header empty left,
+    // --check-order abort before print, and GNU seen_unpairable disorder timing.
+    std::fs::write(w.0.join("ju1"), "aé1\n".as_bytes()).unwrap();
+    std::fs::write(w.0.join("ju2"), "aé2\n".as_bytes()).unwrap();
+    std::fs::write(w.0.join("jws1"), b"a\x0bx 1\n").unwrap();
+    std::fs::write(w.0.join("jws2"), b"a\x0bx 2\n").unwrap();
+    std::fs::write(w.0.join("jempty"), b"").unwrap();
+    std::fs::write(w.0.join("jhdr"), b"H2 B\na 2\n").unwrap();
+    std::fs::write(w.0.join("jun1"), b"b B\na A\nc C\n").unwrap();
+    std::fs::write(w.0.join("jun2"), b"b Y\nc Z\nd Q\n").unwrap();
+    std::fs::write(w.0.join("jun3"), b"b B\na A\n0 0\n").unwrap();
+    w.check(
+        &[
+            "-c",
+            r#"
+join -t '::' ju1 ju2 2>/dev/null; echo "mc_rc=$?"
+LC_ALL=C join -t 'é' ju1 ju2 2>/dev/null; echo "c_mb_rc=$?"
+LC_ALL=C.UTF-8 join -t 'é' ju1 ju2
+join jws1 jws2
+join --header jempty jhdr
+join -t : jun1 jun2; echo "unp1_rc=$?"
+join --check-order -t : jun1 jun2 2>/dev/null; echo "chk_rc=$?"
+join -t : jun3 jun2 2>/dev/null; echo "unp2_rc=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "mc_rc=1\n",
+            "c_mb_rc=1\n",
+            "aé1é2\n",
+            "a\x0bx 1 2\n",
+            "H2 B\n",
+            "unp1_rc=0\n",
+            "chk_rc=1\n",
+            "unp2_rc=1\n",
+        ),
+    );
+
+    // 5. printf: %b width/precision before \c, %#.3g on -0, LC_ALL=C \uXXXX, de_DE comma float.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf '<%5.1b>X\n' 'ab\cdef'; echo "after1"
+printf '<%-5.2b>X\n' 'abc\cdef'; echo "after2"
+printf '%#.3g\n' -0
+LC_ALL=C printf '%b\n' '\u00e9'
+LC_ALL=de_DE.utf8 printf '%.2f\n' 1,25
+LC_ALL=de_DE.utf8 printf '%.2f\n' 1.25 2>/dev/null; echo "dot_rc=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "<    aafter1\n",
+            "<ab   after2\n",
+            "-0.00\n",
+            "\\u00E9\n",
+            "1,25\n",
+            "1,00\n",
+            "dot_rc=1\n",
+        ),
+    );
+
+    // 6. arith-flow: partial parenthesized LHS, ArithAbort vs CmdAbort under set -e / posix,
+    // and IntArith (-c exits 1, file continues even under set -e / set -o posix).
+    let file_script = w.0.join("arith_file.sh");
+    std::fs::write(
+        &file_script,
+        concat!(
+            "set -e\n",
+            "a=9\n",
+            "declare -i v=8; v='08+1-08'; echo \"should_skip1\"\n",
+            "array=(z o); printf '%s\\n' \"${array[a[+]=2]}\"; echo \"should_skip2\"\n",
+            "(( a[+]=2 )); echo \"should_skip3\"\n",
+            "x='a[+]=2'; printf '%s\\n' \"$((x))\"; echo \"should_skip4\"\n",
+            "printf '%s\\n' \"$((1+))\"; echo \"should_skip5\"\n",
+            "echo \"file_ok:$a\"\n",
+        ),
+    )
+    .unwrap();
+    let posix_file = w.0.join("arith_posix.sh");
+    std::fs::write(
+        &posix_file,
+        concat!(
+            "set -o posix\n",
+            "declare -i v=8; v='08+1-08'; echo \"skip\"\n",
+            "echo \"after_int\"\n",
+            "printf '%s\\n' \"$((1+))\"\n",
+            "echo \"after_arith\"\n",
+        ),
+    )
+    .unwrap();
+    w.check(
+        &[
+            "-c",
+            r#"
+a=9; (( (a=1)+ )) 2>/dev/null; echo "lhs_a=$a"
+bash -c $'set -e\nprintf "%s" "$((1+))" 2>/dev/null; echo "skip"\necho "e_arith_ok"' 2>/dev/null
+bash -c $'set -e\ns=abc; printf "%s" "${s:0:-9}" 2>/dev/null; echo "skip"\necho "e_sub_ok"' 2>/dev/null
+bash -c 'set -o posix; printf "%s" "$((1+))" 2>/dev/null; echo "no"' 2>/dev/null; echo "posix_c_rc=$?"
+bash -c 'set -o posix; x="a[+]=2"; printf "%s" "$((x))" 2>/dev/null; echo "no"' 2>/dev/null; echo "sub_var_rc=$?"
+bash -c 'set -e; readonly r=1; r=2 2>/dev/null; echo "no"' 2>/dev/null; echo "ro_e_rc=$?"
+bash arith_file.sh 2>/dev/null
+bash arith_posix.sh 2>/dev/null; echo "posix_f_rc=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "lhs_a=1\n",
+            "e_arith_ok\n",
+            "e_sub_ok\n",
+            "posix_c_rc=127\n",
+            "sub_var_rc=1\n",
+            "ro_e_rc=1\n",
+            "file_ok:9\n",
+            "after_int\n",
+            "posix_f_rc=1\n",
+        ),
+    );
+
+    // 7. grep -P & -w: non-capturing, lookahead, ASCII \w/-w, alternation/lazy -w backtracking.
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'aa\nab\n' | grep -P -e '(?:(a))\1'
+printf 'aa\nab\n' | grep -P -e '(?=(a))\1'
+printf 'a\nb\n' | grep -P -e '(?!a)b'
+printf 'éé\nAA\n_aa\néaa\naaé\n' | LC_ALL=C.UTF-8 grep -P -e '(\w)\1'
+printf 'éaa\naaé\n_aa\n' | LC_ALL=C.UTF-8 grep -P -w -e '(a|aa)\1'
+printf 'aa aa\nab\n' | grep -P -w -e '(a|aa)'
+printf 'aa aa\nab\n' | grep -P -w -e 'a+?'
+printf 'aa aa\nab\n' | grep -E -w -e 'a|aa'
+printf 'aa aa\nab\n' | grep -G -w -e 'a\|aa'
+"#,
+        ],
+        0,
+        concat!(
+            "aa\n",
+            "aa\n",
+            "ab\n",
+            "b\n",
+            "AA\n_aa\néaa\naaé\n",
+            "éaa\naaé\n",
+            "aa aa\n",
+            "aa aa\n",
+            "aa aa\n",
+            "aa aa\n",
         ),
     );
 }

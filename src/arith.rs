@@ -17,6 +17,10 @@ pub trait ArithEnv {
     fn get_key(&mut self, _name: &str, _key: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Fast path: associative array element value when it is a plain decimal integer (zero copy).
+    fn get_key_int_fast(&self, _name: &str, _key: &str) -> Option<i64> {
+        None
+    }
     fn set_key(&mut self, _name: &str, _key: &str, _v: i64) -> Result<(), String> {
         Ok(())
     }
@@ -42,11 +46,11 @@ fn key_text(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<String, EvE> {
     })
 }
 
-fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, String> {
+fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, EvE> {
     match s {
         None => {
             if env.nounset() {
-                Err(format!("{}: unbound variable", name))
+                Err(EvE::Plain(format!("{}: unbound variable", name)))
             } else {
                 Ok(0)
             }
@@ -60,7 +64,11 @@ fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -
             } else if let (false, Ok(n)) = (octal_like, t.parse::<i64>()) {
                 Ok(n)
             } else {
-                eval_depth(&s, env, depth + 1)
+                match eval_depth_cmd(&s, env, depth + 1) {
+                    Ok(v) => Ok(v),
+                    Err((m, true)) => Err(EvE::Sub(m)),
+                    Err((m, false)) => Err(EvE::Plain(m)),
+                }
             }
         }
     }
@@ -110,9 +118,12 @@ struct XErr {
 
 /// Errors while evaluating: positioned ones are formatted with the expression; others
 /// (readonly, unbound, errors of a nested expression held in a variable) are passed through.
+/// `Sub` marks an error raised while evaluating an array subscript `a[SUB]` (bash prints it
+/// without the `((:`/`let:` prefix and aborts the command/line like an integer-assignment error).
 enum EvE {
     At(&'static str, u32),
     Plain(String),
+    Sub(String),
 }
 
 impl From<String> for EvE {
@@ -549,29 +560,156 @@ pub fn compile(src: &str) -> Result<Option<Compiled>, String> {
 }
 
 #[inline]
-pub fn eval_compiled(e: &Compiled, src: &str, env: &mut dyn ArithEnv) -> Result<i64, String> {
+pub fn eval_compiled_cmd(e: &Compiled, src: &str, env: &mut dyn ArithEnv) -> Result<i64, (String, bool)> {
     match ev(&e.0, env, 0) {
         Ok(v) => Ok(v),
-        Err(EvE::At(m, at)) => Err(fmt_err(src, m, at as usize)),
-        Err(EvE::Plain(s)) => Err(s),
+        Err(EvE::At(m, at)) => Err((fmt_err(src, m, at as usize), false)),
+        Err(EvE::Plain(s)) => Err((s, false)),
+        Err(EvE::Sub(s)) => Err((s, true)),
     }
 }
 
 pub fn eval(src: &str, env: &mut dyn ArithEnv) -> Result<i64, String> {
-    eval_depth(src, env, 0)
+    eval_depth_cmd(src, env, 0).map_err(|(m, _)| m)
+}
+
+pub fn eval_cmd(src: &str, env: &mut dyn ArithEnv) -> Result<i64, (String, bool)> {
+    eval_depth_cmd(src, env, 0)
 }
 
 fn eval_depth(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, String> {
-    if depth > 1024 {
-        return Err(fmt_err(src, "expression recursion level exceeded", 0));
+    eval_depth_cmd(src, env, depth).map_err(|(m, _)| m)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Option<(String, bool)> {
+    if depth >= 64 {
+        return None;
     }
-    let Some(e) = compile(src)? else {
-        return Ok(0);
+    let mut s = src.trim();
+    while let Some(rest) = s.strip_prefix('(') {
+        let b = rest.as_bytes();
+        let mut pd = 1usize;
+        let mut bd = 0usize;
+        let mut saw_comma_at_1 = false;
+        for &ch in b {
+            match ch {
+                b'[' => bd += 1,
+                b']' => bd = bd.saturating_sub(1),
+                b'(' if bd == 0 => pd += 1,
+                b')' if bd == 0 => {
+                    pd -= 1;
+                    if pd == 0 {
+                        break;
+                    }
+                }
+                b',' if bd == 0 && pd == 1 => saw_comma_at_1 = true,
+                _ => {}
+            }
+        }
+        if saw_comma_at_1 {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let b = s.as_bytes();
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut start = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, &ch) in b.iter().enumerate() {
+        match ch {
+            b'[' => bd += 1,
+            b']' => bd = bd.saturating_sub(1),
+            b'(' if bd == 0 => pd += 1,
+            b')' if bd == 0 => {
+                if pd == 0 {
+                    parts.push(&s[start..i]);
+                    start = b.len();
+                    break;
+                }
+                pd -= 1;
+            }
+            b',' if bd == 0 && pd == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < b.len() {
+        parts.push(&s[start..]);
+    }
+    if parts.len() <= 1 {
+        // Also handle leading parenthesized sub-expression before a failing operator (e.g. `(a=1)+`):
+        // single-pass bash evaluates `(a=1)` before hitting the syntax error on `+`.
+        if s.starts_with('(') {
+            let mut pd = 0usize;
+            let mut bd = 0usize;
+            let mut close_at = None;
+            for (i, &ch) in b.iter().enumerate() {
+                match ch {
+                    b'[' => bd += 1,
+                    b']' => bd = bd.saturating_sub(1),
+                    b'(' if bd == 0 => pd += 1,
+                    b')' if bd == 0 => {
+                        pd -= 1;
+                        if pd == 0 {
+                            close_at = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ci) = close_at {
+                if !s[ci + 1..].trim().is_empty() {
+                    let lhs = &s[1..ci];
+                    return match compile(lhs) {
+                        Ok(Some(c)) => eval_compiled_cmd(&c, lhs, env).err(),
+                        Ok(None) => None,
+                        Err(_) => eval_partial_comma_on_err(lhs, env, depth + 1),
+                    };
+                }
+            }
+        }
+        return None;
+    }
+    for part in parts {
+        match compile(part) {
+            Ok(Some(c)) => {
+                if let Err(e) = eval_compiled_cmd(&c, part, env) {
+                    return Some(e);
+                }
+            }
+            Ok(None) => return None,
+            Err(_) => return eval_partial_comma_on_err(part, env, depth + 1),
+        }
+    }
+    None
+}
+
+fn eval_depth_cmd(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, (String, bool)> {
+    if depth > 1024 {
+        return Err((fmt_err(src, "expression recursion level exceeded", 0), false));
+    }
+    let e = match compile(src) {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(0),
+        Err(full_err) => {
+            if let Some(early) = eval_partial_comma_on_err(src, env, depth) {
+                return Err(early);
+            }
+            return Err((full_err, false));
+        }
     };
     match ev(&e.0, env, depth) {
         Ok(v) => Ok(v),
-        Err(EvE::At(m, at)) => Err(fmt_err(src, m, at as usize)),
-        Err(EvE::Plain(s)) => Err(s),
+        Err(EvE::At(m, at)) => Err((fmt_err(src, m, at as usize), false)),
+        Err(EvE::Plain(s)) => Err((s, false)),
+        Err(EvE::Sub(s)) => Err((s, true)),
     }
 }
 
@@ -615,8 +753,12 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
         E::Num(n) => *n,
         E::Var(n, Some(x)) if env.is_assoc(n) => {
             let k = key_text(x, env, d)?;
-            let v = env.get_key(n, &k)?;
-            val_of(v, n, env, d)?
+            if let Some(v) = env.get_key_int_fast(n, &k) {
+                v
+            } else {
+                let v = env.get_key(n, &k)?;
+                val_of(v, n, env, d)?
+            }
         }
         E::Assign(op, name, Some(x), rhs, at) if env.is_assoc(name) => {
             if env.read_only() {
@@ -733,7 +875,7 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             ev(a, env, d)?;
             ev(b, env, d)?
         }
-        E::SubSrc(t) => eval_depth(t, env, d + 1)?,
+        E::SubSrc(t) => eval_depth(t, env, d + 1).map_err(EvE::Sub)?,
     })
 }
 

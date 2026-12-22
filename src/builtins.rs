@@ -176,7 +176,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         }
         "read" => {
             crate::shell::flush_out();
-            let st = read_builtin(sh, args, io);
+            let st = read_builtin(sh, args, io)?;
             if let Some(c) = sh.pending_exit.take() {
                 return Err(Flow::Exit(c));
             }
@@ -240,18 +240,21 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                 return Ok(1);
             }
             for a in args {
-                let res = crate::arith::eval(a, sh);
+                let res = crate::arith::eval_cmd(a, sh);
                 sh.flush_arith_warns(io);
                 match res {
                     Ok(x) => v = x,
-                    Err(e) => {
-                        if crate::arith::is_expr_err(&e) {
+                    Err((e, is_sub)) => {
+                        if !is_sub && crate::arith::is_expr_err(&e) {
                             sh.err_kv(io, "let", &(e));
                         } else {
                             sh.errmsg(io, &e);
                         }
                         if crate::arith::is_unbound(&e) {
                             return Err(crate::shell::Flow::Exit(sh.fatal_status()));
+                        }
+                        if is_sub && crate::arith::is_expr_err(&e) {
+                            return Err(crate::shell::Flow::IntArith(1));
                         }
                         return Ok(1);
                     }
@@ -640,6 +643,10 @@ fn push_char_raw(out: &mut Vec<u8>, c: char) {
 /// `\xHH` and octal `\NNN` / `\0NNN` emit raw bytes; `\uXXXX` / `\UXXXXXXXX` emit UTF-8.
 /// `oct_mode`: 0 = `$'...'`/`@E` (`\ddd`), 1 = `echo -e` (`\0ddd`), 2 = `printf %b` (`\0ddd` or `\ddd`).
 pub fn interpret_escapes_bytes(s: &str, oct_mode: u8, allow_stop_c: bool) -> (Vec<u8>, bool) {
+    interpret_escapes_bytes_locale(s, oct_mode, allow_stop_c, false)
+}
+
+pub fn interpret_escapes_bytes_locale(s: &str, oct_mode: u8, allow_stop_c: bool, c_locale: bool) -> (Vec<u8>, bool) {
     let cs: Vec<char> = s.chars().collect();
     let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -709,6 +716,15 @@ pub fn interpret_escapes_bytes(s: &str, oct_mode: u8, allow_stop_c: bool) -> (Ve
                 if k == 0 {
                     out.push(b'\\');
                     push_char_raw(&mut out, e);
+                } else if c_locale && v >= 0x80 {
+                    use std::fmt::Write as _;
+                    let mut tmp = String::new();
+                    if e == 'u' {
+                        let _ = write!(tmp, "\\u{:04X}", v);
+                    } else {
+                        let _ = write!(tmp, "\\U{:08X}", v);
+                    }
+                    out.extend_from_slice(tmp.as_bytes());
                 } else {
                     push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
                 }
@@ -1188,6 +1204,23 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 
 #[cold]
 #[inline(never)]
+fn printf_is_comma_dec(sh: &Shell) -> bool {
+    for k in ["LC_ALL", "LC_NUMERIC", "LANG"] {
+        if let Some(v) = sh.lookup(k) {
+            if !v.unset {
+                if let Value::Str(s) = &v.val {
+                    if !s.is_empty() {
+                        return crate::applets::text::is_comma_decimal_locale(Some(s.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
 fn printf_is_c_locale(sh: &Shell) -> bool {
     for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Some(v) = sh.lookup(k) {
@@ -1342,6 +1375,10 @@ fn parse_uint_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut V
 /// Parse a C hexadecimal floating-point prefix (`[+-]?0[xX]([0-9a-fA-F]+(\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)([pP][+-]?\d+)?`).
 /// Returns `(value, bytes_consumed)`.
 pub fn parse_hex_float_prefix(s: &str) -> Option<(f64, usize)> {
+    parse_hex_float_prefix_dec(s, b'.')
+}
+
+fn parse_hex_float_prefix_dec(s: &str, dec_byte: u8) -> Option<(f64, usize)> {
     let b = s.as_bytes();
     let mut i = 0;
     let mut neg = false;
@@ -1386,7 +1423,7 @@ pub fn parse_hex_float_prefix(s: &str) -> Option<(f64, usize)> {
         push_nibble(d, false);
         i += 1;
     }
-    if i < b.len() && b[i] == b'.' {
+    if i < b.len() && b[i] == dec_byte {
         i += 1;
         while i < b.len() && b[i].is_ascii_hexdigit() {
             any_digit = true;
@@ -1450,8 +1487,8 @@ pub fn parse_hex_float_prefix(s: &str) -> Option<(f64, usize)> {
 }
 
 /// Scan longest valid C `strtod` floating-point prefix. Returns `(value, bytes_consumed)`.
-fn scan_c_float_prefix(s: &str) -> Option<(f64, usize)> {
-    if let Some(res) = parse_hex_float_prefix(s) {
+fn scan_c_float_prefix_dec(s: &str, dec_byte: u8) -> Option<(f64, usize)> {
+    if let Some(res) = parse_hex_float_prefix_dec(s, dec_byte) {
         return Some(res);
     }
     let b = s.as_bytes();
@@ -1489,7 +1526,7 @@ fn scan_c_float_prefix(s: &str) -> Option<(f64, usize)> {
     }
     let int_digits = i > dstart;
     let mut frac_digits = false;
-    if i < b.len() && b[i] == b'.' {
+    if i < b.len() && b[i] == dec_byte {
         i += 1;
         let fstart = i;
         while i < b.len() && b[i].is_ascii_digit() {
@@ -1514,11 +1551,93 @@ fn scan_c_float_prefix(s: &str) -> Option<(f64, usize)> {
             i = save;
         }
     }
-    let val = s[..i].parse::<f64>().ok()?;
+    let val = if dec_byte == b'.' {
+        s[..i].parse::<f64>().ok()?
+    } else {
+        let norm = s[..i].replace(dec_byte as char, ".");
+        norm.parse::<f64>().ok()?
+    };
     Some((val, i))
 }
 
-fn parse_float_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut Vec<String>) -> (f64, bool) {
+fn try_format_exact_dec_f(a: &str, prec: usize, alt: bool, comma_dec: bool) -> Option<(bool, String)> {
+    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let dec_ch = if comma_dec { ',' } else { '.' };
+    let (int_s, frac_s) = match rest.split_once(dec_ch) {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if int_s.is_empty() && frac_s.is_empty() {
+        return None;
+    }
+    if !int_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int_trimmed = int_s.trim_start_matches('0');
+    let int_val: u64 = if int_trimmed.is_empty() {
+        0
+    } else {
+        int_trimmed.parse::<u64>().ok()?
+    };
+    let frac_trimmed = frac_s.trim_end_matches('0');
+    // Only engage above f64 exact-integer precision (2^53) where x86_64 80-bit long double
+    // stays exact up to u64::MAX (~19-20 decimal digits).
+    if int_val < (1u64 << 53) || (int_val == (1u64 << 53) && frac_trimmed.is_empty()) {
+        return None;
+    }
+    if !frac_trimmed.is_empty() && int_trimmed.len() + frac_trimmed.len() > 19 {
+        return None;
+    }
+    let fb = frac_s.as_bytes();
+    let mut carry = false;
+    let mut kept: Vec<u8> = Vec::with_capacity(prec);
+    if prec < fb.len() {
+        kept.extend_from_slice(&fb[..prec]);
+        let next_d = fb[prec] - b'0';
+        let rest_nz = fb[prec + 1..].iter().any(|&b| b != b'0');
+        let last_odd = if prec > 0 {
+            ((kept[prec - 1] - b'0') & 1) == 1
+        } else {
+            (int_val & 1) == 1
+        };
+        if next_d > 5 || (next_d == 5 && (rest_nz || last_odd)) {
+            carry = true;
+            for d in kept.iter_mut().rev() {
+                if *d < b'9' {
+                    *d += 1;
+                    carry = false;
+                    break;
+                } else {
+                    *d = b'0';
+                }
+            }
+        }
+    } else {
+        kept.extend_from_slice(fb);
+        kept.resize(prec, b'0');
+    }
+    let iv = if carry { int_val.checked_add(1)? } else { int_val };
+    let mut s = iv.to_string();
+    if prec > 0 {
+        s.push('.');
+        s.push_str(std::str::from_utf8(&kept).ok()?);
+    } else if alt {
+        s.push('.');
+    }
+    Some((neg, s))
+}
+
+fn parse_float_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, comma_dec: bool, errs: &mut Vec<String>) -> (f64, bool) {
     if let Some(v) = char_const_val(a, sh, c_locale) {
         return (v as f64, true);
     }
@@ -1527,7 +1646,7 @@ fn parse_float_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut 
         errs.push(format!("{}: invalid number", a));
         return (0.0, false);
     }
-    match scan_c_float_prefix(t) {
+    match scan_c_float_prefix_dec(t, if comma_dec { b',' } else { b'.' }) {
         Some((v, n)) if n == t.len() => (v, true),
         Some((v, _)) => {
             errs.push(format!("{}: invalid number", a));
@@ -1569,6 +1688,14 @@ pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
     }
     let p = if prec == 0 { 1 } else { prec.min(1024) };
     if v == 0.0 {
+        if alt {
+            let mut s = String::with_capacity(p + 1);
+            s.push_str("0.");
+            for _ in 1..p {
+                s.push('0');
+            }
+            return s;
+        }
         return "0".into();
     }
     let exp = v.abs().log10().floor() as i32;
@@ -1933,6 +2060,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
     }
     let f: Vec<char> = fmt.chars().collect();
     let mut c_locale: Option<bool> = None;
+    let mut comma_dec: Option<bool> = None;
     let mut out: Vec<u8> = Vec::new();
     let mut ai = 0usize;
     let mut st = 0;
@@ -1995,7 +2123,19 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             k += 1;
                         }
                         if k > 0 {
-                            push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
+                            let is_c = *c_locale.get_or_insert_with(|| printf_is_c_locale(sh));
+                            if is_c && v >= 0x80 {
+                                use std::fmt::Write as _;
+                                let mut tmp = String::new();
+                                if f[j] == 'u' {
+                                    let _ = write!(tmp, "\\u{:04X}", v);
+                                } else {
+                                    let _ = write!(tmp, "\\U{:08X}", v);
+                                }
+                                out.extend_from_slice(tmp.as_bytes());
+                            } else {
+                                push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
+                            }
                             i = p;
                         } else {
                             errs.push(format!("missing unicode digit for \\{}", f[j]));
@@ -2131,10 +2271,9 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 j += 1;
             }
             if j >= f.len() {
-                for &ch in &f[i..] {
-                    push_char_raw(&mut out, ch);
-                }
-                break;
+                let spec: String = f[i..].iter().collect();
+                errs.push(format!("`{}': missing format character", spec));
+                return (out, 1, errs);
             }
             let conv = f[j];
             i = j + 1;
@@ -2145,6 +2284,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             }
             let left = flags.contains('-');
             let zero = flags.contains('0') && !left;
+            let mut stop_after = false;
             let body: Vec<u8> = match conv {
                 'n' => {
                     if let Some(name) = arg.filter(|n| !n.is_empty()) {
@@ -2169,11 +2309,12 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     }
                 }
                 'b' => {
-                    let (bs, stop) = interpret_escapes_bytes(arg.unwrap_or_default(), 2, true);
-                    if stop {
-                        out.extend_from_slice(&bs);
-                        return (out, st, errs);
+                    let is_c = *c_locale.get_or_insert_with(|| printf_is_c_locale(sh));
+                    let (mut bs, stop) = interpret_escapes_bytes_locale(arg.unwrap_or_default(), 2, true, is_c);
+                    if let Some(p) = prec {
+                        bs.truncate(p);
                     }
+                    stop_after = stop;
                     bs
                 }
                 'q' => {
@@ -2199,7 +2340,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 'c' => {
                     let a = arg.unwrap_or_default();
                     let raw = crate::shell::decode_raw_bytes(a);
-                    raw.first().map(|&b| vec![b]).unwrap_or_default()
+                    vec![raw.first().copied().unwrap_or(0)]
                 }
                 'd' | 'i' => {
                     let (v, ok) = parse_int_arg(arg.unwrap_or("0"), sh, &mut c_locale, &mut errs);
@@ -2298,26 +2439,41 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     }
                 }
                 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
-                    let (v, ok) = parse_float_arg(arg.unwrap_or("0"), sh, &mut c_locale, &mut errs);
+                    let raw_a = arg.unwrap_or("0");
+                    let is_comma = *comma_dec.get_or_insert_with(|| printf_is_comma_dec(sh));
+                    let (v, ok) = parse_float_arg(raw_a, sh, &mut c_locale, is_comma, &mut errs);
                     if !ok {
                         st = 1;
                     }
                     let p = prec.unwrap_or(6).min(1024);
                     let upper = matches!(conv, 'F' | 'E' | 'G' | 'A');
-                    let mut s = if v.is_nan() {
-                        if upper { "NAN" } else { "nan" }.into()
-                    } else if v.is_infinite() {
-                        if upper { "INF" } else { "inf" }.into()
+                    let exact_f = if ok && matches!(conv, 'f' | 'F') && v.is_finite() {
+                        try_format_exact_dec_f(raw_a, p, flags.contains('#'), is_comma)
                     } else {
-                        match conv {
-                            'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
-                            'f' | 'F' => format!("{:.*}", p, v.abs()),
-                            'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
-                            'a' | 'A' => c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', flags.contains('#')),
-                            _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
-                        }
+                        None
                     };
-                    let sign = if v.is_sign_negative() && !v.is_nan() {
+                    let (is_neg, mut s) = if let Some((neg, es)) = exact_f {
+                        (neg, es)
+                    } else {
+                        let s = if v.is_nan() {
+                            if upper { "NAN" } else { "nan" }.into()
+                        } else if v.is_infinite() {
+                            if upper { "INF" } else { "inf" }.into()
+                        } else {
+                            match conv {
+                                'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
+                                'f' | 'F' => format!("{:.*}", p, v.abs()),
+                                'e' | 'E' => c_exp(v.abs(), p, conv == 'E'),
+                                'a' | 'A' => c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', flags.contains('#')),
+                                _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
+                            }
+                        };
+                        (v.is_sign_negative() && !v.is_nan(), s)
+                    };
+                    if is_comma && v.is_finite() && s.contains('.') {
+                        s = s.replace('.', ",");
+                    }
+                    let sign = if is_neg {
                         "-"
                     } else if flags.contains('+') {
                         "+"
@@ -2358,6 +2514,9 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 }
             } else {
                 out.extend_from_slice(&body);
+            }
+            if stop_after {
+                return (out, st, errs);
             }
         }
         if ai >= args.len() || !used_arg || ai == start_ai {
@@ -3348,7 +3507,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             Ok(2)
         }
     };
-    if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::IntArith(_))) {
+    if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_))) {
         if let Ok(s) = &r {
             sh.status = *s;
         }
@@ -4674,7 +4833,7 @@ thread_local! {
     static READ_LINE_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(256));
 }
 
-fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let mut timeout: Option<std::time::Duration> = None;
     let mut raw = false;
     let mut prompt: Option<&str> = None;
@@ -4734,7 +4893,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                             Ok(n) => nchars = Some(n),
                             Err(_) => {
                                 sh.err_kv2(io, "read", &(v), "invalid number");
-                                return 1;
+                                return Ok(1);
                             }
                         }
                         break;
@@ -4745,7 +4904,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                             Some(d) => timeout = Some(d),
                             None => {
                                 sh.err_kv2(io, "read", &(v), "invalid timeout specification");
-                                return 1;
+                                return Ok(1);
                             }
                         }
                         break;
@@ -4757,7 +4916,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                             Ok(n) => fd = n,
                             Err(_) => {
                                 sh.err_kv2(io, "read", &(raw_fd), "invalid file descriptor specification");
-                                return 1;
+                                return Ok(1);
                             }
                         }
                         break;
@@ -4765,7 +4924,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                     _ => {
                         let ch = a[k..].chars().next().unwrap_or('?');
                         sh.errf(io, format_args!("read: -{}: invalid option", ch));
-                        return 2;
+                        return Ok(2);
                     }
                 }
                 k += 1;
@@ -4782,14 +4941,14 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if let Some(a) = arr {
         if !crate::parser::is_name(a) {
             sh.errf(io, format_args!("read: `{}': not a valid identifier", a));
-            return 1;
+            return Ok(1);
         }
     }
     for n in first_name.iter().chain(extra_names.iter()) {
         let ok = crate::parser::is_name(n) || crate::expand::split_subscripted(n).is_some_and(|(_, sub)| !sub.is_empty());
         if !ok {
             sh.errf(io, format_args!("read: `{}': not a valid identifier", n));
-            return 1;
+            return Ok(1);
         }
     }
     if io.get_fd(fd).is_none() {
@@ -4801,7 +4960,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 if has_u { "invalid file descriptor" } else { "read error" }
             ),
         );
-        return 1;
+        return Ok(1);
     }
     if let Some(p) = prompt {
         // bash shows the prompt (on stderr) only when the input is a terminal
@@ -4815,9 +4974,9 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         // settled first: bytes already used would otherwise count as waiting
         settle_read_window();
         if io.get_fd(fd).is_some_and(has_pushback) {
-            return 0;
+            return Ok(0);
         }
-        return if wait_readable(io, fd, timeout) { 0 } else { 1 };
+        return Ok(if wait_readable(io, fd, timeout) { 0 } else { 1 });
     }
     let deadline = timeout.map(|t| std::time::Instant::now() + t);
     let mut timed_out;
@@ -4925,12 +5084,12 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
             slice_end -= 1;
         }
-        let lossy_owned;
+        let raw_owned;
         let line_s: &str = match std::str::from_utf8(&buf[..slice_end]) {
             Ok(s) => s,
             Err(_) => {
-                lossy_owned = String::from_utf8_lossy(&buf[..slice_end]).into_owned();
-                lossy_owned.as_str()
+                raw_owned = crate::shell::encode_raw_bytes(&buf[..slice_end]);
+                raw_owned.as_str()
             }
         };
         let target = first_name.unwrap_or("REPLY");
@@ -4962,7 +5121,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if let Err(e) = r {
             return report_read_assign_err(sh, io, &e, false);
         }
-        return status;
+        return Ok(status);
     }
 
     // Fast multi-variable path when no -a array, no backslash escapes, and not -N exact mode:
@@ -4995,11 +5154,11 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 buf.pop();
             }
             let total = 1 + extra_names.len();
-            let mut err_ret: Option<i32> = None;
+            let mut err_ret: Option<R<i32>> = None;
             {
                 let line_cow: std::borrow::Cow<'_, str> = match std::str::from_utf8(&buf) {
                     Ok(s) => std::borrow::Cow::Borrowed(s),
-                    Err(_) => String::from_utf8_lossy(&buf),
+                    Err(_) => std::borrow::Cow::Owned(crate::shell::encode_raw_bytes(&buf)),
                 };
                 let line_s: &str = &line_cow;
                 let bytes = line_s.as_bytes();
@@ -5090,18 +5249,64 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             if buf.capacity() <= 64 * 1024 {
                 READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
             }
-            return err_ret.unwrap_or(status);
+            return err_ret.unwrap_or(Ok(status));
         }
     }
 
     // General path: multiple variables, -a array, or backslash-escaped positions.
-    let mut line = match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
-    if got_delim && delim == Some(b'\n') && line.ends_with('\r') && path::IS_WIN {
-        line.pop();
+    if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
+        buf.pop();
     }
+    let (line, esc) = match String::from_utf8(buf) {
+        Ok(s) => {
+            let esc = if escaped_positions.is_empty() {
+                Vec::new()
+            } else {
+                s.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect()
+            };
+            (s, esc)
+        }
+        Err(e) => {
+            let raw = e.into_bytes();
+            if escaped_positions.is_empty() {
+                (crate::shell::encode_raw_bytes(&raw), Vec::new())
+            } else {
+                let mut out = String::with_capacity(raw.len());
+                let mut esc = Vec::with_capacity(raw.len());
+                let mut off = 0usize;
+                while off < raw.len() {
+                    match std::str::from_utf8(&raw[off..]) {
+                        Ok(s) => {
+                            for (rel, ch) in s.char_indices() {
+                                out.push(ch);
+                                esc.push(escaped_positions.binary_search(&(off + rel)).is_ok());
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            let valid = err.valid_up_to();
+                            if valid > 0 {
+                                let s = std::str::from_utf8(&raw[off..off + valid]).unwrap();
+                                for (rel, ch) in s.char_indices() {
+                                    out.push(ch);
+                                    esc.push(escaped_positions.binary_search(&(off + rel)).is_ok());
+                                }
+                                off += valid;
+                            }
+                            let bad_len = err.error_len().unwrap_or(raw.len() - off);
+                            for k in 0..bad_len {
+                                let b = raw[off + k];
+                                out.push(char::from_u32(0x10FF00 + b as u32).unwrap_or('\u{FFFD}'));
+                                esc.push(escaped_positions.binary_search(&(off + k)).is_ok());
+                            }
+                            off += bad_len;
+                        }
+                    }
+                }
+                (out, esc)
+            }
+        }
+    };
     let ifs = sh.ifs();
     if exact && arr.is_none() && first_name.is_some() {
         let first = first_name.unwrap();
@@ -5114,22 +5319,21 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 return report_read_assign_err(sh, io, &e, idx + 1 < n_extra);
             }
         }
-        return status;
+        return Ok(status);
     }
-    let esc: Vec<bool> = line.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect();
     if let Some(a) = arr {
         if !crate::parser::is_name(a) {
             sh.errf(io, format_args!("read: `{}': not a valid identifier", a));
-            return 1;
+            return Ok(1);
         }
         if let Some(v) = sh.lookup(a) {
             if v.readonly {
                 sh.errf(io, format_args!("{}: readonly variable", a));
-                return 1;
+                return Ok(1);
             }
             if matches!(v.val, Value::Assoc(_)) {
                 sh.errf(io, format_args!("read: {}: cannot convert associative to indexed array", a));
-                return 1;
+                return Ok(1);
             }
         }
         let is_int = sh.lookup(a).is_some_and(|v| v.integer);
@@ -5139,8 +5343,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 match crate::arith::eval(f, sh) {
                     Ok(n) => *f = n.to_string(),
                     Err(e) => {
-                        sh.errmsg(io, &e);
-                        *f = "0".into();
+                        return report_read_assign_err(sh, io, &e, false);
                     }
                 }
             }
@@ -5148,11 +5351,11 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if let Err(e) = sh.set_array(a, fields) {
             return report_read_assign_err(sh, io, &e, false);
         }
-        return status;
+        return Ok(status);
     }
     if first_name.is_none() {
         let _ = sh.set_var("REPLY", line);
-        return status;
+        return Ok(status);
     }
     let mut names = Vec::with_capacity(1 + extra_names.len());
     names.push(first_name.unwrap());
@@ -5165,12 +5368,13 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             return report_read_assign_err(sh, io, &e, k + 1 < total);
         }
     }
-    status
+    Ok(status)
 }
 
 /// Report a `read` variable assignment error matching GNU bash:
 /// readonly errors print without the `read: ` prefix and return 2 on a non-last variable (1 on last/single).
-fn report_read_assign_err(sh: &Shell, io: &Io, e: &str, non_last: bool) -> i32 {
+/// Arithmetic errors on integer variables (`declare -i`/`declare -ai`) abort the command/line (`Flow::IntArith`).
+fn report_read_assign_err(sh: &Shell, io: &Io, e: &str, non_last: bool) -> R<i32> {
     let is_ro = e.ends_with(": readonly variable");
     if !e.is_empty() {
         if is_ro {
@@ -5179,7 +5383,10 @@ fn report_read_assign_err(sh: &Shell, io: &Io, e: &str, non_last: bool) -> i32 {
             sh.err_kv(io, "read", e);
         }
     }
-    if is_ro && non_last { 2 } else { 1 }
+    if crate::arith::is_expr_err(e) {
+        return Err(Flow::IntArith(1));
+    }
+    Ok(if is_ro && non_last { 2 } else { 1 })
 }
 
 /// Assign one `read` variable: a name, or `name[SUB]` through `read_assign_elem`.
@@ -5197,6 +5404,9 @@ fn read_assign_elem(sh: &mut Shell, n: &str, v: String, io: &Io) -> Result<(), S
     match sh.elem_target(n, io) {
         Ok(Ok(crate::expand::ElemTarget::Var(name))) => sh.set_var(&name, v),
         Ok(Ok(crate::expand::ElemTarget::Elem(name, k, i))) => sh.set_elem(&name, &k, i, v).map_err(|e| {
+            if crate::arith::is_expr_err(&e) {
+                return e;
+            }
             // shown without the "read: " prefix, like bash
             sh.errmsg(io, &e);
             String::new()
@@ -5498,6 +5708,10 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                     result?;
                 }
                 if let Err(e) = sh.set_elem(name, "", i as i64, line) {
+                    if crate::arith::is_expr_err(&e) {
+                        sh.err_kv(io, "mapfile", &e);
+                        return Err(Flow::IntArith(1));
+                    }
                     sh.errmsg(io, &e);
                     return Ok(1);
                 }
@@ -5507,10 +5721,30 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         }
         if callback.is_some() { return Ok(0); }
     }
+    let is_int = sh.lookup(name).is_some_and(|v| v.integer);
     if let Some(start) = origin {
         for (k, v) in items.into_iter().enumerate() {
             let idx = (start as u32).wrapping_add(k as u32) as i64;
-            sh.set_elem(name, "", idx, v).ok();
+            if let Err(e) = sh.set_elem(name, "", idx, v) {
+                if crate::arith::is_expr_err(&e) {
+                    sh.err_kv(io, "mapfile", &e);
+                    return Err(Flow::IntArith(1));
+                }
+                sh.errmsg(io, &e);
+                return Ok(1);
+            }
+        }
+    } else if is_int {
+        sh.set_array(name, vec![]).ok();
+        for (k, v) in items.into_iter().enumerate() {
+            if let Err(e) = sh.set_elem(name, "", k as i64, v) {
+                if crate::arith::is_expr_err(&e) {
+                    sh.err_kv(io, "mapfile", &e);
+                    return Err(Flow::IntArith(1));
+                }
+                sh.errmsg(io, &e);
+                return Ok(1);
+            }
         }
     } else {
         sh.set_array(name, items).ok();

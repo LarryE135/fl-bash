@@ -679,7 +679,7 @@ impl GrepRegex {
         if self.line_match {
             brs.iter().any(|br| br.matches_full(line).unwrap_or(false))
         } else {
-            brs.iter().any(|br| br.find_span_at(line, 0, self.word).ok().flatten().is_some())
+            brs.iter().any(|br| br.find_span_at(line, 0, self.word, false).ok().flatten().is_some())
         }
     }
     fn find_backref_spans(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> Vec<(usize, usize)> {
@@ -695,7 +695,7 @@ impl GrepRegex {
         while pos <= line.len() {
             let mut best: Option<(usize, usize)> = None;
             for br in brs {
-                if let Ok(Some((s, e))) = br.find_span_at(line, pos, self.word) {
+                if let Ok(Some((s, e))) = br.find_span_at(line, pos, self.word, true) {
                     best = match best {
                         None => Some((s, e)),
                         Some((bs, be)) if s < bs || (s == bs && e > be) => Some((s, e)),
@@ -727,6 +727,19 @@ impl GrepRegex {
         }
     }
     fn has_word_match(&self, line: &[u8]) -> bool {
+        if let Some(ref alts) = self.posix_alts {
+            for alt in alts {
+                let mut pos = 0usize;
+                while pos <= line.len() {
+                    let Some(m) = alt.find_at(line, pos) else { break };
+                    if !is_word_before(line, m.start()) && !is_word_after(line, m.end()) {
+                        return true;
+                    }
+                    pos = next_char_pos(line, m.start());
+                }
+            }
+            return false;
+        }
         let re = self.pick(line);
         let mut pos = 0usize;
         while pos <= line.len() {
@@ -1091,9 +1104,25 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     let pat_lines: Vec<&str> = patterns.iter().flat_map(|p| p.split('\n')).collect();
     let use_backref = o.mode != 'F' && !pat_lines.is_empty() && pat_lines.iter().any(|p| match o.mode {
         'E' => crate::applets::sed::has_backref(p),
-        'P' => !p.contains("(?") && crate::applets::sed::has_backref(p),
+        'P' => crate::applets::sed::has_backref(p) || p.contains("(?=") || p.contains("(?!"),
         _ => crate::applets::sed::has_backref(&bre_to_ere(p)),
     });
+    let pcre_word_brs = if !use_backref && o.mode == 'P' && o.word && !o.zero && !pat_lines.is_empty() {
+        let mut brs = Vec::with_capacity(pat_lines.len());
+        let mut ok = true;
+        for p in &pat_lines {
+            match crate::applets::sed::BackrefRegex::compile_ere(p, o.icase, false, true) {
+                Ok(br) => brs.push(br),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok { Some(brs) } else { None }
+    } else {
+        None
+    };
     let re = if use_backref {
         let mut brs = Vec::with_capacity(pat_lines.len());
         for p in &pat_lines {
@@ -1101,7 +1130,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
                 'E' | 'P' => (*p).to_string(),
                 _ => bre_to_ere(p),
             };
-            match crate::applets::sed::BackrefRegex::compile_ere(&ere, o.icase, false) {
+            match crate::applets::sed::BackrefRegex::compile_ere(&ere, o.icase, false, o.mode == 'P') {
                 Ok(br) => brs.push(br),
                 Err(e) => {
                     eprintln!("grep: {}", e);
@@ -1109,6 +1138,8 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
                 }
             }
         }
+        GrepRegex::from_backref(brs, o.word, o.line)
+    } else if let Some(brs) = pcre_word_brs {
         GrepRegex::from_backref(brs, o.word, o.line)
     } else {
         let mut src = String::new();
@@ -1167,7 +1198,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
         // POSIX ERE/BRE leftmost-longest alternation for `-o` / `--color`: expand `|` branches
         // into separate compiled candidates so `a|aa` or `a(b|bc)` picks the longest match at
         // the leftmost start position instead of Rust regex's Perl leftmost-first branch.
-        let posix_alts = if (o.only || o.color) && !matches!(o.mode, 'F' | 'P') && !first {
+        let posix_alts = if (o.only || o.color || o.word) && !matches!(o.mode, 'F' | 'P') && !first {
             let mut branches: Vec<String> = Vec::new();
             let mut ok = true;
             for p in &pat_lines {
@@ -1766,7 +1797,11 @@ impl StreamState {
             if self.before.len() < o.before {
                 self.before.push((cur, line_offset, raw.to_vec()));
             } else {
-                self.before[self.before_head] = (cur, line_offset, raw.to_vec());
+                let slot = &mut self.before[self.before_head];
+                slot.0 = cur;
+                slot.1 = line_offset;
+                slot.2.clear();
+                slot.2.extend_from_slice(raw);
                 self.before_head = (self.before_head + 1) % o.before;
             }
         }
@@ -1812,6 +1847,8 @@ fn grep_stream(
     let whole_only_mode = !binary && o.only && !o.invert && !o.color && !o.has_context
         && !o.byte_offset && !o.number && !show_name && !o.zero && o.max.is_none()
         && !o.count && !o.list && !o.list_non && !o.quiet && re.whole_only_ok;
+    let whole_ctx_skip = !binary && re.whole_buf_ok && o.has_context && !o.invert
+        && !o.zero && !o.byte_offset && o.max.is_none() && !o.list_non && o.before <= 64;
     let whole_file = rd.is_whole();
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_ascii = true;
@@ -1906,6 +1943,180 @@ fn grep_stream(
                             rd.consume(pos);
                             if let Some(Err(())) = stop {
                                 return Err(());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Whole-buffer SIMD jump path for `-C`/`-A`/`-B` context mode: skips non-matching
+            // spans inside 256 KiB chunks via `find_whole` and only extracts the last `o.before`
+            // lines before each hit (or chunk end).
+            if whole_ctx_skip {
+                if !carry.is_empty() {
+                    if let Some(rel) = memchr::memchr(b'\n', avail) {
+                        carry.extend_from_slice(&avail[..rel]);
+                        let nread = carry.len() + 1;
+                        let asc = carry_ascii && chunk_ascii;
+                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        carry.clear();
+                        carry_ascii = true;
+                        pos = rel + 1;
+                        match act {
+                            Ok(LineAct::Continue) => {}
+                            Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                            Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                            Err(()) => { stop = Some(Err(())); }
+                        }
+                    } else {
+                        carry_ascii &= chunk_ascii;
+                        carry.extend_from_slice(avail);
+                        pos = avail.len();
+                    }
+                }
+                if stop.is_none() && pos < avail.len() && carry.is_empty() {
+                    let slice = &avail[pos..];
+                    let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+                    if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
+                        if let Some(last_nl) = memchr::memrchr(b'\n', slice) {
+                            let complete = &slice[..=last_nl];
+                            let mut p = 0usize;
+                            let mut ends = [0usize; 64];
+                            let mut starts = [0usize; 64];
+                            while stop.is_none() && p < complete.len() {
+                                if state.pending_after > 0 {
+                                    let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
+                                    let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                    p += rel + 1;
+                                    match act {
+                                        Ok(LineAct::Continue) => {}
+                                        Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                                        Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                                        Err(()) => { stop = Some(Err(())); }
+                                    }
+                                    continue;
+                                }
+                                match re.find_whole(complete, p, strip_cr) {
+                                    None => {
+                                        let n_lines = memchr::memchr_iter(b'\n', &complete[p..]).count();
+                                        if n_lines >= o.before {
+                                            if o.before > 0 {
+                                                let mut scan_end = complete.len();
+                                                let mut found = 0usize;
+                                                while found < o.before && scan_end > p {
+                                                    let line_end = scan_end - 1;
+                                                    let line_start = memchr::memrchr(b'\n', &complete[p..line_end])
+                                                        .map_or(p, |r| p + r + 1);
+                                                    ends[found] = line_end;
+                                                    starts[found] = line_start;
+                                                    scan_end = line_start;
+                                                    found += 1;
+                                                }
+                                                state.before.resize_with(found, || (0, 0, Vec::new()));
+                                                state.before.truncate(found);
+                                                state.before_head = 0;
+                                                let base_ln = state.ln + n_lines - found;
+                                                for k in 0..found {
+                                                    let rev = found - 1 - k;
+                                                    let slot = &mut state.before[k];
+                                                    slot.0 = base_ln + k;
+                                                    slot.1 = 0;
+                                                    slot.2.clear();
+                                                    slot.2.extend_from_slice(&complete[starts[rev]..ends[rev]]);
+                                                }
+                                            }
+                                            state.ln += n_lines;
+                                            p = complete.len();
+                                        } else {
+                                            while stop.is_none() && p < complete.len() {
+                                                let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
+                                                let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                                p += rel + 1;
+                                                match act {
+                                                    Ok(LineAct::Continue) => {}
+                                                    Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                                                    Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                                                    Err(()) => { stop = Some(Err(())); }
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    Some((m_start, _m_end)) => {
+                                        let match_line_start = memchr::memrchr(b'\n', &complete[p..m_start])
+                                            .map_or(p, |r| p + r + 1);
+                                        if match_line_start > p {
+                                            let n_skip = memchr::memchr_iter(b'\n', &complete[p..match_line_start]).count();
+                                            if n_skip >= o.before {
+                                                if o.before > 0 {
+                                                    let mut scan_end = match_line_start;
+                                                    let mut found = 0usize;
+                                                    while found < o.before && scan_end > p {
+                                                        let line_end = scan_end - 1;
+                                                        let line_start = memchr::memrchr(b'\n', &complete[p..line_end])
+                                                            .map_or(p, |r| p + r + 1);
+                                                        ends[found] = line_end;
+                                                        starts[found] = line_start;
+                                                        scan_end = line_start;
+                                                        found += 1;
+                                                    }
+                                                    state.before.resize_with(found, || (0, 0, Vec::new()));
+                                                    state.before.truncate(found);
+                                                    state.before_head = 0;
+                                                    let base_ln = state.ln + n_skip - found;
+                                                    for k in 0..found {
+                                                        let rev = found - 1 - k;
+                                                        let slot = &mut state.before[k];
+                                                        slot.0 = base_ln + k;
+                                                        slot.1 = 0;
+                                                        slot.2.clear();
+                                                        slot.2.extend_from_slice(&complete[starts[rev]..ends[rev]]);
+                                                    }
+                                                }
+                                                state.ln += n_skip;
+                                                p = match_line_start;
+                                            } else {
+                                                while stop.is_none() && p < match_line_start {
+                                                    let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
+                                                    let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                                    p += rel + 1;
+                                                    match act {
+                                                        Ok(LineAct::Continue) => {}
+                                                        Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                                                        Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                                                        Err(()) => { stop = Some(Err(())); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if stop.is_none() && p < complete.len() {
+                                            let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
+                                            let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                            p += rel + 1;
+                                            match act {
+                                                Ok(LineAct::Continue) => {}
+                                                Ok(LineAct::Break) => { stop = Some(Ok(false)); }
+                                                Ok(LineAct::Return(v)) => { stop = Some(Ok(v)); }
+                                                Err(()) => { stop = Some(Err(())); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            pos += if stop.is_some() { p } else { last_nl + 1 };
+                            if stop.is_none() && pos < avail.len() {
+                                carry_ascii = chunk_ascii;
+                                carry.extend_from_slice(&avail[pos..]);
+                                pos = avail.len();
+                            }
+                            rd.consume(pos);
+                            if let Some(res) = stop {
+                                match res {
+                                    Ok(true) => return Ok(true),
+                                    Ok(false) => break,
+                                    Err(()) => return Err(()),
+                                }
                             }
                             continue;
                         }

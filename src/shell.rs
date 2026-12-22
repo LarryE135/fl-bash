@@ -350,6 +350,9 @@ pub enum Flow {
     Exit(i32),
     /// Expansion/subscript/readonly error that aborts the current top-level line (caught by `run_program_top`).
     CmdAbort(i32),
+    /// Arithmetic expansion / negative-substring error (`$(( 1+ ))`, `${s:0:-9}`): aborts current
+    /// top-level line without triggering `set -e`; exits with `fatal_status()` under `set -o posix`.
+    ArithAbort(i32),
     /// Integer-variable arithmetic error (`declare -i` / `n=1/0`): aborts current line in script files, exits in `-c`/`eval`.
     IntArith(i32),
 }
@@ -392,11 +395,14 @@ impl AMap {
         self.m.get(k).map(|x| &x.1)
     }
     pub fn insert(&mut self, k: String, v: String) {
-        if let Some(e) = self.m.get_mut(&k) {
-            e.1 = v;
-        } else {
-            self.seq += 1;
-            self.m.insert(k, (self.seq, v));
+        match self.m.entry(k) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().1 = v;
+            }
+            std::collections::hash_map::Entry::Vacant(va) => {
+                self.seq += 1;
+                va.insert((self.seq, v));
+            }
         }
     }
     pub fn remove(&mut self, k: &str) -> Option<String> {
@@ -1697,12 +1703,20 @@ impl Shell {
                         }
                         idx += 1;
                     }
+                    Err(Flow::ArithAbort(s)) => {
+                        st = s;
+                        self.status = st;
+                        if self.opts.posix {
+                            return Err(Flow::Exit(self.fatal_status()));
+                        }
+                        while idx < prog.items.len() && !prog.items[idx].nl_after {
+                            idx += 1;
+                        }
+                        idx += 1;
+                    }
                     Err(Flow::IntArith(s)) if file_top => {
                         st = s;
                         self.status = st;
-                        if self.opts.errexit || self.opts.posix {
-                            return Err(Flow::Exit(st));
-                        }
                         while idx < prog.items.len() && !prog.items[idx].nl_after {
                             idx += 1;
                         }
@@ -1772,7 +1786,7 @@ impl Shell {
             TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
             let st = match sub.run_andor(&ao, &io2) {
                 Ok(s) => s,
-                Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+                Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                 Err(_) => 0,
             };
             sub.status = st;
@@ -1922,11 +1936,14 @@ impl Shell {
             self.set_pipestatus(&[result.0]);
             result
         } else {
-            let (st, all, flow) = self.run_multi_pipeline(cmds, io);
-            self.set_pipestatus(&all);
+            let (st, all, flow) = self.run_multi_pipeline(negate, cmds, io);
             if let Some(f) = flow {
+                if !matches!(f, Flow::Exit(_)) {
+                    self.set_pipestatus(&all);
+                }
                 return Err(f);
             }
+            self.set_pipestatus(&all);
             (st, false)
         };
         let st = if negate { (st == 0) as i32 } else { st };
@@ -2004,7 +2021,7 @@ impl Shell {
         }
         let argv = match self.expand_words(&sc.words, io) {
             Ok(v) => v,
-            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => return Err(s),
+            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => return Err(s),
             Err(_) => return Err(1),
         };
         let Some(name) = argv.first() else { return Ok(None) };
@@ -2081,14 +2098,15 @@ impl Shell {
             }
             let Ok(Some((argv1, _))) = self.try_prepare_fast_stage(&cmds[1], io) else { return None };
             let k = parse_head_lines(&argv1[1..])?;
-            let st0 = crate::applets::text::sort_limit(&argv0[1..], Some(k), io, &self.cwd);
+            let sort_ctx = crate::fast::applet_ctx(self, "sort", &[]);
+            let st0 = crate::applets::text::sort_limit_with_ctx(&argv0[1..], Some(k), io, &self.cwd, sort_ctx.as_deref());
             flush_out();
             return Some(if st0 == 141 { (141, vec![141, 141], None) } else { (0, vec![st0, 0], None) });
         }
         None
     }
 
-    fn run_multi_pipeline(&mut self, cmds: &[Arc<Command>], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
+    fn run_multi_pipeline(&mut self, negate: bool, cmds: &[Arc<Command>], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
         enum StageWait {
             Thread(std::thread::JoinHandle<i32>),
             Done(i32),
@@ -2126,14 +2144,20 @@ impl Shell {
             }
             if i == n - 1 && lastpipe {
                 // shopt -s lastpipe: the last command runs in this shell (`... | read x` keeps x)
-                let r = self.run_command(cmd, &io2);
+                // as a full single-stage command (sets PIPESTATUS=(st), runs ERR trap, honors set -e).
+                // Under `set -e` with a negated pipeline (`! ... | cmd`), GNU bash suppresses ERR/errexit in the last stage.
+                let r = if negate && self.opts.errexit {
+                    self.in_cond(|s| s.run_pipeline_body(false, std::slice::from_ref(cmd), &io2))
+                } else {
+                    self.run_pipeline_body(false, std::slice::from_ref(cmd), &io2)
+                };
                 flush_out();
                 drop(io2);
                 last_here = Some(match r {
                     Ok(s) => s,
                     Err(f) => {
                         let s = match f {
-                            Flow::Exit(s) | Flow::Return(s) | Flow::CmdAbort(s) | Flow::IntArith(s) => s,
+                            Flow::Exit(s) | Flow::Return(s) | Flow::CmdAbort(s) | Flow::ArithAbort(s) | Flow::IntArith(s) => s,
                             _ => 0,
                         };
                         last_flow = Some(f);
@@ -2207,7 +2231,7 @@ impl Shell {
                 };
                 let st = match r {
                     Ok(s) => s,
-                    Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+                    Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                     Err(_) => 0,
                 };
                 // the stage is a subshell: an EXIT trap set inside it runs when it ends
@@ -2354,7 +2378,7 @@ impl Shell {
                 TOP_IO.with(|t| *t.borrow_mut() = saved_top);
                 let st = match r {
                     Ok(s) => s,
-                    Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+                    Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                     Err(_) => 0,
                 };
                 sub.status = st;
@@ -2447,15 +2471,7 @@ impl Shell {
                 }
                 // Pre-compile static `cond` and `step` once outside the loop.
                 let cond_static = match cond.parts.as_slice() {
-                    [WordPart::Lit(t)] => match crate::arith::compile(t) {
-                        Ok(c) => Some((t.as_str(), c)),
-                        Err(e) => {
-                            if self.arith_eval_result(Err(e), io)?.is_none() {
-                                return Ok(1);
-                            }
-                            None
-                        }
-                    },
+                    [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c)),
                     _ => None,
                 };
                 let step_static = match step.parts.as_slice() {
@@ -2470,7 +2486,7 @@ impl Shell {
                             let cv = match &cond_static {
                                 Some((_, None)) => Some(0),
                                 Some((src, Some(e))) => {
-                                    let r = crate::arith::eval_compiled(e, src, self);
+                                    let r = crate::arith::eval_compiled_cmd(e, src, self);
                                     self.arith_eval_result(r, io)?
                                 }
                                 None => self.arith_cmd(cond, io)?,
@@ -2499,7 +2515,7 @@ impl Shell {
                         let sv = match &step_static {
                             Some((_, None)) => Some(0),
                             Some((src, Some(e))) => {
-                                let r = crate::arith::eval_compiled(e, src, self);
+                                let r = crate::arith::eval_compiled_cmd(e, src, self);
                                 self.arith_eval_result(r, io)?
                             }
                             None => self.arith_cmd(step, io)?,
@@ -2523,9 +2539,17 @@ impl Shell {
                     let mut hit = fall;
                     if !hit {
                         for p in pats {
-                            let mut pat = self.expand_pattern(p, io)?;
-                            pat.nocase = self.opts.nocasematch;
-                            if pat.matches(&subject) {
+                            let matched = match p.parts.as_slice() {
+                                [WordPart::Lit(ps)] => cond_glob_get(ps, self.opts.nocasematch).matches(&subject),
+                                [WordPart::SQ(ps)] if !self.opts.nocasematch => subject.as_str() == ps.as_str(),
+                                [WordPart::SQ(ps)] if subject.is_ascii() && ps.is_ascii() => subject.eq_ignore_ascii_case(ps),
+                                _ => {
+                                    let mut pat = self.expand_pattern(p, io)?;
+                                    pat.nocase = self.opts.nocasematch;
+                                    pat.matches(&subject)
+                                }
+                            };
+                            if matched {
                                 hit = true;
                                 break;
                             }
@@ -2578,7 +2602,7 @@ impl Shell {
                 &owned
             }
         };
-        let r = crate::arith::eval(s, self);
+        let r = crate::arith::eval_cmd(s, self);
         self.arith_eval_result(r, io)
     }
 
@@ -2592,19 +2616,21 @@ impl Shell {
         }
     }
 
-    fn arith_eval_result(&mut self, res: Result<i64, String>, io: &Io) -> R<Option<i64>> {
+    fn arith_eval_result(&mut self, res: Result<i64, (String, bool)>, io: &Io) -> R<Option<i64>> {
         self.flush_arith_warns(io);
         match res {
             Ok(v) => Ok(Some(v)),
-            Err(e) => {
-                // bash: `((: 1/0 : division by 0 (...)`; a readonly name is reported bare
-                if crate::arith::is_expr_err(&e) {
+            Err((e, is_sub)) => {
+                // bash: `((: 1/0 : division by 0 (...)`; a readonly name or array subscript error is reported bare
+                if !is_sub && crate::arith::is_expr_err(&e) {
                     self.errf(io, format_args!("((: {}", e));
                 } else {
                     self.errmsg(io, &e);
                 }
                 if crate::arith::is_unbound(&e) {
                     Err(Flow::Exit(self.fatal_status()))
+                } else if is_sub && crate::arith::is_expr_err(&e) {
+                    Err(Flow::IntArith(1))
                 } else {
                     Ok(None)
                 }
@@ -2622,18 +2648,21 @@ impl Shell {
                 &owned
             }
         };
-        let res = crate::arith::eval(s, self);
+        let res = crate::arith::eval_cmd(s, self);
         self.flush_arith_warns(io);
         match res {
             Ok(v) => Ok(v),
-            Err(e) => {
+            Err((e, is_sub)) => {
                 self.errmsg(io, &e);
                 // `set -u` and an unset name: like any unbound expansion (127 for -c, 1 for a
-                // script file); other arithmetic expansion errors abort the current top-level line with 1
+                // script file); bad array subscript aborts the line (or `-c` with 1); other
+                // arithmetic expansion errors abort the command (and exit under `set -o posix`).
                 if crate::arith::is_unbound(&e) {
                     Err(Flow::Exit(self.fatal_status()))
+                } else if is_sub && crate::arith::is_expr_err(&e) {
+                    Err(Flow::IntArith(1))
                 } else {
-                    Err(Flow::CmdAbort(1))
+                    Err(Flow::ArithAbort(1))
                 }
             }
         }
@@ -2691,12 +2720,45 @@ impl Shell {
                 builtins::test_unary(self, op, &v)
             }
             CondExpr::Binary(op, a, b) => {
+                if matches!(op.as_str(), "==" | "=" | "!=") && !self.has_nref {
+                    if let [WordPart::Param(pe)] = a.parts.as_slice() {
+                        if matches!(pe.sub, Subscript::None)
+                            && matches!(pe.op, ParamOp::Plain)
+                            && !(may_be_special_read(&pe.name) && is_special_arith_var(&pe.name))
+                        {
+                            if let Some(Var { val: Value::Str(l), unset: false, .. }) = self.lookup_raw(&pe.name) {
+                                match b.parts.as_slice() {
+                                    [WordPart::Lit(ps)] => {
+                                        let m = cond_glob_get(ps, self.opts.nocasematch).matches(l);
+                                        return Ok(Some(if op == "!=" { !m } else { m }));
+                                    }
+                                    [WordPart::SQ(ps)] if !self.opts.nocasematch => {
+                                        let m = l.as_str() == ps.as_str();
+                                        return Ok(Some(if op == "!=" { !m } else { m }));
+                                    }
+                                    [WordPart::SQ(ps)] if l.is_ascii() && ps.is_ascii() => {
+                                        let m = l.eq_ignore_ascii_case(ps);
+                                        return Ok(Some(if op == "!=" { !m } else { m }));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
                 let l = self.expand_nosplit(a, io)?;
                 match op.as_str() {
                     "==" | "=" | "!=" => {
-                        let mut pat = self.expand_pattern(b, io)?;
-                        pat.nocase = self.opts.nocasematch;
-                        let m = pat.matches(&l);
+                        let m = match b.parts.as_slice() {
+                            [WordPart::Lit(ps)] => cond_glob_get(ps, self.opts.nocasematch).matches(&l),
+                            [WordPart::SQ(ps)] if !self.opts.nocasematch => l.as_str() == ps.as_str(),
+                            [WordPart::SQ(ps)] if l.is_ascii() && ps.is_ascii() => l.eq_ignore_ascii_case(ps),
+                            _ => {
+                                let mut pat = self.expand_pattern(b, io)?;
+                                pat.nocase = self.opts.nocasematch;
+                                pat.matches(&l)
+                            }
+                        };
                         if op == "!=" {
                             !m
                         } else {
@@ -3204,7 +3266,7 @@ impl Shell {
     #[inline(never)]
     fn finish_func_traps(&mut self, entry_functrace: bool, r: &mut R<i32>, io: &Io) {
         if !self.in_trap
-            && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::IntArith(_)))
+            && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_)))
             && self.traps.contains_key("RETURN")
         {
             // In Bash, `$?` inside a RETURN trap is the status of the last command executed
@@ -3653,7 +3715,7 @@ impl Shell {
                         let mark = outsub_mark();
                         let st = match sub.run_program(&prog, &io_w) {
                             Ok(s) => s,
-                            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+                            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                             Err(_) => 0,
                         };
                         sub.status = st;
@@ -3802,7 +3864,19 @@ impl Shell {
                 if let Some(idx) = &a.index {
                     let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
                     let (key, i) = if is_assoc {
-                        (self.expand_nosplit(idx, io)?, 0)
+                        let key = self.expand_nosplit(idx, io)?;
+                        if !global && !a.append && !self.has_nref && !key.is_empty() {
+                            if let Some(var) = self.lookup_mut_raw(&a.name) {
+                                if !var.readonly && !var.integer && var.case == 0 {
+                                    if let Value::Assoc(m) = &mut var.val {
+                                        m.insert(key, v);
+                                        var.unset = false;
+                                        return Ok(Ok(()));
+                                    }
+                                }
+                            }
+                        }
+                        (key, 0)
                     } else {
                         let i = self.arith_word(idx, io)?;
                         (i.to_string(), i)
@@ -4133,6 +4207,23 @@ thread_local! {
     /// bounded O(1) cache for `[[ =~ ]]` compiled regexes (avoids recompiling and preserves DFA cache via Rc)
     static COND_RE_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<Option<std::rc::Rc<CondRegex>>>> =
         std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(2048));
+    /// bounded O(1) cache for literal glob patterns in `[[ == ]]` and `case`
+    static COND_GLOB_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<std::rc::Rc<crate::pattern::Pattern>>> =
+        std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(1024));
+}
+
+fn cond_glob_get(raw: &str, nocase: bool) -> std::rc::Rc<crate::pattern::Pattern> {
+    COND_GLOB_CACHE.with(|c| {
+        if let Some(hit) = c.borrow().get(raw, nocase) {
+            return hit;
+        }
+        let chars: Vec<(char, bool)> = raw.chars().map(|ch| (ch, false)).collect();
+        let mut pat = crate::pattern::compile(&chars);
+        pat.nocase = nocase;
+        let rc = std::rc::Rc::new(pat);
+        c.borrow_mut().insert(raw, nocase, rc.clone());
+        rc
+    })
 }
 
 fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
@@ -4813,6 +4904,16 @@ impl crate::arith::ArithEnv for Shell {
     }
     fn get_key(&mut self, name: &str, key: &str) -> Result<Option<String>, String> {
         Ok(self.get_elem(name, key, 0))
+    }
+    fn get_key_int_fast(&self, name: &str, key: &str) -> Option<i64> {
+        if let Some(Var { val: Value::Assoc(m), unset: false, .. }) = self.lookup(name) {
+            return match m.get(key) {
+                Some(s) => crate::arith::plain_int(s),
+                None if !self.opts.nounset => Some(0),
+                None => None,
+            };
+        }
+        None
     }
     fn set_key(&mut self, name: &str, key: &str, v: i64) -> Result<(), String> {
         if self.arith_ro > 0 {

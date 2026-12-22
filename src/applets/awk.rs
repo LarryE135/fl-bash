@@ -1725,6 +1725,7 @@ fn num_key_rc(i: usize) -> Rc<str> {
 struct AwkRegex {
     re: Regex,
     posix_alts: Option<Vec<Regex>>,
+    fixed_cap1: Option<(usize, usize)>,
 }
 
 impl AwkRegex {
@@ -1813,15 +1814,85 @@ impl AwkRegex {
     }
 }
 
+fn awk_single_fixed_cap1(rust_pat: &str, icase: bool) -> Option<(usize, usize)> {
+    if icase {
+        return None;
+    }
+    let bs = rust_pat.as_bytes();
+    let mut open = None;
+    for (i, &b) in bs.iter().enumerate() {
+        if b == b'(' {
+            open = Some(i);
+            break;
+        }
+        if b == b'\n' || b"^$.[]|)*+?{}\\".contains(&b) {
+            return None;
+        }
+    }
+    let open = open?;
+    if bs.get(open + 1) == Some(&b'?') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut in_class = false;
+    let mut close = None;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(i + 1) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if bs.get(i + 1) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                b'(' => return None,
+                b')' => {
+                    close = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close = close?;
+    let suffix = &bs[close + 1..];
+    if suffix.iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b)) {
+        return None;
+    }
+    Some((open, suffix.len()))
+}
+
 fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
-    let re = compile_re(src, icase)?;
+    let conv = crate::applets::grep::ere_to_rust(src);
+    let re = regex::RegexBuilder::new(&conv)
+        .case_insensitive(icase)
+        .build()
+        .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
     let posix_alts = if src.contains('|') {
         crate::applets::grep::expand_posix_alts(src, 16)
             .and_then(|alts| alts.into_iter().map(|a| compile_re(&a, icase).ok()).collect())
     } else {
         None
     };
-    Ok(AwkRegex { re, posix_alts })
+    let fixed_cap1 = if posix_alts.is_none() {
+        awk_single_fixed_cap1(&conv, icase)
+    } else {
+        None
+    };
+    Ok(AwkRegex { re, posix_alts, fixed_cap1 })
 }
 
 #[inline]
@@ -2186,6 +2257,51 @@ impl OrdMap {
             return out;
         }
         self.entries.iter().filter_map(|e| e.clone()).collect()
+    }
+    fn to_vals_vec(&self) -> Vec<Val> {
+        if !self.dense_disabled {
+            let mut out = Vec::with_capacity(self.dense_len);
+            for slot in &self.dense {
+                if let Some(v) = slot {
+                    out.push(v.clone());
+                }
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(self.map.len());
+        for e in &self.entries {
+            if let Some((_, v)) = e {
+                out.push(v.clone());
+            }
+        }
+        out
+    }
+    fn set_from_1based_vals(&mut self, vals: Vec<Val>) {
+        self.seq_len = 0;
+        self.entries.clear();
+        self.map.clear();
+        self.dense.clear();
+        let n = vals.len();
+        if n == 0 {
+            self.dense_len = 0;
+            self.dense_disabled = false;
+            return;
+        }
+        if n < 16_777_216 {
+            self.dense.reserve(n + 1);
+            self.dense.push(None);
+            for v in vals {
+                self.dense.push(Some(v));
+            }
+            self.dense_len = n;
+            self.dense_disabled = false;
+        } else {
+            self.dense_len = 0;
+            self.dense_disabled = true;
+            for (i, v) in vals.into_iter().enumerate() {
+                self.set((i + 1).to_string(), v);
+            }
+        }
     }
 }
 
@@ -4502,18 +4618,24 @@ impl<'a> Interp<'a> {
                     Some(dn) => self.get_array(dn)?,
                     None => src_arr.clone(),
                 };
+                if !by_index && !how.starts_with("@ind_") {
+                    let mut vals = src_arr.borrow().to_vals_vec();
+                    sort_awk_vals(&mut vals, &how, &cf);
+                    let n = vals.len();
+                    dst_arr.borrow_mut().set_from_1based_vals(vals);
+                    return Ok(Val::Num(n as f64));
+                }
                 let mut items: Vec<(Rc<str>, Val)> = {
                     let bm = src_arr.borrow();
                     bm.to_entries_vec()
                 };
                 sort_awk_entries(&mut items, &how, &cf);
                 let n = items.len();
-                let mut dm = dst_arr.borrow_mut();
-                *dm = OrdMap::default();
-                for (i, (k, v)) in items.into_iter().enumerate() {
-                    let out_v = if by_index { val_str_ref(&k) } else { v };
-                    dm.set((i + 1).to_string(), out_v);
-                }
+                let out_vals: Vec<Val> = items
+                    .into_iter()
+                    .map(|(k, v)| if by_index { val_str_ref(&k) } else { v })
+                    .collect();
+                dst_arr.borrow_mut().set_from_1based_vals(out_vals);
                 Val::Num(n as f64)
             }
             "sub" | "gsub" => {
@@ -5081,7 +5203,6 @@ impl<'a> Interp<'a> {
                             }
                             None => {
                                 self.set_record(rec);
-                                self.bump_nr_only();
                             }
                         }
                         Ok(Val::Num(1.0))
@@ -5095,10 +5216,6 @@ impl<'a> Interp<'a> {
     fn bump_nr(&mut self) {
         self.bump_slot(self.sp.nr);
         self.bump_slot(self.sp.fnr);
-    }
-
-    fn bump_nr_only(&mut self) {
-        self.bump_slot(self.sp.nr);
     }
 
     fn bump_slot(&mut self, i: usize) {
@@ -5195,11 +5312,90 @@ impl<'a> Interp<'a> {
                     let ofmt = self.ofmt();
                     if pure_args {
                         let ofs = self.sget_slot(self.sp.ofs);
-                        for (idx, a) in args.iter().enumerate() {
-                            if idx > 0 {
-                                buf.push_str(&ofs);
+                        let mut multi_field_done = false;
+                        if args.len() >= 2 && !self.fields_valid && self.field_mode == 0 {
+                            let mut max_k = 0usize;
+                            let mut all_const_f = true;
+                            for a in args {
+                                if let Expr::Field(fe) = a {
+                                    if let Expr::Num(kf) = **fe {
+                                        let ki = kf as usize;
+                                        if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
+                                            if ki > max_k { max_k = ki; }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                all_const_f = false;
+                                break;
                             }
-                            self.push_expr_text(a, &ofmt, &mut buf)?;
+                            if all_const_f && max_k >= 2 {
+                                let rs_nonempty = matches!(
+                                    &self.globals.vals[self.sp.rs],
+                                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if !s.is_empty()
+                                );
+                                let fs_sep = if rs_nonempty {
+                                    match &self.globals.vals[self.sp.fs] {
+                                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.len() == 1 => {
+                                            let b = s.as_bytes()[0];
+                                            if b != b' ' && b < 0x80 && !b"^$.[]|()*+?{\\".contains(&b) {
+                                                Some(b)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(fb) = fs_sep {
+                                    let rec = &self.fields[0];
+                                    let rb = rec.as_bytes();
+                                    let mut spans = [(0usize, 0usize); 16];
+                                    let mut count = 0usize;
+                                    if !rb.is_empty() {
+                                        let mut pos = 0usize;
+                                        while count < max_k {
+                                            match memchr::memchr(fb, &rb[pos..]) {
+                                                Some(rel) => {
+                                                    spans[count] = (pos, pos + rel);
+                                                    count += 1;
+                                                    pos += rel + 1;
+                                                }
+                                                None => {
+                                                    spans[count] = (pos, rb.len());
+                                                    count += 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (idx, a) in args.iter().enumerate() {
+                                        if idx > 0 {
+                                            buf.push_str(&ofs);
+                                        }
+                                        if let Expr::Field(fe) = a {
+                                            if let Expr::Num(kf) = **fe {
+                                                let fi = kf as usize - 1;
+                                                if fi < count {
+                                                    let (s, e) = spans[fi];
+                                                    buf.push_str(&rec[s..e]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    multi_field_done = true;
+                                }
+                            }
+                        }
+                        if !multi_field_done {
+                            for (idx, a) in args.iter().enumerate() {
+                                if idx > 0 {
+                                    buf.push_str(&ofs);
+                                }
+                                self.push_expr_text(a, &ofmt, &mut buf)?;
+                            }
                         }
                     } else {
                         let mut parts = Vec::with_capacity(args.len());
@@ -5397,6 +5593,134 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            Expr::Builtin(bname, bargs) => match bname.as_str() {
+                "tolower" | "toupper" => {
+                    if let Some(e0) = bargs.first() {
+                        let is_lower = bname == "tolower";
+                        self.with_expr_str(e0, |st| {
+                            if st.is_ascii() {
+                                let sb = st.as_bytes();
+                                let mut chunk = [0u8; 256];
+                                let mut off = 0usize;
+                                out.reserve(sb.len());
+                                while off < sb.len() {
+                                    let n = (sb.len() - off).min(256);
+                                    if is_lower {
+                                        for k in 0..n {
+                                            chunk[k] = sb[off + k].to_ascii_lowercase();
+                                        }
+                                    } else {
+                                        for k in 0..n {
+                                            chunk[k] = sb[off + k].to_ascii_uppercase();
+                                        }
+                                    }
+                                    // ASCII bytes are always valid UTF-8.
+                                    out.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+                                    off += n;
+                                }
+                            } else if is_lower {
+                                out.push_str(&st.to_lowercase());
+                            } else {
+                                out.push_str(&st.to_uppercase());
+                            }
+                        })?;
+                    }
+                }
+                "substr" => {
+                    if let Some(e0) = bargs.first() {
+                        let e0_owned = if expr_can_mutate(e0, self.prog) {
+                            Some(self.with_expr_str(e0, |s| s.to_string())?)
+                        } else {
+                            None
+                        };
+                        let m = match bargs.get(1) { Some(e) => self.eval_num(e)?, None => 0.0 };
+                        let start = if m.is_nan() || m < 1.0 { 1.0 } else { m.trunc() };
+                        let len = if let Some(e2) = bargs.get(2) {
+                            let l = self.eval_num(e2)?;
+                            if !(l >= 1.0) {
+                                return Ok(());
+                            }
+                            l.trunc()
+                        } else {
+                            f64::INFINITY
+                        };
+                        let mut push_sub = |st: &str| {
+                            if st.is_ascii() {
+                                let n = st.len();
+                                if start <= n as f64 {
+                                    let skip = start as usize - 1;
+                                    let end = if len >= n as f64 { n } else { skip.saturating_add(len as usize).min(n) };
+                                    out.push_str(&st[skip..end]);
+                                }
+                            } else {
+                                let nchars = st.chars().count() as f64;
+                                if start <= nchars {
+                                    let skip = start as usize - 1;
+                                    let take = if len >= nchars { usize::MAX } else { len as usize };
+                                    for ch in st.chars().skip(skip).take(take) {
+                                        out.push(ch);
+                                    }
+                                }
+                            }
+                        };
+                        match e0_owned {
+                            Some(ref st) => push_sub(st),
+                            None => self.with_expr_str(e0, push_sub)?,
+                        }
+                    }
+                }
+                "gensub" if bargs.len() >= 3 => {
+                    let re = self.re_of(&bargs[0])?;
+                    let repl_owned;
+                    let repl: &str = match &bargs[1] {
+                        Expr::Str(lit) => lit.as_str(),
+                        e => {
+                            repl_owned = self.with_expr_str(e, |s| s.to_string())?;
+                            &repl_owned
+                        }
+                    };
+                    let (global, nth) = match &bargs[2] {
+                        Expr::Num(n) => {
+                            let ni = n.trunc() as i64;
+                            (false, if ni < 1 { 1 } else { ni as usize })
+                        }
+                        Expr::Str(s) if s.starts_with('g') || s.starts_with('G') => (true, 1),
+                        e => {
+                            let hv = self.eval(e)?;
+                            let cf = self.convfmt();
+                            let hs = str_of(&hv, &cf);
+                            if hs.starts_with('g') || hs.starts_with('G') {
+                                (true, 1)
+                            } else {
+                                let ni = num_of(&hv).trunc() as i64;
+                                (false, if ni < 1 { 1 } else { ni as usize })
+                            }
+                        }
+                    };
+                    if let Some(t) = bargs.get(3) {
+                        self.with_expr_str(t, |src| gensub_exec_into(&re, src, repl, global, nth, out))?;
+                    } else {
+                        gensub_exec_into(&re, &self.fields[0], repl, global, nth, out);
+                    }
+                }
+                "sprintf" if !bargs.is_empty() => {
+                    if let Expr::Str(fmt_lit) = &bargs[0] {
+                        if !bargs[1..].iter().any(|a| expr_can_mutate(a, self.prog))
+                            && self.try_printf_simple(fmt_lit, &bargs[1..], out)?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    let v = self.eval(e)?;
+                    let mut tmp = String::new();
+                    out.push_str(val_as_str(&v, num_fmt, &mut tmp));
+                }
+                _ => {
+                    let v = self.eval(e)?;
+                    let mut tmp = String::new();
+                    out.push_str(val_as_str(&v, num_fmt, &mut tmp));
+                }
+            },
             _ => {
                 let v = self.eval(e)?;
                 let mut tmp = String::new();
@@ -5789,8 +6113,10 @@ impl<'a> Interp<'a> {
             let argc = if argc.is_finite() && argc > 0.0 { (argc as usize).min(1_000_000) } else { 0 };
             let (fname, opened, err_text) = if self.argv_idx >= argc {
                 if !self.any_file_opened && !self.stdin_fallback_done {
-                    // no non-empty file operands were opened: read stdin once
+                    // no non-empty file operands were opened: read stdin once, advancing argv_idx
+                    // like gawk so runtime ARGV[k]/ARGC additions after stdin EOF are still visited.
                     self.stdin_fallback_done = true;
+                    self.argv_idx += 1;
                     let opened = self.io.fds[0].as_ref().and_then(|f| f.try_clone().ok());
                     if opened.is_none() {
                         return Ok(false);
@@ -5862,9 +6188,7 @@ impl<'a> Interp<'a> {
                 return Ok(true);
             }
             if let Some(et) = err_text {
-                self.err(&format!("fatal: cannot open file `{}' for reading: {}", fname, et));
-                self.open_err = true;
-                self.exiting = Some(2);
+                return Err(Ctl::Err(format!("fatal: cannot open file `{}' for reading: {}", fname, et)));
             }
         }
     }
@@ -5940,9 +6264,17 @@ impl<'a> Interp<'a> {
                         Ok(true) => match act {
                             Some(a) => self.exec(a),
                             None => {
-                                let rec = self.fields[0].clone();
-                                let ors = self.sget("ORS");
-                                self.emit(None, &rec, &ors)
+                                let ors = self.sget_slot(self.sp.ors);
+                                if let Some(w) = self.out.as_mut() {
+                                    if write_awk_str(w, &self.fields[0]).is_err() || write_awk_str(w, &ors).is_err() {
+                                        self.broken = true;
+                                        Err(Ctl::Exit(141))
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    Ok(())
+                                }
                             }
                         },
                         Ok(false) => Ok(()),
@@ -6504,8 +6836,213 @@ fn push_gensub_repl(out: &mut String, repl: &str, caps: &regex::Captures<'_>) {
     }
 }
 
-fn gensub_exec(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize) -> String {
-    let mut out = String::with_capacity(src.len() + repl.len());
+#[inline]
+fn gensub_repl_uses_group_gt1(repl: &str) -> bool {
+    let bs = repl.as_bytes();
+    let mut i = 0;
+    while i < bs.len() {
+        if bs[i] == b'\\' && i + 1 < bs.len() {
+            if matches!(bs[i + 1], b'2'..=b'9') {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn push_gensub_repl_fixed1(out: &mut String, repl: &str, src: &str, ms: usize, me: usize, pre: usize, suf: usize) {
+    let bs = repl.as_bytes();
+    let mut i = 0;
+    let mut chunk = 0;
+    while i < bs.len() {
+        if bs[i] == b'&' {
+            out.push_str(&repl[chunk..i]);
+            out.push_str(&src[ms..me]);
+            i += 1;
+            chunk = i;
+        } else if bs[i] == b'\\' && i + 1 < bs.len() {
+            out.push_str(&repl[chunk..i]);
+            let nx = bs[i + 1];
+            match nx {
+                b'\\' | b'&' => out.push(nx as char),
+                b'0' => out.push_str(&src[ms..me]),
+                b'1' => out.push_str(&src[ms + pre..me - suf]),
+                b'2'..=b'9' => {}
+                _ => out.push(nx as char),
+            }
+            i += 2;
+            chunk = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk < bs.len() {
+        out.push_str(&repl[chunk..]);
+    }
+}
+
+#[inline]
+fn push_gensub_repl_locs(out: &mut String, repl: &str, src: &str, locs: &regex::CaptureLocations) {
+    let bs = repl.as_bytes();
+    let mut i = 0;
+    let mut chunk = 0;
+    while i < bs.len() {
+        if bs[i] == b'&' {
+            out.push_str(&repl[chunk..i]);
+            if let Some((s, e)) = locs.get(0) {
+                out.push_str(&src[s..e]);
+            }
+            i += 1;
+            chunk = i;
+        } else if bs[i] == b'\\' && i + 1 < bs.len() {
+            out.push_str(&repl[chunk..i]);
+            let nx = bs[i + 1];
+            match nx {
+                b'\\' | b'&' => out.push(nx as char),
+                b'0'..=b'9' => {
+                    let g = (nx - b'0') as usize;
+                    if let Some((s, e)) = locs.get(g) {
+                        out.push_str(&src[s..e]);
+                    }
+                }
+                _ => out.push(nx as char),
+            }
+            i += 2;
+            chunk = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk < bs.len() {
+        out.push_str(&repl[chunk..]);
+    }
+}
+
+fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize, out: &mut String) {
+    // Pure-DFA fast path when pattern has a single fixed-offset capture group `PREFIX(INNER)SUFFIX`.
+    if let Some((pre, suf)) = re.fixed_cap1 {
+        if !gensub_repl_uses_group_gt1(repl) {
+            let mut last = 0usize;
+            let mut pos = 0usize;
+            let mut count = 0usize;
+            let mut prev_nonempty = false;
+            let mut matched_any = false;
+            while pos <= src.len() {
+                let Some(m) = re.re.find_at(src, pos) else {
+                    break;
+                };
+                let (ms, me) = (m.start(), m.end());
+                if ms == me && prev_nonempty && ms == last {
+                    let next = next_char_boundary(src, ms);
+                    if next > src.len() {
+                        break;
+                    }
+                    pos = next;
+                    continue;
+                }
+                count += 1;
+                prev_nonempty = me > ms;
+                if global || count == nth {
+                    out.push_str(&src[last..ms]);
+                    push_gensub_repl_fixed1(out, repl, src, ms, me, pre, suf);
+                    matched_any = true;
+                    last = me;
+                    if !global {
+                        break;
+                    }
+                    if ms == me {
+                        let next = next_char_boundary(src, me);
+                        if me < src.len() {
+                            out.push_str(&src[me..next]);
+                        }
+                        last = next.min(src.len());
+                        pos = next;
+                    } else {
+                        pos = me;
+                    }
+                } else {
+                    pos = if ms == me {
+                        let next = next_char_boundary(src, me);
+                        if next > src.len() {
+                            break;
+                        }
+                        next
+                    } else {
+                        me
+                    };
+                }
+            }
+            if !matched_any {
+                out.push_str(src);
+            } else if last <= src.len() {
+                out.push_str(&src[last..]);
+            }
+            return;
+        }
+    }
+    if re.posix_alts.is_none() {
+        let mut locs = re.re.capture_locations();
+        let mut last = 0usize;
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        let mut prev_nonempty = false;
+        let mut matched_any = false;
+        while pos <= src.len() {
+            let Some(m) = re.re.captures_read_at(&mut locs, src, pos) else {
+                break;
+            };
+            let (ms, me) = (m.start(), m.end());
+            if ms == me && prev_nonempty && ms == last {
+                let next = next_char_boundary(src, ms);
+                if next > src.len() {
+                    break;
+                }
+                pos = next;
+                continue;
+            }
+            count += 1;
+            prev_nonempty = me > ms;
+            if global || count == nth {
+                out.push_str(&src[last..ms]);
+                push_gensub_repl_locs(out, repl, src, &locs);
+                matched_any = true;
+                last = me;
+                if !global {
+                    break;
+                }
+                if ms == me {
+                    let next = next_char_boundary(src, me);
+                    if me < src.len() {
+                        out.push_str(&src[me..next]);
+                    }
+                    last = next.min(src.len());
+                    pos = next;
+                } else {
+                    pos = me;
+                }
+            } else {
+                pos = if ms == me {
+                    let next = next_char_boundary(src, me);
+                    if next > src.len() {
+                        break;
+                    }
+                    next
+                } else {
+                    me
+                };
+            }
+        }
+        if !matched_any {
+            out.push_str(src);
+        } else if last <= src.len() {
+            out.push_str(&src[last..]);
+        }
+        return;
+    }
     let mut last = 0usize;
     let mut pos = 0usize;
     let mut count = 0usize;
@@ -6528,7 +7065,7 @@ fn gensub_exec(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize) -
         prev_nonempty = m.end() > m.start();
         if global || count == nth {
             out.push_str(&src[last..m.start()]);
-            push_gensub_repl(&mut out, repl, &caps);
+            push_gensub_repl(out, repl, &caps);
             matched_any = true;
             last = m.end();
             if !global {
@@ -6557,11 +7094,15 @@ fn gensub_exec(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize) -
         }
     }
     if !matched_any {
-        return src.to_string();
-    }
-    if last <= src.len() {
+        out.push_str(src);
+    } else if last <= src.len() {
         out.push_str(&src[last..]);
     }
+}
+
+fn gensub_exec(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize) -> String {
+    let mut out = String::with_capacity(src.len() + repl.len());
+    gensub_exec_into(re, src, repl, global, nth, &mut out);
     out
 }
 
@@ -6606,31 +7147,74 @@ fn awk_strtonum(s: &str) -> f64 {
     str_to_num(s)
 }
 
+#[inline]
+fn cmp_val_str_noalloc(a: &Val, b: &Val, cf: &str) -> std::cmp::Ordering {
+    match (a, b) {
+        (Val::Str(sa) | Val::StrNum(sa, _), Val::Str(sb) | Val::StrNum(sb, _)) => sa.as_str().cmp(sb.as_str()),
+        (Val::Uninit, Val::Uninit) => std::cmp::Ordering::Equal,
+        (Val::Uninit, Val::Str(sb) | Val::StrNum(sb, _)) => "".cmp(sb.as_str()),
+        (Val::Str(sa) | Val::StrNum(sa, _), Val::Uninit) => sa.as_str().cmp(""),
+        _ => {
+            let mut ta = String::new();
+            let mut tb = String::new();
+            val_as_str(a, cf, &mut ta).cmp(val_as_str(b, cf, &mut tb))
+        }
+    }
+}
+
+#[inline]
+fn cmp_awk_type_val(a: &Val, b: &Val, cf: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a_num = matches!(a, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
+    let b_num = matches!(b, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
+    match (a_num, b_num) {
+        (true, true) => num_of(a).partial_cmp(&num_of(b)).unwrap_or(Ordering::Equal),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => cmp_val_str_noalloc(a, b, cf),
+    }
+}
+
+fn sort_awk_vals(items: &mut [Val], how: &str, cf: &str) {
+    use std::cmp::Ordering;
+    if how == "@unsorted" {
+        return;
+    }
+    let desc = how.ends_with("_desc");
+    match how {
+        "@val_num_asc" | "@val_num_desc" => items.sort_by(|va, vb| {
+            let ord = num_of(va)
+                .partial_cmp(&num_of(vb))
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| cmp_val_str_noalloc(va, vb, cf));
+            if desc { ord.reverse() } else { ord }
+        }),
+        "@val_str_asc" | "@val_str_desc" => items.sort_by(|va, vb| {
+            let ord = cmp_val_str_noalloc(va, vb, cf);
+            if desc { ord.reverse() } else { ord }
+        }),
+        _ => items.sort_by(|va, vb| {
+            let ord = cmp_awk_type_val(va, vb, cf);
+            if desc { ord.reverse() } else { ord }
+        }),
+    }
+}
+
 fn sort_awk_entries(items: &mut [(Rc<str>, Val)], how: &str, cf: &str) {
     use std::cmp::Ordering;
     if how == "@unsorted" {
         return;
     }
     let cmp_f64 = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(Ordering::Equal);
-    let cmp_type_val = |a: &Val, b: &Val| -> Ordering {
-        let a_num = matches!(a, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
-        let b_num = matches!(b, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
-        match (a_num, b_num) {
-            (true, true) => cmp_f64(num_of(a), num_of(b)),
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => str_of(a, cf).cmp(&str_of(b, cf)),
-        }
-    };
     let desc = how.ends_with("_desc");
     items.sort_by(|(ka, va), (kb, vb)| {
         let ord = match how {
-            "@val_type_asc" | "@val_type_desc" => cmp_type_val(va, vb),
-            "@val_num_asc" | "@val_num_desc" => cmp_f64(num_of(va), num_of(vb)).then_with(|| str_of(va, cf).cmp(&str_of(vb, cf))),
-            "@val_str_asc" | "@val_str_desc" => str_of(va, cf).cmp(&str_of(vb, cf)),
+            "@val_type_asc" | "@val_type_desc" => cmp_awk_type_val(va, vb, cf),
+            "@val_num_asc" | "@val_num_desc" => cmp_f64(num_of(va), num_of(vb)).then_with(|| cmp_val_str_noalloc(va, vb, cf)),
+            "@val_str_asc" | "@val_str_desc" => cmp_val_str_noalloc(va, vb, cf),
             "@ind_num_asc" | "@ind_num_desc" => cmp_f64(str_to_num(ka), str_to_num(kb)).then_with(|| ka.cmp(kb)),
             "@ind_str_asc" | "@ind_str_desc" => ka.cmp(kb),
-            _ => cmp_type_val(va, vb),
+            _ => cmp_awk_type_val(va, vb, cf),
         };
         if desc { ord.reverse() } else { ord }
     });

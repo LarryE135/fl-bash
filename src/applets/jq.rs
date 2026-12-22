@@ -84,7 +84,7 @@ impl JObj {
             }
             return;
         }
-        if let Some(e) = self.pairs.iter_mut().find(|(x, _)| *x == k) {
+        if let Some(e) = self.pairs.iter_mut().find(|(x, _)| Rc::ptr_eq(x, &k) || *x == k) {
             e.1 = v;
             return;
         }
@@ -293,11 +293,23 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     keys: crate::shell::HashMap<Rc<str>, ()>,
+    free_objs: Vec<JObj>,
 }
 
 impl<'a> Parser<'a> {
     fn new(s: &'a [u8]) -> Self {
-        Self { s, i: 0, keys: crate::shell::HashMap::default() }
+        Self { s, i: 0, keys: crate::shell::HashMap::default(), free_objs: Vec::new() }
+    }
+    #[inline]
+    fn alloc_obj(&mut self) -> JObj {
+        self.free_objs.pop().unwrap_or_else(|| JObj::with_capacity(8))
+    }
+    #[inline]
+    fn recycle_obj(&mut self, mut jo: JObj) {
+        if jo.index.is_none() && self.free_objs.len() < 16 {
+            jo.pairs.clear();
+            self.free_objs.push(jo);
+        }
     }
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
@@ -328,7 +340,7 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                     return Ok(J::Obj(Rc::new(JObj::default())));
                 }
-                let mut v = JObj::with_capacity(4);
+                let mut v = self.alloc_obj();
                 loop {
                     self.ws();
                     if self.s.get(self.i) != Some(&b'"') {
@@ -688,6 +700,19 @@ fn fmt_num(x: f64) -> String {
 
 // ------------------------------------------------------------------ output
 
+const JSON_ESC_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'"' as usize] = 1;
+    t[b'\\' as usize] = 1;
+    t[0x7f] = 1;
+    t
+};
+
 fn put_str(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -695,7 +720,7 @@ fn put_str(out: &mut String, s: &str) {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f {
+        if JSON_ESC_LUT[b as usize] != 0 {
             if i > start {
                 out.push_str(&s[start..i]);
             }
@@ -809,6 +834,10 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize) {
 fn newline(out: &mut String, indent: Option<usize>, level: usize) {
     const SPACES: &str = "                                                                ";
     if let Some(n) = indent {
+        if n == 2 && level == 1 {
+            out.push_str("\n  ");
+            return;
+        }
         out.push('\n');
         let mut rem = n * level;
         while rem > 0 {
@@ -1670,36 +1699,21 @@ fn jq_flatten(items: &[J], depth: Option<usize>, guard: usize, out: &mut Vec<J>)
     Ok(())
 }
 
-fn jq_contains(a: &J, b: &J) -> Result<bool, JE> {
+fn jq_contains_rec(a: &J, b: &J) -> bool {
     match (a, b) {
-        (J::Str(sa), J::Str(sb)) => Ok(sa.contains(sb.as_ref())),
-        (J::Arr(aa), J::Arr(ab)) => {
-            for y in ab.iter() {
-                let mut hit = false;
-                for x in aa.iter() {
-                    if jq_contains(x, y).unwrap_or(false) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if !hit {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        (J::Obj(oa), J::Obj(ob)) => {
-            for (k, vb) in ob.iter() {
-                let Some(va) = oa.get(k) else { return Ok(false) };
-                if !jq_contains(va, vb)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ if a.rank() == b.rank() => Ok(cmp(a, b).is_eq()),
-        _ => Err(format!("{} ({}) and {} ({}) cannot have their containment checked", a.kind(), short(a), b.kind(), short(b)).into()),
+        (J::Str(sa), J::Str(sb)) => sa.contains(sb.as_ref()),
+        (J::Arr(aa), J::Arr(ab)) => ab.iter().all(|y| aa.iter().any(|x| jq_contains_rec(x, y))),
+        (J::Obj(oa), J::Obj(ob)) => ob.iter().all(|(k, vb)| oa.get(k).is_some_and(|va| jq_contains_rec(va, vb))),
+        _ if a.rank() == b.rank() => cmp(a, b).is_eq(),
+        _ => false,
     }
+}
+
+fn jq_contains(a: &J, b: &J) -> Result<bool, JE> {
+    if a.rank() != b.rank() {
+        return Err(format!("{} ({}) and {} ({}) cannot have their containment checked", a.kind(), short(a), b.kind(), short(b)).into());
+    }
+    Ok(jq_contains_rec(a, b))
 }
 
 fn iter_items(v: &J) -> Result<Vec<J>, JE> {
@@ -1713,8 +1727,43 @@ fn iter_items(v: &J) -> Result<Vec<J>, JE> {
 /// Run filter `f` on input `v`, handing each output to `out` as it is produced (so outputs made
 /// before an error are still printed, like jq's generators).
 #[inline]
+fn eval_leaf_ref<'a>(f: &'a F, v: &'a J) -> Option<&'a J> {
+    const J_NULL: &J = &J::Null;
+    match f {
+        F::Identity => Some(v),
+        F::Lit(j) => Some(j),
+        F::Index(t, k, _opt) if matches!(**t, F::Identity) => {
+            if let F::Lit(J::Str(ks)) = &**k {
+                match v {
+                    J::Obj(o) => Some(o.get(ks).unwrap_or(J_NULL)),
+                    J::Null => Some(J_NULL),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_bin_fast(o: &'static str, a: &F, b: &F, v: &J) -> Option<Result<J, JE>> {
+    let l = eval_leaf_ref(a, v)?;
+    let r = eval_leaf_ref(b, v)?;
+    Some(match o {
+        "==" => Ok(J::Bool(cmp(l, r).is_eq())),
+        "!=" => Ok(J::Bool(!cmp(l, r).is_eq())),
+        "<" => Ok(J::Bool(cmp(l, r).is_lt())),
+        "<=" => Ok(J::Bool(cmp(l, r).is_le())),
+        ">" => Ok(J::Bool(cmp(l, r).is_gt())),
+        ">=" => Ok(J::Bool(cmp(l, r).is_ge())),
+        _ => arith(o, l, r).map_err(JE::from),
+    })
+}
+
 fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
-    // Leaf filters cannot recurse: short-circuit before TLS depth tracking and Vec allocation.
+    // Leaf and simple single-output filters cannot recurse: short-circuit before TLS depth tracking and Vec allocation.
     match f {
         F::Identity => return out(v.clone()),
         F::Lit(j) => return out(j.clone()),
@@ -1725,6 +1774,35 @@ fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     Err(_) if *opt => Ok(()),
                     Err(e) => Err(e.into()),
                 };
+            }
+        }
+        F::Bin(o, a, b) => {
+            if let Some(res) = eval_bin_fast(o, a, b, v) {
+                return out(res?);
+            }
+        }
+        F::Call("select", args) if args.len() == 1 => {
+            if let Some(c) = eval_leaf_ref(&args[0], v) {
+                return if c.truthy() { out(v.clone()) } else { Ok(()) };
+            }
+            if let F::Bin(o, a, b) = &args[0] {
+                if let Some(res) = eval_bin_fast(o, a, b, v) {
+                    return if res?.truthy() { out(v.clone()) } else { Ok(()) };
+                }
+            }
+        }
+        F::Pipe(a, b) => {
+            if let F::Call("select", args) = &**a {
+                if args.len() == 1 {
+                    if let Some(c) = eval_leaf_ref(&args[0], v) {
+                        return if c.truthy() { eval(b, v, env, out) } else { Ok(()) };
+                    }
+                    if let F::Bin(o, ba, bb) = &args[0] {
+                        if let Some(res) = eval_bin_fast(o, ba, bb, v) {
+                            return if res?.truthy() { eval(b, v, env, out) } else { Ok(()) };
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -2293,6 +2371,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 _ => Err(format!("Cannot iterate over {} ({})", v.kind(), short(v)).into()),
             },
             "any" | "all" => {
+                const SHORT_CIRCUIT: u32 = 1 << 30;
                 let is_any = *name == "any";
                 let items = iter_items(v)?;
                 if args.is_empty() {
@@ -2304,16 +2383,22 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     out(J::Bool(b))
                 } else {
                     let mut res = !is_any;
-                    'outer: for x in &items {
-                        for y in collect(&args[0], x, env)? {
+                    for x in &items {
+                        let r = eval(&args[0], x, env, &mut |y| {
                             if is_any && y.truthy() {
                                 res = true;
-                                break 'outer;
+                                return Err(JE { msg: String::new(), pass: SHORT_CIRCUIT });
                             }
                             if !is_any && !y.truthy() {
                                 res = false;
-                                break 'outer;
+                                return Err(JE { msg: String::new(), pass: SHORT_CIRCUIT });
                             }
+                            Ok(())
+                        });
+                        match r {
+                            Ok(()) => {}
+                            Err(e) if e.pass == SHORT_CIRCUIT => break,
+                            Err(e) => return Err(e),
                         }
                     }
                     out(J::Bool(res))
@@ -2328,15 +2413,11 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 _ => Err(format!("Cannot index {} with number", v.kind()).into()),
             },
             "nth" => eval(&args[0], v, env, &mut |n| {
-                let J::Num(f, _) = n else {
+                let J::Num(..) = n else {
                     return Err(format!("Cannot index {} with {}", v.kind(), n.kind()).into());
                 };
                 match v {
-                    J::Arr(a) => {
-                        let idx = f.trunc() as isize;
-                        let item = if idx >= 0 { a.get(idx as usize).cloned().unwrap_or(J::Null) } else { J::Null };
-                        out(item)
-                    }
+                    J::Arr(_) => out(index(v, &n).map_err(JE::from)?),
                     _ => Err(format!("Cannot index {} with number", v.kind()).into()),
                 }
             }),
@@ -2584,7 +2665,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
         }
     };
     let env = Env { vars, env_vars: env_override.map(Rc::new) };
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 * 1024);
     // jq 1.7: the exit status is that of the last input (5 if it hit an error); with -e, an input
     // without errors leaves it to the last value printed so far (none: 4, false/null: 1).
     let mut last_err = false;
@@ -2592,6 +2673,24 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
     let mut last: Option<bool> = None; // truthiness of the last output
     let mut broken = false;
     let mut run_one = |v: &J, loc_fn: &dyn Fn() -> String, out: &mut String| -> bool {
+        if matches!(prog, F::Identity) {
+            last = Some(v.truthy());
+            match (v, o.raw) {
+                (J::Str(s), true) => out.push_str(s),
+                _ => dump(out, v, if o.compact { None } else { Some(2) }, 0),
+            }
+            if !o.join {
+                out.push('\n');
+            }
+            if out.len() > 64 * 1024 {
+                if !io.write(1, out.as_bytes()) {
+                    return false;
+                }
+                out.clear();
+            }
+            last_err = false;
+            return true;
+        }
         let r = eval(&prog, v, &env, &mut |r| {
             last = Some(r.truthy());
             match (&r, o.raw) {
@@ -2667,9 +2766,17 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                     Ok(v) => {
                         if o.slurp {
                             all.push(v);
-                        } else if !run_one(&v, &loc_fn, &mut out) {
-                            broken = true;
-                            break 'files;
+                        } else {
+                            let ok = run_one(&v, &loc_fn, &mut out);
+                            if let J::Obj(rc) = v {
+                                if let Ok(jo) = Rc::try_unwrap(rc) {
+                                    p.recycle_obj(jo);
+                                }
+                            }
+                            if !ok {
+                                broken = true;
+                                break 'files;
+                            }
                         }
                     }
                     Err(e) => {

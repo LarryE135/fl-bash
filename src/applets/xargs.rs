@@ -384,7 +384,7 @@ pub fn main(args: Vec<String>) -> i32 {
         *st = *status.lock().unwrap();
         *st
     };
-    let mut dispatch = |argv: Vec<String>, st: &mut i32| -> bool {
+    let dispatch = |queued: &mut Vec<Vec<String>>, argv: Vec<String>, st: &mut i32| -> bool {
         if parallel {
             queued.push(argv);
             false
@@ -410,14 +410,14 @@ pub fn main(args: Vec<String>) -> i32 {
             let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, line)).collect();
             let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
             if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
+                finish(std::mem::take(&mut queued), &mut st);
                 eprintln!("xargs: argument line too long");
                 return 1;
             }
-            if dispatch(argv, &mut st) {
+            if dispatch(&mut queued, argv, &mut st) {
                 break;
             }
         }
-        drop(dispatch);
         return finish(queued, &mut st);
     }
     let base: usize = cmd.iter().map(|c| c.len() + 1).sum();
@@ -449,9 +449,8 @@ pub fn main(args: Vec<String>) -> i32 {
                 }
                 if lines.is_empty() {
                     if !noempty {
-                        dispatch(cmd.clone(), &mut st);
+                        dispatch(&mut queued, cmd.clone(), &mut st);
                     }
-                    drop(dispatch);
                     return finish(queued, &mut st);
                 }
                 let l = l.max(1);
@@ -464,7 +463,13 @@ pub fn main(args: Vec<String>) -> i32 {
                     while li < lines.len() && line_cnt < l {
                         let parsed = match split_default(lines[li], eof_str.as_deref()) {
                             Ok(v) => v,
-                            Err(qc) => return quote_err(qc),
+                            Err(qc) => {
+                                if line_cnt > 0 {
+                                    dispatch(&mut queued, argv, &mut st);
+                                }
+                                finish(std::mem::take(&mut queued), &mut st);
+                                return quote_err(qc);
+                            }
                         };
                         let add_b: usize = parsed.iter().map(|s| s.len() + 1).sum();
                         let add_u: usize = parsed.iter().map(|s| arg_utf16_cost(s)).sum();
@@ -484,6 +489,7 @@ pub fn main(args: Vec<String>) -> i32 {
                                     let iu = arg_utf16_cost(&parsed[pk]);
                                     if sub_b + ib > limit || sub_u + iu > os_win_max {
                                         if sub_n == 0 {
+                                            finish(std::mem::take(&mut queued), &mut st);
                                             eprintln!("xargs: argument line too long");
                                             return 1;
                                         }
@@ -495,8 +501,7 @@ pub fn main(args: Vec<String>) -> i32 {
                                     pk += 1;
                                     sub_n += 1;
                                 }
-                                if dispatch(sub_argv, &mut st) {
-                                    drop(dispatch);
+                                if dispatch(&mut queued, sub_argv, &mut st) {
                                     return finish(queued, &mut st);
                                 }
                             }
@@ -510,12 +515,10 @@ pub fn main(args: Vec<String>) -> i32 {
                         li += 1;
                         line_cnt += 1;
                     }
-                    if line_cnt > 0 && dispatch(argv, &mut st) {
-                        drop(dispatch);
+                    if line_cnt > 0 && dispatch(&mut queued, argv, &mut st) {
                         return finish(queued, &mut st);
                     }
                 }
-                drop(dispatch);
                 return finish(queued, &mut st);
             }
             match split_default(&input, eof_str.as_deref()) {
@@ -526,9 +529,8 @@ pub fn main(args: Vec<String>) -> i32 {
     };
     if items.is_empty() {
         if !noempty {
-            dispatch(cmd.clone(), &mut st);
+            dispatch(&mut queued, cmd.clone(), &mut st);
         }
-        drop(dispatch);
         return finish(queued, &mut st);
     }
     let n = maxn.unwrap_or(usize::MAX).max(1);
@@ -545,6 +547,7 @@ pub fn main(args: Vec<String>) -> i32 {
             let iu = arg_utf16_cost(&items[k]);
             if size + ib > limit || u16_size + iu > os_win_max {
                 if taken == 0 {
+                    finish(std::mem::take(&mut queued), &mut st);
                     eprintln!("xargs: argument line too long");
                     return 1;
                 }
@@ -556,10 +559,9 @@ pub fn main(args: Vec<String>) -> i32 {
             k += 1;
             taken += 1;
         }
-        if dispatch(argv, &mut st) {
+        if dispatch(&mut queued, argv, &mut st) {
             break;
         }
     }
-    drop(dispatch);
     finish(queued, &mut st)
 }

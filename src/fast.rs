@@ -61,7 +61,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "head" => Some(text::head(args, io, cwd)),
         "tail" => Some(text::tail(args, io, cwd)),
         "wc" => Some(text::wc_with_ctx(args, io, cwd, tz)),
-        "sort" => Some(text::sort(args, io, cwd)),
+        "sort" => Some(text::sort_with_ctx(args, io, cwd, tz)),
         "uniq" => Some(text::uniq_with_ctx(args, io, cwd, tz)),
         "cut" => Some(text::cut_with_locale(args, io, cwd, tz == Some("C"))),
         "tr" => Some(text::tr(args, io)),
@@ -71,7 +71,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "comm" => Some(text::comm_with_locale(args, io, cwd, tz)),
         "nl" => Some(text::nl_with_locale(args, io, cwd, tz == Some("C"))),
         "fold" => Some(text::fold(args, io, cwd)),
-        "join" => Some(text::join(args, io, cwd)),
+        "join" => Some(text::join_with_locale(args, io, cwd, tz == Some("C"))),
         "split" => Some(text::split(args, io, cwd)),
         "shuf" => Some(text::shuf(args, io, cwd)),
         "base64" => Some(text::base64(args, io, cwd)),
@@ -176,6 +176,10 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
             let loc = shell_locale_cat(sh, "LC_NUMERIC", temps);
             if text::is_comma_decimal_locale(loc.as_deref()) { Some(",".to_string()) } else { None }
         }
+        "sort" => {
+            let loc = shell_locale_cat(sh, "LC_NUMERIC", temps);
+            text::sort_numeric_ctx(loc.as_deref())
+        }
         "comm" => {
             let loc = shell_locale_cat(sh, "LC_COLLATE", temps);
             match loc.as_deref() {
@@ -183,7 +187,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
                 Some(s) => Some(s.to_string()),
             }
         }
-        "sed" | "find" | "expr" | "cut" | "nl" => {
+        "sed" | "find" | "expr" | "cut" | "nl" | "join" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "ls" | "basename" | "dirname" => {

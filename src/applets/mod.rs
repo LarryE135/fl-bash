@@ -164,12 +164,14 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
         text::uniq_locale_ctx(env_locale_cat("LC_CTYPE").as_deref())
     } else if name == "seq" {
         if text::is_comma_decimal_locale(env_locale_cat("LC_NUMERIC").as_deref()) { Some(",".to_string()) } else { None }
+    } else if name == "sort" {
+        text::sort_numeric_ctx(env_locale_cat("LC_NUMERIC").as_deref())
     } else if name == "comm" {
         match env_locale_cat("LC_COLLATE").as_deref() {
             None | Some("C") | Some("POSIX") | Some("C.UTF-8") | Some("C.utf8") => None,
             Some(s) => Some(s.to_string()),
         }
-    } else if matches!(name, "sed" | "find" | "expr" | "cut" | "nl") && text::is_c_locale_env() {
+    } else if matches!(name, "sed" | "find" | "expr" | "cut" | "nl" | "join") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if matches!(name, "ls" | "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())

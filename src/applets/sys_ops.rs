@@ -589,7 +589,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
 
     let bad_date = || format!("invalid date '{}'", spec);
     if let Some(rest) = s.strip_prefix('@') {
-        if let Some((sec_s, frac_s)) = rest.split_once('.') {
+        if let Some((sec_s, frac_s)) = rest.split_once('.').or_else(|| rest.split_once(',')) {
             let is_neg = sec_s.starts_with('-');
             let sec: i64 = if sec_s == "-" && !frac_s.is_empty() {
                 0
@@ -602,8 +602,10 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let mut f = frac_s.chars().take(9).collect::<String>();
             while f.len() < 9 { f.push('0'); }
             let ns: u32 = f.parse().unwrap_or(0);
-            if is_neg && ns > 0 {
-                return Ok((sec - 1, 1_000_000_000 - ns));
+            let extra_nz = frac_s.len() > 9 && frac_s.as_bytes()[9..].iter().any(|&b| b != b'0');
+            if is_neg && (ns > 0 || extra_nz) {
+                let adj_ns = ns + u32::from(extra_nz);
+                return Ok((sec - 1, 1_000_000_000 - adj_ns));
             }
             return Ok((sec, ns));
         }
@@ -812,6 +814,26 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         return Err(bad_date());
     }
 
+    let resolve_wall = |wall: i64| -> Option<i64> {
+        let o_guess = resolve_off(wall - init_off);
+        let o_before = resolve_off(wall - o_guess - 43200);
+        let o_after = resolve_off(wall - o_guess + 43200);
+        for cand_off in [o_before, o_guess, o_after] {
+            let t = wall - cand_off;
+            if resolve_off(t) == cand_off {
+                return Some(t);
+            }
+        }
+        None
+    };
+
+    // GNU parse-datetime validates an explicit local base date/time before applying relative shifts
+    // (e.g., `TZ=America/New_York 2024-03-10 02:30:00 tomorrow` must still reject the DST gap).
+    if has_base_date && explicit_off.is_none() && (add_years != 0 || add_months != 0 || add_days != 0) {
+        let orig_wall = days_from_civil(y, m as u32, d as u32) * 86400 + h * 3600 + min * 60 + sec;
+        resolve_wall(orig_wall).ok_or_else(bad_date)?;
+    }
+
     // Apply calendar years & months first (GNU mktime semantics: day overflows into following month)
     let total_months = (y + add_years) * 12 + (m - 1) + add_months;
     let final_y = total_months.div_euclid(12);
@@ -845,18 +867,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     } else if !has_base_date && !has_base_time && target_wd.is_none() {
         base_wall - init_off
     } else {
-        let o_guess = resolve_off(base_wall - init_off);
-        let o_before = resolve_off(base_wall - o_guess - 43200);
-        let o_after = resolve_off(base_wall - o_guess + 43200);
-        let mut resolved = None;
-        for cand_off in [o_before, o_guess, o_after] {
-            let t = base_wall - cand_off;
-            if resolve_off(t) == cand_off {
-                resolved = Some(t);
-                break;
-            }
-        }
-        resolved.ok_or_else(bad_date)?
+        resolve_wall(base_wall).ok_or_else(bad_date)?
     };
     Ok((base_epoch + add_secs, ns))
 }
@@ -984,12 +995,37 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
                 let _ = write!(out, "{:02}:{:02}:{:02} {}", h12, min, sec, if hour < 12 { "AM" } else { "PM" });
             }
-            ':' if i + 1 < cs.len() && cs[i + 1] == 'z' => {
+            ':' => {
                 use std::fmt::Write;
-                let sign = if off >= 0 { '+' } else { '-' };
-                let a = off.unsigned_abs();
-                let _ = write!(out, "{}{:02}:{:02}", sign, a / 3600, (a % 3600) / 60);
-                i += 1;
+                let mut colons = 1usize;
+                while i + colons < cs.len() && cs[i + colons] == ':' && colons < 3 {
+                    colons += 1;
+                }
+                if i + colons < cs.len() && cs[i + colons] == 'z' {
+                    let sign = if off >= 0 { '+' } else { '-' };
+                    let a = off.unsigned_abs();
+                    let hh = a / 3600;
+                    let mm = (a % 3600) / 60;
+                    let ss = a % 60;
+                    match colons {
+                        1 => { let _ = write!(out, "{}{:02}:{:02}", sign, hh, mm); }
+                        2 => { let _ = write!(out, "{}{:02}:{:02}:{:02}", sign, hh, mm, ss); }
+                        _ => {
+                            if ss != 0 {
+                                let _ = write!(out, "{}{:02}:{:02}:{:02}", sign, hh, mm, ss);
+                            } else if mm != 0 {
+                                let _ = write!(out, "{}{:02}:{:02}", sign, hh, mm);
+                            } else {
+                                let _ = write!(out, "{}{:02}", sign, hh);
+                            }
+                        }
+                    }
+                    i += colons;
+                } else {
+                    for &ch in &cs[spec_start..=i] {
+                        out.push(ch);
+                    }
+                }
             }
             'z' => {
                 use std::fmt::Write;
@@ -1033,6 +1069,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
     let mut utc = false;
     let mut dspec: Option<String> = None;
     let mut rfile: Option<String> = None;
+    let mut ffile: Option<String> = None;
     let mut fmt: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1046,10 +1083,21 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
             dspec = args.get(i).cloned();
         } else if let Some(v) = a.strip_prefix("--date=").or_else(|| a.strip_prefix("-d")) {
             dspec = Some(v.to_string());
+        } else if a == "-f" || a == "--file" {
+            i += 1;
+            match args.get(i) {
+                Some(s) => ffile = Some(s.clone()),
+                None => {
+                    crate::applets::err_opt_arg(io, "date", a);
+                    return 1;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--file=").or_else(|| a.strip_prefix("-f")) {
+            ffile = Some(v.to_string());
         } else if a == "-r" || a == "--reference" {
             i += 1;
             rfile = args.get(i).cloned();
-        } else if let Some(v) = a.strip_prefix("--reference=") {
+        } else if let Some(v) = a.strip_prefix("--reference=").or_else(|| a.strip_prefix("-r")) {
             rfile = Some(v.to_string());
         } else if a == "-R" || a == "--rfc-email" || a == "--rfc-2822" {
             fmt = Some("%a, %d %b %Y %H:%M:%S %z".into());
@@ -1090,7 +1138,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 }
             }.into());
         } else if a == "--help" {
-            io.out("Usage: date [-u] [-d STRING] [-r FILE] [+FORMAT]\n");
+            io.out("Usage: date [-u] [-d STRING] [-f FILE] [-r FILE] [+FORMAT]\n");
             return 0;
         } else if a == "--version" {
             io.out("date (flash-sh)\n");
@@ -1102,10 +1150,85 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
         i += 1;
     }
 
-    let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    if (dspec.is_some() as u8) + (rfile.is_some() as u8) + (ffile.is_some() as u8) > 1 {
+        io.err("date: the options to specify dates for printing are mutually exclusive\n");
+        return 1;
+    }
+
+    let now_dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now_s = now_dur.as_secs() as i64;
+    let now_ns = now_dur.subsec_nanos();
     let (_, _, tz_warn) = resolve_tz_at(tz_env, utc, now_s);
     if let Some(ref bad_tz) = tz_warn {
         io.errf(format_args!("date: warning: unknown timezone '{}', falling back to UTC\n", bad_tz));
+    }
+    let format_str = fmt.as_deref().unwrap_or("%a %b %e %H:%M:%S %Z %Y");
+    if let Some(ref ff) = ffile {
+        use std::io::{BufRead, Write};
+        let owned_f;
+        let in_f: &std::fs::File = if ff == "-" {
+            match io.fds[0].as_deref() {
+                Some(f) => f,
+                None => return 1,
+            }
+        } else {
+            match std::fs::File::open(path::resolve(cwd, ff)) {
+                Ok(f) => {
+                    owned_f = f;
+                    &owned_f
+                }
+                Err(e) => {
+                    crate::applets::err_io(io, "date", ff, &e);
+                    return 1;
+                }
+            }
+        };
+        let Some(out_f) = io.fds[1].as_deref() else { return 1 };
+        let mut rd = std::io::BufReader::new(in_f);
+        let mut out = std::io::BufWriter::new(out_f);
+        let mut line = Vec::new();
+        let mut st = 0i32;
+        loop {
+            line.clear();
+            match rd.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    while matches!(line.last(), Some(b'\n' | b'\r')) {
+                        line.pop();
+                    }
+                    let raw = match line.iter().position(|&b| b == 0) {
+                        Some(z) => &line[..z],
+                        None => &line[..],
+                    };
+                    let spec = String::from_utf8_lossy(raw);
+                    match parse_date_with_tz(&spec, Some(now_s), tz_env, utc) {
+                        Ok((secs, nanos)) => {
+                            let (off, tz_name, _) = resolve_tz_at(tz_env, utc, secs);
+                            let mut s = format_date(format_str, secs, nanos, off, &tz_name);
+                            s.push('\n');
+                            if let Err(e) = out.write_all(s.as_bytes()) {
+                                return if e.kind() == std::io::ErrorKind::BrokenPipe { 141 } else { 1 };
+                            }
+                        }
+                        Err(e) => {
+                            let _ = out.flush();
+                            crate::applets::err_msg(io, "date", &e);
+                            st = 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = out.flush();
+                    crate::applets::err_io(io, "date", ff, &e);
+                    return 1;
+                }
+            }
+        }
+        return match out.flush() {
+            Ok(()) => st,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
+            Err(_) => 1,
+        };
     }
     let (secs, nanos) = if let Some(ref rf) = rfile {
         let p = path::resolve(cwd, rf);
@@ -1137,12 +1260,10 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
             }
         }
     } else {
-        let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        (d.as_secs() as i64, d.subsec_nanos())
+        (now_s, now_ns)
     };
     let (off, tz_name, _) = resolve_tz_at(tz_env, utc, secs);
 
-    let format_str = fmt.as_deref().unwrap_or("%a %b %e %H:%M:%S %Z %Y");
     let mut s = format_date(format_str, secs, nanos, off, &tz_name);
     s.push('\n');
     if io.out(&s) { 0 } else { 141 }

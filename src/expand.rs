@@ -503,7 +503,7 @@ impl Shell {
         let mark = crate::shell::outsub_mark();
         let st = match sub.run_program(prog, &io2) {
             Ok(s) => s,
-            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
+            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
             Err(_) => 0,
         };
         sub.status = st;
@@ -680,7 +680,10 @@ impl Shell {
                 _ => self.dirstack_vec(),
             };
             if let Subscript::Index(w) = &pe.sub {
-                let i = self.arith_word(w, io)?;
+                let i = self.arith_word(w, io).map_err(|f| match f {
+                    Flow::ArithAbort(s) | Flow::CmdAbort(s) => Flow::IntArith(s),
+                    other => other,
+                })?;
                 let i = if i < 0 { values.len() as i64 + i } else { i };
                 return Ok(values.get(i as usize).cloned().map_or(PVal::Unset, PVal::Str));
             }
@@ -695,7 +698,10 @@ impl Shell {
                 }
                 self.get_elem(name, &k, 0)
             } else {
-                let i = self.arith_word(w, io)?;
+                let i = self.arith_word(w, io).map_err(|f| match f {
+                    Flow::ArithAbort(s) | Flow::CmdAbort(s) => Flow::IntArith(s),
+                    other => other,
+                })?;
                 if i < 0 {
                     let bound = match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
                         Some(Value::Arr(m)) => m.keys().last().map_or(0, |k| *k as i64 + 1),
@@ -989,7 +995,7 @@ impl Shell {
                             if l < 0 {
                                 if n + l < start {
                                     self.errf(io, format_args!("{}: substring expression < 0", l));
-                                    return Err(Flow::CmdAbort(1));
+                                    return Err(Flow::ArithAbort(1));
                                 }
                                 n + l
                             } else {
@@ -1463,7 +1469,7 @@ impl Shell {
         false
     }
 
-    fn apply_op(&mut self, op: &ParamOp, s: String, io: &Io) -> R<String> {
+    fn apply_op(&mut self, op: &ParamOp, mut s: String, io: &Io) -> R<String> {
         Ok(match op {
             ParamOp::Plain => s,
             ParamOp::RemPrefix(longest, w) => {
@@ -1497,6 +1503,121 @@ impl Shell {
                 apply_rem_suffix_pat(s, &pat, *longest)
             }
             ParamOp::Replace(mode, pw, rw) => {
+                // Zero-compile fast path for plain literal pattern & literal replacement (e.g. `${s//_/-}`).
+                if !self.opts.nocasematch {
+                    let lit_pat: Option<&str> = match pw.parts.as_slice() {
+                        [WordPart::Lit(t)]
+                            if !t.is_empty()
+                                && !t.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\' | b'@' | b'+' | b'!' | b')')) =>
+                        {
+                            Some(t.as_str())
+                        }
+                        _ => None,
+                    };
+                    let lit_rep: Option<&str> = match rw.parts.as_slice() {
+                        [] => Some(""),
+                        [WordPart::Lit(t)] if !t.bytes().any(|b| b == b'&' || b == b'\\') => Some(t.as_str()),
+                        _ => None,
+                    };
+                    if let (Some(needle), Some(rep_s)) = (lit_pat, lit_rep) {
+                        let m = *mode;
+                        if needle.is_empty() {
+                            return Ok(s);
+                        }
+                        if m == 1 && needle.len() == 1 && rep_s.len() == 1 && needle.is_ascii() && rep_s.is_ascii() {
+                            let pb = needle.as_bytes()[0];
+                            let rb = rep_s.as_bytes()[0];
+                            if pb != rb {
+                                let mut bs = s.into_bytes();
+                                for b in &mut bs {
+                                    if *b == pb {
+                                        *b = rb;
+                                    }
+                                }
+                                // Replacing one ASCII byte with another preserves UTF-8 validity.
+                                return Ok(String::from_utf8(bs).unwrap());
+                            }
+                            return Ok(s);
+                        }
+                        if m == 2 {
+                            return Ok(if let Some(rest) = s.strip_prefix(needle) {
+                                let mut out = String::with_capacity(rep_s.len() + rest.len());
+                                out.push_str(rep_s);
+                                out.push_str(rest);
+                                out
+                            } else {
+                                s
+                            });
+                        }
+                        if m == 3 {
+                            return Ok(if let Some(rest) = s.strip_suffix(needle) {
+                                let mut out = String::with_capacity(rest.len() + rep_s.len());
+                                out.push_str(rest);
+                                out.push_str(rep_s);
+                                out
+                            } else {
+                                s
+                            });
+                        }
+                        let nb = needle.as_bytes();
+                        let sb = s.as_bytes();
+                        if m == 0 {
+                            let hit = if nb.len() == 1 {
+                                memchr::memchr(nb[0], sb)
+                            } else {
+                                memchr::memmem::find(sb, nb)
+                            };
+                            return Ok(if let Some(pos) = hit {
+                                let mut out = String::with_capacity(s.len() - needle.len() + rep_s.len());
+                                out.push_str(&s[..pos]);
+                                out.push_str(rep_s);
+                                out.push_str(&s[pos + needle.len()..]);
+                                out
+                            } else {
+                                s
+                            });
+                        }
+                        // m == 1 (replace all)
+                        if nb.len() == 1 {
+                            let mut it = memchr::memchr_iter(nb[0], sb);
+                            if let Some(first) = it.next() {
+                                let mut out = String::with_capacity(s.len());
+                                let mut last = 0usize;
+                                let mut pos = first;
+                                loop {
+                                    out.push_str(&s[last..pos]);
+                                    out.push_str(rep_s);
+                                    last = pos + 1;
+                                    match it.next() {
+                                        Some(np) => pos = np,
+                                        None => break,
+                                    }
+                                }
+                                out.push_str(&s[last..]);
+                                return Ok(out);
+                            }
+                            return Ok(s);
+                        }
+                        let mut it = memchr::memmem::find_iter(sb, nb);
+                        if let Some(first) = it.next() {
+                            let mut out = String::with_capacity(s.len());
+                            let mut last = 0usize;
+                            let mut pos = first;
+                            loop {
+                                out.push_str(&s[last..pos]);
+                                out.push_str(rep_s);
+                                last = pos + needle.len();
+                                match it.next() {
+                                    Some(np) => pos = np,
+                                    None => break,
+                                }
+                            }
+                            out.push_str(&s[last..]);
+                            return Ok(out);
+                        }
+                        return Ok(s);
+                    }
+                }
                 let pat_chars = self.expand_tagged(pw, true, io)?;
                 let pat_empty = pat_chars.is_empty();
                 let mut pat = pattern::compile_ext(&pat_chars, self.opts.extglob());
@@ -1520,7 +1641,7 @@ impl Shell {
                         if l < 0 {
                             if n + l < start {
                                 self.errf(io, format_args!("{}: substring expression < 0", l));
-                                return Err(Flow::CmdAbort(1));
+                                return Err(Flow::ArithAbort(1));
                             }
                             n + l
                         } else {
@@ -1536,6 +1657,42 @@ impl Shell {
                 }
             }
             ParamOp::Case(all, mode, pw) => {
+                if pw.is_none() && s.is_ascii() {
+                    if *all {
+                        match mode {
+                            1 => s.make_ascii_uppercase(),
+                            0 => s.make_ascii_lowercase(),
+                            _ => {
+                                let mut bs = s.into_bytes();
+                                for b in &mut bs {
+                                    if b.is_ascii_uppercase() {
+                                        *b = b.to_ascii_lowercase();
+                                    } else {
+                                        *b = b.to_ascii_uppercase();
+                                    }
+                                }
+                                return Ok(String::from_utf8(bs).unwrap());
+                            }
+                        }
+                        return Ok(s);
+                    }
+                    if !s.is_empty() {
+                        let mut bs = s.into_bytes();
+                        match mode {
+                            1 => bs[0] = bs[0].to_ascii_uppercase(),
+                            0 => bs[0] = bs[0].to_ascii_lowercase(),
+                            _ => {
+                                bs[0] = if bs[0].is_ascii_uppercase() {
+                                    bs[0].to_ascii_lowercase()
+                                } else {
+                                    bs[0].to_ascii_uppercase()
+                                };
+                            }
+                        }
+                        return Ok(String::from_utf8(bs).unwrap());
+                    }
+                    return Ok(s);
+                }
                 let pat = match pw {
                     Some(w) => {
                         let ext = self.opts.extglob();
@@ -1651,12 +1808,15 @@ impl Shell {
                     continue;
                 }
                 if globstar {
+                    let root_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
+                    if !base.is_empty() && !root_native.is_dir() {
+                        continue;
+                    }
                     let mut acc = vec![if last && !base.is_empty() { format!("{}/", base.trim_end_matches('/')) } else { base.trim_end_matches('/').to_string() }];
                     if base.is_empty() {
                         acc = vec![String::new()];
                     }
                     let mut visited: Vec<std::path::PathBuf> = Vec::new();
-                    let root_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                     if let Ok(canon) = std::fs::canonicalize(&root_native) {
                         visited.push(canon);
                     }

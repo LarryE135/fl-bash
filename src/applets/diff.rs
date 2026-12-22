@@ -230,7 +230,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     }
     for pat in &ignore_re_pats {
         let rust_pat = crate::applets::grep::ere_to_rust(&crate::applets::grep::bre_to_ere(pat));
-        match regex::bytes::RegexBuilder::new(&rust_pat).case_insensitive(o.ignore_case).build() {
+        match regex::bytes::RegexBuilder::new(&rust_pat).build() {
             Ok(re) => o.ignore_re.push(re),
             Err(e) => {
                 io.errf(format_args!("diff: invalid regular expression '{}': {}\n", pat, e));
@@ -1444,13 +1444,10 @@ fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
                         }
                         k += 1;
                     }
-                    let all_ign = (run_start..k).all(|p| ignored[start + p]);
-                    if !all_ign {
-                        if r_del { has_del = true; }
-                        if r_ins { has_ins = true; }
-                    }
-                    let del_pfx: &[u8] = if all_ign { b"  " } else if r_ins { b"! " } else { b"- " };
-                    let ins_pfx: &[u8] = if all_ign { b"  " } else if r_del { b"! " } else { b"+ " };
+                    if r_del { has_del = true; }
+                    if r_ins { has_ins = true; }
+                    let del_pfx: &[u8] = if r_ins { b"! " } else { b"- " };
+                    let ins_pfx: &[u8] = if r_del { b"! " } else { b"+ " };
                     for e in &hunk[run_start..k] {
                         match *e {
                             Edit::Del(x) => {

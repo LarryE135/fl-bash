@@ -997,6 +997,32 @@ pub fn is_comma_decimal_locale(loc: Option<&str>) -> bool {
     )
 }
 
+pub fn sort_numeric_ctx(loc: Option<&str>) -> Option<String> {
+    let s = loc?;
+    if matches!(s, "" | "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    let lang = low.split(['_', '.', '@']).next().unwrap_or("");
+    if is_comma_decimal_locale(Some(s)) {
+        if matches!(lang, "de" | "nl" | "es" | "it" | "pt" | "da" | "el" | "tr" | "id" | "vi" | "ro" | "hr" | "sl" | "sr" | "ca" | "is") {
+            Some(",.".to_string())
+        } else {
+            Some(",".to_string())
+        }
+    } else {
+        Some(".,".to_string())
+    }
+}
+
+fn parse_sort_num_loc(ctx: Option<&str>) -> (u8, u8) {
+    match ctx.map(str::as_bytes) {
+        Some([d, t]) => (*d, *t),
+        Some([d]) => (*d, 0),
+        _ => (b'.', 0),
+    }
+}
+
 /// Match exact GNU long option `--foo` or unambiguous prefix (returning canonical name & optional `=val`).
 fn match_long_opt<'a>(arg: &'a str, opts: &[&'static str]) -> Option<(&'static str, Option<&'a str>)> {
     let (name, inline) = match arg.split_once('=') {
@@ -1183,6 +1209,147 @@ enum WcTotal {
     Never,
 }
 
+const WC_WS_ASCII: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[0x0b] = 1;
+    t[0x0c] = 1;
+    t
+};
+
+const WC_WS_C_NONPOSIX: [u8; 256] = {
+    let mut t = WC_WS_ASCII;
+    t[0xa0] = 1;
+    t
+};
+
+#[inline]
+fn wc_count_words_lut(chunk: &[u8], lut: &[u8; 256], in_word: &mut bool) -> u64 {
+    let mut prev_ws = (!*in_word) as u8;
+    let mut w_add = 0usize;
+    for &b in chunk {
+        let cur_ws = lut[b as usize];
+        w_add += (prev_ws & (cur_ws ^ 1)) as usize;
+        prev_ws = cur_ws;
+    }
+    *in_word = prev_ws == 0;
+    w_add as u64
+}
+
+fn wc_count_reader(
+    mut rd: &std::fs::File,
+    fl: bool,
+    fw: bool,
+    fm: bool,
+    f_l: bool,
+    c_locale: bool,
+    posix: bool,
+    stack_buf: &mut [u8; 4096],
+    heap_buf: &mut Vec<u8>,
+) -> Result<(u64, u64, u64, u64, u64), std::io::Error> {
+    let (mut l, mut w, mut c, mut m, mut max_l, mut cur_l) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut in_word = false;
+    let mut utf8_carry = [0u8; 4];
+    let mut utf8_carry_len = 0usize;
+    let need_utf8_base = f_l || (fm && !c_locale);
+    let c_lut = if posix { &WC_WS_ASCII } else { &WC_WS_C_NONPOSIX };
+    loop {
+        let slice: &mut [u8] = if heap_buf.is_empty() { stack_buf.as_mut_slice() } else { heap_buf.as_mut_slice() };
+        let n = match rd.read(slice) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let chunk = &slice[..n];
+        c += n as u64;
+        if fl {
+            l += memchr::memchr_iter(b'\n', chunk).count() as u64;
+        }
+        if c_locale {
+            if fm {
+                m += n as u64;
+            }
+            if f_l {
+                wc_utf8_chunk(
+                    chunk,
+                    &mut utf8_carry,
+                    &mut utf8_carry_len,
+                    true,
+                    posix,
+                    false,
+                    false,
+                    true,
+                    &mut w,
+                    &mut in_word,
+                    &mut m,
+                    &mut cur_l,
+                    &mut max_l,
+                    false,
+                );
+            }
+            if fw {
+                w += wc_count_words_lut(chunk, c_lut, &mut in_word);
+            }
+        } else {
+            let use_utf8_words = fw && (utf8_carry_len > 0 || !chunk.is_ascii());
+            if need_utf8_base || use_utf8_words {
+                wc_utf8_chunk(
+                    chunk,
+                    &mut utf8_carry,
+                    &mut utf8_carry_len,
+                    false,
+                    posix,
+                    fw,
+                    fm,
+                    f_l,
+                    &mut w,
+                    &mut in_word,
+                    &mut m,
+                    &mut cur_l,
+                    &mut max_l,
+                    false,
+                );
+            } else {
+                if fm {
+                    m += n as u64;
+                }
+                if fw {
+                    w += wc_count_words_lut(chunk, &WC_WS_ASCII, &mut in_word);
+                }
+            }
+        }
+        if heap_buf.is_empty() && n == stack_buf.len() {
+            heap_buf.resize(256 * 1024, 0);
+        }
+    }
+    if utf8_carry_len > 0 {
+        wc_utf8_chunk(
+            &[],
+            &mut utf8_carry,
+            &mut utf8_carry_len,
+            c_locale,
+            posix,
+            fw && !c_locale,
+            fm,
+            f_l,
+            &mut w,
+            &mut in_word,
+            &mut m,
+            &mut cur_l,
+            &mut max_l,
+            true,
+        );
+    }
+    if cur_l > max_l {
+        max_l = cur_l;
+    }
+    Ok((l, w, c, m, max_l))
+}
+
 #[inline(never)]
 pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
     let c_locale = ctx.is_some_and(|s| s.contains('C'));
@@ -1312,138 +1479,132 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     let single = num_cols == 1 && total_input_count == 1 && total_mode == WcTotal::Auto;
     let mut nonregular = false;
 
-    let mut stack_buf = [0u8; 4096];
-    let mut heap_buf: Vec<u8> = Vec::new();
     let bytes_only = fc && !(fl || fw || fm || f_l);
-    for &f in &files_to_read {
-        let mut rd = match open_reader(f, io, cwd, "wc") {
-            Ok(r) => r,
-            Err(e) => {
-                st = 1;
-                // GNU wc prints zero counts for a read error, not for an open failure.
-                if e == ErrorKind::IsADirectory {
-                    nonregular = true;
-                    rows.push(Counts { name: Some(f), ..Counts::default() });
-                }
-                continue;
+    let can_parallel = files_to_read.len() >= 32 && !files_to_read.contains(&"-");
+    let par_threads = if can_parallel {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8)
+            .min(files_to_read.len() / 8)
+    } else {
+        1
+    };
+    if par_threads >= 2 {
+        enum ParWc {
+            Ok { l: u64, w: u64, c: u64, m: u64, max_l: u64, seekable: bool },
+            OpenErr { kind: ErrorKind, why: String },
+            ReadErr { why: String, seekable: bool },
+        }
+        let n_files = files_to_read.len();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<ParWc>>> = (0..n_files).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..par_threads {
+                sc.spawn(|| {
+                    let mut sbuf = [0u8; 4096];
+                    let mut hbuf: Vec<u8> = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= n_files {
+                            break;
+                        }
+                        let f = files_to_read[idx];
+                        let item = match input_file(f, io, cwd) {
+                            Err(e) => ParWc::OpenErr {
+                                kind: e.kind(),
+                                why: io_err(&e),
+                            },
+                            Ok(file) => {
+                                let seekable = crate::builtins::is_seekable_file(&file);
+                                if bytes_only && seekable {
+                                    if let Ok(meta) = file.metadata() {
+                                        if meta.is_file() {
+                                            *results[idx].lock().unwrap() = Some(ParWc::Ok {
+                                                l: 0, w: 0, c: meta.len(), m: 0, max_l: 0, seekable,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                }
+                                match wc_count_reader(&file, fl, fw, fm, f_l, c_locale, posix, &mut sbuf, &mut hbuf) {
+                                    Ok((l, w, c, m, max_l)) => ParWc::Ok { l, w, c, m, max_l, seekable },
+                                    Err(e) => ParWc::ReadErr {
+                                        why: io_err(&e),
+                                        seekable,
+                                    },
+                                }
+                            }
+                        };
+                        *results[idx].lock().unwrap() = Some(item);
+                    }
+                });
             }
-        };
-        let seekable = crate::builtins::is_seekable_file(&rd);
-        if !single && !nonregular { nonregular = !seekable; }
-        let (mut l, mut w, mut c, mut m, mut max_l, mut cur_l) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-        if bytes_only && f != "-" && seekable {
-            if let Ok(meta) = rd.metadata() {
-                if meta.is_file() {
-                    c = meta.len();
-                    tot.c += c;
-                    rows.push(Counts { c, name: (!no_args).then_some(f), ..Counts::default() });
+        });
+        for (idx, cell) in results.into_iter().enumerate() {
+            let f = files_to_read[idx];
+            match cell.into_inner().unwrap().unwrap() {
+                ParWc::OpenErr { kind, why } => {
+                    crate::applets::err_path_msg(io, "wc", f, &why);
+                    st = 1;
+                    if kind == ErrorKind::IsADirectory {
+                        nonregular = true;
+                        rows.push(Counts { name: Some(f), ..Counts::default() });
+                    }
+                }
+                ParWc::ReadErr { why, seekable } => {
+                    crate::applets::err_path_msg(io, "wc", f, &why);
+                    st = 1;
+                    if !single && !nonregular { nonregular = !seekable; }
+                    rows.push(Counts { name: (!no_args).then_some(f), ..Counts::default() });
+                }
+                ParWc::Ok { l, w, c, m, max_l, seekable } => {
+                    if !single && !nonregular { nonregular = !seekable; }
+                    tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
+                    rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
+                }
+            }
+        }
+    } else {
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        for &f in &files_to_read {
+            let rd = match open_reader(f, io, cwd, "wc") {
+                Ok(r) => r,
+                Err(e) => {
+                    st = 1;
+                    // GNU wc prints zero counts for a read error, not for an open failure.
+                    if e == ErrorKind::IsADirectory {
+                        nonregular = true;
+                        rows.push(Counts { name: Some(f), ..Counts::default() });
+                    }
                     continue;
                 }
-            }
-        }
-        let mut in_word = false;
-        let mut utf8_carry = [0u8; 4];
-        let mut utf8_carry_len = 0usize;
-        let need_utf8_base = f_l || (fm && !c_locale);
-        loop {
-            let slice: &mut [u8] = if heap_buf.is_empty() { &mut stack_buf } else { &mut heap_buf };
-            let n = match rd.read(slice) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => { crate::applets::err_io(io, "wc", f, &e); st = 1; break; }
             };
-            let chunk = &slice[..n];
-            c += n as u64;
-            if fl {
-                l += memchr::memchr_iter(b'\n', chunk).count() as u64;
-            }
-            if c_locale {
-                if fm {
-                    m += n as u64;
-                }
-                if f_l {
-                    wc_utf8_chunk(
-                        chunk,
-                        &mut utf8_carry,
-                        &mut utf8_carry_len,
-                        true,
-                        posix,
-                        false,
-                        false,
-                        true,
-                        &mut w,
-                        &mut in_word,
-                        &mut m,
-                        &mut cur_l,
-                        &mut max_l,
-                        false,
-                    );
-                }
-                if fw {
-                    for &b in chunk {
-                        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) || (!posix && b == 0xa0);
-                        if ws { in_word = false; }
-                        else if !in_word { in_word = true; w += 1; }
-                    }
-                }
-            } else {
-                let use_utf8_words = fw && (utf8_carry_len > 0 || !chunk.is_ascii());
-                if need_utf8_base || use_utf8_words {
-                    wc_utf8_chunk(
-                        chunk,
-                        &mut utf8_carry,
-                        &mut utf8_carry_len,
-                        false,
-                        posix,
-                        fw,
-                        fm,
-                        f_l,
-                        &mut w,
-                        &mut in_word,
-                        &mut m,
-                        &mut cur_l,
-                        &mut max_l,
-                        false,
-                    );
-                } else {
-                    if fm {
-                        m += n as u64;
-                    }
-                    if fw {
-                        for &b in chunk {
-                            let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
-                            if ws { in_word = false; }
-                            else if !in_word { in_word = true; w += 1; }
-                        }
+            let seekable = crate::builtins::is_seekable_file(&rd);
+            if !single && !nonregular { nonregular = !seekable; }
+            if bytes_only && f != "-" && seekable {
+                if let Ok(meta) = rd.metadata() {
+                    if meta.is_file() {
+                        let c = meta.len();
+                        tot.c += c;
+                        rows.push(Counts { c, name: (!no_args).then_some(f), ..Counts::default() });
+                        continue;
                     }
                 }
             }
-            if heap_buf.is_empty() && n == stack_buf.len() {
-                heap_buf.resize(256 * 1024, 0);
-            }
+            let (l, w, c, m, max_l) = match wc_count_reader(
+                &rd, fl, fw, fm, f_l, c_locale, posix, &mut stack_buf, &mut heap_buf,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::applets::err_io(io, "wc", f, &e);
+                    st = 1;
+                    (0, 0, 0, 0, 0)
+                }
+            };
+            tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
+            rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
         }
-        if utf8_carry_len > 0 {
-            wc_utf8_chunk(
-                &[],
-                &mut utf8_carry,
-                &mut utf8_carry_len,
-                c_locale,
-                posix,
-                fw && !c_locale,
-                fm,
-                f_l,
-                &mut w,
-                &mut in_word,
-                &mut m,
-                &mut cur_l,
-                &mut max_l,
-                true,
-            );
-        }
-        if cur_l > max_l { max_l = cur_l; }
-        tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
-        rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
     }
     let tot_c = tot.c;
     match total_mode {
@@ -1671,23 +1832,29 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
 }
 
 #[inline]
-fn leading_num_exact(b: &[u8]) -> (f64, bool) {
+fn leading_num_exact(b: &[u8], num_loc: (u8, u8)) -> (f64, bool) {
+    let (dec, thou) = num_loc;
     let mut i = 0;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
     let start = i;
     let neg = i < b.len() && b[i] == b'-';
     if neg { i += 1; }
-    let dig_start = i;
     let mut int_val: u64 = 0;
+    let mut ndig = 0usize;
     let mut dot = false;
+    let mut saw_thou = false;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_digit() {
-            if !dot && i - dig_start < 15 {
+            if !dot && ndig < 15 {
                 int_val = int_val * 10 + (c - b'0') as u64;
             }
+            if !dot { ndig += 1; }
             i += 1;
-        } else if c == b'.' && !dot {
+        } else if thou != 0 && !dot && ndig > 0 && c == thou {
+            saw_thou = true;
+            i += 1;
+        } else if c == dec && !dot {
             dot = true;
             i += 1;
         } else {
@@ -1695,7 +1862,6 @@ fn leading_num_exact(b: &[u8]) -> (f64, bool) {
         }
     }
     if !dot {
-        let ndig = i - dig_start;
         if ndig == 0 {
             return (0.0, true);
         }
@@ -1704,7 +1870,24 @@ fn leading_num_exact(b: &[u8]) -> (f64, bool) {
             return (if neg { -v } else { v }, true);
         }
     }
-    let n = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    if dec == b'.' && !saw_thou {
+        let n = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        return (n, false);
+    }
+    let mut norm = Vec::with_capacity(i - start);
+    let mut past_dec = false;
+    for &c in &b[start..i] {
+        if thou != 0 && !past_dec && c == thou {
+            continue;
+        }
+        if !past_dec && c == dec {
+            past_dec = true;
+            norm.push(b'.');
+        } else {
+            norm.push(c);
+        }
+    }
+    let n = std::str::from_utf8(&norm).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     (n, false)
 }
 
@@ -1756,19 +1939,70 @@ fn f64_sort_key(v: f64, rev: bool) -> u64 {
 /// Exact arbitrary-precision numeric string comparator (GNU `strnumcmp` semantics).
 /// Used as tie-breaker whenever `f64` sort keys compare equal (>53-bit ints, tiny decimals, ±inf).
 #[inline(never)]
-fn cmp_num_str(a: &[u8], b: &[u8]) -> Ordering {
-    #[inline]
-    fn parse_parts(s: &[u8]) -> (i8, &[u8], &[u8]) {
+fn cmp_num_str(a: &[u8], b: &[u8], num_loc: (u8, u8)) -> Ordering {
+    let (dec, thou) = num_loc;
+    if thou == 0 {
+        #[inline]
+        fn parse_parts(s: &[u8], dec: u8) -> (i8, &[u8], &[u8]) {
+            let mut i = 0;
+            while i < s.len() && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
+            let neg = i < s.len() && s[i] == b'-';
+            if neg { i += 1; }
+            while i < s.len() && s[i] == b'0' { i += 1; }
+            let int_start = i;
+            while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+            let int_part = &s[int_start..i];
+            let mut frac_part: &[u8] = b"";
+            if i < s.len() && s[i] == dec {
+                i += 1;
+                let fstart = i;
+                while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+                let mut fend = i;
+                while fend > fstart && s[fend - 1] == b'0' { fend -= 1; }
+                frac_part = &s[fstart..fend];
+            }
+            if int_part.is_empty() && frac_part.is_empty() {
+                (0, b"", b"")
+            } else if neg {
+                (-1, int_part, frac_part)
+            } else {
+                (1, int_part, frac_part)
+            }
+        }
+        let (sa, ia, fa) = parse_parts(a, dec);
+        let (sb, ib, fb) = parse_parts(b, dec);
+        if sa != sb {
+            return sa.cmp(&sb);
+        }
+        if sa == 0 {
+            return Ordering::Equal;
+        }
+        let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(&ib)).then_with(|| fa.cmp(fb));
+        return if sa < 0 { mag.reverse() } else { mag };
+    }
+    fn parse_parts_thou(s: &[u8], dec: u8, thou: u8) -> (i8, Vec<u8>, &[u8]) {
         let mut i = 0;
         while i < s.len() && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
         let neg = i < s.len() && s[i] == b'-';
         if neg { i += 1; }
-        while i < s.len() && s[i] == b'0' { i += 1; }
-        let int_start = i;
-        while i < s.len() && s[i].is_ascii_digit() { i += 1; }
-        let int_part = &s[int_start..i];
+        let mut int_part = Vec::new();
+        let mut saw_dig = false;
+        while i < s.len() {
+            let c = s[i];
+            if c.is_ascii_digit() {
+                saw_dig = true;
+                if c != b'0' || !int_part.is_empty() {
+                    int_part.push(c);
+                }
+                i += 1;
+            } else if saw_dig && c == thou {
+                i += 1;
+            } else {
+                break;
+            }
+        }
         let mut frac_part: &[u8] = b"";
-        if i < s.len() && s[i] == b'.' {
+        if i < s.len() && s[i] == dec {
             i += 1;
             let fstart = i;
             while i < s.len() && s[i].is_ascii_digit() { i += 1; }
@@ -1777,47 +2011,47 @@ fn cmp_num_str(a: &[u8], b: &[u8]) -> Ordering {
             frac_part = &s[fstart..fend];
         }
         if int_part.is_empty() && frac_part.is_empty() {
-            (0, b"", b"")
+            (0, int_part, b"")
         } else if neg {
             (-1, int_part, frac_part)
         } else {
             (1, int_part, frac_part)
         }
     }
-    let (sa, ia, fa) = parse_parts(a);
-    let (sb, ib, fb) = parse_parts(b);
+    let (sa, ia, fa) = parse_parts_thou(a, dec, thou);
+    let (sb, ib, fb) = parse_parts_thou(b, dec, thou);
     if sa != sb {
         return sa.cmp(&sb);
     }
     if sa == 0 {
         return Ordering::Equal;
     }
-    let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(ib)).then_with(|| fa.cmp(fb));
+    let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(&ib)).then_with(|| fa.cmp(fb));
     if sa < 0 { mag.reverse() } else { mag }
 }
 
 #[inline]
-fn cmp_num_key(lines: &[&[u8]], ia: u32, ib: u32, key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool) -> Ordering {
+fn cmp_num_key(lines: &[&[u8]], ia: u32, ib: u32, key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool, num_loc: (u8, u8)) -> Ordering {
     let (ka, kb) = if let Some(ks) = key {
         (extract_key(lines[ia as usize], ks, delim, ignore_blanks),
          extract_key(lines[ib as usize], ks, delim, ignore_blanks))
     } else {
         (lines[ia as usize], lines[ib as usize])
     };
-    cmp_num_str(ka, kb)
+    cmp_num_str(ka, kb, num_loc)
 }
 
 #[inline(always)]
 fn cmp_num_rec(
     lines: &[&[u8]], a: (u64, u32), b: (u64, u32),
     key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
-    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool,
+    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool, num_loc: (u8, u8),
 ) -> Ordering {
     a.0.cmp(&b.0).then_with(|| {
         let ord = if all_exact {
             Ordering::Equal
         } else {
-            let o = cmp_num_key(lines, a.1, b.1, key, delim, ignore_blanks);
+            let o = cmp_num_key(lines, a.1, b.1, key, delim, ignore_blanks, num_loc);
             if key_rev { o.reverse() } else { o }
         };
         if ord != Ordering::Equal {
@@ -1835,23 +2069,23 @@ fn cmp_num_rec(
 fn par_sort_num(
     lines: &[&[u8]], src: &mut [(u64, u32)], tmp: &mut [(u64, u32)], depth: u8,
     key: Option<&KeySpec>, delim: Option<u8>, ignore_blanks: bool,
-    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool,
+    key_rev: bool, stable: bool, line_rev: bool, all_exact: bool, num_loc: (u8, u8),
 ) {
     if depth == 0 || src.len() < 32_768 {
-        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact));
+        src.sort_unstable_by(|&a, &b| cmp_num_rec(lines, a, b, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact, num_loc));
         return;
     }
     let mid = src.len() / 2;
     let (sa, sb) = src.split_at_mut(mid);
     let (ta, tb) = tmp.split_at_mut(mid);
     std::thread::scope(|s| {
-        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact));
-        par_sort_num(lines, sa, ta, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact);
+        let h = s.spawn(|| par_sort_num(lines, sb, tb, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact, num_loc));
+        par_sort_num(lines, sa, ta, depth - 1, key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact, num_loc);
         let _ = h.join();
     });
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while i < sa.len() && j < sb.len() {
-        if cmp_num_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact) != Ordering::Greater {
+        if cmp_num_rec(lines, sa[i], sb[j], key, delim, ignore_blanks, key_rev, stable, line_rev, all_exact, num_loc) != Ordering::Greater {
             tmp[k] = sa[i];
             i += 1;
         } else {
@@ -2085,12 +2319,12 @@ enum PreKey<'a> {
 
 impl<'a> PreKey<'a> {
     #[inline]
-    fn build(mut slice: &'a [u8], fl: &SortFlags, rand_seed: u64) -> Self {
+    fn build(mut slice: &'a [u8], fl: &SortFlags, rand_seed: u64, num_loc: (u8, u8)) -> Self {
         if fl.ignore_blanks {
             while slice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { slice = &slice[1..]; }
         }
         if fl.numeric {
-            let (v, exact) = leading_num_exact(slice);
+            let (v, exact) = leading_num_exact(slice, num_loc);
             PreKey::Num(v, slice, exact)
         } else if fl.general_num {
             let (cls, v) = parse_general_num(slice);
@@ -2118,12 +2352,12 @@ impl<'a> PreKey<'a> {
     }
 
     #[inline]
-    fn cmp_with(&self, other: &Self, reverse: bool) -> Ordering {
+    fn cmp_with(&self, other: &Self, reverse: bool, num_loc: (u8, u8)) -> Ordering {
         let ord = match (self, other) {
             (PreKey::Raw(a), PreKey::Raw(b)) => a.cmp(b),
             (PreKey::Num(a, sa, ea), PreKey::Num(b, sb, eb)) => {
                 a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| {
-                    if *ea && *eb { Ordering::Equal } else { cmp_num_str(sa, sb) }
+                    if *ea && *eb { Ordering::Equal } else { cmp_num_str(sa, sb, num_loc) }
                 })
             }
             (PreKey::GenNum(ca, a), PreKey::GenNum(cb, b)) => {
@@ -2459,6 +2693,7 @@ struct Key2Cfg<'a> {
     exact2: bool,
     stable: bool,
     line_rev: bool,
+    num_loc: (u8, u8),
 }
 
 #[inline]
@@ -2537,13 +2772,14 @@ fn cmp_key2_slot(
     blanks: bool,
     rev: bool,
     all_exact: bool,
+    num_loc: (u8, u8),
 ) -> Ordering {
     if is_num {
         let ord = ka.cmp(&kb);
         if ord != Ordering::Equal || all_exact {
             return ord;
         }
-        let c = cmp_num_key(lines, ia, ib, Some(ks), delim, blanks);
+        let c = cmp_num_key(lines, ia, ib, Some(ks), delim, blanks, num_loc);
         return if rev { c.reverse() } else { c };
     }
     let mut ord = ka.cmp(&kb);
@@ -2575,14 +2811,14 @@ fn cmp_key2_slot(
 fn cmp_key2_only(lines: &[&[u8]], a: Key2Rec, b: Key2Rec, cfg: &Key2Cfg<'_>) -> Ordering {
     let o1 = cmp_key2_slot(
         lines, a.idx, b.idx, a.k1, b.k1, a.off1, a.len1, b.off1, b.len1,
-        cfg.ks1, cfg.delim, cfg.num1, cfg.fold1, cfg.blanks1, cfg.rev1, cfg.exact1,
+        cfg.ks1, cfg.delim, cfg.num1, cfg.fold1, cfg.blanks1, cfg.rev1, cfg.exact1, cfg.num_loc,
     );
     if o1 != Ordering::Equal {
         return o1;
     }
     cmp_key2_slot(
         lines, a.idx, b.idx, a.k2, b.k2, a.off2, a.len2, b.off2, b.len2,
-        cfg.ks2, cfg.delim, cfg.num2, cfg.fold2, cfg.blanks2, cfg.rev2, cfg.exact2,
+        cfg.ks2, cfg.delim, cfg.num2, cfg.fold2, cfg.blanks2, cfg.rev2, cfg.exact2, cfg.num_loc,
     )
 }
 
@@ -2688,11 +2924,18 @@ fn write_sort_out(out_file: Option<String>, io: &Io, cwd: &Path, f: &mut dyn FnM
 }
 
 #[inline(never)]
-pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
-    sort_limit(args, None, io, cwd)
+pub fn sort_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
+    sort_limit_with_ctx(args, None, io, cwd, ctx)
 }
 
-pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) -> i32 {
+#[allow(dead_code)]
+#[inline(never)]
+pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    sort_limit_with_ctx(args, None, io, cwd, None)
+}
+
+pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
+    let num_loc = parse_sort_num_loc(ctx);
     let mut gflags = SortFlags::default();
     let mut keys: Vec<KeySpec> = Vec::new();
     let mut delim: Option<u8> = None;
@@ -2902,13 +3145,13 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
     let last_rev = gflags.reverse;
     let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
         if keys.is_empty() {
-            PreKey::build(a, &gflags, rand_seed).cmp_with(&PreKey::build(b, &gflags, rand_seed), gflags.reverse)
+            PreKey::build(a, &gflags, rand_seed, num_loc).cmp_with(&PreKey::build(b, &gflags, rand_seed, num_loc), gflags.reverse, num_loc)
         } else {
             for ks in &keys {
                 let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
                 let ka = extract_key(a, ks, delim, fl.ignore_blanks);
                 let kb = extract_key(b, ks, delim, fl.ignore_blanks);
-                let ord = PreKey::build(ka, fl, rand_seed).cmp_with(&PreKey::build(kb, fl, rand_seed), fl.reverse);
+                let ord = PreKey::build(ka, fl, rand_seed, num_loc).cmp_with(&PreKey::build(kb, fl, rand_seed, num_loc), fl.reverse, num_loc);
                 if ord != Ordering::Equal { return ord; }
             }
             Ordering::Equal
@@ -3014,13 +3257,13 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
             let mut all_exact = true;
             if let Some(k) = keys.first() {
                 for (idx, &line) in lines.iter().enumerate() {
-                    let (v, ex) = leading_num_exact(extract_key(line, k, delim, single.ignore_blanks));
+                    let (v, ex) = leading_num_exact(extract_key(line, k, delim, single.ignore_blanks), num_loc);
                     all_exact &= ex;
                     recs.push((f64_sort_key(v, single.reverse), idx as u32));
                 }
             } else {
                 for (idx, &line) in lines.iter().enumerate() {
-                    let (v, ex) = leading_num_exact(line);
+                    let (v, ex) = leading_num_exact(line, num_loc);
                     all_exact &= ex;
                     recs.push((f64_sort_key(v, single.reverse), idx as u32));
                 }
@@ -3028,16 +3271,16 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
             let depth = par_depth(recs.len());
             let ks_ref = keys.first();
             if depth == 0 {
-                par_sort_num(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact);
+                par_sort_num(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact, num_loc);
             } else {
                 let mut tmp = vec![(0u64, 0u32); recs.len()];
-                par_sort_num(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact);
+                par_sort_num(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse, all_exact, num_loc);
             }
             if unique {
                 if all_exact {
                     recs.dedup_by(|a, b| a.0 == b.0);
                 } else {
-                    recs.dedup_by(|a, b| a.0 == b.0 && cmp_num_key(&lines, a.1, b.1, ks_ref, delim, single.ignore_blanks) == Ordering::Equal);
+                    recs.dedup_by(|a, b| a.0 == b.0 && cmp_num_key(&lines, a.1, b.1, ks_ref, delim, single.ignore_blanks, num_loc) == Ordering::Equal);
                 }
             }
             if let Some(k) = eff_limit { recs.truncate(k); }
@@ -3118,14 +3361,14 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                     while s2.first().is_some_and(|c| *c == b' ' || *c == b'\t') { s2 = &s2[1..]; }
                 }
                 let (k1, off1, len1) = if fl1.numeric {
-                    let (v, ex) = leading_num_exact(s1);
+                    let (v, ex) = leading_num_exact(s1, num_loc);
                     exact1 &= ex;
                     (f64_sort_key(v, fl1.reverse), 0, 0)
                 } else {
                     pack_text_key(line, s1, fl1.ignore_case)
                 };
                 let (k2, off2, len2) = if fl2.numeric {
-                    let (v, ex) = leading_num_exact(s2);
+                    let (v, ex) = leading_num_exact(s2, num_loc);
                     exact2 &= ex;
                     (f64_sort_key(v, fl2.reverse), 0, 0)
                 } else {
@@ -3149,6 +3392,7 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
                 exact2,
                 stable,
                 line_rev: gflags.reverse,
+                num_loc,
             };
             let depth = par_depth(recs.len());
             if depth == 0 {
@@ -3166,19 +3410,19 @@ pub fn sort_limit(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path) ->
             let mut table = Vec::with_capacity(lines.len() * width);
             for &line in &lines {
                 if keys.is_empty() {
-                    table.push(PreKey::build(line, &gflags, rand_seed));
+                    table.push(PreKey::build(line, &gflags, rand_seed, num_loc));
                 } else {
                     for k in &keys {
                         let fl = if k.has_own_flags { &k.flags } else { &gflags };
-                        table.push(PreKey::build(extract_key(line, k, delim, fl.ignore_blanks), fl, rand_seed));
+                        table.push(PreKey::build(extract_key(line, k, delim, fl.ignore_blanks), fl, rand_seed, num_loc));
                     }
                 }
             }
             let compare = |i: usize, j: usize| {
-                if width == 1 { return table[i].cmp_with(&table[j], single.reverse); }
+                if width == 1 { return table[i].cmp_with(&table[j], single.reverse, num_loc); }
                 for (k, spec) in keys.iter().enumerate() {
                     let reverse = if spec.has_own_flags { spec.flags.reverse } else { gflags.reverse };
-                    let ord = table[i * width + k].cmp_with(&table[j * width + k], reverse);
+                    let ord = table[i * width + k].cmp_with(&table[j * width + k], reverse, num_loc);
                     if ord != Ordering::Equal { return ord; }
                 }
                 Ordering::Equal
@@ -3602,6 +3846,9 @@ fn parse_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
             return Err(spec.to_string());
         }
         if let Some((a, b)) = part.split_once('-') {
+            if a.is_empty() && b.is_empty() {
+                return Err(part.to_string());
+            }
             let lo = if a.is_empty() { 1 } else { parse_cut_num(a).map_err(|_| part.to_string())? };
             let hi = if b.is_empty() { None } else { Some(parse_cut_num(b).map_err(|_| part.to_string())?) };
             if hi.is_some_and(|h| h < lo) {
@@ -4882,15 +5129,23 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let mut st = 0;
         let mut cur = Vec::new();
         for f in &files {
-            let in_file = match open_in_file(f, io, cwd, "paste") { Ok(x) => x, Err(()) => { st = 1; continue; } };
-            let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
+            let in_file = match open_reader(f, io, cwd, "paste") {
+                Ok(x) => x,
+                Err(kind) => {
+                    st = 1;
+                    if kind == ErrorKind::IsADirectory {
+                        if let Err(e) = out.write_all(&[sep]) { return finish_w(Err(e), st); }
+                    }
+                    continue;
+                }
+            };
+            let mut rd = BufReader::with_capacity(64 * 1024, &in_file);
             let mut idx = 0usize;
-            let mut read_err = false;
             loop {
                 match read_record(&mut rd, sep, &mut cur) {
                     Ok(None) => break,
                     Ok(Some(_)) => {}
-                    Err(e) => { crate::applets::err_io(io, "paste", f, &e); st = 1; read_err = true; break; }
+                    Err(e) => { crate::applets::err_io(io, "paste", f, &e); st = 1; break; }
                 }
                 if idx > 0 {
                     let d = delims[(idx - 1) % delims.len()];
@@ -4901,9 +5156,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if let Err(e) = out.write_all(&cur) { return finish_w(Err(e), st); }
                 idx += 1;
             }
-            if !read_err {
-                if let Err(e) = out.write_all(&[sep]) { return finish_w(Err(e), st); }
-            }
+            if let Err(e) = out.write_all(&[sep]) { return finish_w(Err(e), st); }
         }
         return finish_w(out.flush(), st);
     }
@@ -5710,9 +5963,15 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
 // ========================================================================= join
 
 #[inline(never)]
-pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
+pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
+    enum JoinDelim {
+        Blank,
+        Byte(u8),
+        Bytes(Vec<u8>),
+    }
     let (mut f1, mut f2) = (1usize, 1usize);
-    let mut delim: Option<u8> = None;
+    let mut delim_spec: Option<String> = None;
+    let mut empty_delim = false;
     let mut unpair1 = false;
     let mut unpair2 = false;
     let mut only_unpair = false;
@@ -5754,8 +6013,17 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     Err(()) => { bad_field(v); return 1; }
                 }
-            } else if a == "-t" { i += 1; delim = args.get(i).and_then(|v| v.as_bytes().first().copied()); }
-            else if let Some(v) = a.strip_prefix("-t") { delim = v.as_bytes().first().copied(); }
+            } else if a == "-t" {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if v.is_empty() => { empty_delim = true; delim_spec = None; }
+                    Some(v) => { empty_delim = false; delim_spec = Some(v.clone()); }
+                    None => { io.err("join: option requires an argument -- 't'\n"); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("-t") {
+                if v.is_empty() { empty_delim = true; delim_spec = None; }
+                else { empty_delim = false; delim_spec = Some(v.to_string()); }
+            }
             else if let Some((opt, val)) = ["-a", "-v"].into_iter().find_map(|p| a.strip_prefix(p).map(|v| (p, v))) {
                 if opt == "-v" { only_unpair = true; }
                 let v = if !val.is_empty() { val } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
@@ -5779,6 +6047,23 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         i += 1;
     }
+    let rec_sep = if zero { 0u8 } else { b'\n' };
+    let delim = if empty_delim {
+        JoinDelim::Byte(rec_sep)
+    } else if let Some(ref ds) = delim_spec {
+        let too_long = if c_locale { ds.len() != 1 } else { ds.chars().count() != 1 };
+        if too_long {
+            io.errf(format_args!("join: multi-character tab '{}'\n", ds));
+            return 1;
+        }
+        if ds.len() == 1 {
+            JoinDelim::Byte(ds.as_bytes()[0])
+        } else {
+            JoinDelim::Bytes(ds.as_bytes().to_vec())
+        }
+    } else {
+        JoinDelim::Blank
+    };
     if files.len() != 2 { io.err("join: requires two files\n"); return 1; }
     enum JoinFmt {
         Default,
@@ -5813,69 +6098,86 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
     let in1 = match open_in_file(&files[0], io, cwd, "join") { Ok(f) => f, Err(()) => return 1 };
     let in2 = match open_in_file(&files[1], io, cwd, "join") { Ok(f) => f, Err(()) => return 1 };
-    let osep = delim.unwrap_or(b' ');
-    let osep_b = [osep];
+    let osep_storage;
+    let osep_b: &[u8] = match &delim {
+        JoinDelim::Blank => b" ",
+        JoinDelim::Byte(b) => { osep_storage = [*b]; &osep_storage }
+        JoinDelim::Bytes(bs) => bs.as_slice(),
+    };
     let empty_b = empty_str.as_bytes();
 
+    // GNU/POSIX join default field separator is blank (' ' and '\t' only; never \r, \v, \f, or NBSP).
     fn next_ws_tok(line: &[u8], p: &mut usize) -> Option<(usize, usize)> {
         let n = line.len();
-        while *p < n && matches!(line[*p], b' ' | b'\t' | b'\r' | 0x0b | 0x0c) { *p += 1; }
+        while *p < n && matches!(line[*p], b' ' | b'\t') { *p += 1; }
         let s = *p;
-        while *p < n && !matches!(line[*p], b' ' | b'\t' | b'\r' | 0x0b | 0x0c) { *p += 1; }
+        while *p < n && !matches!(line[*p], b' ' | b'\t') { *p += 1; }
         (*p > s).then_some((s, *p))
     }
 
     #[inline(never)]
-    fn join_split_ranges(line: &[u8], delim: Option<u8>, out: &mut Vec<(usize, usize)>) {
+    fn join_split_ranges(line: &[u8], delim: &JoinDelim, out: &mut Vec<(usize, usize)>) {
         out.clear();
-        if let Some(d) = delim {
-            let mut s = 0;
-            for pos in memchr::memchr_iter(d, line) {
-                out.push((s, pos));
-                s = pos + 1;
-            }
-            out.push((s, line.len()));
-            return;
-        }
-        if !line.is_ascii() {
-            if let Ok(s) = std::str::from_utf8(line) {
-                let base = s.as_ptr() as usize;
-                for tok in s.split_whitespace() {
-                    let st = tok.as_ptr() as usize - base;
-                    out.push((st, st + tok.len()));
+        match delim {
+            JoinDelim::Byte(d) => {
+                let mut s = 0;
+                for pos in memchr::memchr_iter(*d, line) {
+                    out.push((s, pos));
+                    s = pos + 1;
                 }
-                return;
+                out.push((s, line.len()));
+            }
+            JoinDelim::Bytes(ds) => {
+                let mut s = 0;
+                let dlen = ds.len();
+                for pos in memchr::memmem::find_iter(line, ds) {
+                    out.push((s, pos));
+                    s = pos + dlen;
+                }
+                out.push((s, line.len()));
+            }
+            JoinDelim::Blank => {
+                let mut p = 0;
+                while let Some(r) = next_ws_tok(line, &mut p) { out.push(r); }
             }
         }
-        let mut p = 0;
-        while let Some(r) = next_ws_tok(line, &mut p) { out.push(r); }
     }
 
     #[inline(never)]
-    fn join_key_slice<'a>(line: &'a [u8], f: usize, delim: Option<u8>) -> &'a [u8] {
+    fn join_key_slice<'a>(line: &'a [u8], f: usize, delim: &JoinDelim) -> &'a [u8] {
         let target = f.saturating_sub(1);
-        if let Some(d) = delim {
-            let mut s = 0;
-            let mut idx = 0;
-            for pos in memchr::memchr_iter(d, line) {
-                if idx == target { return &line[s..pos]; }
-                idx += 1;
-                s = pos + 1;
+        match delim {
+            JoinDelim::Byte(d) => {
+                let mut s = 0;
+                let mut idx = 0;
+                for pos in memchr::memchr_iter(*d, line) {
+                    if idx == target { return &line[s..pos]; }
+                    idx += 1;
+                    s = pos + 1;
+                }
+                if idx == target { &line[s..] } else { b"" }
             }
-            return if idx == target { &line[s..] } else { b"" };
-        }
-        if !line.is_ascii() {
-            if let Ok(s) = std::str::from_utf8(line) {
-                return s.split_whitespace().nth(target).map_or(b"", str::as_bytes);
+            JoinDelim::Bytes(ds) => {
+                let mut s = 0;
+                let mut idx = 0;
+                let dlen = ds.len();
+                for pos in memchr::memmem::find_iter(line, ds) {
+                    if idx == target { return &line[s..pos]; }
+                    idx += 1;
+                    s = pos + dlen;
+                }
+                if idx == target { &line[s..] } else { b"" }
+            }
+            JoinDelim::Blank => {
+                let mut p = 0;
+                let mut idx = 0;
+                while let Some((s, e)) = next_ws_tok(line, &mut p) {
+                    if idx == target { return &line[s..e]; }
+                    idx += 1;
+                }
+                b""
             }
         }
-        let mut p = 0;
-        let mut idx = 0;
-        while let Some((s, e)) = next_ws_tok(line, &mut p) {
-            if idx == target { return &line[s..e]; }
-            idx += 1;
-        }
-        b""
     }
 
     let cmp_k = |a: &[u8], b: &[u8]| -> Ordering {
@@ -5886,7 +6188,6 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     };
 
-    let rec_sep = if zero { 0u8 } else { b'\n' };
     let rec_sep_b = [rec_sep];
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut rd1 = BufReader::with_capacity(64 * 1024, in1.as_file());
@@ -5904,8 +6205,8 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut rng2: Vec<(usize, usize)> = Vec::new();
 
     let auto_cols: Option<Vec<(u8, usize)>> = if matches!(parsed_fmt, JoinFmt::Auto) {
-        let nf1 = if has1 { join_split_ranges(&cur1, delim, &mut rng1); rng1.len() } else { 0 };
-        let nf2 = if has2 { join_split_ranges(&cur2, delim, &mut rng2); rng2.len() } else { 0 };
+        let nf1 = if has1 { join_split_ranges(&cur1, &delim, &mut rng1); rng1.len() } else { 0 };
+        let nf2 = if has2 { join_split_ranges(&cur2, &delim, &mut rng2); rng2.len() } else { 0 };
         let mut cols = vec![(0u8, 0usize)];
         for idx in 0..nf1 {
             if idx + 1 != f1 { cols.push((1, idx)); }
@@ -5924,19 +6225,19 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
 
     let mut write_pair = |out: &mut BufWriter<&File>, r1: Option<&[u8]>, r2: Option<&[u8]>, key: &[u8]| -> std::io::Result<()> {
-        if let Some(l1) = r1 { join_split_ranges(l1, delim, &mut rng1); } else { rng1.clear(); }
-        if let Some(l2) = r2 { join_split_ranges(l2, delim, &mut rng2); } else { rng2.clear(); }
+        if let Some(l1) = r1 { join_split_ranges(l1, &delim, &mut rng1); } else { rng1.clear(); }
+        if let Some(l2) = r2 { join_split_ranges(l2, &delim, &mut rng2); } else { rng2.clear(); }
         if let Some(sc) = spec_cols {
             for (ci_out, &(fno, ci)) in sc.iter().enumerate() {
-                if ci_out > 0 { out.write_all(&osep_b)?; }
+                if ci_out > 0 { out.write_all(osep_b)?; }
                 let val = match fno {
-                    0 => key,
+                    0 => if key.is_empty() { empty_b } else { key },
                     1 => match (r1, rng1.get(ci)) {
-                        (Some(l1), Some(&(a, b))) => &l1[a..b],
+                        (Some(l1), Some(&(a, b))) if a < b => &l1[a..b],
                         _ => empty_b,
                     },
                     2 => match (r2, rng2.get(ci)) {
-                        (Some(l2), Some(&(a, b))) => &l2[a..b],
+                        (Some(l2), Some(&(a, b))) if a < b => &l2[a..b],
                         _ => empty_b,
                     },
                     _ => b"",
@@ -5945,36 +6246,41 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             return out.write_all(&rec_sep_b);
         }
-        out.write_all(key)?;
+        out.write_all(if key.is_empty() { empty_b } else { key })?;
         if let Some(l1) = r1 {
             for (idx, &(a, b)) in rng1.iter().enumerate() {
                 if idx + 1 != f1 {
-                    out.write_all(&osep_b)?;
-                    out.write_all(&l1[a..b])?;
+                    out.write_all(osep_b)?;
+                    out.write_all(if a < b { &l1[a..b] } else { empty_b })?;
                 }
             }
         }
         if let Some(l2) = r2 {
             for (idx, &(a, b)) in rng2.iter().enumerate() {
                 if idx + 1 != f2 {
-                    out.write_all(&osep_b)?;
-                    out.write_all(&l2[a..b])?;
+                    out.write_all(osep_b)?;
+                    out.write_all(if a < b { &l2[a..b] } else { empty_b })?;
                 }
             }
         }
         out.write_all(&rec_sep_b)
     };
 
-    if header && has1 && has2 {
-        let k = join_key_slice(&cur1, f1, delim);
-        if let Err(e) = write_pair(&mut out, Some(&cur1), Some(&cur2), k) { return finish_w(Err(e), 0); }
-        has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
-        has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+    if header && (has1 || has2) {
+        let k = if has1 { join_key_slice(&cur1, f1, &delim) } else { join_key_slice(&cur2, f2, &delim) };
+        if let Err(e) = write_pair(&mut out, has1.then_some(cur1.as_slice()), has2.then_some(cur2.as_slice()), k) {
+            return finish_w(Err(e), 0);
+        }
+        if has1 {
+            has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+        }
+        if has2 {
+            has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+        }
     }
 
     let mut prev1 = Vec::new();
     let mut prev2 = Vec::new();
-    let (mut has_prev1, mut has_prev2) = (false, false);
     let mut seen_unpairable = false;
     let (mut warned1, mut warned2) = (false, false);
     let mut key1_buf = Vec::new();
@@ -5982,11 +6288,11 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut grp1: Vec<Vec<u8>> = Vec::new();
     let mut grp2: Vec<Vec<u8>> = Vec::new();
 
+    // GNU join checks sort order at the moment each new line is read from a file.
     macro_rules! check_disorder {
-        ($file:expr, $ln:expr, $line:expr, $key:expr, $has_prev:expr, $prev:expr, $warned:expr) => {
+        ($file:expr, $ln:expr, $line:expr, $key:expr, $prev:expr, $warned:expr) => {
             if (order_mode == 1 || (order_mode == 0 && seen_unpairable))
                 && !$warned
-                && $has_prev
                 && cmp_k($key, &$prev) == Ordering::Less
             {
                 let _ = out.flush();
@@ -6000,34 +6306,34 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
 
     while has1 && has2 {
-        let a = join_key_slice(&cur1, f1, delim);
-        let b = join_key_slice(&cur2, f2, delim);
-        check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
-        check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
+        let a = join_key_slice(&cur1, f1, &delim);
+        let b = join_key_slice(&cur2, f2, &delim);
         match cmp_k(a, b) {
             Ordering::Less => {
-                seen_unpairable = true;
-                check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
-                check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
                 if unpair1 {
                     if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
                 }
                 prev1.clear();
                 prev1.extend_from_slice(a);
-                has_prev1 = true;
                 has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+                if has1 {
+                    let na = join_key_slice(&cur1, f1, &delim);
+                    check_disorder!(files[0], ln1, &cur1, na, prev1, warned1);
+                }
+                seen_unpairable = true;
             }
             Ordering::Greater => {
-                seen_unpairable = true;
-                check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
-                check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
                 if unpair2 {
                     if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
                 }
                 prev2.clear();
                 prev2.extend_from_slice(b);
-                has_prev2 = true;
                 has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+                if has2 {
+                    let nb = join_key_slice(&cur2, f2, &delim);
+                    check_disorder!(files[1], ln2, &cur2, nb, prev2, warned2);
+                }
+                seen_unpairable = true;
             }
             Ordering::Equal => {
                 key1_buf.clear();
@@ -6040,7 +6346,12 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     std::mem::swap(&mut grp1[g1], &mut cur1);
                     g1 += 1;
                     has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
-                    if !has1 || cmp_k(join_key_slice(&cur1, f1, delim), &key1_buf) != Ordering::Equal {
+                    if !has1 {
+                        break;
+                    }
+                    let na = join_key_slice(&cur1, f1, &delim);
+                    if cmp_k(na, &key1_buf) != Ordering::Equal {
+                        check_disorder!(files[0], ln1, &cur1, na, key1_buf, warned1);
                         break;
                     }
                 }
@@ -6050,13 +6361,18 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     std::mem::swap(&mut grp2[g2], &mut cur2);
                     g2 += 1;
                     has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
-                    if !has2 || cmp_k(join_key_slice(&cur2, f2, delim), &key2_buf) != Ordering::Equal {
+                    if !has2 {
+                        break;
+                    }
+                    let nb = join_key_slice(&cur2, f2, &delim);
+                    if cmp_k(nb, &key2_buf) != Ordering::Equal {
+                        check_disorder!(files[1], ln2, &cur2, nb, key2_buf, warned2);
                         break;
                     }
                 }
                 if !only_unpair {
                     for x in 0..g1 {
-                        let k1 = join_key_slice(&grp1[x], f1, delim);
+                        let k1 = join_key_slice(&grp1[x], f1, &delim);
                         for y in 0..g2 {
                             if let Err(e) = write_pair(&mut out, Some(&grp1[x]), Some(&grp2[y]), k1) {
                                 return finish_w(Err(e), 0);
@@ -6066,32 +6382,34 @@ pub fn join(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 std::mem::swap(&mut prev1, &mut key1_buf);
                 std::mem::swap(&mut prev2, &mut key2_buf);
-                has_prev1 = true;
-                has_prev2 = true;
             }
         }
     }
     while has1 {
-        let a = join_key_slice(&cur1, f1, delim);
-        check_disorder!(files[0], ln1, &cur1, a, has_prev1, prev1, warned1);
+        let a = join_key_slice(&cur1, f1, &delim);
         if unpair1 {
             if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
         }
         prev1.clear();
         prev1.extend_from_slice(a);
-        has_prev1 = true;
         has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => { if b { ln1 += 1; } b } Err(()) => return 1 };
+        if has1 {
+            let na = join_key_slice(&cur1, f1, &delim);
+            check_disorder!(files[0], ln1, &cur1, na, prev1, warned1);
+        }
     }
     while has2 {
-        let b = join_key_slice(&cur2, f2, delim);
-        check_disorder!(files[1], ln2, &cur2, b, has_prev2, prev2, warned2);
+        let b = join_key_slice(&cur2, f2, &delim);
         if unpair2 {
             if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
         }
         prev2.clear();
         prev2.extend_from_slice(b);
-        has_prev2 = true;
         has2 = match read_rec_err(&mut rd2, rec_sep, &mut cur2, io, "join", &files[1], &mut out) { Ok(b) => { if b { ln2 += 1; } b } Err(()) => return 1 };
+        if has2 {
+            let nb = join_key_slice(&cur2, f2, &delim);
+            check_disorder!(files[1], ln2, &cur2, nb, prev2, warned2);
+        }
     }
     let st = if warned1 || warned2 {
         let _ = out.flush();
@@ -6140,6 +6458,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut lines_per: Option<usize> = Some(1000);
     let mut bytes_per: Option<usize> = None;
     let mut chunks_mode: Option<ChunkMode> = None;
+    let mut mode_set = false;
     let mut numeric = false;
     let mut suf_len = 2usize;
     let mut explicit_suf_len = false;
@@ -6162,20 +6481,46 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             else if a == "-e" || a == "--elide-empty-files" { elide_empty = true; }
             else if let Some(v) = a.strip_prefix("--additional-suffix=") { add_suf = v.to_string(); }
-            else if a == "-l" || a == "--lines" { i += 1; lines_per = args.get(i).and_then(|v| v.parse().ok()); bytes_per = None; chunks_mode = None; }
-            else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-l")) { lines_per = v.parse().ok(); bytes_per = None; chunks_mode = None; }
-            else if a == "-b" || a == "--bytes" { i += 1; bytes_per = args.get(i).and_then(|v| parse_size_u64(v)).map(|x| x as usize); lines_per = None; chunks_mode = None; }
-            else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-b")) { bytes_per = parse_size_u64(v).map(|x| x as usize); lines_per = None; chunks_mode = None; }
-            else if a == "-n" || a == "--number" {
+            else if a == "-l" || a == "--lines" {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                i += 1;
+                let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 'l'\n"); return 1; };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; chunks_mode = None; mode_set = true; }
+                    _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-l")) {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; chunks_mode = None; mode_set = true; }
+                    _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
+                }
+            } else if a == "-b" || a == "--bytes" {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                i += 1;
+                let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 'b'\n"); return 1; };
+                match parse_size_u64(v).and_then(|x| usize::try_from(x).ok()) {
+                    Some(n) if n > 0 => { bytes_per = Some(n); lines_per = None; chunks_mode = None; mode_set = true; }
+                    _ => { crate::applets::err_val(io, "split", "invalid number of bytes:", v); return 1; }
+                }
+            } else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-b")) {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                match parse_size_u64(v).and_then(|x| usize::try_from(x).ok()) {
+                    Some(n) if n > 0 => { bytes_per = Some(n); lines_per = None; chunks_mode = None; mode_set = true; }
+                    _ => { crate::applets::err_val(io, "split", "invalid number of bytes:", v); return 1; }
+                }
+            } else if a == "-n" || a == "--number" {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
                 i += 1;
                 let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 'n'\n"); return 1; };
                 match parse_chunks(v) {
-                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; mode_set = true; }
                     None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
                 }
             } else if let Some(v) = a.strip_prefix("--number=").or_else(|| a.strip_prefix("-n")) {
+                if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
                 match parse_chunks(v) {
-                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                    Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; mode_set = true; }
                     None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
                 }
             }
@@ -6199,19 +6544,31 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b'd' => numeric = true,
                         b'e' => elide_empty = true,
                         b'l' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
-                            lines_per = v.parse().ok(); bytes_per = None; chunks_mode = None;
+                            if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                            let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
+                            let Some(v) = v else { io.err("split: option requires an argument -- 'l'\n"); return 1; };
+                            match v.parse::<usize>() {
+                                Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; chunks_mode = None; mode_set = true; }
+                                _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
+                            }
                             break;
                         }
                         b'b' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
-                            bytes_per = parse_size_u64(v).map(|x| x as usize); lines_per = None; chunks_mode = None;
+                            if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                            let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
+                            let Some(v) = v else { io.err("split: option requires an argument -- 'b'\n"); return 1; };
+                            match parse_size_u64(v).and_then(|x| usize::try_from(x).ok()) {
+                                Some(n) if n > 0 => { bytes_per = Some(n); lines_per = None; chunks_mode = None; mode_set = true; }
+                                _ => { crate::applets::err_val(io, "split", "invalid number of bytes:", v); return 1; }
+                            }
                             break;
                         }
                         b'n' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
+                            if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
+                            let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
+                            let Some(v) = v else { io.err("split: option requires an argument -- 'n'\n"); return 1; };
                             match parse_chunks(v) {
-                                Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; }
+                                Some(cm) => { chunks_mode = Some(cm); lines_per = None; bytes_per = None; mode_set = true; }
                                 None => { crate::applets::err_val(io, "split", "invalid number of chunks:", v); return 1; }
                             }
                             break;
@@ -6355,10 +6712,11 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             ChunkMode::Bytes(n_chunks, pick) => {
                 let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
                 let total = data.len();
-                let chunk_sz = total / n_chunks;
+                let base_sz = total / n_chunks;
+                let rem = total % n_chunks;
                 let range_for = |k: usize| -> (usize, usize) {
-                    let s = (k - 1) * chunk_sz;
-                    let e = if k == n_chunks { total } else { k * chunk_sz };
+                    let s = (k - 1) * base_sz + (k - 1).min(rem);
+                    let e = k * base_sz + k.min(rem);
                     (s, e)
                 };
                 if let Some(k) = pick {
@@ -6386,12 +6744,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             ChunkMode::Lines(n_chunks, pick) => {
                 let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
                 let total = data.len();
-                let chunk_sz = total / n_chunks;
+                let base_sz = total / n_chunks;
+                let rem = total % n_chunks;
                 let mut pos = 0usize;
                 let mut out_stdout = if pick.is_some() { out_writer(io) } else { None };
                 if pick.is_some() && out_stdout.is_none() { return 1; }
                 for k in 1..=n_chunks {
-                    let target_end = if k == n_chunks { total } else { k * chunk_sz };
+                    let target_end = k * base_sz + k.min(rem);
                     let start = pos;
                     while pos < target_end && pos < total {
                         if let Some(rel) = memchr::memchr(b'\n', &data[pos..]) {
@@ -7474,14 +7833,95 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
 
     use std::fmt::Write as _;
-    let write_addr = |out: &mut String, off: u64| match addr_radix {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    #[inline]
+    fn push_od_hex(dst: &mut Vec<u8>, v: u64, digits: usize) {
+        dst.push(b' ');
+        for sh in (0..digits).rev() {
+            dst.push(HEX[((v >> (sh * 4)) & 0xf) as usize]);
+        }
+    }
+    #[inline]
+    fn push_od_oct(dst: &mut Vec<u8>, v: u64, digits: usize) {
+        dst.push(b' ');
+        let mut buf = [b'0'; 24];
+        let mut x = v;
+        let mut i = digits;
+        while i > 0 {
+            i -= 1;
+            buf[i] = b'0' + (x & 7) as u8;
+            x >>= 3;
+        }
+        dst.extend_from_slice(&buf[..digits]);
+    }
+    #[inline]
+    fn push_od_u64_w(dst: &mut Vec<u8>, v: u64, width: usize) {
+        dst.push(b' ');
+        let mut buf = [0u8; 24];
+        let mut x = v;
+        let mut p = buf.len();
+        loop {
+            p -= 1;
+            buf[p] = b'0' + (x % 10) as u8;
+            x /= 10;
+            if x == 0 { break; }
+        }
+        let dlen = buf.len() - p;
+        for _ in dlen..width { dst.push(b' '); }
+        dst.extend_from_slice(&buf[p..]);
+    }
+    #[inline]
+    fn push_od_i64_w(dst: &mut Vec<u8>, v: i64, width: usize) {
+        dst.push(b' ');
+        let mut buf = [0u8; 24];
+        let s = fmt_i64(&mut buf, v);
+        for _ in s.len()..width { dst.push(b' '); }
+        dst.extend_from_slice(s);
+    }
+    let write_addr_bytes = |dst: &mut Vec<u8>, off: u64| match addr_radix {
         'n' => {}
-        'd' => { let _ = write!(out, "{:07}", off); }
-        'x' => { let _ = write!(out, "{:06x}", off); }
-        _ => { let _ = write!(out, "{:07o}", off); }
+        'd' => {
+            let mut buf = [b'0'; 24];
+            let mut x = off;
+            let mut p = buf.len();
+            loop {
+                p -= 1;
+                buf[p] = b'0' + (x % 10) as u8;
+                x /= 10;
+                if x == 0 { break; }
+            }
+            let start = p.min(buf.len() - 7);
+            dst.extend_from_slice(&buf[start..]);
+        }
+        'x' => {
+            let mut buf = [b'0'; 16];
+            let mut x = off;
+            let mut p = buf.len();
+            loop {
+                p -= 1;
+                buf[p] = HEX[(x & 0xf) as usize];
+                x >>= 4;
+                if x == 0 { break; }
+            }
+            let start = p.min(buf.len() - 6);
+            dst.extend_from_slice(&buf[start..]);
+        }
+        _ => {
+            let mut buf = [b'0'; 24];
+            let mut x = off;
+            let mut p = buf.len();
+            loop {
+                p -= 1;
+                buf[p] = b'0' + (x & 7) as u8;
+                x >>= 3;
+                if x == 0 { break; }
+            }
+            let start = p.min(buf.len() - 7);
+            dst.extend_from_slice(&buf[start..]);
+        }
     };
     let Some(mut out_w) = out_writer(io) else { return 1 };
-    let mut out = String::with_capacity(20 * 1024);
+    let mut out_b: Vec<u8> = Vec::with_capacity(68 * 1024);
 
     if let Some(min_len) = strings_min {
         let mut cur_str: Vec<u8> = Vec::new();
@@ -7492,16 +7932,16 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if b == 0 {
                     if cur_str.len() >= min_len {
                         if addr_radix != 'n' {
-                            write_addr(&mut out, str_start);
-                            out.push(' ');
+                            write_addr_bytes(&mut out_b, str_start);
+                            out_b.push(b' ');
                         }
                         if let Ok(s) = std::str::from_utf8(&cur_str) {
-                            out.push_str(s);
+                            out_b.extend_from_slice(s.as_bytes());
                         }
-                        out.push('\n');
-                        if out.len() >= 16 * 1024 {
-                            if let Err(e) = out_w.write_all(out.as_bytes()) { return finish_w(Err(e), st); }
-                            out.clear();
+                        out_b.push(b'\n');
+                        if out_b.len() >= 64 * 1024 {
+                            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+                            out_b.clear();
                         }
                     }
                     cur_str.clear();
@@ -7519,21 +7959,21 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         if rem_limit == Some(0) && cur_str.len() >= min_len {
             if addr_radix != 'n' {
-                write_addr(&mut out, str_start);
-                out.push(' ');
+                write_addr_bytes(&mut out_b, str_start);
+                out_b.push(b' ');
             }
             if let Ok(s) = std::str::from_utf8(&cur_str) {
-                out.push_str(s);
+                out_b.extend_from_slice(s.as_bytes());
             }
-            out.push('\n');
+            out_b.push(b'\n');
         }
-        if !out.is_empty() {
-            if let Err(e) = out_w.write_all(out.as_bytes()) { return finish_w(Err(e), st); }
+        if !out_b.is_empty() {
+            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
         }
         return finish_w(out_w.flush(), st);
     }
 
-    let addr_pad = match addr_radix { 'n' => "", 'x' => "      ", _ => "       " };
+    let addr_pad = match addr_radix { 'n' => b"" as &[u8], 'x' => b"      ", _ => b"       " };
     let base_field_w = |ft: char, step: usize| -> usize {
         match ft {
             'a' | 'c' => 4,
@@ -7555,120 +7995,164 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut has_prev = false;
     let mut starred = false;
     let mut off = 0u64;
+    let mut fmt_tmp = String::with_capacity(32);
+    let single_x1 = fmts.len() == 1 && fmts[0] == ('x', 1, false);
+    let single_o2 = fmts.len() == 1 && fmts[0] == ('o', 2, false);
     loop {
-        chunk.clear();
-        while chunk.len() < width {
-            if rpos == rlen && !od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
-                break;
+        let line: &[u8] = if rlen - rpos >= width {
+            let s = &rbuf[rpos..rpos + width];
+            rpos += width;
+            s
+        } else {
+            chunk.clear();
+            while chunk.len() < width {
+                if rpos == rlen && !od_refill(&files, &mut file_idx, &mut cur_file, &mut st, &mut opened_any, &mut rbuf, &mut rpos, &mut rlen, &mut rem_limit, io, cwd) {
+                    break;
+                }
+                let take = (width - chunk.len()).min(rlen - rpos);
+                chunk.extend_from_slice(&rbuf[rpos..rpos + take]);
+                rpos += take;
             }
-            let take = (width - chunk.len()).min(rlen - rpos);
-            chunk.extend_from_slice(&rbuf[rpos..rpos + take]);
-            rpos += take;
-        }
-        if chunk.is_empty() { break; }
-        if !verbose && has_prev && chunk.len() == width && prev_chunk == chunk {
+            if chunk.is_empty() { break; }
+            chunk.as_slice()
+        };
+        if !verbose && has_prev && line.len() == width && prev_chunk.as_slice() == line {
             if !starred {
-                out.push_str("*\n");
+                out_b.extend_from_slice(b"*\n");
                 starred = true;
-                if out.len() >= 16 * 1024 {
-                    if let Err(e) = out_w.write_all(out.as_bytes()) { return finish_w(Err(e), st); }
-                    out.clear();
+                if out_b.len() >= 64 * 1024 {
+                    if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+                    out_b.clear();
                 }
             }
-            off += chunk.len() as u64;
+            off += line.len() as u64;
             continue;
         }
         starred = false;
         prev_chunk.clear();
-        prev_chunk.extend_from_slice(&chunk);
+        prev_chunk.extend_from_slice(line);
         has_prev = true;
-        for (fi, &(ft, sz, show_z)) in fmts.iter().enumerate() {
-            if fi == 0 {
-                write_addr(&mut out, skip + off);
-            } else {
-                out.push_str(addr_pad);
+        if single_x1 {
+            write_addr_bytes(&mut out_b, skip + off);
+            out_b.reserve(line.len() * 3 + 1);
+            for &b in line {
+                out_b.push(b' ');
+                out_b.push(HEX[(b >> 4) as usize]);
+                out_b.push(HEX[(b & 0xf) as usize]);
             }
-            let step = sz.max(1);
-            let field_w = base_field_w(ft, step);
-            let fields_per_line = (width / step).max(1);
-            let pad_width = max_line_w.saturating_sub(fields_per_line * field_w);
-            let mut pad_rem = pad_width;
-            let mut field_rem = fields_per_line;
+            out_b.push(b'\n');
+        } else if single_o2 && !big_endian {
+            write_addr_bytes(&mut out_b, skip + off);
             let mut k = 0;
-            while k < chunk.len() {
-                let next_pad = (field_rem - 1) * pad_width / fields_per_line;
-                for _ in 0..(pad_rem - next_pad) { out.push(' '); }
-                pad_rem = next_pad;
-                field_rem -= 1;
-                let part = &chunk[k..(k + step).min(chunk.len())];
-                let mut raw = [0u8; 8];
-                raw[..part.len()].copy_from_slice(part);
-                if big_endian && step > 1 { raw[..step].reverse(); }
-                let v = u64::from_le_bytes(raw);
-                match ft {
-                    'a' => {
-                        let name = od_named_char(part[0]);
-                        if !name.is_empty() {
-                            let _ = write!(out, " {:>3}", name);
-                        } else {
-                            let _ = write!(out, "   {}", (part[0] & 0x7f) as char);
-                        }
-                    }
-                    'c' => match part[0] {
-                        0 => out.push_str("  \\0"),
-                        0x07 => out.push_str("  \\a"),
-                        0x08 => out.push_str("  \\b"),
-                        0x09 => out.push_str("  \\t"),
-                        0x0a => out.push_str("  \\n"),
-                        0x0b => out.push_str("  \\v"),
-                        0x0c => out.push_str("  \\f"),
-                        0x0d => out.push_str("  \\r"),
-                        0x20..=0x7e => { out.push_str("   "); out.push(part[0] as char); }
-                        b => { let _ = write!(out, " {:03o}", b); }
-                    },
-                    'x' => { let _ = write!(out, " {:0w$x}", v, w = step * 2); }
-                    'o' => { let w = match step { 1 => 3, 2 => 6, 4 => 11, _ => 22 }; let _ = write!(out, " {:0w$o}", v, w = w); }
-                    'u' => { let w = match step { 1 => 3, 2 => 5, 4 => 10, _ => 20 }; let _ = write!(out, " {:w$}", v, w = w); }
-                    'd' => {
-                        let sv = match step { 1 => v as i8 as i64, 2 => v as i16 as i64, 4 => v as i32 as i64, _ => v as i64 };
-                        let w = match step { 1 => 4, 2 => 6, 4 => 11, _ => 20 };
-                        let _ = write!(out, " {:w$}", sv, w = w);
-                    }
-                    'f' => {
-                        if step == 4 {
-                            let fv = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                            let _ = write!(out, " {:>15}", od_fmt_float(fv as f64, Some(fv.to_bits())));
-                        } else {
-                            let fv = f64::from_le_bytes(raw);
-                            let _ = write!(out, " {:>24}", od_fmt_float(fv, None));
-                        }
-                    }
-                    _ => { let _ = write!(out, " {:02x}", part[0]); }
-                }
-                k += step;
+            while k < line.len() {
+                let b0 = line[k] as u64;
+                let b1 = if k + 1 < line.len() { line[k + 1] as u64 } else { 0 };
+                push_od_oct(&mut out_b, b0 | (b1 << 8), 6);
+                k += 2;
             }
-            if show_z {
-                for _ in 0..(field_rem * field_w + pad_rem) { out.push(' '); }
-                out.push_str("  >");
-                for &b in &chunk {
-                    out.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+            out_b.push(b'\n');
+        } else {
+            for (fi, &(ft, sz, show_z)) in fmts.iter().enumerate() {
+                if fi == 0 {
+                    write_addr_bytes(&mut out_b, skip + off);
+                } else {
+                    out_b.extend_from_slice(addr_pad);
                 }
-                out.push('<');
+                let step = sz.max(1);
+                let field_w = base_field_w(ft, step);
+                let fields_per_line = (width / step).max(1);
+                let pad_width = max_line_w.saturating_sub(fields_per_line * field_w);
+                let mut pad_rem = pad_width;
+                let mut field_rem = fields_per_line;
+                let mut k = 0;
+                while k < line.len() {
+                    if pad_width != 0 {
+                        let next_pad = (field_rem - 1) * pad_width / fields_per_line;
+                        for _ in 0..(pad_rem - next_pad) { out_b.push(b' '); }
+                        pad_rem = next_pad;
+                    }
+                    field_rem -= 1;
+                    let part = &line[k..(k + step).min(line.len())];
+                    let mut raw = [0u8; 8];
+                    raw[..part.len()].copy_from_slice(part);
+                    if big_endian && step > 1 { raw[..step].reverse(); }
+                    let v = u64::from_le_bytes(raw);
+                    match ft {
+                        'a' => {
+                            let name = od_named_char(part[0]);
+                            if !name.is_empty() {
+                                out_b.push(b' ');
+                                for _ in name.len()..3 { out_b.push(b' '); }
+                                out_b.extend_from_slice(name.as_bytes());
+                            } else {
+                                out_b.extend_from_slice(b"   ");
+                                out_b.push(part[0] & 0x7f);
+                            }
+                        }
+                        'c' => match part[0] {
+                            0 => out_b.extend_from_slice(b"  \\0"),
+                            0x07 => out_b.extend_from_slice(b"  \\a"),
+                            0x08 => out_b.extend_from_slice(b"  \\b"),
+                            0x09 => out_b.extend_from_slice(b"  \\t"),
+                            0x0a => out_b.extend_from_slice(b"  \\n"),
+                            0x0b => out_b.extend_from_slice(b"  \\v"),
+                            0x0c => out_b.extend_from_slice(b"  \\f"),
+                            0x0d => out_b.extend_from_slice(b"  \\r"),
+                            0x20..=0x7e => { out_b.extend_from_slice(b"   "); out_b.push(part[0]); }
+                            b => push_od_oct(&mut out_b, b as u64, 3),
+                        },
+                        'x' => push_od_hex(&mut out_b, v, step * 2),
+                        'o' => {
+                            let w = match step { 1 => 3, 2 => 6, 4 => 11, _ => 22 };
+                            push_od_oct(&mut out_b, v, w);
+                        }
+                        'u' => {
+                            let w = match step { 1 => 3, 2 => 5, 4 => 10, _ => 20 };
+                            push_od_u64_w(&mut out_b, v, w);
+                        }
+                        'd' => {
+                            let sv = match step { 1 => v as i8 as i64, 2 => v as i16 as i64, 4 => v as i32 as i64, _ => v as i64 };
+                            let w = match step { 1 => 4, 2 => 6, 4 => 11, _ => 20 };
+                            push_od_i64_w(&mut out_b, sv, w);
+                        }
+                        'f' => {
+                            fmt_tmp.clear();
+                            if step == 4 {
+                                let fv = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                let _ = write!(fmt_tmp, " {:>15}", od_fmt_float(fv as f64, Some(fv.to_bits())));
+                            } else {
+                                let fv = f64::from_le_bytes(raw);
+                                let _ = write!(fmt_tmp, " {:>24}", od_fmt_float(fv, None));
+                            }
+                            out_b.extend_from_slice(fmt_tmp.as_bytes());
+                        }
+                        _ => push_od_hex(&mut out_b, part[0] as u64, 2),
+                    }
+                    k += step;
+                }
+                if show_z {
+                    for _ in 0..(field_rem * field_w + pad_rem) { out_b.push(b' '); }
+                    out_b.extend_from_slice(b"  >");
+                    for &b in line {
+                        out_b.push(if (0x20..=0x7e).contains(&b) { b } else { b'.' });
+                    }
+                    out_b.push(b'<');
+                }
+                out_b.push(b'\n');
             }
-            out.push('\n');
         }
-        off += chunk.len() as u64;
-        if out.len() >= 16 * 1024 {
-            if let Err(e) = out_w.write_all(out.as_bytes()) { return finish_w(Err(e), st); }
-            out.clear();
+        off += line.len() as u64;
+        if out_b.len() >= 64 * 1024 {
+            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+            out_b.clear();
         }
     }
     if addr_radix != 'n' && opened_any {
-        write_addr(&mut out, skip + off);
-        out.push('\n');
+        write_addr_bytes(&mut out_b, skip + off);
+        out_b.push(b'\n');
     }
-    if !out.is_empty() {
-        if let Err(e) = out_w.write_all(out.as_bytes()) { return finish_w(Err(e), st); }
+    if !out_b.is_empty() {
+        if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
     }
     finish_w(out_w.flush(), st)
 }
@@ -7753,9 +8237,9 @@ fn pow10_i128(n: u32) -> Option<i128> {
     10i128.checked_pow(n)
 }
 
-fn fmt_scaled_i128(v: i128, scale_div: i128, prec: usize, width: usize, comma_dec: bool) -> String {
+fn fmt_scaled_i128(v: i128, scale_div: i128, prec: usize, width: usize, comma_dec: bool, force_neg: bool) -> String {
     let q = v / scale_div;
-    let neg = q < 0;
+    let neg = q < 0 || force_neg;
     let u = q.unsigned_abs();
     let dec = if comma_dec { ',' } else { '.' };
     let body = if prec == 0 {
@@ -7790,7 +8274,7 @@ fn parse_seq_f64(s: &str) -> Option<(f64, bool)> {
         return None;
     }
     let v = t.parse::<f64>().ok()?;
-    if v.is_finite() { Some((v, false)) } else { None }
+    if !v.is_nan() { Some((v, false)) } else { None }
 }
 
 struct SeqFmt {
@@ -7871,7 +8355,7 @@ fn parse_seq_fmt(fmt: &str) -> Result<SeqFmt, String> {
     }
 }
 
-fn format_seq_f(sf: &SeqFmt, v: f64, comma_dec: bool) -> String {
+fn format_seq_f_into(sf: &SeqFmt, v: f64, comma_dec: bool, dst: &mut Vec<u8>) {
     let p = sf.prec.unwrap_or(6).min(1024);
     let mut num = match sf.spec {
         'f' | 'F' if p == 0 && sf.alt => format!("{:.0}.", v.abs()),
@@ -7880,44 +8364,159 @@ fn format_seq_f(sf: &SeqFmt, v: f64, comma_dec: bool) -> String {
         'a' | 'A' => crate::builtins::c_hex_float(v.abs(), sf.prec, sf.spec == 'A', sf.alt),
         _ => crate::builtins::c_general(v.abs(), p, sf.spec == 'G', sf.alt),
     };
-    if comma_dec {
+    if comma_dec && num.contains('.') {
         num = num.replace('.', ",");
     }
-    let sign = if v.is_sign_negative() && !v.is_nan() {
-        "-"
+    let sign: &[u8] = if v.is_sign_negative() && !v.is_nan() {
+        b"-"
     } else if sf.plus {
-        "+"
+        b"+"
     } else if sf.space {
-        " "
+        b" "
     } else {
-        ""
+        b""
     };
+    let nb = num.as_bytes();
+    let body_len = sign.len() + nb.len();
     let zero_pad = sf.zero && !sf.left && v.is_finite();
-    if zero_pad && num.len() + sign.len() < sf.width {
-        let pad = "0".repeat(sf.width - num.len() - sign.len());
-        if matches!(sf.spec, 'a' | 'A') && num.len() >= 2 {
-            num.insert_str(2, &pad);
+    dst.extend_from_slice(sf.prefix.as_bytes());
+    if body_len < sf.width {
+        let pad_len = sf.width - body_len;
+        if zero_pad {
+            dst.extend_from_slice(sign);
+            if matches!(sf.spec, 'a' | 'A') && nb.len() >= 2 {
+                dst.extend_from_slice(&nb[..2]);
+                dst.resize(dst.len() + pad_len, b'0');
+                dst.extend_from_slice(&nb[2..]);
+            } else {
+                dst.resize(dst.len() + pad_len, b'0');
+                dst.extend_from_slice(nb);
+            }
+        } else if sf.left {
+            dst.extend_from_slice(sign);
+            dst.extend_from_slice(nb);
+            dst.resize(dst.len() + pad_len, b' ');
         } else {
-            num = pad + &num;
-        }
-    }
-    let body = format!("{}{}", sign, num);
-    let mut out = String::with_capacity(sf.prefix.len() + body.len().max(sf.width) + sf.suffix.len());
-    out.push_str(&sf.prefix);
-    if body.len() < sf.width {
-        let pad_len = sf.width - body.len();
-        if sf.left {
-            out.push_str(&body);
-            for _ in 0..pad_len { out.push(' '); }
-        } else {
-            for _ in 0..pad_len { out.push(' '); }
-            out.push_str(&body);
+            dst.resize(dst.len() + pad_len, b' ');
+            dst.extend_from_slice(sign);
+            dst.extend_from_slice(nb);
         }
     } else {
-        out.push_str(&body);
+        dst.extend_from_slice(sign);
+        dst.extend_from_slice(nb);
     }
-    out.push_str(&sf.suffix);
-    out
+    dst.extend_from_slice(sf.suffix.as_bytes());
+}
+
+#[inline]
+fn push_seq_i64_fmt(sf: &SeqFmt, cur: i64, dst: &mut Vec<u8>) {
+    let mut nbuf = [0u8; 24];
+    let sign: &[u8] = if cur < 0 {
+        b"-"
+    } else if sf.plus {
+        b"+"
+    } else if sf.space {
+        b" "
+    } else {
+        b""
+    };
+    let mut u = cur.unsigned_abs();
+    let mut p = nbuf.len();
+    loop {
+        p -= 1;
+        nbuf[p] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 { break; }
+    }
+    let digits = &nbuf[p..];
+    let body_len = sign.len() + digits.len();
+    dst.extend_from_slice(sf.prefix.as_bytes());
+    if body_len < sf.width {
+        let pad_len = sf.width - body_len;
+        if sf.zero && !sf.left {
+            dst.extend_from_slice(sign);
+            dst.resize(dst.len() + pad_len, b'0');
+            dst.extend_from_slice(digits);
+        } else if sf.left {
+            dst.extend_from_slice(sign);
+            dst.extend_from_slice(digits);
+            dst.resize(dst.len() + pad_len, b' ');
+        } else {
+            dst.resize(dst.len() + pad_len, b' ');
+            dst.extend_from_slice(sign);
+            dst.extend_from_slice(digits);
+        }
+    } else {
+        dst.extend_from_slice(sign);
+        dst.extend_from_slice(digits);
+    }
+    dst.extend_from_slice(sf.suffix.as_bytes());
+}
+
+fn seq_raw_width(raw: &str, prec: usize) -> usize {
+    let s = raw.trim();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.contains(['e', 'E', 'x', 'X']) {
+        return 0;
+    }
+    let int_part = s.split(['.', ',']).next().unwrap_or(s);
+    int_part.len() + if prec > 0 { 1 + prec } else { 0 }
+}
+
+fn push_seq_i128_fmt(sf: &SeqFmt, cur: i128, comma_dec: bool, dst: &mut Vec<u8>) {
+    let mut nbuf = [0u8; 44];
+    let sign: &[u8] = if cur < 0 {
+        b"-"
+    } else if sf.plus {
+        b"+"
+    } else if sf.space {
+        b" "
+    } else {
+        b""
+    };
+    let mut u = cur.unsigned_abs();
+    let mut p = nbuf.len();
+    loop {
+        p -= 1;
+        nbuf[p] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 { break; }
+    }
+    let digits = &nbuf[p..];
+    let prec = sf.prec.unwrap_or(6).min(1024);
+    let has_dot = prec > 0 || sf.alt;
+    let dec_b = if comma_dec { b',' } else { b'.' };
+    let body_len = sign.len() + digits.len() + usize::from(has_dot) + prec;
+    dst.extend_from_slice(sf.prefix.as_bytes());
+    let write_num = |dst: &mut Vec<u8>| {
+        dst.extend_from_slice(digits);
+        if has_dot {
+            dst.push(dec_b);
+            if prec > 0 {
+                dst.resize(dst.len() + prec, b'0');
+            }
+        }
+    };
+    if body_len < sf.width {
+        let pad_len = sf.width - body_len;
+        if sf.zero && !sf.left {
+            dst.extend_from_slice(sign);
+            dst.resize(dst.len() + pad_len, b'0');
+            write_num(dst);
+        } else if sf.left {
+            dst.extend_from_slice(sign);
+            write_num(dst);
+            dst.resize(dst.len() + pad_len, b' ');
+        } else {
+            dst.resize(dst.len() + pad_len, b' ');
+            dst.extend_from_slice(sign);
+            write_num(dst);
+        }
+    } else {
+        dst.extend_from_slice(sign);
+        write_num(dst);
+    }
+    dst.extend_from_slice(sf.suffix.as_bytes());
 }
 
 #[inline(never)]
@@ -8046,15 +8645,16 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         }
                         let prec = pf.max(ps);
                         let scale_div = pow10_i128(scale - prec as u32).unwrap_or(1);
+                        let first_neg_zero = first == 0 && s_first.trim_start().starts_with('-');
                         let width = if equal_w {
-                            let wf = fmt_scaled_i128(first, scale_div, prec, 0, comma_dec).len();
-                            let wl = fmt_scaled_i128(last, scale_div, prec, 0, comma_dec).len();
-                            wf.max(wl)
+                            let wf = fmt_scaled_i128(first, scale_div, prec, 0, comma_dec, first_neg_zero).len();
+                            let wl = fmt_scaled_i128(last, scale_div, prec, 0, comma_dec, false).len();
+                            wf.max(wl).max(seq_raw_width(s_first, prec)).max(seq_raw_width(s_last, prec))
                         } else {
                             0
                         };
                         // Ultra-fast batch i64 path for common integer `seq 1 N`
-                        if scale == 0 && !equal_w && sep == "\n" && step > 0 {
+                        if scale == 0 && !equal_w && !first_neg_zero && sep == "\n" && step > 0 {
                             if let (Ok(f64i), Ok(s64i), Ok(l64i)) = (i64::try_from(first), i64::try_from(step), i64::try_from(last)) {
                                 let mut cur = f64i;
                                 let mut buf = [0u8; 24];
@@ -8084,12 +8684,143 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         let r = (|| -> std::io::Result<()> {
                             while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
                                 if !first_out { out.write_all(sep.as_bytes())?; }
+                                let is_first = first_out;
                                 first_out = false;
-                                let s = fmt_scaled_i128(cur, scale_div, prec, width, comma_dec);
+                                let s = fmt_scaled_i128(cur, scale_div, prec, width, comma_dec, is_first && first_neg_zero);
                                 out.write_all(s.as_bytes())?;
                                 cur = match cur.checked_add(step) { Some(n) => n, None => break };
                             }
                             if !first_out { out.write_all(b"\n")?; }
+                            out.flush()
+                        })();
+                        return finish_w(r, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast zero-allocation batch integer path for `seq -f` (e.g. `seq -f 'item_%06g' 1 300000`
+    // or `seq -f '%05.0f' 1 300000`) whenever exact integers stay strictly inside `%g`/`%.0f` range.
+    if let Some(ref sf) = parsed_fmt {
+        if !sf.alt {
+            if let (Some((mf, ef, _)), Some((ms, es, _)), Some((ml, el, _))) =
+                (parse_seq_decimal(s_first), parse_seq_decimal(s_step), parse_seq_decimal(s_last))
+            {
+                if ef >= 0 && es >= 0 && el >= 0 && ef <= 15 && es <= 15 && el <= 15 {
+                    if let (Some(pf), Some(ps), Some(pl)) =
+                        (pow10_i128(ef as u32), pow10_i128(es as u32), pow10_i128(el as u32))
+                    {
+                        if let (Some(f128), Some(s128), Some(l128)) =
+                            (mf.checked_mul(pf), ms.checked_mul(ps), ml.checked_mul(pl))
+                        {
+                            if let (Ok(fi), Ok(si), Ok(li)) =
+                                (i64::try_from(f128), i64::try_from(s128), i64::try_from(l128))
+                            {
+                                let neg_zero = (fi == 0 && s_first.trim_start().starts_with('-'))
+                                    || (si == 0 && s_step.trim_start().starts_with('-'));
+                                let int_fmt_ok = if si == 0 || neg_zero {
+                                    false
+                                } else if matches!(sf.spec, 'f' | 'F') && sf.prec == Some(0) {
+                                    true
+                                } else if matches!(sf.spec, 'g' | 'G') {
+                                    let p = sf.prec.unwrap_or(6).max(1);
+                                    if p <= 15 {
+                                        let lim = 10u64.pow(p as u32);
+                                        fi.unsigned_abs() < lim && li.unsigned_abs() < lim
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if int_fmt_ok {
+                                    let sep_b = sep.as_bytes();
+                                    let mut batch: Vec<u8> = Vec::with_capacity(8192 + sf.prefix.len() + sf.suffix.len() + sf.width + 64);
+                                    let mut cur = fi;
+                                    let mut first_out = true;
+                                    let r = (|| -> std::io::Result<()> {
+                                        while (si > 0 && cur <= li) || (si < 0 && cur >= li) {
+                                            if !first_out {
+                                                batch.extend_from_slice(sep_b);
+                                            }
+                                            first_out = false;
+                                            push_seq_i64_fmt(sf, cur, &mut batch);
+                                            if batch.len() >= 8192 {
+                                                out.write_all(&batch)?;
+                                                batch.clear();
+                                            }
+                                            cur = match cur.checked_add(si) { Some(n) => n, None => break };
+                                        }
+                                        if !first_out {
+                                            batch.push(b'\n');
+                                        }
+                                        if !batch.is_empty() {
+                                            out.write_all(&batch)?;
+                                        }
+                                        out.flush()
+                                    })();
+                                    return finish_w(r, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Exact decimal `i128` driver for `seq -f` (eliminates float endpoint drift such as
+        // `seq -f %.1f 0 0.1 0.3` and >2^53 precision loss on `seq -f %.0f`).
+        if let (Some((mf, ef, _)), Some((ms, es, _)), Some((ml, el, _))) =
+            (parse_seq_decimal(s_first), parse_seq_decimal(s_step), parse_seq_decimal(s_last))
+        {
+            let common_exp = ef.min(es).min(el).min(0);
+            let scale = (-common_exp) as u32;
+            let df = (ef - common_exp) as u32;
+            let ds = (es - common_exp) as u32;
+            let dl = (el - common_exp) as u32;
+            if scale <= 30 {
+                if let (Some(p_f), Some(p_s), Some(p_l)) = (pow10_i128(df), pow10_i128(ds), pow10_i128(dl)) {
+                    if let (Some(first), Some(step), Some(last)) = (mf.checked_mul(p_f), ms.checked_mul(p_s), ml.checked_mul(p_l)) {
+                        if step == 0 {
+                            io.err("seq: invalid Zero increment value: '0'\n");
+                            return 1;
+                        }
+                        let exact_int_f = scale == 0 && matches!(sf.spec, 'f' | 'F');
+                        let first_neg_zero = first == 0 && s_first.trim_start().starts_with('-');
+                        let scale_div_f64 = 10_f64.powi(scale as i32);
+                        let sep_b = sep.as_bytes();
+                        let mut batch: Vec<u8> = Vec::with_capacity(8192);
+                        let mut cur = first;
+                        let mut first_out = true;
+                        let r = (|| -> std::io::Result<()> {
+                            while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
+                                if !first_out {
+                                    batch.extend_from_slice(sep_b);
+                                }
+                                let is_first = first_out;
+                                first_out = false;
+                                if exact_int_f && !(is_first && first_neg_zero) {
+                                    push_seq_i128_fmt(sf, cur, comma_dec, &mut batch);
+                                } else {
+                                    let v = if is_first && first_neg_zero {
+                                        -0.0
+                                    } else {
+                                        (cur as f64) / scale_div_f64
+                                    };
+                                    format_seq_f_into(sf, v, comma_dec, &mut batch);
+                                }
+                                if batch.len() >= 8192 {
+                                    out.write_all(&batch)?;
+                                    batch.clear();
+                                }
+                                cur = match cur.checked_add(step) { Some(n) => n, None => break };
+                            }
+                            if !first_out {
+                                batch.push(b'\n');
+                            }
+                            if !batch.is_empty() {
+                                out.write_all(&batch)?;
+                            }
                             out.flush()
                         })();
                         return finish_w(r, 0);
@@ -8121,23 +8852,28 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
         p1.max(p2)
     };
     let width = if equal_w && !any_hex {
-        format!("{:.p$}", first, p = prec).len().max(format!("{:.p$}", last, p = prec).len())
+        format!("{:.p$}", first, p = prec)
+            .len()
+            .max(format!("{:.p$}", last, p = prec).len())
+            .max(seq_raw_width(s_first, prec))
+            .max(seq_raw_width(s_last, prec))
     } else {
         0
     };
     let mut k = 0i64;
     let mut first_out = true;
+    let sep_b = sep.as_bytes();
+    let mut batch: Vec<u8> = Vec::with_capacity(8192);
     let r = (|| -> std::io::Result<()> {
         loop {
-            let v = first + (k as f64) * step;
-            if (step > 0.0 && v > last) || (step < 0.0 && v < last) {
+            let v = if k == 0 { first } else { first + (k as f64) * step };
+            if v.is_nan() || (step > 0.0 && v > last) || (step < 0.0 && v < last) {
                 break;
             }
-            if !first_out { out.write_all(sep.as_bytes())?; }
+            if !first_out { batch.extend_from_slice(sep_b); }
             first_out = false;
             if let Some(ref sf) = parsed_fmt {
-                let rendered = format_seq_f(sf, v, comma_dec);
-                out.write_all(rendered.as_bytes())?;
+                format_seq_f_into(sf, v, comma_dec, &mut batch);
             } else if any_hex {
                 let mut s = if v.is_sign_negative() && v != 0.0 {
                     format!("-{}", crate::builtins::c_general(v.abs(), 6, false, false))
@@ -8145,21 +8881,26 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                     crate::builtins::c_general(v.abs(), 6, false, false)
                 };
                 if comma_dec { s = s.replace('.', ","); }
-                out.write_all(s.as_bytes())?;
+                batch.extend_from_slice(s.as_bytes());
             } else if equal_w {
                 let mut s = format!("{:0w$.p$}", v, w = width, p = prec);
                 if comma_dec { s = s.replace('.', ","); }
-                out.write_all(s.as_bytes())?;
+                batch.extend_from_slice(s.as_bytes());
             } else {
                 let mut s = format!("{:.p$}", v, p = prec);
                 if comma_dec { s = s.replace('.', ","); }
-                out.write_all(s.as_bytes())?;
+                batch.extend_from_slice(s.as_bytes());
+            }
+            if batch.len() >= 8192 {
+                out.write_all(&batch)?;
+                batch.clear();
             }
             k += 1;
             if k > 100_000_000 { break; }
             if first + (k as f64) * step == v { break; }
         }
-        if !first_out { out.write_all(b"\n")?; }
+        if !first_out { batch.push(b'\n'); }
+        if !batch.is_empty() { out.write_all(&batch)?; }
         out.flush()
     })();
     finish_w(r, 0)

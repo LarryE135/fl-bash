@@ -725,6 +725,19 @@ fn visit(
     if ctx.quit {
         return;
     }
+    // Under -L (or any followed entry below depth 0), GNU find detects symlink directory loops
+    // before evaluating predicates or applying -maxdepth, emitting a diagnostic and skipping the entry.
+    let mut pre_canon: Option<std::path::PathBuf> = None;
+    if depth > 0 && ctx.follow_at(depth) && info.is_dir(nat_buf.as_str(), depth, ctx) {
+        if let Ok(c) = std::fs::canonicalize(nat_buf.as_str()) {
+            if ctx.ancestors.contains(&c) {
+                ctx.errf(format_args!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp_buf));
+                ctx.status = 1;
+                return;
+            }
+            pre_canon = Some(c);
+        }
+    }
     let mut pruned = false;
     let in_range = depth >= p.mindepth;
     if !p.depth_first && in_range {
@@ -738,7 +751,7 @@ fn visit(
         && depth > 0
         && ctx.root_dev.as_ref().is_some_and(|rd| info.meta(nat_buf.as_str(), depth, ctx).is_ok_and(|m| fs_dev_of(nat_buf.as_str(), m) != *rd));
     if is_dir && !cross_dev {
-        let canon = if ctx.follow != FollowMode::Never { std::fs::canonicalize(nat_buf.as_str()).ok() } else { None };
+        let canon = pre_canon.or_else(|| if ctx.follow != FollowMode::Never { std::fs::canonicalize(nat_buf.as_str()).ok() } else { None });
         let cycle = canon.as_ref().is_some_and(|c| ctx.ancestors.contains(c));
         if cycle {
             ctx.errf(format_args!("find: File system loop detected; ‘{}’ is part of the same file system loop.\n", disp_buf));
@@ -863,9 +876,12 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
         }
         E::XType(ts) => {
             // Opposite of -type regarding symlink dereferencing; for non-symlinks both are identical.
-            if let Some(ft) = info.ft {
-                if !ft.is_symlink() {
-                    return (ts.contains(&ftype_char_ft(ft)), false);
+            // At depth 0 under -H/-L, info.ft came from dereferenced fs::metadata, so never short-circuit there.
+            if depth > 0 {
+                if let Some(ft) = info.ft {
+                    if !ft.is_symlink() {
+                        return (ts.contains(&ftype_char_ft(ft)), false);
+                    }
                 }
             }
             let m = if ctx.follow_at(depth) {
