@@ -14,12 +14,12 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Highlights
 
-- **Single static binary (~2.17 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
+- **Single static binary (~2.21 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
   - Standard stable release build (`cargo build --release`): ~2.6 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **2.17 MiB** (`2,271,232 B` in `v1.1.3`)
-- **Bash-compatible subset**: pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`.
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **2.21 MiB** (`2,321,408 B` in `v1.1.4`)
+- **Bash-compatible subset**: incremental line-by-line parsing, pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `alias` / `unalias` / `BASH_ALIASES`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`, and streaming `-s` stdin.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines, including in-process fast paths for `xargs` / `find -exec`):
-  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences), `jq` (1.7 subset with `sort_by`/`group_by`/`unique_by`/`flatten`/`split`/`join`/`contains` and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, `-u`/`-c`/`-q`/`-s`/`-r`/`-N`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
+  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind & SIMD prefiltering), `jq` (1.7 subset with `sort_by`/`group_by`/`unique_by`/`flatten`/`split`/`join`/`contains` and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
   - Filesystem & system: `ls`, `find`, `xargs` (Windows UTF-16 command-line length budget batching + `-P` parallel worker pool), `cp`, `mv` (with `--backup`), `rm`, `mkdir`, `rmdir`, `touch`, `ln`, `realpath`, `basename`, `dirname`, `cygpath`, `mktemp`, `du`, `cmp`, `base64`, `md5sum`, `sha256sum`, `date` (GNU `-d` & IANA `TZ`), `sleep`, `env`, `printenv`, `uname`, `whoami`, `nproc`, `timeout`.
 - **Windows-first ergonomics & process isolation**:
   - Automatic POSIX/Windows path bridging (`/c/x` ↔ `C:\x`, `~`, `/tmp`, `/dev/null`, `/dev/zero`, `/dev/urandom`).
@@ -74,9 +74,9 @@ Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` e
 
 ### Download Prebuilt Binary (Windows x64)
 
-For MCP clients, download `fl-bash-mcp-1.1.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
+For MCP clients, download `fl-bash-mcp-1.1.4-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
 
-Download `flash-sh.exe` or `flash-sh-1.1.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.1.4-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -102,7 +102,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### Size-Optimized Release Build (Nightly + `rust-src`, ~2.17 MiB)
+### Size-Optimized Release Build (Nightly + `rust-src`, ~2.21 MiB)
 
 ```bash
 # Requires: rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src
@@ -115,7 +115,7 @@ See [build-dist.sh](./build-dist.sh) and [env.sh.example](./env.sh.example) for 
 
 ## Testing
 
-See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.1.3` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
+See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.1.4` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
 
 ```bash
 # Rust unit & regression tests

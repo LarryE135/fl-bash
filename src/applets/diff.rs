@@ -21,6 +21,8 @@ enum DiffStyle {
     Normal,
     Unified(usize),
     Context(usize),
+    Ed,
+    SideBySide,
 }
 
 struct Opts {
@@ -31,8 +33,13 @@ struct Opts {
     new_file: bool,
     text: bool,
     strip_trailing_cr: bool,
+    show_c_func: bool,
+    width: usize,
     labels: Vec<String>,
+    excludes: Vec<crate::pattern::Pattern>,
     raw_opts: Vec<String>,
+    ignore_tab_expansion: bool,
+    ignore_trailing_space: bool,
     ignore_ws_amount: bool,
     ignore_all_ws: bool,
     ignore_case: bool,
@@ -50,8 +57,13 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         new_file: false,
         text: false,
         strip_trailing_cr: false,
+        show_c_func: false,
+        width: 130,
         labels: vec![],
+        excludes: vec![],
         raw_opts: vec![],
+        ignore_tab_expansion: false,
+        ignore_trailing_space: false,
         ignore_ws_amount: false,
         ignore_all_ws: false,
         ignore_case: false,
@@ -202,12 +214,80 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         } else if a == "-B" || a == "--ignore-blank-lines" {
             o.ignore_blank = true;
             o.raw_opts.push(a.clone());
-        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") && a.chars().skip(1).all(|c| "ucqrNsawbiB".contains(c)) {
+        } else if a == "-E" || a == "--ignore-tab-expansion" {
+            o.ignore_tab_expansion = true;
+            o.raw_opts.push(a.clone());
+        } else if a == "-Z" || a == "--ignore-trailing-space" {
+            o.ignore_trailing_space = true;
+            o.raw_opts.push(a.clone());
+        } else if a == "-p" || a == "--show-c-function" {
+            o.show_c_func = true;
+            o.raw_opts.push(a.clone());
+        } else if a == "-e" || a == "--ed" {
+            o.style = DiffStyle::Ed;
+            o.raw_opts.push(a.clone());
+        } else if a == "-y" || a == "--side-by-side" {
+            o.style = DiffStyle::SideBySide;
+            o.raw_opts.push(a.clone());
+        } else if let Some(n) = a.strip_prefix("--width=") {
+            match n.parse::<usize>() {
+                Ok(v) if v > 0 => { o.width = v; o.raw_opts.push(a.clone()); }
+                _ => {
+                    io.errf(format_args!("diff: invalid width '{}'\n", n));
+                    return 2;
+                }
+            }
+        } else if a == "-W" || a == "--width" {
+            i += 1;
+            match args.get(i).map(|s| s.as_str()) {
+                Some(n) => match n.parse::<usize>() {
+                    Ok(v) if v > 0 => {
+                        o.width = v;
+                        o.raw_opts.push(a.clone());
+                        o.raw_opts.push(n.to_string());
+                    }
+                    _ => {
+                        io.errf(format_args!("diff: invalid width '{}'\n", n));
+                        return 2;
+                    }
+                },
+                None => {
+                    crate::applets::err_opt_arg(io, "diff", a);
+                    return 2;
+                }
+            }
+        } else if a.starts_with("-W") && a.len() > 2 {
+            let n = &a[2..];
+            match n.parse::<usize>() {
+                Ok(v) if v > 0 => { o.width = v; o.raw_opts.push(a.clone()); }
+                _ => {
+                    io.errf(format_args!("diff: invalid width '{}'\n", n));
+                    return 2;
+                }
+            }
+        } else if let Some(pat) = a.strip_prefix("--exclude=") {
+            o.excludes.push(crate::pattern::compile_str(pat));
+            o.raw_opts.push(a.clone());
+        } else if a == "-x" || a == "--exclude" {
+            i += 1;
+            let Some(v) = args.get(i) else {
+                crate::applets::err_opt_arg(io, "diff", a);
+                return 2;
+            };
+            o.excludes.push(crate::pattern::compile_str(v));
+            o.raw_opts.push(a.clone());
+            o.raw_opts.push(v.clone());
+        } else if a.starts_with("-x") && a.len() > 2 {
+            o.excludes.push(crate::pattern::compile_str(&a[2..]));
+            o.raw_opts.push(a.clone());
+        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") && a.chars().skip(1).all(|c| "ucqrNsawbiBEZpey".contains(c)) {
             o.raw_opts.push(a.clone());
             for c in a.chars().skip(1) {
                 match c {
                     'u' => o.style = DiffStyle::Unified(3),
                     'c' => o.style = DiffStyle::Context(3),
+                    'e' => o.style = DiffStyle::Ed,
+                    'y' => o.style = DiffStyle::SideBySide,
                     'q' => o.brief = true,
                     's' => o.report_identical = true,
                     'r' => o.recursive = true,
@@ -217,6 +297,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     'b' => o.ignore_ws_amount = true,
                     'i' => o.ignore_case = true,
                     'B' => o.ignore_blank = true,
+                    'E' => o.ignore_tab_expansion = true,
+                    'Z' => o.ignore_trailing_space = true,
+                    'p' => o.show_c_func = true,
                     _ => {}
                 }
             }
@@ -271,7 +354,14 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         (a.to_string(), b.to_string())
     };
     // Streaming constant-memory fastpath for `diff -q` (files or one stdin `-`, with or without normalization).
-    let has_norm = o.strip_trailing_cr || o.ignore_ws_amount || o.ignore_all_ws || o.ignore_case || o.ignore_blank || !o.ignore_re.is_empty();
+    let has_norm = o.strip_trailing_cr
+        || o.ignore_tab_expansion
+        || o.ignore_trailing_space
+        || o.ignore_ws_amount
+        || o.ignore_all_ws
+        || o.ignore_case
+        || o.ignore_blank
+        || !o.ignore_re.is_empty();
     if o.brief && o.ignore_re.is_empty() {
         if a == "-" && b == "-" {
             if o.report_identical {
@@ -312,7 +402,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
             return 2;
         }
     };
-    if ta == tb {
+    if ta == tb && !matches!(o.style, DiffStyle::SideBySide) {
         if o.report_identical {
             let _ = writeln!(out, "Files {} and {} are identical", a, b);
         }
@@ -338,7 +428,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         let same = if !o.ignore_blank {
             ids_a == ids_b
         } else {
-            let ws_blank = o.ignore_all_ws || o.ignore_ws_amount;
+            let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
             let mut ia = la.iter().enumerate().filter(|(_, l)| !is_blank_line(l.text, ws_blank)).map(|(i, _)| ids_a[i]);
             let mut ib = lb.iter().enumerate().filter(|(_, l)| !is_blank_line(l.text, ws_blank)).map(|(i, _)| ids_b[i]);
             ia.by_ref().eq(ib.by_ref())
@@ -354,7 +444,11 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     }
     let script = myers_linear(&ids_a, &ids_b, unique_cnt);
     let ignored = compute_ignored_hunks(&script, &la, &lb, o);
-    if !script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]) {
+    let has_diff = script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]);
+    if !has_diff {
+        if matches!(o.style, DiffStyle::SideBySide) && !o.brief {
+            side_by_side(&script, &ignored, &la, &lb, o.width, out);
+        }
         if o.report_identical {
             let _ = writeln!(out, "Files {} and {} are identical", a, b);
         }
@@ -376,12 +470,18 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         DiffStyle::Unified(ctx) => {
             write_u_header(out, b"--- ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
             write_u_header(out, b"+++ ", o.labels.get(1).map(|s| s.as_str()), &b, b_missing, cwd);
-            unified(&script, &ignored, &la, &lb, ctx, out);
+            unified(&script, &ignored, &la, &lb, ctx, o.show_c_func, out);
         }
         DiffStyle::Context(ctx) => {
             write_u_header(out, b"*** ", o.labels.first().map(|s| s.as_str()), &a, a_missing, cwd);
             write_u_header(out, b"--- ", o.labels.get(1).map(|s| s.as_str()), &b, b_missing, cwd);
-            context_diff(&script, &ignored, &la, &lb, ctx, out);
+            context_diff(&script, &ignored, &la, &lb, ctx, o.show_c_func, out);
+        }
+        DiffStyle::Ed => {
+            ed_diff(&script, &ignored, &la, &lb, out);
+        }
+        DiffStyle::SideBySide => {
+            side_by_side(&script, &ignored, &la, &lb, o.width, out);
         }
         DiffStyle::Normal => {
             normal(&script, &ignored, &la, &lb, out);
@@ -398,6 +498,9 @@ fn diff_dir_one_side(a: &str, b: &str, dir_path: &Path, o: &Opts, io: &Io, cwd: 
     crate::applets::sort_strs(&mut entries);
     let mut st = 0;
     for n in entries {
+        if o.excludes.iter().any(|p| p.matches(&n)) {
+            continue;
+        }
         let sa = join_slash(a, &n);
         let sb = join_slash(b, &n);
         let sub = dir_path.join(&n);
@@ -426,6 +529,9 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
     all.dedup();
     let mut st = 0;
     for n in all {
+        if o.excludes.iter().any(|p| p.matches(&n)) {
+            continue;
+        }
         let ia = na.contains(&n);
         let ib = nb.contains(&n);
         let sa = join_slash(a, &n);
@@ -637,8 +743,8 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut 
             }
         }
     }
-    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount;
-    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_case;
+    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
+    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || o.ignore_tab_expansion || o.ignore_case;
     let next_line = |opt: &mut Option<std::io::BufReader<std::fs::File>>, raw: &mut Vec<u8>, norm: &mut Vec<u8>| -> Result<Option<bool>, std::io::Error> {
         let Some(r) = opt.as_mut() else { return Ok(None); };
         loop {
@@ -748,7 +854,7 @@ fn compute_ignored_hunks(script: &[Edit], a: &[Line<'_>], b: &[Line<'_>], o: &Op
     if !o.ignore_blank && o.ignore_re.is_empty() {
         return ign;
     }
-    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount;
+    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
     let line_ignorable = |text: &[u8]| -> bool {
         (o.ignore_blank && is_blank_line(text, ws_blank))
             || o.ignore_re.iter().any(|re| re.is_match(text))
@@ -822,6 +928,30 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
                 dst.push(b);
             }
         }
+    } else if o.ignore_tab_expansion || o.ignore_trailing_space {
+        let mut end = text.len();
+        if o.ignore_trailing_space {
+            while end > 0 && is_ws(text[end - 1]) {
+                end -= 1;
+            }
+        }
+        if o.ignore_tab_expansion {
+            let mut col = 0usize;
+            for &b in &text[..end] {
+                if b == b'\t' {
+                    let sp = 8 - (col % 8);
+                    for _ in 0..sp {
+                        dst.push(b' ');
+                    }
+                    col += sp;
+                } else {
+                    dst.push(b);
+                    col += 1;
+                }
+            }
+        } else {
+            dst.extend_from_slice(&text[..end]);
+        }
     } else {
         dst.extend_from_slice(text);
     }
@@ -843,7 +973,7 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
 /// Intern normalized line keys from both files into dense `u32` IDs without per-line heap allocs.
 #[inline(never)]
 fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u32>, usize) {
-    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_case;
+    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || o.ignore_tab_expansion || o.ignore_case;
     let total = la.len() + lb.len();
     let cap = (total.saturating_mul(2)).max(16).next_power_of_two();
     let mask = cap - 1;
@@ -1313,8 +1443,23 @@ fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>) {
     }
 }
 
+fn find_c_func<'a>(a: &'a [Line<'a>], before: usize) -> Option<&'a [u8]> {
+    let mut k = before;
+    while k > 0 {
+        k -= 1;
+        let t = a[k].text;
+        if let Some(&b0) = t.first() {
+            if b0.is_ascii_alphabetic() || b0 == b'_' || b0 == b'$' {
+                let n = t.len().min(40);
+                return Some(&t[..n]);
+            }
+        }
+    }
+    None
+}
+
 #[inline(never)]
-fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, out: &mut Vec<u8>) {
+fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, show_c_func: bool, out: &mut Vec<u8>) {
     // indices of non-ignored changed edits
     let changes: Vec<usize> = script
         .iter()
@@ -1376,7 +1521,15 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ct
         if ac == 1 { let _ = write!(out, "{}", a_start); } else { let _ = write!(out, "{},{}", a_start, ac); }
         out.extend_from_slice(b" +");
         if bc == 1 { let _ = write!(out, "{}", b_start); } else { let _ = write!(out, "{},{}", b_start, bc); }
-        out.extend_from_slice(b" @@\n");
+        out.extend_from_slice(b" @@");
+        if show_c_func {
+            let before_idx = a0.unwrap_or(scan_a);
+            if let Some(hdr) = find_c_func(a, before_idx) {
+                out.push(b' ');
+                out.extend_from_slice(hdr);
+            }
+        }
+        out.push(b'\n');
         for e in hunk {
             match *e {
                 Edit::Eq(x, _) => push_line(out, b" ", &a[x]),
@@ -1389,7 +1542,7 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ct
 }
 
 #[inline(never)]
-fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, out: &mut Vec<u8>) {
+fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, show_c_func: bool, out: &mut Vec<u8>) {
     let changes: Vec<usize> = script
         .iter()
         .enumerate()
@@ -1468,7 +1621,15 @@ fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         }
         let a_start = match a0 { Some(x) => x + 1, None => scan_a };
         let b_start = match b0 { Some(y) => y + 1, None => scan_b };
-        out.extend_from_slice(b"***************\n*** ");
+        out.extend_from_slice(b"***************");
+        if show_c_func {
+            let before_idx = a0.unwrap_or(scan_a);
+            if let Some(hdr) = find_c_func(a, before_idx) {
+                out.push(b' ');
+                out.extend_from_slice(hdr);
+            }
+        }
+        out.extend_from_slice(b"\n*** ");
         if ac <= 1 {
             let _ = write!(out, "{}", a_start);
         } else {
@@ -1553,6 +1714,180 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out
                 }
                 na += dels.len();
                 nb += ins.len();
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn ed_diff(script: &[Edit], ignored: &[bool], _a: &[Line<'_>], b: &[Line<'_>], out: &mut Vec<u8>) {
+    // Collect non-ignored hunks with 1-based a-side positions, then emit in reverse order.
+    let mut hunks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut i = 0;
+    let mut na = 0usize;
+    while i < script.len() {
+        match script[i] {
+            Edit::Eq(..) => {
+                na += 1;
+                i += 1;
+            }
+            _ => {
+                let mut del_cnt = 0usize;
+                let mut ins = Vec::new();
+                let mut all_ignored = true;
+                while i < script.len() && !matches!(script[i], Edit::Eq(..)) {
+                    if !ignored[i] {
+                        all_ignored = false;
+                    }
+                    match script[i] {
+                        Edit::Del(_) => del_cnt += 1,
+                        Edit::Ins(y) => ins.push(y),
+                        Edit::Eq(..) => {}
+                    }
+                    i += 1;
+                }
+                if !all_ignored {
+                    hunks.push((na, del_cnt, ins));
+                }
+                na += del_cnt;
+            }
+        }
+    }
+    let wr_range = |out: &mut Vec<u8>, start: usize, cnt: usize| {
+        if cnt <= 1 {
+            let _ = write!(out, "{}", start);
+        } else {
+            let _ = write!(out, "{},{}", start, start + cnt - 1);
+        }
+    };
+    for (na_before, del_cnt, ins) in hunks.into_iter().rev() {
+        if ins.is_empty() {
+            wr_range(out, na_before + 1, del_cnt);
+            out.extend_from_slice(b"d\n");
+            continue;
+        }
+        if del_cnt > 0 {
+            wr_range(out, na_before + 1, del_cnt);
+            out.extend_from_slice(b"c\n");
+        } else {
+            let _ = write!(out, "{}a\n", na_before);
+        }
+        let mut idx = 0usize;
+        while idx < ins.len() {
+            let line = b[ins[idx]].text;
+            if line == b"." {
+                out.extend_from_slice(b"..\n.\ns/.//\n");
+                if idx + 1 < ins.len() {
+                    out.extend_from_slice(b"a\n");
+                }
+            } else {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+                if idx + 1 == ins.len() {
+                    out.extend_from_slice(b".\n");
+                }
+            }
+            idx += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], width: usize, out: &mut Vec<u8>) {
+    // Exact GNU diffutils column layout (tabsize = 8, expand_tabs = false).
+    const T: usize = 8;
+    let col2 = ((width + T + 3) / 2) / T * T;
+    let half = (width.saturating_sub(3) / 2).min(col2.saturating_sub(3));
+    let gutter = half + 1;
+    let tab_from_to = |out: &mut Vec<u8>, mut from: usize, to: usize| {
+        while from < to {
+            let next_tab = (from / T + 1) * T;
+            if next_tab <= to {
+                out.push(b'\t');
+                from = next_tab;
+            } else {
+                out.push(b' ');
+                from += 1;
+            }
+        }
+    };
+    let write_col = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
+        let mut col = 0usize;
+        for &ch in text {
+            if ch == b'\t' {
+                let next_col = (col / T + 1) * T;
+                if next_col > limit {
+                    break;
+                }
+                out.push(b'\t');
+                col = next_col;
+            } else {
+                if col + 1 > limit {
+                    break;
+                }
+                out.push(ch);
+                col += 1;
+            }
+        }
+        col
+    };
+    let mut i = 0usize;
+    while i < script.len() {
+        match script[i] {
+            Edit::Eq(x, y) => {
+                let col = write_col(out, a[x].text, half);
+                tab_from_to(out, col, col2);
+                let _ = write_col(out, b[y].text, half);
+                out.push(b'\n');
+                i += 1;
+            }
+            _ => {
+                let mut dels = Vec::new();
+                let mut ins = Vec::new();
+                let mut all_ignored = true;
+                while i < script.len() && !matches!(script[i], Edit::Eq(..)) {
+                    if !ignored[i] {
+                        all_ignored = false;
+                    }
+                    match script[i] {
+                        Edit::Del(x) => dels.push(x),
+                        Edit::Ins(y) => ins.push(y),
+                        Edit::Eq(..) => {}
+                    }
+                    i += 1;
+                }
+                let paired = dels.len().min(ins.len());
+                for k in 0..paired {
+                    let col = write_col(out, a[dels[k]].text, half);
+                    if all_ignored {
+                        tab_from_to(out, col, col2);
+                    } else {
+                        tab_from_to(out, col, gutter);
+                        out.push(b'|');
+                        tab_from_to(out, gutter + 1, col2);
+                    }
+                    let _ = write_col(out, b[ins[k]].text, half);
+                    out.push(b'\n');
+                }
+                for &x in &dels[paired..] {
+                    let col = write_col(out, a[x].text, half);
+                    if !all_ignored {
+                        tab_from_to(out, col, gutter);
+                        out.push(b'<');
+                    }
+                    out.push(b'\n');
+                }
+                for &y in &ins[paired..] {
+                    if all_ignored {
+                        tab_from_to(out, 0, col2);
+                    } else {
+                        tab_from_to(out, 0, gutter);
+                        out.push(b'>');
+                        tab_from_to(out, gutter + 1, col2);
+                    }
+                    let _ = write_col(out, b[y].text, half);
+                    out.push(b'\n');
+                }
             }
         }
     }

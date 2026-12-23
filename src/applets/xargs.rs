@@ -400,7 +400,7 @@ pub fn main(args: Vec<String>) -> i32 {
     if let Some(r) = repl {
         for line in input.split(delim.unwrap_or('\n')) {
             let line = line.trim_end_matches('\r');
-            let line = if delim.is_none() { line.trim() } else { line };
+            let line = if delim.is_none() { line.trim_start_matches(|c| c == ' ' || c == '\t') } else { line };
             if line.is_empty() {
                 continue;
             }

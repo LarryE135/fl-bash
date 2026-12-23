@@ -285,6 +285,7 @@ enum BrNode {
     WordBound(bool), // true = \b, false = \B
     Group(usize, Box<BrNode>),
     Lookahead(bool, Box<BrNode>),
+    Lookbehind(bool, Box<BrNode>),
     Backref(usize),
     Rep { node: Box<BrNode>, min: usize, max: Option<usize>, lazy: bool },
 }
@@ -307,6 +308,7 @@ enum BrInst {
     GroupStart(usize),
     GroupEnd(usize),
     Lookahead { want: bool, body: usize, after: usize },
+    Lookbehind { want: bool, body: usize, after: usize, fixed_len: Option<usize> },
     Backref(usize),
     Jump(usize),
     Split(usize, usize),
@@ -331,19 +333,199 @@ pub(crate) struct BackrefRegex {
     icase: bool,
     multiline: bool,
     pcre: bool,
+    anchored_start: bool,
+    /// Optional exact literal anchored to the match start (at byte offset `-prefix_offset`,
+    /// where `0` is a direct leading literal and `> 0` is a leading fixed-width positive lookbehind).
+    prefix_lit: Option<(memchr::memmem::Finder<'static>, usize)>,
+    /// Required exact literals that must appear in the haystack (sorted longest-first).
+    /// `bool` is `true` if guaranteed at `>= start`, `false` if inside a positive lookbehind.
+    req_finders: Vec<(memchr::memmem::Finder<'static>, bool)>,
+}
+
+fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
+    match node {
+        BrNode::Lit(c) => {
+            if !icase || c.is_ascii() {
+                Some(c.len_utf8())
+            } else {
+                None
+            }
+        }
+        BrNode::Seq(items) => items.iter().try_fold(0usize, |acc, it| {
+            acc.checked_add(br_fixed_byte_len(it, icase)?)
+        }),
+        BrNode::Alt(branches) => {
+            let first = br_fixed_byte_len(branches.first()?, icase)?;
+            for b in &branches[1..] {
+                if br_fixed_byte_len(b, icase)? != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+        BrNode::Group(_, inner) => br_fixed_byte_len(inner, icase),
+        BrNode::Rep { node, min, max: Some(m), .. } if *min == *m => {
+            br_fixed_byte_len(node, icase)?.checked_mul(*min)
+        }
+        BrNode::Class { neg: false, ranges, classes }
+            if (!ranges.is_empty() || !classes.is_empty())
+                && ranges.iter().all(|&(_, hi)| hi <= '\x7f')
+                && classes.iter().all(|c| {
+                    matches!(c, PosixCls::Blank | PosixCls::Digit | PosixCls::Punct | PosixCls::Xdigit)
+                }) =>
+        {
+            Some(1)
+        }
+        BrNode::AnchorStart
+        | BrNode::AnchorEnd
+        | BrNode::WordBound(_)
+        | BrNode::Lookahead(..)
+        | BrNode::Lookbehind(..) => Some(0),
+        _ => None,
+    }
+}
+
+fn br_collect_prefix_bytes(node: &BrNode, out: &mut Vec<u8>) -> bool {
+    match node {
+        BrNode::Lit(c) => {
+            let mut tmp = [0u8; 4];
+            let s = c.encode_utf8(&mut tmp);
+            if s == "\n" || s == "\r" {
+                return false;
+            }
+            out.extend_from_slice(s.as_bytes());
+            true
+        }
+        BrNode::AnchorStart => out.is_empty(),
+        BrNode::Group(_, inner) => br_collect_prefix_bytes(inner, out),
+        BrNode::Seq(items) => {
+            for it in items {
+                if !br_collect_prefix_bytes(it, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn br_extract_prefix(root: &BrNode, icase: bool) -> Option<(memchr::memmem::Finder<'static>, usize)> {
+    if icase {
+        return None;
+    }
+    let mut direct = Vec::new();
+    let _ = br_collect_prefix_bytes(root, &mut direct);
+    if !direct.is_empty() {
+        return Some((memchr::memmem::Finder::new(&direct).into_owned(), 0));
+    }
+    // Check leading positive fixed-length lookbehind, e.g. `(?<=bar)[0-9]+`.
+    let first_non_anchor = match root {
+        BrNode::Seq(items) => items.iter().find(|n| !matches!(n, BrNode::AnchorStart)),
+        other => Some(other),
+    };
+    if let Some(BrNode::Lookbehind(true, inner)) = first_non_anchor {
+        if let Some(flen) = br_fixed_byte_len(inner, false) {
+            if flen > 0 {
+                let mut lb_pre = Vec::new();
+                let _ = br_collect_prefix_bytes(inner, &mut lb_pre);
+                if !lb_pre.is_empty() {
+                    return Some((memchr::memmem::Finder::new(&lb_pre).into_owned(), flen));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn br_collect_req_lits(node: &BrNode, in_lb: bool, cur: &mut Vec<u8>, out: &mut Vec<(Vec<u8>, bool)>) {
+    let flush = |cur: &mut Vec<u8>, in_lb: bool, out: &mut Vec<(Vec<u8>, bool)>| {
+        if !cur.is_empty() {
+            out.push((std::mem::take(cur), !in_lb));
+        }
+    };
+    match node {
+        BrNode::Lit(c) => {
+            let mut tmp = [0u8; 4];
+            let s = c.encode_utf8(&mut tmp);
+            if s == "\n" || s == "\r" {
+                flush(cur, in_lb, out);
+            } else {
+                cur.extend_from_slice(s.as_bytes());
+            }
+        }
+        BrNode::Group(_, inner) => br_collect_req_lits(inner, in_lb, cur, out),
+        BrNode::Seq(items) => {
+            for it in items {
+                br_collect_req_lits(it, in_lb, cur, out);
+            }
+        }
+        BrNode::Lookahead(true, inner) => {
+            flush(cur, in_lb, out);
+            let mut sub = Vec::new();
+            br_collect_req_lits(inner, in_lb, &mut sub, out);
+            flush(&mut sub, in_lb, out);
+        }
+        BrNode::Lookbehind(true, inner) => {
+            flush(cur, in_lb, out);
+            let mut sub = Vec::new();
+            br_collect_req_lits(inner, true, &mut sub, out);
+            flush(&mut sub, true, out);
+        }
+        BrNode::Rep { node, min, .. } if *min >= 1 => {
+            flush(cur, in_lb, out);
+            let mut sub = Vec::new();
+            br_collect_req_lits(node, in_lb, &mut sub, out);
+            flush(&mut sub, in_lb, out);
+        }
+        _ => flush(cur, in_lb, out),
+    }
+}
+
+fn br_extract_req_finders(root: &BrNode, icase: bool, pcre: bool) -> Vec<(memchr::memmem::Finder<'static>, bool)> {
+    if icase {
+        return Vec::new();
+    }
+    let mut cur = Vec::new();
+    let mut raw = Vec::new();
+    br_collect_req_lits(root, false, &mut cur, &mut raw);
+    if !cur.is_empty() {
+        raw.push((cur, true));
+    }
+    if !pcre {
+        raw.retain(|(b, _)| b.len() >= 2);
+    }
+    raw.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut dedup: Vec<(Vec<u8>, bool)> = Vec::new();
+    for (bytes, from_start) in raw {
+        if let Some(existing) = dedup.iter_mut().find(|(b, _)| *b == bytes) {
+            existing.1 &= from_start;
+        } else {
+            dedup.push((bytes, from_start));
+        }
+    }
+    dedup
+        .into_iter()
+        .take(4)
+        .map(|(b, fs)| (memchr::memmem::Finder::new(&b).into_owned(), fs))
+        .collect()
 }
 
 struct BrCompiler {
     prog: Vec<BrInst>,
     classes: Vec<BrClass>,
     num_reps: usize,
+    icase: bool,
 }
 
 impl BrCompiler {
     fn compile(node: BrNode, num_groups: usize, icase: bool, multiline: bool, pcre: bool) -> BackrefRegex {
-        let mut c = Self { prog: Vec::new(), classes: Vec::new(), num_reps: 0 };
+        let prefix_lit = br_extract_prefix(&node, icase);
+        let req_finders = br_extract_req_finders(&node, icase, pcre);
+        let mut c = Self { prog: Vec::new(), classes: Vec::new(), num_reps: 0, icase };
         c.emit(node);
         c.prog.push(BrInst::Match);
+        let anchored_start = matches!(c.prog.first(), Some(BrInst::AnchorStart));
         BackrefRegex {
             prog: c.prog,
             classes: c.classes,
@@ -352,6 +534,9 @@ impl BrCompiler {
             icase,
             multiline,
             pcre,
+            anchored_start,
+            prefix_lit,
+            req_finders,
         }
     }
 
@@ -381,6 +566,16 @@ impl BrCompiler {
                 self.prog.push(BrInst::Match);
                 let after_pc = self.prog.len();
                 self.prog[la_pc] = BrInst::Lookahead { want, body: body_pc, after: after_pc };
+            }
+            BrNode::Lookbehind(want, inner) => {
+                let fixed_len = br_fixed_byte_len(&inner, self.icase);
+                let lb_pc = self.prog.len();
+                self.prog.push(BrInst::Lookbehind { want, body: 0, after: 0, fixed_len });
+                let body_pc = self.prog.len();
+                self.emit(*inner);
+                self.prog.push(BrInst::Match);
+                let after_pc = self.prog.len();
+                self.prog[lb_pc] = BrInst::Lookbehind { want, body: body_pc, after: after_pc, fixed_len };
             }
             BrNode::Seq(items) => {
                 for it in items {
@@ -573,6 +768,20 @@ impl BrParser {
                             self.pos += 1;
                             return Ok(BrNode::Lookahead(want, Box::new(inner)));
                         }
+                        Some('<') => {
+                            let lb_kind = self.cs.get(self.pos + 2).copied();
+                            if matches!(lb_kind, Some('=') | Some('!')) {
+                                let want = lb_kind == Some('=');
+                                self.pos += 3;
+                                let inner = self.parse_alt()?;
+                                if self.pos >= self.cs.len() || self.cs[self.pos] != ')' {
+                                    return Err("unmatched '('".into());
+                                }
+                                self.pos += 1;
+                                return Ok(BrNode::Lookbehind(want, Box::new(inner)));
+                            }
+                            return Err("unsupported PCRE group syntax".into());
+                        }
                         _ => return Err("unsupported PCRE group syntax".into()),
                     }
                 }
@@ -632,6 +841,9 @@ impl BrParser {
                     } else {
                         Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Space] })
                     },
+                    't' if self.pcre => Ok(BrNode::Lit('\t')),
+                    'n' if self.pcre => Ok(BrNode::Lit('\n')),
+                    'r' if self.pcre => Ok(BrNode::Lit('\r')),
                     other => Ok(BrNode::Lit(other)),
                 }
             }
@@ -790,44 +1002,146 @@ struct BrChoice {
     trail_len: usize,
 }
 
+#[derive(Default)]
+struct BrFrame {
+    caps: Vec<Option<(usize, usize)>>,
+    cap_starts: Vec<usize>,
+    reps: Vec<usize>,
+    rep_pos: Vec<usize>,
+    trail: Vec<BrUndo>,
+    choices: Vec<BrChoice>,
+    best_caps: Vec<Option<(usize, usize)>>,
+}
+
+struct BrFrameGuard(Option<BrFrame>);
+
+thread_local! {
+    static BR_FRAME_POOL: std::cell::Cell<Vec<BrFrame>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl BrFrameGuard {
+    #[inline]
+    fn take(ncaps: usize, nreps: usize) -> Self {
+        let mut frame = BR_FRAME_POOL.with(|c| {
+            let mut pool = c.take();
+            let f = pool.pop();
+            c.set(pool);
+            f
+        }).unwrap_or_default();
+        frame.caps.resize(ncaps, None);
+        frame.cap_starts.resize(ncaps, 0);
+        frame.reps.resize(nreps, 0);
+        frame.rep_pos.resize(nreps, usize::MAX);
+        Self(Some(frame))
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut BrFrame {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for BrFrameGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(frame) = self.0.take() {
+            BR_FRAME_POOL.with(|c| {
+                let mut pool = c.take();
+                if pool.len() < 8 {
+                    pool.push(frame);
+                }
+                c.set(pool);
+            });
+        }
+    }
+}
+
 impl BackrefRegex {
     pub(crate) fn compile_ere(ere: &str, icase: bool, multiline: bool, pcre: bool) -> Result<Self, String> {
         BrParser::parse(ere, icase, multiline, pcre)
     }
 
+    #[inline]
+    pub(crate) fn best_req_finder(&self) -> Option<&memchr::memmem::Finder<'static>> {
+        self.req_finders
+            .first()
+            .map(|(f, _)| f)
+            .or_else(|| self.prefix_lit.as_ref().map(|(f, _)| f))
+    }
+
+    #[inline]
+    fn check_req_finders(&self, hay: &[u8], start: usize) -> bool {
+        for (finder, from_start) in &self.req_finders {
+            let slice = if *from_start { &hay[start..] } else { hay };
+            if finder.find(slice).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn find_span_at(&self, hay: &[u8], start: usize, word: bool, longest: bool) -> Result<Option<(usize, usize)>, String> {
-        let mut pos = start;
+        if start > hay.len() {
+            return Ok(None);
+        }
+        if self.anchored_start && !self.multiline && start > 0 {
+            return Ok(None);
+        }
+        if !self.check_req_finders(hay, start) {
+            return Ok(None);
+        }
         let mut steps = 0usize;
         let ncaps = self.num_groups + 1;
-        let mut caps = vec![None; ncaps];
-        let mut cap_starts = vec![0usize; ncaps];
-        let mut reps = vec![0usize; self.num_reps];
-        let mut rep_pos = vec![usize::MAX; self.num_reps];
-        let mut trail: Vec<BrUndo> = Vec::new();
-        let mut choices: Vec<BrChoice> = Vec::new();
-        let anchored_start = matches!(self.prog.first(), Some(BrInst::AnchorStart));
         let want_longest = longest && !self.pcre;
 
+        if self.anchored_start && !self.multiline {
+            if let Some((ref pf, 0)) = self.prefix_lit {
+                if !hay.starts_with(pf.needle()) {
+                    return Ok(None);
+                }
+            }
+            if word && prev_is_word(hay, 0, self.pcre) {
+                return Ok(None);
+            }
+            let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
+            let f = fg.get_mut();
+            return Ok(self.exec_at(hay, 0, 0, None, word, want_longest, false, &mut steps, f)?.map(|end| (0, end)));
+        }
+
+        let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
+        let f = fg.get_mut();
+
+        if let Some((ref pf, off)) = self.prefix_lit {
+            let mut search = start.saturating_sub(off);
+            while search <= hay.len() {
+                let Some(rel) = pf.find(&hay[search..]) else {
+                    return Ok(None);
+                };
+                let hit = search + rel;
+                search = hit + 1;
+                let pos = hit + off;
+                if pos < start {
+                    continue;
+                }
+                if pos > hay.len() {
+                    return Ok(None);
+                }
+                if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
+                    && (!word || !prev_is_word(hay, pos, self.pcre))
+                {
+                    if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
+                        return Ok(Some((pos, end)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        let mut pos = start;
         loop {
-            if (!anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
+            if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
                 && (!word || !prev_is_word(hay, pos, self.pcre))
             {
-                if let Some(end) = self.exec_at(
-                    hay,
-                    pos,
-                    0,
-                    false,
-                    word,
-                    want_longest,
-                    false,
-                    &mut steps,
-                    &mut caps,
-                    &mut cap_starts,
-                    &mut reps,
-                    &mut rep_pos,
-                    &mut trail,
-                    &mut choices,
-                )? {
+                if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                     return Ok(Some((pos, end)));
                 }
             }
@@ -842,67 +1156,86 @@ impl BackrefRegex {
     }
 
     pub(crate) fn matches_full(&self, hay: &[u8]) -> Result<bool, String> {
+        if !self.check_req_finders(hay, 0) {
+            return Ok(false);
+        }
+        if let Some((ref pf, 0)) = self.prefix_lit {
+            if !hay.starts_with(pf.needle()) {
+                return Ok(false);
+            }
+        }
         let mut steps = 0usize;
         let ncaps = self.num_groups + 1;
-        let mut caps = vec![None; ncaps];
-        let mut cap_starts = vec![0usize; ncaps];
-        let mut reps = vec![0usize; self.num_reps];
-        let mut rep_pos = vec![usize::MAX; self.num_reps];
-        let mut trail: Vec<BrUndo> = Vec::new();
-        let mut choices: Vec<BrChoice> = Vec::new();
-        Ok(self.exec_at(
-            hay,
-            0,
-            0,
-            true,
-            false,
-            false,
-            false,
-            &mut steps,
-            &mut caps,
-            &mut cap_starts,
-            &mut reps,
-            &mut rep_pos,
-            &mut trail,
-            &mut choices,
-        )?.is_some())
+        let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
+        let f = fg.get_mut();
+        Ok(self.exec_at(hay, 0, 0, Some(hay.len()), false, false, false, &mut steps, f)?.is_some())
     }
 
-    /// Iterative heap-backed backtracking VM for patterns with `\1..\9`.
+    /// Iterative heap-backed backtracking VM for patterns with `\1..\9` or PCRE lookaround.
     /// Uses O(1) native call stack regardless of input line length and reports an explicit
     /// error when the backtracking step budget (2,000,000 steps) is exceeded.
     fn find_at(&self, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
-        let mut pos = start;
+        if start > hay.len() {
+            return Ok(None);
+        }
+        if self.anchored_start && !self.multiline && start > 0 {
+            return Ok(None);
+        }
+        if !self.check_req_finders(hay, start) {
+            return Ok(None);
+        }
         let mut steps = 0usize;
         let ncaps = self.num_groups + 1;
-        let mut caps = vec![None; ncaps];
-        let mut cap_starts = vec![0usize; ncaps];
-        let mut reps = vec![0usize; self.num_reps];
-        let mut rep_pos = vec![usize::MAX; self.num_reps];
-        let mut trail: Vec<BrUndo> = Vec::new();
-        let mut choices: Vec<BrChoice> = Vec::new();
-        let anchored_start = matches!(self.prog.first(), Some(BrInst::AnchorStart));
+        let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
+        let f = fg.get_mut();
 
+        if self.anchored_start && !self.multiline {
+            if let Some((ref pf, 0)) = self.prefix_lit {
+                if !hay.starts_with(pf.needle()) {
+                    return Ok(None);
+                }
+            }
+            if let Some(end) = self.exec_at(hay, 0, 0, None, false, !self.pcre, false, &mut steps, f)? {
+                let mut out = f.caps.clone();
+                out[0] = Some((0, end));
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+
+        if let Some((ref pf, off)) = self.prefix_lit {
+            let mut search = start.saturating_sub(off);
+            while search <= hay.len() {
+                let Some(rel) = pf.find(&hay[search..]) else {
+                    return Ok(None);
+                };
+                let hit = search + rel;
+                search = hit + 1;
+                let pos = hit + off;
+                if pos < start {
+                    continue;
+                }
+                if pos > hay.len() {
+                    return Ok(None);
+                }
+                if !self.anchored_start || pos == 0 || hay[pos - 1] == b'\n' {
+                    if let Some(end) = self.exec_at(hay, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
+                        let mut out = f.caps.clone();
+                        out[0] = Some((pos, end));
+                        return Ok(Some(out));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        let mut pos = start;
         loop {
-            if !anchored_start || pos == 0 || hay[pos - 1] == b'\n' {
-                if let Some(end) = self.exec_at(
-                    hay,
-                    pos,
-                    0,
-                    false,
-                    false,
-                    !self.pcre,
-                    false,
-                    &mut steps,
-                    &mut caps,
-                    &mut cap_starts,
-                    &mut reps,
-                    &mut rep_pos,
-                    &mut trail,
-                    &mut choices,
-                )? {
-                    caps[0] = Some((pos, end));
-                    return Ok(Some(caps));
+            if !self.anchored_start || pos == 0 || hay[pos - 1] == b'\n' {
+                if let Some(end) = self.exec_at(hay, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
+                    let mut out = f.caps.clone();
+                    out[0] = Some((pos, end));
+                    return Ok(Some(out));
                 }
             }
             if pos >= hay.len() {
@@ -921,231 +1254,265 @@ impl BackrefRegex {
         hay: &[u8],
         start_pos: usize,
         start_pc: usize,
-        require_end: bool,
+        require_end_at: Option<usize>,
         require_word_end: bool,
         longest: bool,
         preserve_caps: bool,
         steps: &mut usize,
-        caps: &mut [Option<(usize, usize)>],
-        cap_starts: &mut [usize],
-        reps: &mut [usize],
-        rep_pos: &mut [usize],
-        trail: &mut Vec<BrUndo>,
-        choices: &mut Vec<BrChoice>,
+        f: &mut BrFrame,
     ) -> Result<Option<usize>, String> {
         if !preserve_caps {
-            caps.fill(None);
-            cap_starts.fill(0);
+            f.caps.fill(None);
+            f.cap_starts.fill(0);
         }
-        reps.fill(0);
-        rep_pos.fill(usize::MAX);
-        trail.clear();
-        choices.clear();
+        f.reps.fill(0);
+        f.rep_pos.fill(usize::MAX);
+        f.trail.clear();
+        f.choices.clear();
 
         let mut pc = start_pc;
         let mut pos = start_pos;
         let mut best_end: Option<usize> = None;
-        let mut best_caps: Vec<Option<(usize, usize)>> = Vec::new();
+        f.best_caps.clear();
 
         loop {
             *steps += 1;
             if *steps >= BACKREF_STEP_LIMIT {
                 return Err("regular expression backtracking limit exceeded".into());
             }
-            match self.prog[pc] {
-                BrInst::Match => {
-                    if (!require_end || pos == hay.len())
-                        && (!require_word_end || !cur_is_word(hay, pos, self.pcre))
-                    {
-                        if !longest {
-                            return Ok(Some(pos));
-                        }
-                        if best_end.map_or(true, |be| pos > be) {
-                            best_end = Some(pos);
-                            best_caps.clear();
-                            best_caps.extend_from_slice(caps);
-                        }
-                    }
-                }
-                BrInst::Jump(t) => {
-                    pc = t;
-                    continue;
-                }
-                BrInst::Split(a, b) => {
-                    choices.push(BrChoice { pc: b, pos, trail_len: trail.len() });
-                    pc = a;
-                    continue;
-                }
-                BrInst::RepInit(slot) => {
-                    trail.push(BrUndo::Rep(slot, reps[slot], rep_pos[slot]));
-                    reps[slot] = 0;
-                    rep_pos[slot] = usize::MAX;
-                    pc += 1;
-                    continue;
-                }
-                BrInst::RepStep { slot, min, max, lazy, body, exit } => {
-                    let count = reps[slot];
-                    if !(count > min && pos == rep_pos[slot]) {
-                        let can_more = max.map_or(true, |m| count < m);
-                        let can_stop = count >= min;
-                        if can_more && can_stop {
-                            if lazy {
-                                trail.push(BrUndo::Rep(slot, count, rep_pos[slot]));
-                                reps[slot] = count + 1;
-                                rep_pos[slot] = pos;
-                                choices.push(BrChoice { pc: body, pos, trail_len: trail.len() });
-                                pc = exit;
-                            } else {
-                                choices.push(BrChoice { pc: exit, pos, trail_len: trail.len() });
-                                trail.push(BrUndo::Rep(slot, count, rep_pos[slot]));
-                                reps[slot] = count + 1;
-                                rep_pos[slot] = pos;
-                                pc = body;
-                            }
-                            continue;
-                        } else if can_more {
-                            trail.push(BrUndo::Rep(slot, count, rep_pos[slot]));
-                            reps[slot] = count + 1;
-                            rep_pos[slot] = pos;
-                            pc = body;
-                            continue;
-                        } else if can_stop {
-                            pc = exit;
-                            continue;
-                        }
-                    }
-                }
-                BrInst::GroupStart(idx) => {
-                    trail.push(BrUndo::CapStart(idx, cap_starts[idx]));
-                    cap_starts[idx] = pos;
-                    pc += 1;
-                    continue;
-                }
-                BrInst::GroupEnd(idx) => {
-                    trail.push(BrUndo::Cap(idx, caps[idx]));
-                    caps[idx] = Some((cap_starts[idx], pos));
-                    pc += 1;
-                    continue;
-                }
-                BrInst::Lookahead { want, body, after } => {
-                    let mut sub_caps = caps.to_vec();
-                    let mut sub_cap_starts = cap_starts.to_vec();
-                    let mut sub_reps = vec![0usize; self.num_reps];
-                    let mut sub_rep_pos = vec![usize::MAX; self.num_reps];
-                    let mut sub_trail = Vec::new();
-                    let mut sub_choices = Vec::new();
-                    let matched = self.exec_at(
-                        hay,
-                        pos,
-                        body,
-                        false,
-                        false,
-                        false,
-                        true,
-                        steps,
-                        &mut sub_caps,
-                        &mut sub_cap_starts,
-                        &mut sub_reps,
-                        &mut sub_rep_pos,
-                        &mut sub_trail,
-                        &mut sub_choices,
-                    )?.is_some();
-                    if matched == want {
-                        if want {
-                            for idx in 1..caps.len() {
-                                if sub_caps[idx] != caps[idx] {
-                                    trail.push(BrUndo::Cap(idx, caps[idx]));
-                                    caps[idx] = sub_caps[idx];
-                                }
-                                if sub_cap_starts[idx] != cap_starts[idx] {
-                                    trail.push(BrUndo::CapStart(idx, cap_starts[idx]));
-                                    cap_starts[idx] = sub_cap_starts[idx];
-                                }
-                            }
-                        }
-                        pc = after;
-                        continue;
-                    }
-                }
-                BrInst::AnchorStart => {
-                    if pos == 0 || (self.multiline && hay[pos - 1] == b'\n') {
-                        pc += 1;
-                        continue;
-                    }
-                }
-                BrInst::AnchorEnd => {
-                    if pos == hay.len() || (self.multiline && hay[pos] == b'\n') {
-                        pc += 1;
-                        continue;
-                    }
-                }
-                BrInst::WordBound(want) => {
-                    let is_b = prev_is_word(hay, pos, self.pcre) != cur_is_word(hay, pos, self.pcre);
-                    if is_b == want {
-                        pc += 1;
-                        continue;
-                    }
-                }
-                BrInst::Any => {
-                    if let Some((_, adv)) = next_unit(hay, pos) {
-                        pos += adv;
-                        pc += 1;
-                        continue;
-                    }
-                }
-                BrInst::Lit(target) => {
-                    if let Some((ch, adv)) = next_unit(hay, pos) {
-                        if chars_eq(ch, target, self.icase) {
-                            pos += adv;
-                            pc += 1;
-                            continue;
-                        }
-                    }
-                }
-                BrInst::Class(cid) => {
-                    if let Some((ch, adv)) = next_unit(hay, pos) {
-                        let cls = &self.classes[cid];
-                        let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
-                            if self.icase {
-                                let cl = ch.to_ascii_lowercase();
-                                let lol = lo.to_ascii_lowercase();
-                                let hil = hi.to_ascii_lowercase();
-                                (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
-                            } else {
-                                ch >= lo && ch <= hi
-                            }
-                        });
-                        if !hit {
-                            hit = cls.classes.iter().any(|c| c.matches(ch));
-                        }
-                        if hit != cls.neg {
-                            pos += adv;
-                            pc += 1;
-                            continue;
-                        }
-                    }
-                }
-                BrInst::Backref(idx) => {
-                    if let Some(Some((gs, ge))) = caps.get(idx).copied() {
-                        let slice = &hay[gs..ge];
-                        if pos + slice.len() <= hay.len()
-                            && bytes_eq_icase(&hay[pos..pos + slice.len()], slice, self.icase)
+            let prune = require_end_at.is_some_and(|end| pos > end);
+            if !prune {
+                match self.prog[pc] {
+                    BrInst::Match => {
+                        if require_end_at.map_or(true, |end| pos == end)
+                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre))
                         {
-                            pos += slice.len();
+                            if !longest {
+                                return Ok(Some(pos));
+                            }
+                            if best_end.map_or(true, |be| pos > be) {
+                                best_end = Some(pos);
+                                f.best_caps.clear();
+                                f.best_caps.extend_from_slice(&f.caps);
+                            }
+                        }
+                    }
+                    BrInst::Jump(t) => {
+                        pc = t;
+                        continue;
+                    }
+                    BrInst::Split(a, b) => {
+                        f.choices.push(BrChoice { pc: b, pos, trail_len: f.trail.len() });
+                        pc = a;
+                        continue;
+                    }
+                    BrInst::RepInit(slot) => {
+                        f.trail.push(BrUndo::Rep(slot, f.reps[slot], f.rep_pos[slot]));
+                        f.reps[slot] = 0;
+                        f.rep_pos[slot] = usize::MAX;
+                        pc += 1;
+                        continue;
+                    }
+                    BrInst::RepStep { slot, min, max, lazy, body, exit } => {
+                        let count = f.reps[slot];
+                        if !(count > min && pos == f.rep_pos[slot]) {
+                            let can_more = max.map_or(true, |m| count < m);
+                            let can_stop = count >= min;
+                            if can_more && can_stop {
+                                if lazy {
+                                    f.trail.push(BrUndo::Rep(slot, count, f.rep_pos[slot]));
+                                    f.reps[slot] = count + 1;
+                                    f.rep_pos[slot] = pos;
+                                    f.choices.push(BrChoice { pc: body, pos, trail_len: f.trail.len() });
+                                    pc = exit;
+                                } else {
+                                    f.choices.push(BrChoice { pc: exit, pos, trail_len: f.trail.len() });
+                                    f.trail.push(BrUndo::Rep(slot, count, f.rep_pos[slot]));
+                                    f.reps[slot] = count + 1;
+                                    f.rep_pos[slot] = pos;
+                                    pc = body;
+                                }
+                                continue;
+                            } else if can_more {
+                                f.trail.push(BrUndo::Rep(slot, count, f.rep_pos[slot]));
+                                f.reps[slot] = count + 1;
+                                f.rep_pos[slot] = pos;
+                                pc = body;
+                                continue;
+                            } else if can_stop {
+                                pc = exit;
+                                continue;
+                            }
+                        }
+                    }
+                    BrInst::GroupStart(idx) => {
+                        f.trail.push(BrUndo::CapStart(idx, f.cap_starts[idx]));
+                        f.cap_starts[idx] = pos;
+                        pc += 1;
+                        continue;
+                    }
+                    BrInst::GroupEnd(idx) => {
+                        f.trail.push(BrUndo::Cap(idx, f.caps[idx]));
+                        f.caps[idx] = Some((f.cap_starts[idx], pos));
+                        pc += 1;
+                        continue;
+                    }
+                    BrInst::Lookahead { want, body, after } => {
+                        let mut sub_fg = BrFrameGuard::take(f.caps.len(), self.num_reps);
+                        let sub = sub_fg.get_mut();
+                        if self.num_groups > 0 {
+                            sub.caps.copy_from_slice(&f.caps);
+                            sub.cap_starts.copy_from_slice(&f.cap_starts);
+                        }
+                        let matched = self.exec_at(hay, pos, body, None, false, false, true, steps, sub)?.is_some();
+                        if matched == want {
+                            if want && self.num_groups > 0 {
+                                for idx in 1..f.caps.len() {
+                                    if sub.caps[idx] != f.caps[idx] {
+                                        f.trail.push(BrUndo::Cap(idx, f.caps[idx]));
+                                        f.caps[idx] = sub.caps[idx];
+                                    }
+                                    if sub.cap_starts[idx] != f.cap_starts[idx] {
+                                        f.trail.push(BrUndo::CapStart(idx, f.cap_starts[idx]));
+                                        f.cap_starts[idx] = sub.cap_starts[idx];
+                                    }
+                                }
+                            }
+                            pc = after;
+                            continue;
+                        }
+                    }
+                    BrInst::Lookbehind { want, body, after, fixed_len } => {
+                        let mut sub_fg = BrFrameGuard::take(f.caps.len(), self.num_reps);
+                        let sub = sub_fg.get_mut();
+                        let matched = if let Some(flen) = fixed_len {
+                            if pos >= flen && (pos - flen == 0 || (hay[pos - flen] & 0xC0) != 0x80) {
+                                if self.num_groups > 0 {
+                                    sub.caps.copy_from_slice(&f.caps);
+                                    sub.cap_starts.copy_from_slice(&f.cap_starts);
+                                }
+                                self.exec_at(hay, pos - flen, body, Some(pos), false, false, true, steps, sub)?.is_some()
+                            } else {
+                                false
+                            }
+                        } else {
+                            let mut hit = false;
+                            let mut cand = pos;
+                            loop {
+                                if cand == 0 || cand == hay.len() || (hay[cand] & 0xC0) != 0x80 {
+                                    if self.num_groups > 0 {
+                                        sub.caps.copy_from_slice(&f.caps);
+                                        sub.cap_starts.copy_from_slice(&f.cap_starts);
+                                    }
+                                    if self.exec_at(hay, cand, body, Some(pos), false, false, true, steps, sub)?.is_some() {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                                if cand == 0 {
+                                    break;
+                                }
+                                cand -= 1;
+                            }
+                            hit
+                        };
+                        if matched == want {
+                            if want && self.num_groups > 0 {
+                                for idx in 1..f.caps.len() {
+                                    if sub.caps[idx] != f.caps[idx] {
+                                        f.trail.push(BrUndo::Cap(idx, f.caps[idx]));
+                                        f.caps[idx] = sub.caps[idx];
+                                    }
+                                    if sub.cap_starts[idx] != f.cap_starts[idx] {
+                                        f.trail.push(BrUndo::CapStart(idx, f.cap_starts[idx]));
+                                        f.cap_starts[idx] = sub.cap_starts[idx];
+                                    }
+                                }
+                            }
+                            pc = after;
+                            continue;
+                        }
+                    }
+                    BrInst::AnchorStart => {
+                        if pos == 0 || (self.multiline && hay[pos - 1] == b'\n') {
                             pc += 1;
                             continue;
+                        }
+                    }
+                    BrInst::AnchorEnd => {
+                        if pos == hay.len() || (self.multiline && hay[pos] == b'\n') {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::WordBound(want) => {
+                        let is_b = prev_is_word(hay, pos, self.pcre) != cur_is_word(hay, pos, self.pcre);
+                        if is_b == want {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::Any => {
+                        if let Some((_, adv)) = next_unit(hay, pos) {
+                            pos += adv;
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::Lit(target) => {
+                        if let Some((ch, adv)) = next_unit(hay, pos) {
+                            if chars_eq(ch, target, self.icase) {
+                                pos += adv;
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    BrInst::Class(cid) => {
+                        if let Some((ch, adv)) = next_unit(hay, pos) {
+                            let cls = &self.classes[cid];
+                            let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
+                                if self.icase {
+                                    let cl = ch.to_ascii_lowercase();
+                                    let lol = lo.to_ascii_lowercase();
+                                    let hil = hi.to_ascii_lowercase();
+                                    (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
+                                } else {
+                                    ch >= lo && ch <= hi
+                                }
+                            });
+                            if !hit {
+                                hit = cls.classes.iter().any(|c| c.matches(ch));
+                            }
+                            if hit != cls.neg {
+                                pos += adv;
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    BrInst::Backref(idx) => {
+                        if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
+                            let slice = &hay[gs..ge];
+                            if pos + slice.len() <= hay.len()
+                                && bytes_eq_icase(&hay[pos..pos + slice.len()], slice, self.icase)
+                            {
+                                pos += slice.len();
+                                pc += 1;
+                                continue;
+                            }
                         }
                     }
                 }
             }
-            if let Some(ch) = choices.pop() {
-                while trail.len() > ch.trail_len {
-                    match trail.pop().unwrap() {
-                        BrUndo::CapStart(i, v) => cap_starts[i] = v,
-                        BrUndo::Cap(i, v) => caps[i] = v,
+            if let Some(ch) = f.choices.pop() {
+                while f.trail.len() > ch.trail_len {
+                    match f.trail.pop().unwrap() {
+                        BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
+                        BrUndo::Cap(i, v) => f.caps[i] = v,
                         BrUndo::Rep(s, c, p) => {
-                            reps[s] = c;
-                            rep_pos[s] = p;
+                            f.reps[s] = c;
+                            f.rep_pos[s] = p;
                         }
                     }
                 }
@@ -1153,7 +1520,7 @@ impl BackrefRegex {
                 pos = ch.pos;
             } else {
                 if let Some(be) = best_end {
-                    caps.copy_from_slice(&best_caps);
+                    f.caps.copy_from_slice(&f.best_caps);
                     return Ok(Some(be));
                 }
                 return Ok(None);
@@ -1254,7 +1621,7 @@ enum Action {
     ReadFile(String),
     ReadLine(String),
     Exec(Option<String>),
-    List,
+    List(Option<usize>),
     Zap,
     Block(Vec<Cmd>),
     Nop,
@@ -1729,7 +2096,21 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
             'x' => Action::Exchange,
             '=' => Action::LineNum,
             'F' => Action::Filename,
-            'l' => Action::List,
+            'l' => {
+                while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t') {
+                    *pos += 1;
+                }
+                let start_num = *pos;
+                while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+                let width = if *pos > start_num {
+                    chars[start_num..*pos].iter().collect::<String>().parse::<usize>().ok()
+                } else {
+                    None
+                };
+                Action::List(width)
+            }
             'z' => Action::Zap,
             'q' | 'Q' => {
                 if end.is_some() {
@@ -2751,24 +3132,44 @@ impl<'a> ExecState<'a> {
                         self.pat = out_b;
                     }
                 }
-                Action::List => {
-                    let mut s = String::new();
+                Action::List(width_opt) => {
+                    let width = width_opt.unwrap_or(70);
+                    let mut out_s = String::new();
+                    let mut col = 0usize;
+                    let mut push_tok = |tok: &str| {
+                        if width > 0 && col > 0 && col + tok.len() >= width {
+                            out_s.push_str("\\\n");
+                            col = 0;
+                        }
+                        out_s.push_str(tok);
+                        col += tok.len();
+                    };
+                    let mut oct_buf = [0u8; 4];
                     for &b in &self.pat {
                         match b {
-                            b'\\' => s.push_str("\\\\"),
-                            b'\n' => s.push_str("\\n"),
-                            b'\t' => s.push_str("\\t"),
-                            b'\r' => s.push_str("\\r"),
-                            0x07 => s.push_str("\\a"),
-                            0x08 => s.push_str("\\b"),
-                            0x0c => s.push_str("\\f"),
-                            0x0b => s.push_str("\\v"),
-                            0x20..=0x7e => s.push(b as char),
-                            _ => { use std::fmt::Write as _; let _ = write!(s, "\\{:03o}", b); }
+                            b'\\' => push_tok("\\\\"),
+                            b'\n' => push_tok("\\n"),
+                            b'\t' => push_tok("\\t"),
+                            b'\r' => push_tok("\\r"),
+                            0x07 => push_tok("\\a"),
+                            0x08 => push_tok("\\b"),
+                            0x0c => push_tok("\\f"),
+                            0x0b => push_tok("\\v"),
+                            0x20..=0x7e => {
+                                let ch = [b];
+                                push_tok(std::str::from_utf8(&ch).unwrap());
+                            }
+                            _ => {
+                                oct_buf[0] = b'\\';
+                                oct_buf[1] = b'0' + ((b >> 6) & 7);
+                                oct_buf[2] = b'0' + ((b >> 3) & 7);
+                                oct_buf[3] = b'0' + (b & 7);
+                                push_tok(std::str::from_utf8(&oct_buf).unwrap());
+                            }
                         }
                     }
-                    s.push('$');
-                    self.write_line(s.as_bytes(), true).map_err(|e| e.to_string())?;
+                    push_tok("$");
+                    self.write_line(out_s.as_bytes(), true).map_err(|e| e.to_string())?;
                 }
                 Action::Zap => self.pat.clear(),
             }
@@ -3084,7 +3485,8 @@ fn is_re_chunk_safe(fast: &FastRegex) -> bool {
     true
 }
 
-/// Fast 256 KiB chunked in-place ASCII LUT streaming path for single unconditional `y/src/dst/`.
+/// Fast 256 KiB chunked streaming path for single unconditional `y/src/dst/`
+/// (both ASCII in-place LUT and self-synchronizing UTF-8 lead-byte scan).
 #[allow(clippy::too_many_arguments)]
 fn try_fast_trans(
     cmds: &[Cmd],
@@ -3103,15 +3505,93 @@ fn try_fast_trans(
     if c.addr.start.is_some() || c.addr.negate {
         return None;
     }
-    let lut = match &c.action {
-        Action::Trans(tm) => match tm.ascii_lut {
-            Some(l) if l[b'\n' as usize] == b'\n' => l,
-            _ => return None,
-        },
+    let tm = match &c.action {
+        Action::Trans(tm) => tm,
         _ => return None,
     };
+    if let Some(lut) = tm.ascii_lut {
+        if lut[b'\n' as usize] != b'\n' {
+            return None;
+        }
+        let mut stdin = stdin;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut had_read_err = false;
+        let mut unterminated_out = false;
+        for entry in files {
+            let mut raw_rd: File = match entry {
+                None => match stdin.take() {
+                    Some(f) => f,
+                    None => continue,
+                },
+                Some(p) => match sed_open_file(p) {
+                    Ok(f) => f,
+                    Err((true, msg)) => {
+                        let _ = out.flush();
+                        return Some(Err(msg));
+                    }
+                    Err((false, msg)) => {
+                        if abort_on_read_err {
+                            return Some(Err(msg));
+                        }
+                        io.errf(format_args!("sed: {}\n", msg));
+                        had_read_err = true;
+                        continue;
+                    }
+                },
+            };
+            let mut last_byte: Option<u8> = None;
+            loop {
+                let n = match raw_rd.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                };
+                if unterminated_out {
+                    if let Err(e) = out.write_all(b"\n") {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                    unterminated_out = false;
+                }
+                for b in &mut buf[..n] {
+                    *b = lut[*b as usize];
+                }
+                last_byte = Some(buf[n - 1]);
+                if let Err(e) = out.write_all(&buf[..n]) {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+            }
+            if last_byte.is_some_and(|b| b != b'\n') {
+                unterminated_out = true;
+            }
+        }
+        return Some(match out.flush() {
+            Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+            Err(e) if is_broken_pipe(&e) => Ok(141),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    // UTF-8 chunked `y///`: UTF-8 is self-synchronizing (lead bytes never appear as continuation
+    // bytes), so filtering with `lead_hit[256]` skips non-matching bytes at full memory bandwidth.
+    if tm.pairs.iter().any(|&(f, _)| f == '\n') {
+        return None;
+    }
+    let mut lead_hit = [false; 256];
+    let mut rules: Vec<([u8; 4], u8, [u8; 4], u8)> = Vec::with_capacity(tm.pairs.len());
+    for &(fc, tc) in &tm.pairs {
+        let mut fb = [0u8; 4];
+        let fl = fc.encode_utf8(&mut fb).len() as u8;
+        if rules.iter().any(|&(sb, sl, _, _)| sl == fl && sb[..sl as usize] == fb[..fl as usize]) {
+            continue;
+        }
+        let mut tb = [0u8; 4];
+        let tl = tc.encode_utf8(&mut tb).len() as u8;
+        lead_hit[fb[0] as usize] = true;
+        rules.push((fb, fl, tb, tl));
+    }
     let mut stdin = stdin;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut out_chunk: Vec<u8> = Vec::with_capacity(256 * 1024 + 4096);
     let mut had_read_err = false;
     let mut unterminated_out = false;
     for entry in files {
@@ -3136,13 +3616,32 @@ fn try_fast_trans(
                 }
             },
         };
+        let mut valid = 0usize;
+        let mut eof = false;
         let mut last_byte: Option<u8> = None;
-        loop {
-            let n = match raw_rd.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+        while !eof || valid > 0 {
+            while !eof && valid < buf.len() {
+                match raw_rd.read(&mut buf[valid..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => valid += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                }
+            }
+            if valid == 0 {
+                break;
+            }
+            let cut = if eof {
+                valid
+            } else if let Some(nl) = memchr::memrchr(b'\n', &buf[..valid]) {
+                nl + 1
+            } else {
+                // Keep up to 3 trailing bytes in case a multibyte UTF-8 sequence straddles the chunk.
+                let mut c = valid.saturating_sub(3);
+                while c > 0 && (buf[c] & 0xC0) == 0x80 {
+                    c -= 1;
+                }
+                if c == 0 { valid } else { c }
             };
             if unterminated_out {
                 if let Err(e) = out.write_all(b"\n") {
@@ -3150,13 +3649,48 @@ fn try_fast_trans(
                 }
                 unterminated_out = false;
             }
-            for b in &mut buf[..n] {
-                *b = lut[*b as usize];
+            let chunk = &buf[..cut];
+            out_chunk.clear();
+            let mut copy_from = 0usize;
+            let mut i = 0usize;
+            while i < chunk.len() {
+                let b = chunk[i];
+                if !lead_hit[b as usize] {
+                    i += 1;
+                    continue;
+                }
+                let mut matched = false;
+                for &(ref sb, sl, ref tb, tl) in &rules {
+                    let sl = sl as usize;
+                    if sb[0] == b && i + sl <= chunk.len() && chunk[i..i + sl] == sb[..sl] {
+                        out_chunk.extend_from_slice(&chunk[copy_from..i]);
+                        out_chunk.extend_from_slice(&tb[..tl as usize]);
+                        i += sl;
+                        copy_from = i;
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    i += 1;
+                }
             }
-            last_byte = Some(buf[n - 1]);
-            if let Err(e) = out.write_all(&buf[..n]) {
+            let wr = if copy_from == 0 {
+                out.write_all(chunk)
+            } else {
+                out_chunk.extend_from_slice(&chunk[copy_from..]);
+                out.write_all(&out_chunk)
+            };
+            if let Err(e) = wr {
                 return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
             }
+            if !chunk.is_empty() {
+                last_byte = Some(chunk[chunk.len() - 1]);
+            }
+            if cut < valid {
+                buf.copy_within(cut..valid, 0);
+            }
+            valid -= cut;
         }
         if last_byte.is_some_and(|b| b != b'\n') {
             unterminated_out = true;
@@ -4883,6 +5417,179 @@ fn try_fast_range_print(
     })
 }
 
+/// Fast SIMD chunk-skipping path for `sed 'A,Bd'`, `sed 'Nd'`, `sed 'A,+Nd'`, `sed 'A,$d'`.
+#[allow(clippy::too_many_arguments)]
+fn try_fast_range_delete(
+    cmds: &[Cmd],
+    quiet: bool,
+    sep: u8,
+    files: &[Option<PathBuf>],
+    stdin: Option<File>,
+    out: &mut dyn Write,
+    io: &Io,
+    abort_on_read_err: bool,
+) -> Option<Result<i32, String>> {
+    if quiet || sep != b'\n' || cmds.len() != 1 {
+        return None;
+    }
+    let c = &cmds[0];
+    if c.addr.negate || !matches!(c.action, Action::Delete) {
+        return None;
+    }
+    let (start_line, end_line) = match (&c.addr.start, &c.addr.end) {
+        (Some(Addr::Line(a)), None) if *a >= 1 => (*a, *a),
+        (Some(Addr::Line(a)), Some(AddrEnd::Addr(Addr::Line(b)))) if *a >= 1 => (*a, (*b).max(*a)),
+        (Some(Addr::Line(a)), Some(AddrEnd::RelLines(n))) if *a >= 1 => (*a, a.saturating_add(*n)),
+        (Some(Addr::Line(a)), Some(AddrEnd::Addr(Addr::Last))) if *a >= 1 => (*a, usize::MAX),
+        _ => return None,
+    };
+
+    let mut stdin = stdin;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut cur_line: usize = 1;
+    let mut unterminated_out = false;
+    let mut had_read_err = false;
+
+    for entry in files {
+        let (mut rd, is_file): (File, bool) = match entry {
+            None => match stdin.take() {
+                Some(f) => (f, false),
+                None => continue,
+            },
+            Some(p) => match sed_open_file(p) {
+                Ok(f) => (f, true),
+                Err((true, msg)) => {
+                    let _ = out.flush();
+                    return Some(Err(msg));
+                }
+                Err((false, msg)) => {
+                    if abort_on_read_err {
+                        return Some(Err(msg));
+                    }
+                    io.errf(format_args!("sed: {}\n", msg));
+                    had_read_err = true;
+                    continue;
+                }
+            },
+        };
+        if end_line == usize::MAX && cur_line >= start_line && is_file {
+            continue;
+        }
+        let mut line_has_bytes = false;
+        let mut last_emitted_unterm = false;
+        loop {
+            let n = match rd.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+            };
+            if cur_line > end_line {
+                // Past deleted range: copy raw chunks straight to output without scanning newlines.
+                if unterminated_out {
+                    if let Err(e) = out.write_all(b"\n") {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                    unterminated_out = false;
+                }
+                if let Err(e) = out.write_all(&buf[..n]) {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+                last_emitted_unterm = buf[n - 1] != b'\n';
+                line_has_bytes = last_emitted_unterm;
+                continue;
+            }
+            if end_line == usize::MAX && cur_line >= start_line {
+                // Draining stdin for `A,$d`
+                continue;
+            }
+            let mut pos = 0usize;
+            if cur_line < start_line {
+                let mut emit_end = n;
+                for rel in memchr::memchr_iter(b'\n', &buf[..n]) {
+                    cur_line += 1;
+                    if cur_line == start_line {
+                        emit_end = rel + 1;
+                        break;
+                    }
+                }
+                if emit_end > 0 {
+                    if unterminated_out {
+                        if let Err(e) = out.write_all(b"\n") {
+                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        }
+                        unterminated_out = false;
+                    }
+                    if let Err(e) = out.write_all(&buf[..emit_end]) {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                    last_emitted_unterm = buf[emit_end - 1] != b'\n';
+                }
+                pos = emit_end;
+                if cur_line < start_line {
+                    line_has_bytes = pos < n || last_emitted_unterm;
+                    continue;
+                }
+                if pos >= n {
+                    line_has_bytes = false;
+                    continue;
+                }
+            }
+            // Now cur_line is in start_line..=end_line and pos < n.
+            if end_line == usize::MAX {
+                line_has_bytes = false;
+                last_emitted_unterm = false;
+                if is_file {
+                    break;
+                }
+                continue;
+            }
+            let mut skip_end = n;
+            for rel in memchr::memchr_iter(b'\n', &buf[pos..n]) {
+                cur_line += 1;
+                if cur_line > end_line {
+                    skip_end = pos + rel + 1;
+                    break;
+                }
+            }
+            if cur_line <= end_line {
+                line_has_bytes = buf[n - 1] != b'\n';
+                last_emitted_unterm = false;
+                continue;
+            }
+            pos = skip_end;
+            if pos < n {
+                if unterminated_out {
+                    if let Err(e) = out.write_all(b"\n") {
+                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    }
+                    unterminated_out = false;
+                }
+                if let Err(e) = out.write_all(&buf[pos..n]) {
+                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                }
+                last_emitted_unterm = buf[n - 1] != b'\n';
+                line_has_bytes = last_emitted_unterm;
+            } else {
+                line_has_bytes = false;
+                last_emitted_unterm = false;
+            }
+        }
+        if line_has_bytes {
+            if last_emitted_unterm && (cur_line < start_line || cur_line > end_line) {
+                unterminated_out = true;
+            }
+            cur_line += 1;
+        }
+    }
+
+    Some(match out.flush() {
+        Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
+        Err(e) if is_broken_pipe(&e) => Ok(141),
+        Err(e) => Err(e.to_string()),
+    })
+}
+
 /// Fast path for `sed '/re/d'`, `sed '/re/!d'`, `sed -n '/re/p'`, `sed -n '/re/!p'`
 /// (single regex-addressed Delete/Print, newline-delimited). Reuses a single line buffer
 /// and uses SIMD `memchr::memmem::Finder` for literal ASCII patterns.
@@ -5176,6 +5883,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
             let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true)
                 .or_else(|| try_fast_trans(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
                 .or_else(|| try_fast_range_print(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
+                .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
                 .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
             {
                 Some(res) => res,
@@ -5291,6 +5999,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
     let r = match try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
         .or_else(|| try_fast_trans(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
         .or_else(|| try_fast_range_print(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
+        .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
         .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
     {
         Some(res) => res,

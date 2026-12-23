@@ -115,7 +115,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "md5sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Md5, args.to_vec(), io, cwd.to_path_buf())),
         "sha256sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Sha256, args.to_vec(), io, cwd.to_path_buf())),
         "nproc" => Some(small::nproc_with_omp(args, io, tz)),
-        "cmp" => Some(small::cmp(args, io, cwd)),
+        "cmp" => Some(small::cmp_with_locale(args, io, cwd, tz == Some("C"))),
         "find" if !find_needs_subprocess(args) => {
             Some(crate::applets::find::run_inproc_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C")))
         }
@@ -187,7 +187,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
                 Some(s) => Some(s.to_string()),
             }
         }
-        "sed" | "find" | "expr" | "cut" | "nl" | "join" => {
+        "sed" | "find" | "expr" | "cut" | "nl" | "join" | "cmp" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "ls" | "basename" | "dirname" => {

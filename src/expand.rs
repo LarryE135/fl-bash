@@ -535,7 +535,7 @@ impl Shell {
 
     fn try_fast_cmdsub(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<String>> {
         if !sc.assigns.is_empty()
-            || !sc.redirs.is_empty()
+            || sc.redirs.len() > 1
             || sc.words.is_empty()
             || self.opts.xtrace
             || self.opts.nounset
@@ -551,7 +551,15 @@ impl Shell {
             [WordPart::Lit(s)] | [WordPart::SQ(s)] => s.as_str(),
             _ => return Ok(None),
         };
-        if !matches!(cmd, "echo" | "printf" | "basename" | "dirname" | "pwd") {
+        let is_builtin_fast = matches!(cmd, "echo" | "printf" | "basename" | "dirname" | "pwd");
+        let is_small_applet = matches!(
+            cmd,
+            "wc" | "md5sum" | "sha256sum" | "realpath" | "uname" | "whoami" | "nproc" | "date" | "expr"
+        );
+        if !is_builtin_fast && !is_small_applet {
+            return Ok(None);
+        }
+        if is_builtin_fast && !sc.redirs.is_empty() {
             return Ok(None);
         }
         if !self.funcs.is_empty() && self.funcs.contains_key(cmd) {
@@ -559,6 +567,70 @@ impl Shell {
         }
         if !sc.words[1..].iter().all(word_is_pure_for_cmdsub) {
             return Ok(None);
+        }
+        if is_small_applet {
+            if sc.words.len() > 9
+                || !crate::fast::enabled()
+                || !matches!(self.resolve_command(cmd), crate::shell::Resolved::Applet)
+            {
+                return Ok(None);
+            }
+            if let Some(r) = sc.redirs.first() {
+                if r.op != RedirOp::In || !matches!(r.fd, None | Some(0)) || r.fd_var.is_some() || !word_is_pure_for_cmdsub(&r.target) {
+                    return Ok(None);
+                }
+            }
+            let args = self.expand_words(&sc.words[1..], io)?;
+            if args.iter().any(|a| a.starts_with("/dev/"))
+                || (cmd == "wc" && args.iter().any(|a| a.starts_with("--files0-from")))
+                || (cmd == "expr" && args.iter().map(|a| a.len()).sum::<usize>() > 2048)
+            {
+                return Ok(None);
+            }
+            let mut io2 = io.clone();
+            if let Some(r) = sc.redirs.first() {
+                let target = match self.expand_redirect(&r.target, io) {
+                    Ok(t) => t,
+                    Err(crate::shell::RedirErr::Msg(e)) => {
+                        self.errmsg(io, &e);
+                        return Ok(Some(self.finish_subst(vec![], 1, io)));
+                    }
+                    Err(crate::shell::RedirErr::Flow(f)) => return Err(f),
+                };
+                if target.starts_with("/dev/") {
+                    return Ok(None);
+                }
+                match std::fs::File::open(path::resolve(&self.cwd, &target)) {
+                    Ok(f) => io2.fds[0] = Some(std::sync::Arc::new(f)),
+                    Err(e) => {
+                        self.errmsg(io, &format!("{}: {}", target, crate::shell::io_err_text(&e)));
+                        return Ok(Some(self.finish_subst(vec![], 1, io)));
+                    }
+                }
+            } else if matches!(cmd, "wc" | "md5sum" | "sha256sum") {
+                crate::builtins::note_other_reader();
+            }
+            let Ok((mut rd, wr)) = crate::shell::make_pipe() else {
+                return Ok(None);
+            };
+            crate::shell::flush_out();
+            io2.fds[1] = Some(std::sync::Arc::new(wr));
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push(cmd.to_string());
+            argv.extend(args);
+            let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
+            let ctx = crate::fast::applet_ctx(self, cmd, &[]);
+            let st_opt = crate::fast::try_run_stateless(&argv, &self.cwd, ctx.as_deref(), &io2);
+            crate::shell::flush_out();
+            crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
+            drop(io2);
+            let Some(st) = st_opt else {
+                return Ok(None);
+            };
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(128);
+            let _ = rd.read_to_end(&mut buf);
+            return Ok(Some(self.finish_subst(buf, st, io)));
         }
         if matches!(cmd, "basename" | "dirname") {
             if !crate::fast::enabled()
@@ -672,6 +744,27 @@ impl Shell {
             };
         }
         let star = matches!(pe.sub, Subscript::Star);
+        if name == "BASH_ALIASES" {
+            if let Subscript::Index(w) = &pe.sub {
+                let k = self.expand_nosplit(w, io)?;
+                if k.is_empty() {
+                    self.errf(io, format_args!("{}: bad array subscript", name));
+                    return Ok(PVal::Unset);
+                }
+                let val = self.rare.as_deref().and_then(|r| r.aliases.get(&k).cloned());
+                return Ok(val.map_or(PVal::Unset, PVal::Str));
+            }
+            let values: Vec<String> = self
+                .rare
+                .as_deref()
+                .map(|r| {
+                    let mut pairs: Vec<(&String, &String)> = r.aliases.iter().collect();
+                    crate::applets::sort_cold(&mut pairs, |a, b| a.0.cmp(b.0));
+                    pairs.into_iter().map(|(_, v)| v.clone()).collect()
+                })
+                .unwrap_or_default();
+            return Ok(PVal::List(values, u8::from(star)));
+        }
         if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "DIRSTACK") {
             let values = match name {
                 "FUNCNAME" => self.funcname_vec(),
@@ -744,7 +837,7 @@ impl Shell {
                 let n = if matches!(name, "@" | "*") {
                     self.pos.len()
                 } else if matches!(pe.sub, Subscript::At | Subscript::Star)
-                    && !matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "DIRSTACK")
+                    && !matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "DIRSTACK" | "BASH_ALIASES")
                 {
                     match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
                         Some(Value::Arr(m)) => m.len(),
@@ -931,11 +1024,21 @@ impl Shell {
                 }
             }
             ParamOp::Keys => {
-                let keys: Vec<String> = match self.lookup(&pe.name).filter(|v| !v.unset).map(|v| &v.val) {
-                    Some(Value::Arr(m)) => m.keys().map(|k| k.to_string()).collect(),
-                    Some(Value::Assoc(m)) => m.keys().cloned().collect(),
-                    Some(Value::Str(_) | Value::Int(_)) => vec!["0".into()],
-                    None => vec![],
+                let keys: Vec<String> = if pe.name == "BASH_ALIASES" {
+                    let mut ks: Vec<String> = self
+                        .rare
+                        .as_deref()
+                        .map(|r| r.aliases.keys().cloned().collect())
+                        .unwrap_or_default();
+                    crate::applets::sort_strs(&mut ks);
+                    ks
+                } else {
+                    match self.lookup(&pe.name).filter(|v| !v.unset).map(|v| &v.val) {
+                        Some(Value::Arr(m)) => m.keys().map(|k| k.to_string()).collect(),
+                        Some(Value::Assoc(m)) => m.keys().cloned().collect(),
+                        Some(Value::Str(_) | Value::Int(_)) => vec!["0".into()],
+                        None => vec![],
+                    }
                 };
                 self.emit_list(keys, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
                 return Ok(());
@@ -1779,7 +1882,9 @@ impl Shell {
         let start = if absolute { 1 } else { 0 };
         let ncomp = comps.len();
         let globignore_set = self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty());
-        for (ci, comp) in comps.iter().enumerate().skip(start) {
+        let mut ci = start;
+        while ci < ncomp {
+            let comp = &comps[ci];
             let last = ci == ncomp - 1;
             if comp.is_empty() {
                 // trailing slash or '//' : keep directories only (skip empty zero-segment from `**/`)
@@ -1788,11 +1893,29 @@ impl Shell {
                     .filter(|r| !r.is_empty() && path::resolve(&self.cwd, r).is_dir())
                     .map(|r| if r.ends_with('/') { r } else { format!("{}/", r) })
                     .collect();
+                ci += 1;
                 continue;
             }
             let mut p = pattern::compile(comp);
             p.nocase = self.opts.nocaseglob;
             let globstar = self.opts.globstar && comp.len() == 2 && comp.iter().all(|x| x.0 == '*' && !x.1);
+            // Fused `**/PAT` fast path: when `**` is immediately followed by the final non-empty
+            // non-globstar component, match `PAT` during the single `read_dir` walk instead of
+            // calling `read_dir` twice on every directory in the tree.
+            let fused_next = if globstar && ci + 1 == ncomp - 1 {
+                let nc = &comps[ci + 1];
+                let nc_gs = nc.len() == 2 && nc.iter().all(|x| x.0 == '*' && !x.1);
+                if !nc.is_empty() && !nc_gs {
+                    let mut np = pattern::compile(nc);
+                    np.nocase = self.opts.nocaseglob;
+                    let dot_ok_next = nc.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob || globignore_set;
+                    Some((np, dot_ok_next))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut next = vec![];
             for base in &results {
                 if !p.has_magic() {
@@ -1812,31 +1935,110 @@ impl Shell {
                     if !base.is_empty() && !root_native.is_dir() {
                         continue;
                     }
+                    if let Some((ref np, dot_ok_next)) = fused_next {
+                        let dot_dir = self.opts.dotglob;
+                        let mut visited: Vec<std::path::PathBuf> = Vec::new();
+                        let mut stack = vec![(base.clone(), root_native, 0usize)];
+                        let mut sym_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+                        while let Some((d, d_native, depth)) = stack.pop() {
+                            if depth >= 256 {
+                                continue;
+                            }
+                            let Ok(rd) = std::fs::read_dir(&d_native) else {
+                                continue;
+                            };
+                            for entry in rd.flatten() {
+                                let os_name = entry.file_name();
+                                let name = os_name.to_string_lossy();
+                                if name == "." || name == ".." {
+                                    continue;
+                                }
+                                let starts_dot = name.starts_with('.');
+                                let match_leaf = (!starts_dot || dot_ok_next) && np.matches(&name);
+                                let can_descend = !starts_dot || dot_dir;
+                                if !match_leaf && !can_descend {
+                                    continue;
+                                }
+                                let ft = entry.file_type().ok();
+                                let is_sym = ft.as_ref().is_some_and(|t| t.is_symlink());
+                                let is_real_dir = ft.as_ref().is_some_and(|t| t.is_dir() && !t.is_symlink());
+                                if match_leaf {
+                                    next.push(join_glob(&d, &name));
+                                }
+                                if can_descend {
+                                    if is_real_dir {
+                                        let child_native = d_native.join(&os_name);
+                                        let ok_rec = if depth >= 32 {
+                                            match std::fs::canonicalize(&child_native) {
+                                                Ok(canon) => match visited.binary_search(&canon) {
+                                                    Ok(_) => false,
+                                                    Err(pos) => {
+                                                        visited.insert(pos, canon);
+                                                        true
+                                                    }
+                                                },
+                                                Err(_) => true,
+                                            }
+                                        } else {
+                                            true
+                                        };
+                                        if ok_rec {
+                                            stack.push((join_glob(&d, &name), child_native, depth + 1));
+                                        }
+                                    } else if is_sym {
+                                        let child_native = d_native.join(&os_name);
+                                        if child_native.is_dir() {
+                                            // Bash 5.2+: `**` includes symlink-to-dir itself (so `**/PAT`
+                                            // scans 1 level inside it), without recursing deeper through symlinks.
+                                            sym_dirs.push((join_glob(&d, &name), child_native));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (sd, sd_native) in sym_dirs {
+                            if let Ok(rd) = std::fs::read_dir(&sd_native) {
+                                for entry in rd.flatten() {
+                                    let name = entry.file_name().to_string_lossy().into_owned();
+                                    if name == "." || name == ".." || (name.starts_with('.') && !dot_ok_next) {
+                                        continue;
+                                    }
+                                    if np.matches(&name) {
+                                        next.push(join_glob(&sd, &name));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let mut acc = vec![if last && !base.is_empty() { format!("{}/", base.trim_end_matches('/')) } else { base.trim_end_matches('/').to_string() }];
                     if base.is_empty() {
                         acc = vec![String::new()];
                     }
                     let mut visited: Vec<std::path::PathBuf> = Vec::new();
-                    if let Ok(canon) = std::fs::canonicalize(&root_native) {
-                        visited.push(canon);
-                    }
-                    let mut stack = vec![(base.clone(), 0usize)];
-                    while let Some((d, depth)) = stack.pop() {
+                    let mut stack = vec![(base.clone(), root_native, 0usize)];
+                    while let Some((d, d_native, depth)) = stack.pop() {
                         if depth >= 256 {
                             continue;
                         }
-                        for name in self.list_dir(&d) {
-                            if name.starts_with('.') && !self.opts.dotglob {
+                        let Ok(rd) = std::fs::read_dir(&d_native) else {
+                            continue;
+                        };
+                        for entry in rd.flatten() {
+                            let os_name = entry.file_name();
+                            let name = os_name.to_string_lossy();
+                            if name == "." || name == ".." || (name.starts_with('.') && !self.opts.dotglob) {
                                 continue;
                             }
-                            let full = join_glob(&d, &name);
-                            let resolved = path::resolve(&self.cwd, &full);
-                            let is_sym = resolved.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-                            if resolved.is_dir() {
+                            let ft = entry.file_type().ok();
+                            let is_sym = ft.as_ref().is_some_and(|t| t.is_symlink());
+                            let is_real_dir = ft.as_ref().is_some_and(|t| t.is_dir() && !t.is_symlink());
+                            if is_real_dir {
+                                let full = join_glob(&d, &name);
                                 acc.push(full.clone());
-                                // Bash 5.2+: globstar `**` does NOT descend through symbolic links to directories.
-                                if !is_sym {
-                                    let ok_recurse = match std::fs::canonicalize(&resolved) {
+                                let child_native = d_native.join(&os_name);
+                                let ok_recurse = if depth >= 32 {
+                                    match std::fs::canonicalize(&child_native) {
                                         Ok(canon) => match visited.binary_search(&canon) {
                                             Ok(_) => false,
                                             Err(pos) => {
@@ -1845,13 +2047,23 @@ impl Shell {
                                             }
                                         },
                                         Err(_) => true,
-                                    };
-                                    if ok_recurse {
-                                        stack.push((full, depth + 1));
                                     }
+                                } else {
+                                    true
+                                };
+                                if ok_recurse {
+                                    stack.push((full, child_native, depth + 1));
+                                }
+                            } else if is_sym {
+                                let child_native = d_native.join(&os_name);
+                                if child_native.is_dir() {
+                                    // Bash 5.2+: globstar `**` does NOT descend through symbolic links to directories.
+                                    acc.push(join_glob(&d, &name));
+                                } else if last {
+                                    acc.push(join_glob(&d, &name));
                                 }
                             } else if last {
-                                acc.push(full);
+                                acc.push(join_glob(&d, &name));
                             }
                         }
                     }
@@ -1860,22 +2072,30 @@ impl Shell {
                     continue;
                 }
                 let dot_ok = comp.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob || globignore_set;
-                let mut names = self.list_dir(base);
-                crate::applets::sort_strs(&mut names);
-                for name in names {
-                    if name.starts_with('.') && !dot_ok {
-                        continue;
-                    }
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    if p.matches(&name) {
-                        let full = join_glob(base, &name);
-                        if !last && !path::resolve(&self.cwd, &full).is_dir() {
+                let dir_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
+                if let Ok(rd) = std::fs::read_dir(&dir_native) {
+                    let mut matched: Vec<String> = Vec::new();
+                    for entry in rd.flatten() {
+                        let os_name = entry.file_name();
+                        let name = os_name.to_string_lossy();
+                        if name == "." || name == ".." || (name.starts_with('.') && !dot_ok) {
                             continue;
                         }
-                        next.push(full);
+                        if p.matches(&name) {
+                            if !last {
+                                let is_d = match entry.file_type() {
+                                    Ok(ft) if !ft.is_symlink() => ft.is_dir(),
+                                    _ => dir_native.join(&os_name).is_dir(),
+                                };
+                                if !is_d {
+                                    continue;
+                                }
+                            }
+                            matched.push(join_glob(base, &name));
+                        }
                     }
+                    crate::applets::sort_strs(&mut matched);
+                    next.extend(matched);
                 }
             }
             if globstar && next.len() > 1 {
@@ -1886,6 +2106,7 @@ impl Shell {
             if results.is_empty() {
                 break;
             }
+            ci += if fused_next.is_some() { 2 } else { 1 };
         }
         results.retain(|r| !r.is_empty());
         if let Some(gi) = self.get_str("GLOBIGNORE").filter(|g| !g.is_empty()) {
@@ -1898,14 +2119,6 @@ impl Shell {
         crate::applets::sort_strs(&mut results);
         results.dedup();
         results
-    }
-
-    fn list_dir(&self, base: &str) -> Vec<String> {
-        let dir = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
-        match std::fs::read_dir(&dir) {
-            Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect(),
-            Err(_) => vec![],
-        }
     }
 }
 

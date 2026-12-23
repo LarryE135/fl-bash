@@ -1725,7 +1725,11 @@ fn num_key_rc(i: usize) -> Rc<str> {
 struct AwkRegex {
     re: Regex,
     posix_alts: Option<Vec<Regex>>,
+    /// For each branch in `posix_alts`, optional `(first_byte, anchored_re)` used when a
+    /// previous branch already matched at `pos` so later branches only check at `pos`.
+    anchored_alts: Option<Vec<(Option<u8>, Option<Regex>)>>,
     fixed_cap1: Option<(usize, usize)>,
+    cap_locs: RefCell<Option<regex::CaptureLocations>>,
 }
 
 impl AwkRegex {
@@ -1744,8 +1748,29 @@ impl AwkRegex {
         let Some(alts) = self.posix_alts.as_deref() else {
             return self.re.find_at(s, pos).map(|m| (m.start(), m.end()));
         };
+        let anc = self.anchored_alts.as_deref();
         let mut best: Option<(usize, usize)> = None;
-        for b in alts {
+        for (idx, b) in alts.iter().enumerate() {
+            if let Some(cur) = best {
+                if cur.0 == pos {
+                    if let Some((fb, ref are)) = anc.and_then(|v| v.get(idx)) {
+                        if let Some(byte) = fb {
+                            if pos >= s.len() || s.as_bytes()[pos] != *byte {
+                                continue;
+                            }
+                        }
+                        if let Some(are) = are {
+                            if let Some(m) = are.find(&s[pos..]) {
+                                let end = pos + m.end();
+                                if end > cur.1 {
+                                    best = Some((pos, end));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(m) = b.find_at(s, pos) {
                 let cand = (m.start(), m.end());
                 best = match best {
@@ -1875,24 +1900,194 @@ fn awk_single_fixed_cap1(rust_pat: &str, icase: bool) -> Option<(usize, usize)> 
     Some((open, suffix.len()))
 }
 
+fn alt_required_first_byte(alt: &str, icase: bool) -> Option<u8> {
+    if icase {
+        return None;
+    }
+    let mut s = alt;
+    // Strip outer grouping parens (top-level `|` was already expanded by `expand_posix_alts`).
+    while let Some(rest) = s.strip_prefix('(') {
+        if rest.starts_with('?') {
+            return None;
+        }
+        s = rest;
+    }
+    let bs = s.as_bytes();
+    let &b = bs.first()?;
+    if b >= 0x80 || b"^$.[]|()*+?{\\".contains(&b) {
+        return None;
+    }
+    if matches!(bs.get(1), Some(b'?' | b'*' | b'{')) {
+        return None;
+    }
+    Some(b)
+}
+
 fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
     let conv = crate::applets::grep::ere_to_rust(src);
     let re = regex::RegexBuilder::new(&conv)
         .case_insensitive(icase)
         .build()
         .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
-    let posix_alts = if src.contains('|') {
-        crate::applets::grep::expand_posix_alts(src, 16)
-            .and_then(|alts| alts.into_iter().map(|a| compile_re(&a, icase).ok()).collect())
+    let (posix_alts, anchored_alts) = if src.contains('|') {
+        if let Some(alt_strs) = crate::applets::grep::expand_posix_alts(src, 16) {
+            let compiled: Option<Vec<Regex>> = alt_strs.iter().map(|a| compile_re(a, icase).ok()).collect();
+            if let Some(alts) = compiled {
+                let anc: Vec<(Option<u8>, Option<Regex>)> = alt_strs
+                    .iter()
+                    .map(|a| {
+                        let safe = !a.contains('^')
+                            && !a.contains("\\b")
+                            && !a.contains("\\B")
+                            && !a.contains("\\<")
+                            && !a.contains("\\>");
+                        let are = if safe {
+                            let rpat = format!(r"\A(?:{})", crate::applets::grep::ere_to_rust(a));
+                            regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()
+                        } else {
+                            None
+                        };
+                        let fb = if safe { alt_required_first_byte(a, icase) } else { None };
+                        (fb, are)
+                    })
+                    .collect();
+                (Some(alts), Some(anc))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
     let fixed_cap1 = if posix_alts.is_none() {
         awk_single_fixed_cap1(&conv, icase)
     } else {
         None
     };
-    Ok(AwkRegex { re, posix_alts, fixed_cap1 })
+    Ok(AwkRegex { re, posix_alts, anchored_alts, fixed_cap1, cap_locs: RefCell::new(None) })
+}
+
+fn parse_csv_fpat(fpat: &str, icase: bool) -> Option<(u8, u8, bool)> {
+    // Recognizes canonical gawk CSV FPAT: `([^,]*)|("[^"]+")`, `([^,]+)|("[^"]+")` (either order, with or without parens).
+    let (lhs, rhs) = fpat.split_once('|')?;
+    if rhs.contains('|') {
+        return None;
+    }
+    fn strip_p(s: &str) -> &str {
+        s.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(s)
+    }
+    let parse_neg = |s: &str| -> Option<(u8, bool)> {
+        let bs = strip_p(s).as_bytes();
+        if bs.len() != 5 || bs[0] != b'[' || bs[1] != b'^' || bs[3] != b']' {
+            return None;
+        }
+        let allow_empty = match bs[4] {
+            b'*' => true,
+            b'+' => false,
+            _ => return None,
+        };
+        let sep = bs[2];
+        if sep >= 0x80 || matches!(sep, b'^' | b']' | b'\\' | b'-') || (icase && sep.is_ascii_alphabetic()) {
+            return None;
+        }
+        Some((sep, allow_empty))
+    };
+    let parse_quoted = |s: &str| -> Option<u8> {
+        let bs = strip_p(s).as_bytes();
+        if bs.len() != 7 || bs[1] != b'[' || bs[2] != b'^' || bs[4] != b']' || bs[5] != b'+' {
+            return None;
+        }
+        let q = bs[0];
+        if bs[3] != q || bs[6] != q || q >= 0x80 || matches!(q, b'^' | b']' | b'\\' | b'-') || (icase && q.is_ascii_alphabetic()) {
+            return None;
+        }
+        Some(q)
+    };
+    if let (Some((sep, ae)), Some(q)) = (parse_neg(lhs), parse_quoted(rhs)) {
+        if sep != q {
+            return Some((sep, q, ae));
+        }
+    }
+    if let (Some(q), Some((sep, ae))) = (parse_quoted(lhs), parse_neg(rhs)) {
+        if sep != q {
+            return Some((sep, q, ae));
+        }
+    }
+    None
+}
+
+fn parse_ascii_class_plus(fs: &str, icase: bool) -> Option<Box<[bool; 256]>> {
+    let bs = fs.as_bytes();
+    if bs.len() < 4 || bs[0] != b'[' || bs[bs.len() - 2] != b']' || bs[bs.len() - 1] != b'+' {
+        return None;
+    }
+    let body = &bs[1..bs.len() - 2];
+    if body.is_empty() || body[0] == b'^' {
+        return None;
+    }
+    if body.iter().any(|&b| b >= 0x80 || b == b'\\' || b == b']') {
+        return None;
+    }
+    if body.windows(2).any(|w| w == b"[:") {
+        return None;
+    }
+    let mut lut = Box::new([false; 256]);
+    let mut i = 0usize;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == b'-' {
+            let lo = body[i];
+            let hi = body[i + 2];
+            if lo > hi {
+                return None;
+            }
+            for b in lo..=hi {
+                lut[b as usize] = true;
+                if icase && b.is_ascii_alphabetic() {
+                    lut[b.to_ascii_lowercase() as usize] = true;
+                    lut[b.to_ascii_uppercase() as usize] = true;
+                }
+            }
+            i += 3;
+        } else {
+            let b = body[i];
+            lut[b as usize] = true;
+            if icase && b.is_ascii_alphabetic() {
+                lut[b.to_ascii_lowercase() as usize] = true;
+                lut[b.to_ascii_uppercase() as usize] = true;
+            }
+            i += 1;
+        }
+    }
+    Some(lut)
+}
+
+#[inline]
+fn field_slice_lut_fast<'a>(rec: &'a str, target: usize, lut: &[bool; 256]) -> &'a str {
+    if rec.is_empty() || target == 0 {
+        return if target == 0 { rec } else { "" };
+    }
+    let bs = rec.as_bytes();
+    let mut cur = 1usize;
+    let mut pos = 0usize;
+    while cur < target {
+        while pos < bs.len() && !lut[bs[pos] as usize] {
+            pos += 1;
+        }
+        if pos >= bs.len() {
+            return "";
+        }
+        while pos < bs.len() && lut[bs[pos] as usize] {
+            pos += 1;
+        }
+        cur += 1;
+    }
+    let start = pos;
+    while pos < bs.len() && !lut[bs[pos] as usize] {
+        pos += 1;
+    }
+    &rec[start..pos]
 }
 
 #[inline]
@@ -1924,11 +2119,41 @@ struct OrdMap {
     /// When `> 0`, `entries[0..seq_len]` holds exact contiguous keys `"1".."seq_len"` with no
     /// tombstones, enabling zero-allocation, zero-hash in-place reuse across repeated `split()`.
     seq_len: usize,
+    /// When `> 0`, `entries[0..3*match_ngroups]` holds exact contiguous `match(s, r, arr)`
+    /// triplets `(i, i\x1cstart, i\x1clength)` for `0..match_ngroups`, enabling zero-hash
+    /// in-place reuse across repeated `match()` calls and O(1) `arr[i]` reads.
+    match_ngroups: usize,
+    /// Monotonic counter incremented on removals/clears so `for (k in a)` skips per-iteration
+    /// `contains_key` hash probes when the body does not delete from `a`.
+    del_gen: u64,
     /// When `!dense_disabled`, `map` and `entries` are empty and live keys are stored directly
     /// in `dense[i]` for ascending non-negative integer keys `0..dense.len()`.
     dense: Vec<Option<Val>>,
     dense_len: usize,
     dense_disabled: bool,
+}
+
+thread_local! {
+    static MATCH_DEFAULT_KEYS: [[Rc<str>; 3]; 16] = std::array::from_fn(|i| {
+        [
+            Rc::from(i.to_string()),
+            Rc::from(format!("{}\x1cstart", i)),
+            Rc::from(format!("{}\x1clength", i)),
+        ]
+    });
+}
+
+#[inline]
+fn match_default_keys(i: usize) -> [Rc<str>; 3] {
+    if i < 16 {
+        MATCH_DEFAULT_KEYS.with(|tbl| [tbl[i][0].clone(), tbl[i][1].clone(), tbl[i][2].clone()])
+    } else {
+        [
+            Rc::from(i.to_string()),
+            Rc::from(format!("{}\x1cstart", i)),
+            Rc::from(format!("{}\x1clength", i)),
+        ]
+    }
 }
 
 #[inline]
@@ -2002,6 +2227,9 @@ impl OrdMap {
         if !self.dense_disabled {
             return self.dense.get(i).and_then(|o| o.as_ref());
         }
+        if i < self.match_ngroups {
+            return self.entries[i * 3].as_ref().map(|(_, v)| v);
+        }
         let mut buf = [0u8; 24];
         let ks = fmt_u64_stack(i as u64, b'u', &mut buf);
         self.map.get(ks).and_then(|&p| self.entries[p].as_ref().map(|(_, v)| v))
@@ -2013,6 +2241,7 @@ impl OrdMap {
     #[inline]
     fn set_int(&mut self, i: usize, v: Val) {
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if !self.dense_disabled {
             if i < self.dense.len() {
                 if self.dense[i].is_some() {
@@ -2041,6 +2270,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k) {
             if let Some(ref mut e) = self.entries[i] {
                 e.1 = v;
@@ -2054,15 +2284,76 @@ impl OrdMap {
     }
     #[inline]
     fn clear(&mut self) {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
         self.map.clear();
         self.entries.clear();
         self.seq_len = 0;
+        self.match_ngroups = 0;
         self.dense.clear();
         self.dense_len = 0;
         self.dense_disabled = false;
     }
     #[inline]
+    fn clear_for_match(&mut self) {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
+        self.map.clear();
+        self.entries.clear();
+        self.seq_len = 0;
+        self.match_ngroups = 0;
+        self.dense.clear();
+        self.dense_len = 0;
+        self.dense_disabled = true;
+    }
+    /// Populate `match(s, r, arr)` with default `SUBSEP = "\x1c"` when all groups `0..groups.len()`
+    /// matched. Reuses existing `entries` slots and `Rc<String>` buffers in-place with zero hashing.
+    #[inline]
+    fn set_match_groups_default(&mut self, groups: &[(&str, f64, f64)]) {
+        let n = groups.len();
+        if self.dense_disabled && self.match_ngroups == n && self.entries.len() == n * 3 {
+            for (i, &(txt, gs, gl)) in groups.iter().enumerate() {
+                let base = i * 3;
+                if let Some((_, ref mut slot)) = self.entries[base] {
+                    update_val_strnum(slot, txt);
+                }
+                if let Some((_, ref mut slot)) = self.entries[base + 1] {
+                    *slot = Val::Num(gs);
+                }
+                if let Some((_, ref mut slot)) = self.entries[base + 2] {
+                    *slot = Val::Num(gl);
+                }
+            }
+            return;
+        }
+        self.clear_for_match();
+        let need = n * 3;
+        if self.entries.capacity() < need {
+            self.entries.reserve(need - self.entries.len());
+        }
+        if self.map.capacity() < need {
+            self.map.reserve(need - self.map.len());
+        }
+        for (i, &(txt, gs, gl)) in groups.iter().enumerate() {
+            let [k0, ks, kl] = match_default_keys(i);
+            let b = self.entries.len();
+            self.entries.push(Some((k0.clone(), strnum(txt))));
+            self.map.insert(k0, b);
+            self.entries.push(Some((ks.clone(), Val::Num(gs))));
+            self.map.insert(ks, b + 1);
+            self.entries.push(Some((kl.clone(), Val::Num(gl))));
+            self.map.insert(kl, b + 2);
+        }
+        self.match_ngroups = n;
+    }
+    #[inline]
     fn prepare_seq(&mut self) -> usize {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
+        self.match_ngroups = 0;
         if self.dense_disabled {
             self.map.clear();
             self.entries.clear();
@@ -2104,6 +2395,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(rk.as_ref()) {
             if let Some(ref mut e) = self.entries[i] {
                 e.1 = v;
@@ -2120,6 +2412,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k.as_str()) {
             if let Some(ref mut e) = self.entries[i] {
                 e.1 = v;
@@ -2134,6 +2427,7 @@ impl OrdMap {
     #[inline]
     fn update_num_int(&mut self, i: usize, op: &str, r: f64) -> EResult<f64> {
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if !self.dense_disabled {
             if let Some(Some(v)) = self.dense.get_mut(i) {
                 let old = num_of(v);
@@ -2155,6 +2449,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k) {
             if let Some(ref mut e) = self.entries[i] {
                 let old = num_of(&e.1);
@@ -2173,16 +2468,19 @@ impl OrdMap {
     #[inline]
     fn remove(&mut self, k: &str) {
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if !self.dense_disabled {
             if let Some(i) = parse_dense_idx(k) {
                 if i < self.dense.len() && self.dense[i].take().is_some() {
                     self.dense_len -= 1;
+                    self.del_gen = self.del_gen.wrapping_add(1);
                 }
             }
             return;
         }
         if let Some(i) = self.map.remove(k) {
             self.entries[i] = None;
+            self.del_gen = self.del_gen.wrapping_add(1);
         }
     }
     /// `m[k] += d` for a numeric step: (old, new) value; the key is copied only when it is new
@@ -2192,6 +2490,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k) {
             if let Some(ref mut e) = self.entries[i] {
                 let old = num_of(&e.1);
@@ -2210,6 +2509,7 @@ impl OrdMap {
             self.materialize_dense();
         }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k) {
             if let Some(ref mut e) = self.entries[i] {
                 append_val_in_place(&mut e.1, parts, cf);
@@ -2228,20 +2528,38 @@ impl OrdMap {
         self.map.insert(rk, idx);
         v
     }
-    fn keys(&self) -> Vec<Rc<str>> {
+    fn keys_with_idx(&self) -> Vec<(Rc<str>, usize)> {
         if !self.dense_disabled {
             let mut out = Vec::with_capacity(self.dense_len);
             for (i, slot) in self.dense.iter().enumerate() {
                 if slot.is_some() {
-                    out.push(num_key_rc(i));
+                    out.push((num_key_rc(i), usize::MAX));
                 }
             }
             return out;
         }
         let mut out = Vec::with_capacity(self.map.len());
-        for e in &self.entries {
+        for (idx, e) in self.entries.iter().enumerate() {
             if let Some((k, _)) = e {
-                out.push(k.clone());
+                out.push((k.clone(), idx));
+            }
+        }
+        out
+    }
+    fn to_entries_with_idx(&self) -> Vec<(Rc<str>, Val, usize)> {
+        if !self.dense_disabled {
+            let mut out = Vec::with_capacity(self.dense_len);
+            for (i, slot) in self.dense.iter().enumerate() {
+                if let Some(v) = slot {
+                    out.push((num_key_rc(i), v.clone(), usize::MAX));
+                }
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(self.map.len());
+        for (idx, e) in self.entries.iter().enumerate() {
+            if let Some((k, v)) = e {
+                out.push((k.clone(), v.clone(), idx));
             }
         }
         out
@@ -2277,7 +2595,11 @@ impl OrdMap {
         out
     }
     fn set_from_1based_vals(&mut self, vals: Vec<Val>) {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
         self.seq_len = 0;
+        self.match_ngroups = 0;
         self.entries.clear();
         self.map.clear();
         self.dense.clear();
@@ -2582,6 +2904,10 @@ struct Specials {
     ors: usize,
     convfmt: usize,
     ofmt: usize,
+    subsep: usize,
+    rstart: usize,
+    rlength: usize,
+    procinfo: usize,
 }
 
 enum Ctl {
@@ -2647,6 +2973,10 @@ struct Interp<'a> {
     rec_buf: Vec<u8>,
     fmt_buf: String,
     fmt_args: Vec<Val>,
+    fpat_cache: Option<(String, bool, Rc<AwkRegex>, Option<(u8, u8, bool)>)>,
+    fs_cache: Option<(String, bool, Rc<AwkRegex>, Option<Box<[bool; 256]>>)>,
+    /// Active `for (k in arr)` hint: `(var_raw_slot, frame_depth, arr_ptr, entries_idx)`.
+    forin_hint: Option<(u32, usize, usize, usize)>,
     range_on: Vec<bool>,
     rand_seed: f64,
     rng: u64,
@@ -3101,12 +3431,164 @@ impl<'a> Interp<'a> {
         Some(parts)
     }
 
+    #[inline]
+    fn get_cached_fpat(&mut self, fpat: &str, ic: bool) -> Option<(Rc<AwkRegex>, Option<(u8, u8, bool)>)> {
+        if let Some((ref cf, cic, ref re, csv)) = self.fpat_cache {
+            if cic == ic && cf == fpat {
+                return Some((re.clone(), csv));
+            }
+        }
+        let re = self.regex(fpat).ok()?;
+        let csv = parse_csv_fpat(fpat, ic);
+        self.fpat_cache = Some((fpat.to_string(), ic, re.clone(), csv));
+        Some((re, csv))
+    }
+
+    #[inline]
+    fn get_cached_fs(&mut self, fs: &str, ic: bool) -> Option<(Rc<AwkRegex>, bool)> {
+        if let Some((ref cf, cic, ref re, ref lut)) = self.fs_cache {
+            if cic == ic && cf == fs {
+                return Some((re.clone(), lut.is_some()));
+            }
+        }
+        let re = self.regex(fs).ok()?;
+        let lut = parse_ascii_class_plus(fs, ic);
+        let has_lut = lut.is_some();
+        self.fs_cache = Some((fs.to_string(), ic, re.clone(), lut));
+        Some((re, has_lut))
+    }
+
     fn split_fields(&mut self) {
         if self.fields_valid {
             return;
         }
         let rec = std::mem::take(&mut self.fields[0]);
-        if self.field_mode != 0 {
+        if self.field_mode == 1 {
+            let ic = self.icase();
+            let fpat_rc: Option<Rc<String>> = match &self.globals.vals[self.sp.fpat] {
+                Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(s.clone()),
+                _ => None,
+            };
+            let fpat_owned;
+            let fpat: &str = match &fpat_rc {
+                Some(rc) => rc.as_str(),
+                None => {
+                    fpat_owned = self.sget_slot(self.sp.fpat);
+                    &fpat_owned
+                }
+            };
+            if !fpat.is_empty() {
+                let mut n = 0usize;
+                if !rec.is_empty() {
+                    if let Some((r, csv_fast)) = self.get_cached_fpat(fpat, ic) {
+                        let fields = &mut self.fields;
+                        if let Some((sep, quote, allow_empty)) = csv_fast {
+                            let bs = rec.as_bytes();
+                            let mut pos = 0usize;
+                            let mut prev_nonempty = false;
+                            while pos < bs.len() {
+                                let b = bs[pos];
+                                if b == sep {
+                                    if allow_empty {
+                                        if prev_nonempty {
+                                            prev_nonempty = false;
+                                        } else {
+                                            n += 1;
+                                            if n < fields.len() {
+                                                fields[n].clear();
+                                            } else {
+                                                fields.push(String::new());
+                                            }
+                                        }
+                                    } else {
+                                        prev_nonempty = false;
+                                    }
+                                    pos += 1;
+                                    continue;
+                                }
+                                let unq_end = memchr::memchr(sep, &bs[pos..]).map_or(bs.len(), |r| pos + r);
+                                let q_end = if b == quote && pos + 1 < bs.len() && bs[pos + 1] != quote {
+                                    memchr::memchr(quote, &bs[pos + 1..]).map_or(0, |r| pos + 1 + r + 1)
+                                } else {
+                                    0
+                                };
+                                let end = unq_end.max(q_end);
+                                n += 1;
+                                let part = &rec[pos..end];
+                                if n < fields.len() {
+                                    let f = &mut fields[n];
+                                    f.clear();
+                                    f.push_str(part);
+                                } else {
+                                    fields.push(part.to_string());
+                                }
+                                prev_nonempty = end > pos;
+                                pos = end;
+                            }
+                            if allow_empty && !prev_nonempty {
+                                n += 1;
+                                if n < fields.len() {
+                                    fields[n].clear();
+                                } else {
+                                    fields.push(String::new());
+                                }
+                            }
+                        } else {
+                            let mut pos = 0usize;
+                            let mut prev_nonempty = false;
+                            let mut last_end = 0usize;
+                            while pos <= rec.len() {
+                                match r.find_at_posix(&rec, pos) {
+                                    Some((ms, me)) => {
+                                        if ms == me && prev_nonempty && ms == last_end {
+                                            prev_nonempty = false;
+                                            if pos < rec.len() {
+                                                pos += rec[pos..].chars().next().map_or(1, char::len_utf8);
+                                                continue;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        n += 1;
+                                        let part = &rec[ms..me];
+                                        if n < fields.len() {
+                                            let f = &mut fields[n];
+                                            f.clear();
+                                            f.push_str(part);
+                                        } else {
+                                            fields.push(part.to_string());
+                                        }
+                                        prev_nonempty = me > ms;
+                                        last_end = me;
+                                        if me > ms {
+                                            pos = me;
+                                        } else if pos < rec.len() {
+                                            pos += rec[pos..].chars().next().map_or(1, char::len_utf8);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    } else {
+                        n = 1;
+                        if 1 < self.fields.len() {
+                            self.fields[1].clear();
+                            self.fields[1].push_str(&rec);
+                        } else {
+                            self.fields.push(rec.clone());
+                        }
+                    }
+                }
+                self.fields.truncate(n + 1);
+                self.fields[0] = rec;
+                self.nf = n;
+                self.fields_valid = true;
+                return;
+            }
+        } else if self.field_mode != 0 {
             if let Some(parts) = self.split_alt_mode(&rec) {
                 self.fields[0] = rec;
                 self.fields.truncate(1);
@@ -3116,10 +3598,24 @@ impl<'a> Interp<'a> {
                 return;
             }
         }
-        let fs = self.sget_slot(self.sp.fs);
-        let rs_empty = self.sget_slot(self.sp.rs).is_empty();
+        let fs_rc: Option<Rc<String>> = match &self.globals.vals[self.sp.fs] {
+            Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(s.clone()),
+            _ => None,
+        };
+        let fs_owned;
+        let fs: &str = match &fs_rc {
+            Some(rc) => rc.as_str(),
+            None => {
+                fs_owned = self.sget_slot(self.sp.fs);
+                &fs_owned
+            }
+        };
+        let rs_empty = match &self.globals.vals[self.sp.rs] {
+            Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => s.is_empty(),
+            _ => self.sget_slot(self.sp.rs).is_empty(),
+        };
         let ic = self.icase();
-        if !rs_empty && (&*fs == " " || (!ic && fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(&*fs))) {
+        if !rs_empty && (fs == " " || (!ic && fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(fs))) {
             // common cases (default blanks, one plain character): split into the existing
             // field strings, reusing their buffers instead of allocating every field
             let mut n = 0;
@@ -3135,7 +3631,7 @@ impl<'a> Interp<'a> {
                 }
             };
             if !rec.is_empty() {
-                if &*fs == " " {
+                if fs == " " {
                     rec.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|x| !x.is_empty()).for_each(&mut put);
                 } else {
                     let c = fs.chars().next().unwrap();
@@ -3148,7 +3644,114 @@ impl<'a> Interp<'a> {
             self.fields_valid = true;
             return;
         }
-        let parts = self.split_with(&rec, &fs, rs_empty);
+        // Multi-char regex FS with non-empty RS: reuse field buffers in-place (with ASCII LUT fastpath for `[...]+`).
+        if !rs_empty && fs.chars().count() > 1 {
+            if let Some((r, has_lut)) = self.get_cached_fs(fs, ic) {
+                let mut n = 0usize;
+                if !rec.is_empty() {
+                    if has_lut {
+                        let lut = self.fs_cache.as_ref().unwrap().3.as_ref().unwrap().as_ref();
+                        let fields = &mut self.fields;
+                        let bs = rec.as_bytes();
+                        let mut i = 0usize;
+                        let mut start = 0usize;
+                        while i < bs.len() {
+                            if lut[bs[i] as usize] {
+                                n += 1;
+                                let part = &rec[start..i];
+                                if n < fields.len() {
+                                    let f = &mut fields[n];
+                                    f.clear();
+                                    f.push_str(part);
+                                } else {
+                                    fields.push(part.to_string());
+                                }
+                                while i < bs.len() && lut[bs[i] as usize] {
+                                    i += 1;
+                                }
+                                start = i;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        n += 1;
+                        let part = &rec[start..];
+                        if n < fields.len() {
+                            let f = &mut fields[n];
+                            f.clear();
+                            f.push_str(part);
+                        } else {
+                            fields.push(part.to_string());
+                        }
+                    } else if r.posix_alts.is_none() {
+                        let fields = &mut self.fields;
+                        for part in r.re.split(&rec) {
+                            n += 1;
+                            if n < fields.len() {
+                                let f = &mut fields[n];
+                                f.clear();
+                                f.push_str(part);
+                            } else {
+                                fields.push(part.to_string());
+                            }
+                        }
+                    } else {
+                        let fields = &mut self.fields;
+                        let mut last = 0usize;
+                        let mut pos = 0usize;
+                        let mut prev_nonempty = false;
+                        while pos <= rec.len() {
+                            let Some((ms, me)) = r.find_at_posix(&rec, pos) else {
+                                break;
+                            };
+                            if ms == me && prev_nonempty && ms == last {
+                                let next = next_char_boundary(&rec, ms);
+                                if next > rec.len() {
+                                    break;
+                                }
+                                pos = next;
+                                continue;
+                            }
+                            n += 1;
+                            let part = &rec[last..ms];
+                            if n < fields.len() {
+                                let f = &mut fields[n];
+                                f.clear();
+                                f.push_str(part);
+                            } else {
+                                fields.push(part.to_string());
+                            }
+                            prev_nonempty = me > ms;
+                            last = me;
+                            if ms == me {
+                                let next = next_char_boundary(&rec, me);
+                                if next > rec.len() {
+                                    break;
+                                }
+                                pos = next;
+                            } else {
+                                pos = me;
+                            }
+                        }
+                        n += 1;
+                        let part = &rec[last..];
+                        if n < fields.len() {
+                            let f = &mut fields[n];
+                            f.clear();
+                            f.push_str(part);
+                        } else {
+                            fields.push(part.to_string());
+                        }
+                    }
+                }
+                self.fields.truncate(n + 1);
+                self.fields[0] = rec;
+                self.nf = n;
+                self.fields_valid = true;
+                return;
+            }
+        }
+        let parts = self.split_with(&rec, fs, rs_empty);
         self.fields[0] = rec;
         self.fields.truncate(1);
         self.nf = parts.len();
@@ -3435,6 +4038,23 @@ impl<'a> Interp<'a> {
                     if let Some(fb) = fs_byte {
                         return field_slice_fast(&self.fields[0], i, fb);
                     }
+                    // Multi-char `[...]+` ASCII class FS fast path: hop straight to field `i`.
+                    let ic = self.icase();
+                    let fs_rc: Option<Rc<String>> = match &self.globals.vals[self.sp.fs] {
+                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.len() >= 4 && s.starts_with('[') && s.ends_with("]+") => {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(fs_rc) = fs_rc {
+                        let cache_ok = self.fs_cache.as_ref().is_some_and(|(cf, cic, _, _)| *cic == ic && cf == fs_rc.as_str());
+                        if !cache_ok {
+                            let _ = self.get_cached_fs(&fs_rc, ic);
+                        }
+                        if let Some((_, _, _, Some(ref lut))) = self.fs_cache {
+                            return field_slice_lut_fast(&self.fields[0], i, lut);
+                        }
+                    }
                 }
             }
             self.split_fields();
@@ -3558,6 +4178,38 @@ impl<'a> Interp<'a> {
                                     Some(nv) => Ok(nv),
                                     None => {
                                         a.borrow_mut().set_str(k, Val::Uninit);
+                                        Ok(0.0)
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    if let Expr::Var(vn, vslot) = ie {
+                        if vn != "NF" {
+                            let vraw = self.resolve_slot(vn, vslot);
+                            let key_rc = match self.cell_at(vraw) {
+                                Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(Some(s.clone())),
+                                Cell::Untyped | Cell::Scalar(Val::Uninit) => Some(None),
+                                _ => None,
+                            };
+                            if let Some(opt_rc) = key_rc {
+                                let ks = opt_rc.as_deref().map_or("", String::as_str);
+                                let a = self.get_array_at(n, slot)?;
+                                if let Some((hv, hd, ha, hidx)) = self.forin_hint {
+                                    if hv == vraw && hd == self.frames.len() && ha == Rc::as_ptr(&a) as usize {
+                                        let bm = a.borrow();
+                                        if let Some(Some((ek, ev))) = bm.entries.get(hidx) {
+                                            if ek.as_ref() == ks {
+                                                return Ok(num_of(ev));
+                                            }
+                                        }
+                                    }
+                                }
+                                let hit = a.borrow().get(ks).map(num_of);
+                                return match hit {
+                                    Some(nv) => Ok(nv),
+                                    None => {
+                                        a.borrow_mut().set_str(ks, Val::Uninit);
                                         Ok(0.0)
                                     }
                                 };
@@ -3848,6 +4500,38 @@ impl<'a> Interp<'a> {
                                     Some(v) => v,
                                     None => {
                                         a.borrow_mut().set_str(k, Val::Uninit);
+                                        Val::Uninit
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if let Expr::Var(vn, vslot) = ie {
+                        if vn != "NF" {
+                            let vraw = self.resolve_slot(vn, vslot);
+                            let key_rc = match self.cell_at(vraw) {
+                                Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(Some(s.clone())),
+                                Cell::Untyped | Cell::Scalar(Val::Uninit) => Some(None),
+                                _ => None,
+                            };
+                            if let Some(opt_rc) = key_rc {
+                                let ks = opt_rc.as_deref().map_or("", String::as_str);
+                                let a = self.get_array_at(n, slot)?;
+                                if let Some((hv, hd, ha, hidx)) = self.forin_hint {
+                                    if hv == vraw && hd == self.frames.len() && ha == Rc::as_ptr(&a) as usize {
+                                        let bm = a.borrow();
+                                        if let Some(Some((ek, ev))) = bm.entries.get(hidx) {
+                                            if ek.as_ref() == ks {
+                                                return Ok(ev.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                let v = a.borrow().get(ks).cloned();
+                                return Ok(match v {
+                                    Some(v) => v,
+                                    None => {
+                                        a.borrow_mut().set_str(ks, Val::Uninit);
                                         Val::Uninit
                                     }
                                 });
@@ -4774,10 +5458,179 @@ impl<'a> Interp<'a> {
                 Val::Num(n as f64)
             }
             "match" => {
-                let st = s!(0);
                 let Some(pat_expr) = args.get(1) else {
                     return Err(Ctl::Err("match: missing regexp".into()));
                 };
+                let is_default_subsep = match &self.globals.vals[self.sp.subsep] {
+                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => s.as_str() == "\x1c",
+                    _ => false,
+                };
+                // Fast zero-alloc path for `match($k, /re/[, arr])` (most common in line processing).
+                if let (Some(Expr::Field(fe)), Expr::Ere(re_idx)) = (args.first(), pat_expr) {
+                    if let Expr::Num(kf) = **fe {
+                        if kf >= 0.0 {
+                            let ki = kf as usize;
+                            let re = self.reg_at(*re_idx)?;
+                            let arr = match args.get(2) {
+                                Some(Expr::Var(a, slot)) => Some(self.get_array_at(a, slot)?),
+                                _ => None,
+                            };
+                            let subsep_opt = if arr.is_some() && !is_default_subsep {
+                                Some(self.sget_slot(self.sp.subsep))
+                            } else {
+                                None
+                            };
+                            let st = self.field_str(ki);
+                            let is_ascii = st.is_ascii();
+                            let (start, len) = if let Some(arr) = arr {
+                                let mut m = arr.borrow_mut();
+                                if let Some((pre, suf)) = re.fixed_cap1 {
+                                    if let Some(hit) = re.re.find(st) {
+                                        let (ms, me) = (hit.start(), hit.end());
+                                        let (c1s, c1e) = (ms + pre, me - suf);
+                                        let (gs0, gl0, gs1, gl1) = if is_ascii {
+                                            ((ms + 1) as f64, (me - ms) as f64, (c1s + 1) as f64, (c1e - c1s) as f64)
+                                        } else {
+                                            let c0 = st[..ms].chars().count();
+                                            let l0 = st[ms..me].chars().count();
+                                            let c1 = c0 + st[ms..c1s].chars().count();
+                                            let l1 = st[c1s..c1e].chars().count();
+                                            ((c0 + 1) as f64, l0 as f64, (c1 + 1) as f64, l1 as f64)
+                                        };
+                                        if subsep_opt.is_none() {
+                                            m.set_match_groups_default(&[(&st[ms..me], gs0, gl0), (&st[c1s..c1e], gs1, gl1)]);
+                                        } else {
+                                            let subsep = subsep_opt.as_deref().unwrap();
+                                            m.clear_for_match();
+                                            m.set("0".into(), strnum(&st[ms..me]));
+                                            m.set(format!("0{}start", subsep), Val::Num(gs0));
+                                            m.set(format!("0{}length", subsep), Val::Num(gl0));
+                                            m.set("1".into(), strnum(&st[c1s..c1e]));
+                                            m.set(format!("1{}start", subsep), Val::Num(gs1));
+                                            m.set(format!("1{}length", subsep), Val::Num(gl1));
+                                        }
+                                        (gs0, gl0)
+                                    } else {
+                                        if m.len() > 0 {
+                                            m.clear_for_match();
+                                        }
+                                        (0.0, -1.0)
+                                    }
+                                } else if re.posix_alts.is_none() {
+                                    let mut locs = re.cap_locs.borrow_mut().take().unwrap_or_else(|| re.re.capture_locations());
+                                    let hit = re.re.captures_read(&mut locs, st);
+                                    let res = if hit.is_some() {
+                                        let ng = locs.len();
+                                        let mut all_some = subsep_opt.is_none();
+                                        if all_some {
+                                            for i in 0..ng {
+                                                if locs.get(i).is_none() {
+                                                    all_some = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if all_some && ng <= 16 {
+                                            let mut groups: [(&str, f64, f64); 16] = [("", 0.0, 0.0); 16];
+                                            for i in 0..ng {
+                                                let (bs, be) = locs.get(i).unwrap();
+                                                let (gs, gl) = if is_ascii {
+                                                    ((bs + 1) as f64, (be - bs) as f64)
+                                                } else {
+                                                    ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                                };
+                                                groups[i] = (&st[bs..be], gs, gl);
+                                            }
+                                            m.set_match_groups_default(&groups[..ng]);
+                                            (groups[0].1, groups[0].2)
+                                        } else {
+                                            m.clear_for_match();
+                                            let mut full = (0.0, -1.0);
+                                            for i in 0..ng {
+                                                if let Some((bs, be)) = locs.get(i) {
+                                                    let (gs, gl) = if is_ascii {
+                                                        ((bs + 1) as f64, (be - bs) as f64)
+                                                    } else {
+                                                        ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                                    };
+                                                    if i == 0 {
+                                                        full = (gs, gl);
+                                                    }
+                                                    if let Some(ref subsep) = subsep_opt {
+                                                        m.set(i.to_string(), strnum(&st[bs..be]));
+                                                        m.set(format!("{}{}start", i, subsep), Val::Num(gs));
+                                                        m.set(format!("{}{}length", i, subsep), Val::Num(gl));
+                                                    } else {
+                                                        let [k0, ks, kl] = match_default_keys(i);
+                                                        m.set_rc(k0, strnum(&st[bs..be]));
+                                                        m.set_rc(ks, Val::Num(gs));
+                                                        m.set_rc(kl, Val::Num(gl));
+                                                    }
+                                                }
+                                            }
+                                            full
+                                        }
+                                    } else {
+                                        if m.len() > 0 {
+                                            m.clear_for_match();
+                                        }
+                                        (0.0, -1.0)
+                                    };
+                                    *re.cap_locs.borrow_mut() = Some(locs);
+                                    res
+                                } else {
+                                    if let Some(c) = re.captures_posix(st) {
+                                        m.clear_for_match();
+                                        let mut full = (0.0, -1.0);
+                                        for (i, g) in c.iter().enumerate() {
+                                            if let Some(g) = g {
+                                                let (gs, gl) = if is_ascii {
+                                                    ((g.start() + 1) as f64, (g.end() - g.start()) as f64)
+                                                } else {
+                                                    ((st[..g.start()].chars().count() + 1) as f64, g.as_str().chars().count() as f64)
+                                                };
+                                                if i == 0 {
+                                                    full = (gs, gl);
+                                                }
+                                                if let Some(ref subsep) = subsep_opt {
+                                                    m.set(i.to_string(), strnum(g.as_str()));
+                                                    m.set(format!("{}{}start", i, subsep), Val::Num(gs));
+                                                    m.set(format!("{}{}length", i, subsep), Val::Num(gl));
+                                                } else {
+                                                    let [k0, ks, kl] = match_default_keys(i);
+                                                    m.set_rc(k0, strnum(g.as_str()));
+                                                    m.set_rc(ks, Val::Num(gs));
+                                                    m.set_rc(kl, Val::Num(gl));
+                                                }
+                                            }
+                                        }
+                                        full
+                                    } else {
+                                        if m.len() > 0 {
+                                            m.clear_for_match();
+                                        }
+                                        (0.0, -1.0)
+                                    }
+                                }
+                            } else {
+                                match re.find_posix(st) {
+                                    Some((ms, me)) => {
+                                        if is_ascii {
+                                            ((ms + 1) as f64, (me - ms) as f64)
+                                        } else {
+                                            ((st[..ms].chars().count() + 1) as f64, st[ms..me].chars().count() as f64)
+                                        }
+                                    }
+                                    None => (0.0, -1.0),
+                                }
+                            };
+                            self.globals.vals[self.sp.rstart] = Cell::Scalar(Val::Num(start));
+                            self.globals.vals[self.sp.rlength] = Cell::Scalar(Val::Num(len));
+                            return Ok(Val::Num(start));
+                        }
+                    }
+                }
+                let st = s!(0);
                 let simple_span = if !matches!(pat_expr, Expr::Ere(_)) {
                     let pv = self.eval(pat_expr)?;
                     let mut ptmp = String::new();
@@ -4791,25 +5644,35 @@ impl<'a> Interp<'a> {
                 } else {
                     Some((None, Some(self.re_of(pat_expr)?)))
                 };
+                let is_ascii = st.is_ascii();
                 let (start, len) = match simple_span {
                     Some((found, None)) => {
                         let res = match found {
                             Some((bs, be)) => {
-                                let gs = (st[..bs].chars().count() + 1) as f64;
-                                let gl = st[bs..be].chars().count() as f64;
+                                let (gs, gl) = if is_ascii {
+                                    ((bs + 1) as f64, (be - bs) as f64)
+                                } else {
+                                    ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                };
                                 (gs, gl, Some(&st[bs..be]))
                             }
                             None => (0.0, -1.0, None),
                         };
-                        if let Some(Expr::Var(a, _)) = args.get(2) {
-                            let subsep = self.sget("SUBSEP");
-                            let arr = self.get_array(a)?;
+                        if let Some(Expr::Var(a, slot)) = args.get(2) {
+                            let arr = self.get_array_at(a, slot)?;
                             let mut m = arr.borrow_mut();
-                            *m = OrdMap::default();
                             if let Some(ms) = res.2 {
-                                m.set("0".into(), strnum(ms));
-                                m.set(format!("0{}start", subsep), Val::Num(res.0));
-                                m.set(format!("0{}length", subsep), Val::Num(res.1));
+                                if is_default_subsep {
+                                    m.set_match_groups_default(&[(ms, res.0, res.1)]);
+                                } else {
+                                    let subsep = self.sget_slot(self.sp.subsep);
+                                    m.clear_for_match();
+                                    m.set("0".into(), strnum(ms));
+                                    m.set(format!("0{}start", subsep), Val::Num(res.0));
+                                    m.set(format!("0{}length", subsep), Val::Num(res.1));
+                                }
+                            } else if m.len() > 0 {
+                                m.clear_for_match();
                             }
                         }
                         (res.0, res.1)
@@ -4819,39 +5682,58 @@ impl<'a> Interp<'a> {
                             Some((_, Some(r))) => r,
                             _ => self.re_of(pat_expr)?,
                         };
-                        if let Some(Expr::Var(a, _)) = args.get(2) {
-                            let subsep = self.sget("SUBSEP");
-                            let arr = self.get_array(a)?;
+                        if let Some(Expr::Var(a, slot)) = args.get(2) {
+                            let arr = self.get_array_at(a, slot)?;
                             let mut m = arr.borrow_mut();
-                            *m = OrdMap::default();
                             if let Some(c) = re.captures_posix(&st) {
+                                let subsep_opt = if is_default_subsep { None } else { Some(self.sget_slot(self.sp.subsep)) };
+                                m.clear_for_match();
                                 let mut full = (0.0, -1.0);
                                 for (i, g) in c.iter().enumerate() {
                                     if let Some(g) = g {
-                                        let gs = (st[..g.start()].chars().count() + 1) as f64;
-                                        let gl = g.as_str().chars().count() as f64;
+                                        let (gs, gl) = if is_ascii {
+                                            ((g.start() + 1) as f64, (g.end() - g.start()) as f64)
+                                        } else {
+                                            ((st[..g.start()].chars().count() + 1) as f64, g.as_str().chars().count() as f64)
+                                        };
                                         if i == 0 {
                                             full = (gs, gl);
                                         }
-                                        m.set(i.to_string(), strnum(g.as_str()));
-                                        m.set(format!("{}{}start", i, subsep), Val::Num(gs));
-                                        m.set(format!("{}{}length", i, subsep), Val::Num(gl));
+                                        if let Some(ref subsep) = subsep_opt {
+                                            m.set(i.to_string(), strnum(g.as_str()));
+                                            m.set(format!("{}{}start", i, subsep), Val::Num(gs));
+                                            m.set(format!("{}{}length", i, subsep), Val::Num(gl));
+                                        } else {
+                                            let [k0, ks, kl] = match_default_keys(i);
+                                            m.set_rc(k0, strnum(g.as_str()));
+                                            m.set_rc(ks, Val::Num(gs));
+                                            m.set_rc(kl, Val::Num(gl));
+                                        }
                                     }
                                 }
                                 full
                             } else {
+                                if m.len() > 0 {
+                                    m.clear_for_match();
+                                }
                                 (0.0, -1.0)
                             }
                         } else {
                             match re.find_posix(&st) {
-                                Some((ms, me)) => ((st[..ms].chars().count() + 1) as f64, st[ms..me].chars().count() as f64),
+                                Some((ms, me)) => {
+                                    if is_ascii {
+                                        ((ms + 1) as f64, (me - ms) as f64)
+                                    } else {
+                                        ((st[..ms].chars().count() + 1) as f64, st[ms..me].chars().count() as f64)
+                                    }
+                                }
                                 None => (0.0, -1.0),
                             }
                         }
                     }
                 };
-                self.set_var("RSTART", Val::Num(start));
-                self.set_var("RLENGTH", Val::Num(len));
+                self.globals.vals[self.sp.rstart] = Cell::Scalar(Val::Num(start));
+                self.globals.vals[self.sp.rlength] = Cell::Scalar(Val::Num(len));
                 Val::Num(start)
             }
             "sprintf" => {
@@ -5272,6 +6154,18 @@ impl<'a> Interp<'a> {
                                 return Ok(());
                             }
                         }
+                        if let Expr::Index(n, idx, slot) = &**lv {
+                            if let [Expr::Field(fe)] = idx.as_slice() {
+                                if let Expr::Num(kf) = **fe {
+                                    if kf >= 0.0 {
+                                        let a = self.get_array_at(n, slot)?;
+                                        let k = self.field_str(kf as usize);
+                                        a.borrow_mut().add_num(k, *d as f64);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
                     }
                     Expr::Assign(op, lv, rhs) if *op != "=" => {
                         if let Expr::Var(n, slot) = &**lv {
@@ -5513,18 +6407,96 @@ impl<'a> Interp<'a> {
             }
             Stmt::ForIn(var, arr, body) => {
                 let a = self.get_array(arr)?;
-                let keys = a.borrow().keys();
-                for k in keys {
-                    if !a.borrow().contains_key(k.as_ref()) {
+                let sorted_in: Option<String> = match &self.globals.vals[self.sp.procinfo] {
+                    Cell::Array(pi) => {
+                        let bm = pi.borrow();
+                        if bm.len() == 0 {
+                            None
+                        } else {
+                            bm.get("sorted_in").and_then(|v| {
+                                let cf = self.convfmt();
+                                let s = str_of(v, &cf);
+                                if matches!(
+                                    s.as_str(),
+                                    "@ind_str_asc"
+                                        | "@ind_str_desc"
+                                        | "@ind_num_asc"
+                                        | "@ind_num_desc"
+                                        | "@val_type_asc"
+                                        | "@val_type_desc"
+                                        | "@val_str_asc"
+                                        | "@val_str_desc"
+                                        | "@val_num_asc"
+                                        | "@val_num_desc"
+                                ) {
+                                    Some(s)
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                    }
+                    _ => None,
+                };
+                let keys: Vec<(Rc<str>, usize)> = if let Some(how) = sorted_in {
+                    let cf = self.convfmt();
+                    let mut items = a.borrow().to_entries_with_idx();
+                    sort_awk_entries_with_idx(&mut items, &how, &cf);
+                    items.into_iter().map(|(k, _, idx)| (k, idx)).collect()
+                } else {
+                    a.borrow().keys_with_idx()
+                };
+                let start_del_gen = a.borrow().del_gen;
+                let arr_ptr = Rc::as_ptr(&a) as usize;
+                let is_special = special_scalar(var);
+                let var_raw: Option<u32> = if !is_special {
+                    if let Some(fr) = self.frames.last() {
+                        if let Some(pi) = fr.func.param_index(var) {
+                            Some(LOCAL_BIT | (pi as u32))
+                        } else {
+                            Some(self.globals.slot_of(var) as u32)
+                        }
+                    } else {
+                        Some(self.globals.slot_of(var) as u32)
+                    }
+                } else {
+                    None
+                };
+                let depth = self.frames.len();
+                let prev_hint = self.forin_hint;
+                let mut res: EResult<()> = Ok(());
+                for (k, idx) in keys {
+                    if a.borrow().del_gen != start_del_gen && !a.borrow().contains_key(k.as_ref()) {
                         continue;
                     }
-                    self.set_var(var, strnum(&k));
+                    if let Some(raw) = var_raw {
+                        let c = self.cell_at_mut(raw);
+                        if let Cell::Scalar(v) = c {
+                            update_val_strnum(v, &k);
+                        } else {
+                            *c = Cell::Scalar(strnum(&k));
+                        }
+                        self.forin_hint = if idx != usize::MAX {
+                            Some((raw, depth, arr_ptr, idx))
+                        } else {
+                            None
+                        };
+                    } else {
+                        self.set_var(var, strnum(&k));
+                        self.forin_hint = None;
+                    }
                     match self.exec(body) {
                         Err(Ctl::Break) => break,
                         Err(Ctl::Continue) => {}
-                        r => r?,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                        Ok(()) => {}
                     }
                 }
+                self.forin_hint = prev_hint;
+                res?;
             }
             Stmt::Block(v) => {
                 for s in v {
@@ -7200,6 +8172,26 @@ fn sort_awk_vals(items: &mut [Val], how: &str, cf: &str) {
     }
 }
 
+fn sort_awk_entries_with_idx(items: &mut [(Rc<str>, Val, usize)], how: &str, cf: &str) {
+    use std::cmp::Ordering;
+    if how == "@unsorted" {
+        return;
+    }
+    let cmp_f64 = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+    let desc = how.ends_with("_desc");
+    items.sort_by(|(ka, va, _), (kb, vb, _)| {
+        let ord = match how {
+            "@val_type_asc" | "@val_type_desc" => cmp_awk_type_val(va, vb, cf),
+            "@val_num_asc" | "@val_num_desc" => cmp_f64(num_of(va), num_of(vb)).then_with(|| cmp_val_str_noalloc(va, vb, cf)),
+            "@val_str_asc" | "@val_str_desc" => cmp_val_str_noalloc(va, vb, cf),
+            "@ind_num_asc" | "@ind_num_desc" => cmp_f64(str_to_num(ka), str_to_num(kb)).then_with(|| ka.cmp(kb)),
+            "@ind_str_asc" | "@ind_str_desc" => ka.cmp(kb),
+            _ => cmp_awk_type_val(va, vb, cf),
+        };
+        if desc { ord.reverse() } else { ord }
+    });
+}
+
 fn sort_awk_entries(items: &mut [(Rc<str>, Val)], how: &str, cf: &str) {
     use std::cmp::Ordering;
     if how == "@unsorted" {
@@ -7428,6 +8420,9 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         rec_buf: Vec::new(),
         fmt_buf: String::new(),
         fmt_args: Vec::new(),
+        fpat_cache: None,
+        fs_cache: None,
+        forin_hint: None,
         range_on: vec![false; prog.rules.len()],
         rand_seed: 0.0,
         rng: 0x2545F4914F6CDD1D,
@@ -7461,6 +8456,8 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
     }
     g.insert("ARGV".into(), Cell::Array(argv));
     g.insert("ARGC".into(), Cell::Scalar(Val::Num((files.len() + 1) as f64)));
+    let procinfo: Arr = Rc::new(RefCell::new(OrdMap::default()));
+    g.insert("PROCINFO".into(), Cell::Array(procinfo));
     it.sp = Specials {
         nr: g.slot_of("NR"),
         fnr: g.slot_of("FNR"),
@@ -7474,6 +8471,10 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         ors: g.slot_of("ORS"),
         convfmt: g.slot_of("CONVFMT"),
         ofmt: g.slot_of("OFMT"),
+        subsep: g.slot_of("SUBSEP"),
+        rstart: g.slot_of("RSTART"),
+        rlength: g.slot_of("RLENGTH"),
+        procinfo: g.slot_of("PROCINFO"),
     };
     let g = &mut it.globals;
     if let Some(f) = fs {

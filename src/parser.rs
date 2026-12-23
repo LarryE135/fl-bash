@@ -32,10 +32,18 @@ pub struct Parser {
     pending: Vec<PendingHeredoc>,
     warnings: Vec<(usize, String)>,
     line_memo: (usize, usize),
+    start_line: usize,
     extglob_memo: (usize, bool),
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
     in_cond: bool,
     depth: usize,
+    aliases: Option<rustc_hash::FxHashMap<String, String>>,
+    /// Stack of currently-expanding aliases: `(name, end_pos_in_s, trailing_blank)`.
+    active_aliases: Vec<(String, usize, bool)>,
+    /// True when parsing an incremental stdin buffer before real EOF.
+    eof_is_incomplete: bool,
+    /// True when `skip_blanks` just consumed a `\\\n` line continuation at end of buffer.
+    trailing_cont: bool,
 }
 
 const MAX_PARSE_DEPTH: usize = 256;
@@ -95,15 +103,240 @@ pub fn parse_subscript(src: &str) -> PResult<Word> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
+        Self::new_with_line(src, 1)
+    }
+
+    pub fn new_with_line(src: &str, start_line: usize) -> Parser {
         Parser {
             s: src.chars().collect(),
             pos: 0,
             pending: vec![],
             warnings: vec![],
-            line_memo: (0, 1),
+            line_memo: (0, start_line),
+            start_line,
             extglob_memo: (0, false),
             in_cond: false,
             depth: 0,
+            aliases: None,
+            active_aliases: vec![],
+            eof_is_incomplete: false,
+            trailing_cont: false,
+        }
+    }
+
+    pub fn set_aliases(&mut self, map: Option<rustc_hash::FxHashMap<String, String>>) {
+        self.aliases = map;
+    }
+
+    pub fn set_eof_is_incomplete(&mut self, v: bool) {
+        self.eof_is_incomplete = v;
+    }
+
+    pub fn take_warnings(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    fn pop_finished_aliases(&mut self) -> bool {
+        let mut had_trailing_blank = false;
+        while let Some((_, end, tb)) = self.active_aliases.last() {
+            if self.pos >= *end {
+                let tb = *tb;
+                self.active_aliases.pop();
+                if tb {
+                    had_trailing_blank = true;
+                }
+            } else {
+                break;
+            }
+        }
+        had_trailing_blank
+    }
+
+    fn try_expand_alias_once(&mut self) -> bool {
+        if self.aliases.is_none() {
+            return false;
+        }
+        self.skip_blanks();
+        let _ = self.pop_finished_aliases();
+        let start = self.pos;
+        let mut i = start;
+        while i < self.s.len() {
+            let c = self.s[i];
+            if is_meta(c) || matches!(c, '\'' | '"' | '\\' | '$' | '`' | '=' | '/') {
+                break;
+            }
+            i += 1;
+        }
+        if i == start || (i < self.s.len() && !is_meta(self.s[i])) {
+            return false;
+        }
+        let word: String = self.s[start..i].iter().collect();
+        if self.active_aliases.len() >= 64 || self.active_aliases.iter().any(|(n, _, _)| n == &word) {
+            return false;
+        }
+        let Some(repl) = self.aliases.as_ref().and_then(|m| m.get(&word)).cloned() else {
+            return false;
+        };
+        let repl_chars: Vec<char> = repl.chars().collect();
+        let old_len = i - start;
+        let new_len = repl_chars.len();
+        let delta = new_len as isize - old_len as isize;
+        let trailing_blank = repl_chars.last().is_some_and(|c| *c == ' ' || *c == '\t');
+        self.s.splice(start..i, repl_chars);
+        for (_, end, _) in &mut self.active_aliases {
+            if *end >= start {
+                *end = (*end as isize + delta).max(0) as usize;
+            }
+        }
+        self.active_aliases.push((word, start + new_len, trailing_blank));
+        // Reset line memo if it pointed past the splice site
+        if self.line_memo.0 > start {
+            self.line_memo = (0, self.start_line);
+        }
+        true
+    }
+
+    fn expand_aliases_at_cmd(&mut self) {
+        if self.aliases.is_none() {
+            return;
+        }
+        while self.try_expand_alias_once() {}
+    }
+
+    fn flush_pending_eof(&mut self) -> PResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.eof_is_incomplete {
+            return Err(ParseError {
+                msg: "syntax error: unexpected end of file".into(),
+                line: self.line(),
+                incomplete: true,
+            });
+        }
+        let pend = std::mem::take(&mut self.pending);
+        let warn_line = self.eof_warn_line();
+        for h in pend {
+            let _ = h.slot.set(Word { parts: vec![] });
+            self.warnings.push((
+                warn_line,
+                format!("warning: here-document at line {} delimited by end-of-file (wanted `{}')", h.line, h.delim),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parse one complete top-level logical line (all `;`/`&`-separated items up to `\n` or EOF),
+    /// matching Bash's incremental line-by-line parse-then-execute semantics.
+    pub fn parse_next_line(&mut self) -> PResult<Option<Vec<ListItem>>> {
+        self.trailing_cont = false;
+        self.skip_ws_nl()?;
+        if self.pos >= self.s.len() {
+            if self.eof_is_incomplete && self.trailing_cont {
+                return Err(ParseError {
+                    msg: "syntax error: unexpected end of file".into(),
+                    line: self.line(),
+                    incomplete: true,
+                });
+            }
+            self.flush_pending_eof()?;
+            return Ok(None);
+        }
+        let mut items = vec![];
+        loop {
+            self.skip_blanks();
+            self.expand_aliases_at_cmd();
+            self.skip_blanks();
+            match self.peek() {
+                None => {
+                    if self.eof_is_incomplete && (self.trailing_cont || !self.pending.is_empty()) {
+                        return Err(ParseError {
+                            msg: "syntax error: unexpected end of file".into(),
+                            line: self.line(),
+                            incomplete: true,
+                        });
+                    }
+                    self.flush_pending_eof()?;
+                    break;
+                }
+                Some('\n') => {
+                    self.eat_newline()?;
+                    break;
+                }
+                _ => {}
+            }
+            if self.at_list_end() {
+                return Err(self.unexpected());
+            }
+            let cmd = self.parse_and_or()?;
+            self.skip_blanks();
+            let mut background = false;
+            match self.peek() {
+                Some('&') if self.peek_at(1) != Some('&') && self.peek_at(1) != Some('>') => {
+                    self.pos += 1;
+                    background = true;
+                    self.skip_blanks();
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
+                    if self.peek() == Some('\n') {
+                        self.eat_newline()?;
+                        break;
+                    }
+                    if self.pos >= self.s.len() {
+                        if self.eof_is_incomplete && (self.trailing_cont || !self.pending.is_empty()) {
+                            return Err(ParseError {
+                                msg: "syntax error: unexpected end of file".into(),
+                                line: self.line(),
+                                incomplete: true,
+                            });
+                        }
+                        self.flush_pending_eof()?;
+                        break;
+                    }
+                }
+                Some(';') if self.peek_at(1) != Some(';') && self.peek_at(1) != Some('&') => {
+                    self.pos += 1;
+                    self.skip_blanks();
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
+                    if self.peek() == Some('\n') {
+                        self.eat_newline()?;
+                        break;
+                    }
+                    if self.pos >= self.s.len() {
+                        if self.eof_is_incomplete && (self.trailing_cont || !self.pending.is_empty()) {
+                            return Err(ParseError {
+                                msg: "syntax error: unexpected end of file".into(),
+                                line: self.line(),
+                                incomplete: true,
+                            });
+                        }
+                        self.flush_pending_eof()?;
+                        break;
+                    }
+                }
+                Some('\n') => {
+                    self.eat_newline()?;
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
+                    break;
+                }
+                None => {
+                    if self.eof_is_incomplete && (self.trailing_cont || !self.pending.is_empty()) {
+                        return Err(ParseError {
+                            msg: "syntax error: unexpected end of file".into(),
+                            line: self.line(),
+                            incomplete: true,
+                        });
+                    }
+                    self.flush_pending_eof()?;
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
+                    break;
+                }
+                _ => return Err(self.unexpected()),
+            }
+        }
+        if items.is_empty() {
+            self.parse_next_line()
+        } else {
+            Ok(Some(items))
         }
     }
 
@@ -161,7 +394,7 @@ impl Parser {
 
     fn line(&mut self) -> usize {
         let (mp, ml) = self.line_memo;
-        let (start, mut line) = if self.pos >= mp { (mp, ml) } else { (0, 1) };
+        let (start, mut line) = if self.pos >= mp { (mp, ml) } else { (0, self.start_line) };
         for i in start..self.pos.min(self.s.len()) {
             if self.s[i] == '\n' {
                 line += 1;
@@ -226,8 +459,18 @@ impl Parser {
         loop {
             match self.peek() {
                 Some(' ') | Some('\t') | Some('\r') => self.pos += 1,
-                Some('\\') if self.peek_at(1) == Some('\n') => self.pos += 2,
-                Some('\\') if self.peek_at(1) == Some('\r') && self.peek_at(2) == Some('\n') => self.pos += 3,
+                Some('\\') if self.peek_at(1) == Some('\n') => {
+                    self.pos += 2;
+                    if self.pos >= self.s.len() {
+                        self.trailing_cont = true;
+                    }
+                }
+                Some('\\') if self.peek_at(1) == Some('\r') && self.peek_at(2) == Some('\n') => {
+                    self.pos += 3;
+                    if self.pos >= self.s.len() {
+                        self.trailing_cont = true;
+                    }
+                }
                 Some('#') => {
                     while let Some(c) = self.peek() {
                         if c == '\n' {
@@ -295,6 +538,13 @@ impl Parser {
                 body.push('\n');
             }
             if !found {
+                if self.eof_is_incomplete {
+                    return Err(ParseError {
+                        msg: "syntax error: unexpected end of file".into(),
+                        line: self.line(),
+                        incomplete: true,
+                    });
+                }
                 let warn_line = self.eof_warn_line();
                 self.warnings.push((
                     warn_line,
@@ -345,38 +595,37 @@ impl Parser {
         let mut items = vec![];
         loop {
             self.skip_ws_nl()?;
+            self.expand_aliases_at_cmd();
+            self.skip_ws_nl()?;
             if self.pos >= self.s.len() || stop(self) || self.at_list_end() {
                 break;
             }
             let cmd = self.parse_and_or()?;
             self.skip_blanks();
             let mut background = false;
-            let nl_after = match self.peek() {
+            match self.peek() {
                 Some('&') if self.peek_at(1) != Some('&') && self.peek_at(1) != Some('>') => {
                     self.pos += 1;
                     background = true;
                     self.skip_blanks();
-                    matches!(self.peek(), Some('\n') | None)
                 }
                 Some(';') if self.peek_at(1) != Some(';') && self.peek_at(1) != Some('&') => {
                     self.pos += 1;
                     self.skip_blanks();
-                    matches!(self.peek(), Some('\n') | None)
                 }
                 Some('\n') => {
                     self.eat_newline()?;
-                    true
                 }
-                None => true,
+                None => {}
                 _ => {
-                    items.push(ListItem { cmd: Arc::new(cmd), background, nl_after: true });
+                    items.push(ListItem { cmd: Arc::new(cmd), background });
                     if stop(self) || self.at_list_end() {
                         break;
                     }
                     return Err(self.unexpected());
                 }
-            };
-            items.push(ListItem { cmd: Arc::new(cmd), background, nl_after });
+            }
+            items.push(ListItem { cmd: Arc::new(cmd), background });
         }
         Ok(Program { items })
     }
@@ -403,6 +652,7 @@ impl Parser {
             };
             self.pos += 2;
             self.skip_ws_nl()?;
+            self.expand_aliases_at_cmd();
             rest.push((op, self.parse_pipeline()?));
         }
         Ok(AndOr { first, rest })
@@ -410,6 +660,7 @@ impl Parser {
 
     fn parse_pipeline(&mut self) -> PResult<Pipeline> {
         self.skip_blanks();
+        self.expand_aliases_at_cmd();
         let mut negate = false;
         let mut time = None;
         loop {
@@ -423,12 +674,14 @@ impl Parser {
                 }
                 time = Some(posix || time == Some(true));
                 self.skip_blanks();
+                self.expand_aliases_at_cmd();
                 continue;
             }
             if self.at_keyword("!") {
                 self.pos += 1;
                 negate = !negate;
                 self.skip_blanks();
+                self.expand_aliases_at_cmd();
                 continue;
             }
             break;
@@ -450,6 +703,7 @@ impl Parser {
                     }
                 }
                 self.skip_ws_nl()?;
+                self.expand_aliases_at_cmd();
                 cmds.push(Arc::new(self.parse_command()?));
             } else {
                 break;
@@ -1068,11 +1322,21 @@ impl Parser {
                     sc.assigns.push(a);
                     continue;
                 }
-            } else if decl {
-                if let Some(a) = self.try_assignment()? {
-                    sc.words.push(Word::lit(&a.name));
-                    sc.decl_assigns.push((sc.words.len() - 1, a));
+                if self.try_expand_alias_once() {
+                    self.expand_aliases_at_cmd();
                     continue;
+                }
+            } else {
+                if self.pop_finished_aliases() {
+                    self.expand_aliases_at_cmd();
+                    continue;
+                }
+                if decl {
+                    if let Some(a) = self.try_assignment()? {
+                        sc.words.push(Word::lit(&a.name));
+                        sc.decl_assigns.push((sc.words.len() - 1, a));
+                        continue;
+                    }
                 }
             }
             match self.read_word(false)? {

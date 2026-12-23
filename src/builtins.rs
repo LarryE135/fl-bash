@@ -152,13 +152,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             if src.trim().is_empty() {
                 return Ok(0);
             }
-            return match crate::parser::parse_script(&src) {
-                Ok(p) => sh.run_program_top(&p, io, false),
-                Err(e) => {
-                    sh.err_kv(io, "eval", &(e.msg));
-                    Ok(2)
-                }
-            };
+            return sh.run_source_incremental(&src, io, false, false, Some("eval"));
         }
         "source" | "." => return source(sh, args, io),
         "test" => {
@@ -217,7 +211,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
             }
             0
         }
-        "alias" | "unalias" | "enable" => 0,
+        "alias" => alias_builtin(sh, args, io),
+        "unalias" => unalias_builtin(sh, args, io),
+        "enable" => 0,
         "caller" => caller_builtin(sh, args, io),
         "times" => times_builtin(io),
         "ulimit" => ulimit_builtin(sh, args, io),
@@ -3008,7 +3004,36 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             }
         }
         if let Some(a) = assign {
-            match sh.do_assign(a.get(), io, global)? {
+            let mut reparsed_prog: Option<crate::ast::Program> = None;
+            if (flags_on.contains('a') || flags_on.contains('A')) && a.get().index.is_none() {
+                if let crate::ast::AssignValue::Scalar(w) = &a.get().value {
+                    let s = sh.expand_nosplit(w, io)?;
+                    if s.starts_with('(') && s.ends_with(')') {
+                        let eq = if a.get().append { "+=" } else { "=" };
+                        let src = format!("{}{}{}", name, eq, s);
+                        if let Ok(prog) = crate::parser::parse_script(&src) {
+                            let is_arr = prog.items.first().and_then(|it| {
+                                if let crate::ast::Command::Simple(sc) = &*it.cmd.first.cmds[0] {
+                                    sc.assigns.first().map(|pa| matches!(pa.value, crate::ast::AssignValue::Array(_)))
+                                } else {
+                                    None
+                                }
+                            }).unwrap_or(false);
+                            if is_arr {
+                                reparsed_prog = Some(prog);
+                            }
+                        }
+                    }
+                }
+            }
+            let assign_ref = match &reparsed_prog {
+                Some(prog) => {
+                    let crate::ast::Command::Simple(sc) = &*prog.items[0].cmd.first.cmds[0] else { unreachable!() };
+                    &sc.assigns[0]
+                }
+                None => a.get(),
+            };
+            match sh.do_assign(assign_ref, io, global)? {
                 Ok(()) => {}
                 Err(e) => {
                     // an integer variable's arithmetic failing ends the script like bash
@@ -3128,7 +3153,7 @@ fn describe_var(name: &str, v: &Var) -> String {
 // ------------------------------------------------------------------ set
 
 // Prefix '+' = default on, '-' = default off (packed into one &str to avoid static pointer/reloc tables).
-const SHOPT_MISC: &str = "-extglob -expand_aliases +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath +globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation +progcomp_alias -restricted_shell";
+const SHOPT_MISC: &str = "-extglob +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath +globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation +progcomp_alias -restricted_shell";
 
 pub fn shopt_is_enabled(opts: &crate::shell::Opts, name: &str) -> bool {
     match name {
@@ -3143,6 +3168,7 @@ pub fn shopt_is_enabled(opts: &crate::shell::Opts, name: &str) -> bool {
         "localvar_unset" => opts.localvar_unset,
         "varredir_close" => opts.varredir_close,
         "xpg_echo" => opts.xpg_echo,
+        "expand_aliases" => opts.expand_aliases,
         _ => match SHOPT_MISC.split(' ').find(|e| &e[1..] == name) {
             Some(entry) => (entry.as_bytes()[0] == b'+') ^ opts.misc_shopt.iter().any(|x| x == name),
             None => false,
@@ -3206,6 +3232,7 @@ pub fn bashopts_string(sh: &Shell) -> String {
         ("nullglob", sh.opts.nullglob),
         ("varredir_close", sh.opts.varredir_close),
         ("xpg_echo", sh.opts.xpg_echo),
+        ("expand_aliases", sh.opts.expand_aliases),
     ] {
         if v { names.push(n); }
     }
@@ -3395,6 +3422,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             ("nullglob", sh.opts.nullglob),
             ("varredir_close", sh.opts.varredir_close),
             ("xpg_echo", sh.opts.xpg_echo),
+            ("expand_aliases", sh.opts.expand_aliases),
         ];
         for e in SHOPT_MISC.split(' ') {
             let n = &e[1..];
@@ -3425,6 +3453,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             "localvar_unset" => Some(&mut sh.opts.localvar_unset),
             "varredir_close" => Some(&mut sh.opts.varredir_close),
             "xpg_echo" => Some(&mut sh.opts.xpg_echo),
+            "expand_aliases" => Some(&mut sh.opts.expand_aliases),
             _ => None,
         };
         let v = if let Some(s) = slot {
@@ -3500,13 +3529,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         source: std::sync::Arc::from(file.as_str()),
         call_line: sh.line,
     });
-    let mut r = match crate::parser::parse_script(&src) {
-        Ok(prog) => sh.run_program_top(&prog, io, true),
-        Err(e) => {
-            sh.errf(io, format_args!("{}: line {}: {}", file, e.line, e.msg));
-            Ok(2)
-        }
-    };
+    let mut r = sh.run_source_incremental(&src, io, true, false, Some(file));
     if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_))) {
         if let Ok(s) = &r {
             sh.status = *s;
@@ -4834,6 +4857,19 @@ thread_local! {
 }
 
 fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    if args.len() <= 16 {
+        let mut buf = [""; 16];
+        for (i, a) in args.iter().enumerate() {
+            buf[i] = a.as_str();
+        }
+        read_fast(sh, &buf[..args.len()], None, io)
+    } else {
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        read_fast(sh, &refs, None, io)
+    }
+}
+
+pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: &Io) -> R<i32> {
     let mut timeout: Option<std::time::Duration> = None;
     let mut raw = false;
     let mut prompt: Option<&str> = None;
@@ -4844,10 +4880,12 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let mut fd = 0usize;
     let mut has_u = false;
     let mut first_name: Option<&str> = None;
-    let mut extra_names: Vec<&str> = Vec::new();
+    let mut extra_buf = [""; 16];
+    let mut extra_len = 0usize;
+    let mut extra_spill: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let a = args[i].as_str();
+        let a = args[i];
         if a.starts_with('-') && a.len() > 1 && first_name.is_none() {
             if a == "-r" {
                 raw = true;
@@ -4863,7 +4901,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                         Some(&a[k + 1..])
                     } else {
                         *i += 1;
-                        args.get(*i).map(|s| s.as_str())
+                        args.get(*i).copied()
                     }
                 };
                 match b {
@@ -4931,11 +4969,18 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             }
         } else if first_name.is_none() {
             first_name = Some(a);
+        } else if extra_len < extra_buf.len() {
+            extra_buf[extra_len] = a;
+            extra_len += 1;
         } else {
-            extra_names.push(a);
+            extra_spill.push(a);
         }
         i += 1;
     }
+    let total_extra = extra_len + extra_spill.len();
+    let extra_at = |idx: usize| -> &str {
+        if idx < extra_len { extra_buf[idx] } else { extra_spill[idx - extra_len] }
+    };
     // bash checks the names before reading: `-a` takes a plain name, the others may also be
     // `name[SUB]` (SUB is evaluated when the value is assigned)
     if let Some(a) = arr {
@@ -4944,7 +4989,15 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             return Ok(1);
         }
     }
-    for n in first_name.iter().chain(extra_names.iter()) {
+    for idx in 0..=total_extra {
+        let n = if idx == 0 {
+            match first_name {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            extra_at(idx - 1)
+        };
         let ok = crate::parser::is_name(n) || crate::expand::split_subscripted(n).is_some_and(|(_, sub)| !sub.is_empty());
         if !ok {
             sh.errf(io, format_args!("read: `{}': not a valid identifier", n));
@@ -5076,10 +5129,11 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 
     // Zero-allocation fast path for the 99% case: single target variable (or REPLY), no -a, no escapes,
     // and IFS contains only whitespace (non-whitespace IFS needs single-trailing-delim stripping).
+    let eff_ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
     let fast_ifs_ok = first_name.is_none()
         || exact
-        || sh.ifs_str().chars().all(|c| matches!(c, ' ' | '\t' | '\n'));
-    if arr.is_none() && extra_names.is_empty() && escaped_positions.is_empty() && fast_ifs_ok {
+        || eff_ifs.chars().all(|c| matches!(c, ' ' | '\t' | '\n'));
+    if arr.is_none() && total_extra == 0 && escaped_positions.is_empty() && fast_ifs_ok {
         let mut slice_end = buf.len();
         if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
             slice_end -= 1;
@@ -5096,7 +5150,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         let val_s = if first_name.is_none() || exact {
             line_s
         } else {
-            let ifs = sh.ifs_str();
+            let ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
             if ifs.is_empty() {
                 line_s
             } else {
@@ -5133,7 +5187,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             Other,
         }
         let fast_ifs = {
-            let ifs = sh.ifs_str();
+            let ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
             if ifs.len() == 1 {
                 let b = ifs.as_bytes()[0];
                 if b < 0x80 && !matches!(b, b' ' | b'\t' | b'\n') {
@@ -5153,7 +5207,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
                 buf.pop();
             }
-            let total = 1 + extra_names.len();
+            let total = 1 + total_extra;
             let mut err_ret: Option<R<i32>> = None;
             {
                 let line_cow: std::borrow::Cow<'_, str> = match std::str::from_utf8(&buf) {
@@ -5166,7 +5220,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 match fast_ifs {
                     FastIfs::SingleNonWs(sep) => {
                         for idx in 0..total {
-                            let name = if idx == 0 { first_name.unwrap() } else { extra_names[idx - 1] };
+                            let name = if idx == 0 { first_name.unwrap() } else { extra_at(idx - 1) };
                             let field = if pos >= bytes.len() {
                                 ""
                             } else if idx + 1 == total {
@@ -5212,7 +5266,7 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                             pos += 1;
                         }
                         for idx in 0..total {
-                            let name = if idx == 0 { first_name.unwrap() } else { extra_names[idx - 1] };
+                            let name = if idx == 0 { first_name.unwrap() } else { extra_at(idx - 1) };
                             let field = if pos >= bytes.len() {
                                 ""
                             } else if idx + 1 == total {
@@ -5307,16 +5361,19 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             }
         }
     };
-    let ifs = sh.ifs();
+    let ifs = match ifs_override {
+        Some(s) => s.to_string(),
+        None => sh.ifs(),
+    };
     if exact && arr.is_none() && first_name.is_some() {
         let first = first_name.unwrap();
         if let Err(e) = read_assign(sh, first, line, io) {
-            return report_read_assign_err(sh, io, &e, !extra_names.is_empty());
+            return report_read_assign_err(sh, io, &e, total_extra > 0);
         }
-        let n_extra = extra_names.len();
-        for (idx, n) in extra_names.into_iter().enumerate() {
+        for idx in 0..total_extra {
+            let n = extra_at(idx);
             if let Err(e) = read_assign(sh, n, String::new(), io) {
-                return report_read_assign_err(sh, io, &e, idx + 1 < n_extra);
+                return report_read_assign_err(sh, io, &e, idx + 1 < total_extra);
             }
         }
         return Ok(status);
@@ -5357,9 +5414,10 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         let _ = sh.set_var("REPLY", line);
         return Ok(status);
     }
-    let mut names = Vec::with_capacity(1 + extra_names.len());
+    let mut names = Vec::with_capacity(1 + total_extra);
     names.push(first_name.unwrap());
-    names.extend(extra_names);
+    names.extend_from_slice(&extra_buf[..extra_len]);
+    names.extend_from_slice(&extra_spill);
     let fields = split_ifs_esc(&line, &esc, &ifs, names.len());
     let total = names.len();
     for (k, n) in names.iter().enumerate() {
@@ -6752,6 +6810,130 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             if sig != 0 {
                 sh.errf(io, format_args!("kill: ({}) - No such process", pid));
             }
+            st = 1;
+        }
+    }
+    st
+}
+
+fn quote_alias_val(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('\'');
+    for c in v.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[inline(never)]
+fn alias_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut i = 0;
+    let mut print_all = false;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-p" {
+            print_all = true;
+            i += 1;
+        } else if a.starts_with('-') && a.len() > 1 {
+            sh.err_kv2(io, "alias", a, "invalid option");
+            return 2;
+        } else {
+            break;
+        }
+    }
+    let rest = &args[i..];
+    if rest.is_empty() || print_all {
+        if let Some(r) = sh.rare.as_deref() {
+            let mut pairs: Vec<(&String, &String)> = r.aliases.iter().collect();
+            crate::applets::sort_cold(&mut pairs, |a, b| a.0.cmp(b.0));
+            for (k, v) in pairs {
+                io.outf(format_args!("alias {}={}\n", k, quote_alias_val(v)));
+            }
+        }
+        if rest.is_empty() {
+            return 0;
+        }
+    }
+    let mut st = 0;
+    for a in rest {
+        if let Some(eq) = a.find('=') {
+            if eq > 0 {
+                let name = &a[..eq];
+                let val = &a[eq + 1..];
+                if name.contains('/') || name.contains('$') || name.contains('`') || name.contains('\'') || name.contains('"') {
+                    sh.err_kv2(io, "alias", name, "invalid alias name");
+                    st = 1;
+                } else {
+                    sh.rare
+                        .get_or_insert_with(Default::default)
+                        .aliases
+                        .insert(name.to_string(), val.to_string());
+                }
+                continue;
+            }
+        }
+        match sh.rare.as_deref().and_then(|r| r.aliases.get(a)) {
+            Some(v) => {
+                io.outf(format_args!("alias {}={}\n", a, quote_alias_val(v)));
+            }
+            None => {
+                sh.err_kv2(io, "alias", a, "not found");
+                st = 1;
+            }
+        }
+    }
+    st
+}
+
+#[inline(never)]
+fn unalias_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    let mut i = 0;
+    let mut clear_all = false;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-a" {
+            clear_all = true;
+            i += 1;
+        } else if a.starts_with('-') && a.len() > 1 {
+            sh.err_kv2(io, "unalias", a, "invalid option");
+            return 2;
+        } else {
+            break;
+        }
+    }
+    if clear_all {
+        if let Some(r) = sh.rare.as_deref_mut() {
+            r.aliases.clear();
+        }
+        return 0;
+    }
+    let rest = &args[i..];
+    if rest.is_empty() {
+        sh.errmsg(io, "unalias: usage: unalias [-a] name [name ...]");
+        return 2;
+    }
+    let mut st = 0;
+    for a in rest {
+        let removed = sh
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.aliases.remove(a))
+            .is_some();
+        if !removed {
+            sh.err_kv2(io, "unalias", a, "not found");
             st = 1;
         }
     }

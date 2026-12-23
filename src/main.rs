@@ -142,13 +142,10 @@ fn main() {
         sh.rare.get_or_insert_with(Default::default).exec_string = Some(src.clone());
         src
     } else if from_stdin || arg.is_none() {
-        use std::io::Read;
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
-        file_top = true;
         sh.pos.extend(arg);
-        let mut b = vec![];
-        let _ = std::io::stdin().read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
+        sh.pos.extend(args);
+        execute_stdin(sh, &io);
     } else {
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
         file_top = true;
@@ -170,8 +167,7 @@ fn main() {
     execute(sh, &src, &io, file_top);
 }
 
-fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
-    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+fn run_bash_env(sh: &mut Shell, io: &Io) {
     if !sh.opts.posix && !sh.opts.noexec {
         if let Some(env_path) = sh.get_str("BASH_ENV").filter(|s| !s.is_empty()) {
             let p = path::resolve(&sh.cwd, &env_path);
@@ -179,21 +175,14 @@ fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
                 let env_src = String::from_utf8_lossy(&b);
                 let env_src = env_src.strip_prefix('\u{feff}').unwrap_or(&env_src);
                 if let Err(Flow::Exit(s)) = sh.run_source_mode(env_src, io, true) {
-                    sh.status = s;
-                    let code = sh.run_exit_trap(io).unwrap_or(s);
-                    shell::flush_out();
-                    shell::flush_procsubs();
-                    std::process::exit(code);
+                    finish_execute(sh, io, s);
                 }
             }
         }
     }
-    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let code = match sh.run_source_mode(src, io, file_top) {
-        Ok(s) => s,
-        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
-        Err(_) => sh.status,
-    };
+}
+
+fn finish_execute(sh: &mut Shell, io: &Io, code: i32) -> ! {
     sh.status = code;
     let code = sh.run_exit_trap(io).unwrap_or(code);
     shell::flush_out();
@@ -201,6 +190,29 @@ fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     std::process::exit(code);
+}
+
+fn execute_stdin(mut sh: Shell, io: &Io) -> ! {
+    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+    run_bash_env(&mut sh, io);
+    let code = match sh.run_stdin_stream(io) {
+        Ok(s) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
+        Err(_) => sh.status,
+    };
+    finish_execute(&mut sh, io, code);
+}
+
+fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
+    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+    run_bash_env(&mut sh, io);
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let code = match sh.run_source_mode(src, io, file_top) {
+        Ok(s) => s,
+        Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
+        Err(_) => sh.status,
+    };
+    finish_execute(&mut sh, io, code);
 }
 
 /// One-shot pre-warmed standby worker (`flash-sh --standby`):

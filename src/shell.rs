@@ -348,7 +348,7 @@ pub enum Flow {
     Continue(usize),
     Return(i32),
     Exit(i32),
-    /// Expansion/subscript/readonly error that aborts the current top-level line (caught by `run_program_top`).
+    /// Expansion/subscript/readonly error that aborts the current top-level line (caught by `run_top_line`).
     CmdAbort(i32),
     /// Arithmetic expansion / negative-substring error (`$(( 1+ ))`, `${s:0:-9}`): aborts current
     /// top-level line without triggering `set -e`; exits with `fatal_status()` under `set -o posix`.
@@ -526,6 +526,7 @@ pub struct Opts {
     pub nocasematch: bool,
     pub nocaseglob: bool,
     pub xpg_echo: bool,
+    pub expand_aliases: bool,
     /// Other shopt names whose state differs from the default.
     pub misc_shopt: Vec<String>,
 }
@@ -592,6 +593,7 @@ pub struct RareShell {
     pub exec_string: Option<String>,
     pub test_v: Vec<(String, bool)>,
     pub hash_tbl: HashMap<String, String>,
+    pub aliases: HashMap<String, String>,
     pub arith_warns: Vec<String>,
 }
 
@@ -993,6 +995,7 @@ impl Shell {
             }),
             "BASH_SOURCE" => Some(self.call_frames.last().map(|f| f.def_source().to_string())),
             "BASH_LINENO" => Some(self.call_frames.last().map(|f| f.call_line().to_string())),
+            "BASH_ALIASES" => Some(self.rare.as_deref().and_then(|r| r.aliases.get("0").cloned())),
             _ => None,
         }
     }
@@ -1041,6 +1044,7 @@ impl Shell {
                 "BASH_EXECUTION_STRING" => return self.rare.as_deref().is_some_and(|r| r.exec_string.is_some()),
                 "FUNCNAME" => return self.func_depth > 0,
                 "BASH_SOURCE" | "BASH_LINENO" => return !self.call_frames.is_empty(),
+                "BASH_ALIASES" => return self.rare.as_deref().is_some_and(|r| r.aliases.contains_key("0")),
                 _ => {}
             }
         }
@@ -1662,10 +1666,111 @@ impl Shell {
         Ok(st)
     }
 
-    /// Top-level program execution (`-c`, script file, `source`, `eval`): catches per-line
-    /// `Flow::CmdAbort` (and in script/sourced files `Flow::IntArith`), skipping any remaining
-    /// `;`-separated items on the same logical line before continuing on the next line.
-    pub fn run_program_top(&mut self, prog: &Program, io: &Io, file_top: bool) -> R<i32> {
+    pub fn aliases_for_parser(&self) -> Option<HashMap<String, String>> {
+        if !self.opts.expand_aliases {
+            return None;
+        }
+        let r = self.rare.as_deref()?;
+        if r.aliases.is_empty() {
+            None
+        } else {
+            Some(r.aliases.clone())
+        }
+    }
+
+    fn run_top_line(
+        &mut self,
+        items: &[ListItem],
+        io: &Io,
+        cur: &mut Option<Io>,
+        pver: &mut u32,
+        file_top: bool,
+        st: &mut i32,
+    ) -> R<()> {
+        for item in items {
+            if self.opts.noexec {
+                break;
+            }
+            let io_now = cur.as_ref().unwrap_or(io);
+            let res = if item.background {
+                Ok(self.run_background(&item.cmd, io_now))
+            } else {
+                self.run_andor(&item.cmd, io_now)
+            };
+            match res {
+                Ok(s) => {
+                    *st = s;
+                    self.status = s;
+                    if self.io_dirty != 0 {
+                        self.sync_program_io(cur, io, pver);
+                    }
+                }
+                Err(Flow::CmdAbort(s)) => {
+                    *st = s;
+                    self.status = s;
+                    if self.opts.errexit || self.opts.posix {
+                        return Err(Flow::Exit(s));
+                    }
+                    break;
+                }
+                Err(Flow::ArithAbort(s)) => {
+                    *st = s;
+                    self.status = s;
+                    if self.opts.posix {
+                        return Err(Flow::Exit(self.fatal_status()));
+                    }
+                    break;
+                }
+                Err(Flow::IntArith(s)) if file_top => {
+                    *st = s;
+                    self.status = s;
+                    break;
+                }
+                Err(Flow::IntArith(s)) => return Err(Flow::Exit(s)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_parse_warnings(&mut self, warnings: Vec<(usize, String)>, io: &Io) {
+        for (wline, wmsg) in warnings {
+            let saved = self.line;
+            self.line = wline;
+            self.errmsg(io, &wmsg);
+            self.line = saved;
+        }
+    }
+
+    /// Incrementally parse and execute one logical line at a time (Bash's parse-then-execute
+    /// top-level loop), supporting `grammar/parse-incremental`, `alias`, and mid-script `set -n`.
+    pub fn run_source_incremental(
+        &mut self,
+        src: &str,
+        io: &Io,
+        file_top: bool,
+        exit_on_syntax: bool,
+        err_prefix: Option<&str>,
+    ) -> R<i32> {
+        if self.opts.noexec {
+            return match crate::parser::parse_script_with_warnings(src) {
+                Ok((_, warnings)) => {
+                    self.emit_parse_warnings(warnings, io);
+                    Ok(0)
+                }
+                Err(e) => {
+                    if let Some(pref) = err_prefix {
+                        self.errf(io, format_args!("{}: line {}: {}", pref, e.line, e.msg));
+                    } else {
+                        let saved = self.line;
+                        self.line = e.line;
+                        self.errmsg(io, &e.msg);
+                        self.line = saved;
+                    }
+                    if exit_on_syntax { Err(Flow::Exit(2)) } else { Ok(2) }
+                }
+            };
+        }
         let prev_file_top = self.in_file_top;
         if file_top {
             self.in_file_top = true;
@@ -1673,57 +1778,137 @@ impl Shell {
         let mut st = self.status;
         let mut cur: Option<Io> = None;
         let mut pver = self.persist_ver;
-        let mut idx = 0;
+        let mut parser = crate::parser::Parser::new(src);
         let out: R<i32> = (|| {
-            while idx < prog.items.len() {
-                let item = &prog.items[idx];
+            loop {
+                parser.set_aliases(self.aliases_for_parser());
+                match parser.parse_next_line() {
+                    Ok(Some(items)) => {
+                        let warns = parser.take_warnings();
+                        if !warns.is_empty() {
+                            let io_now = cur.as_ref().unwrap_or(io);
+                            self.emit_parse_warnings(warns, io_now);
+                        }
+                        if !self.opts.noexec {
+                            self.run_top_line(&items, io, &mut cur, &mut pver, file_top, &mut st)?;
+                        }
+                    }
+                    Ok(None) => {
+                        let warns = parser.take_warnings();
+                        if !warns.is_empty() {
+                            let io_now = cur.as_ref().unwrap_or(io);
+                            self.emit_parse_warnings(warns, io_now);
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        let warns = parser.take_warnings();
+                        let io_now = cur.as_ref().unwrap_or(io);
+                        if !warns.is_empty() {
+                            self.emit_parse_warnings(warns, io_now);
+                        }
+                        if let Some(pref) = err_prefix {
+                            if pref == "eval" {
+                                self.err_kv(io_now, "eval", &e.msg);
+                            } else {
+                                self.errf(io_now, format_args!("{}: line {}: {}", pref, e.line, e.msg));
+                            }
+                        } else {
+                            let saved = self.line;
+                            self.line = e.line;
+                            self.errmsg(io_now, &e.msg);
+                            self.line = saved;
+                        }
+                        return if exit_on_syntax { Err(Flow::Exit(2)) } else { Ok(2) };
+                    }
+                }
+            }
+            Ok(st)
+        })();
+        self.in_file_top = prev_file_top;
+        out
+    }
+
+    /// Read and execute commands line-by-line from stdin (`-s` / bare `flash-sh`), leaving
+    /// unread stdin lines available to commands like `read` executed by the script.
+    pub fn run_stdin_stream(&mut self, io: &Io) -> R<i32> {
+        let prev_file_top = self.in_file_top;
+        self.in_file_top = true;
+        let mut st = self.status;
+        let mut cur: Option<Io> = None;
+        let mut pver = self.persist_ver;
+        let mut pending = String::new();
+        let mut start_line = 1usize;
+        let mut first_line = true;
+        let out: R<i32> = (|| {
+            loop {
+                crate::builtins::note_other_reader();
                 let io_now = cur.as_ref().unwrap_or(io);
-                let res = if item.background {
-                    Ok(self.run_background(&item.cmd, io_now))
-                } else {
-                    self.run_andor(&item.cmd, io_now)
+                let line_opt = read_one_stdin_line(io_now);
+                let eof = match line_opt {
+                    Some(raw) => {
+                        let mut s = String::from_utf8_lossy(&raw).into_owned();
+                        if first_line {
+                            first_line = false;
+                            if let Some(rest) = s.strip_prefix('\u{feff}') {
+                                s = rest.to_owned();
+                            }
+                        }
+                        pending.push_str(&s);
+                        false
+                    }
+                    None => true,
                 };
-                match res {
-                    Ok(s) => {
-                        st = s;
-                        self.status = st;
-                        if self.io_dirty != 0 {
-                            self.sync_program_io(&mut cur, io, &mut pver);
-                        }
-                        idx += 1;
+                if pending.is_empty() {
+                    if eof {
+                        break;
                     }
-                    Err(Flow::CmdAbort(s)) => {
-                        st = s;
-                        self.status = st;
-                        if self.opts.errexit || self.opts.posix {
-                            return Err(Flow::Exit(st));
+                    continue;
+                }
+                let mut parser = crate::parser::Parser::new_with_line(&pending, start_line);
+                parser.set_aliases(self.aliases_for_parser());
+                parser.set_eof_is_incomplete(!eof);
+                let mut parsed_items: Vec<Vec<ListItem>> = vec![];
+                let mut err_opt: Option<crate::parser::ParseError> = None;
+                loop {
+                    match parser.parse_next_line() {
+                        Ok(Some(items)) => parsed_items.push(items),
+                        Ok(None) => break,
+                        Err(e) => {
+                            err_opt = Some(e);
+                            break;
                         }
-                        while idx < prog.items.len() && !prog.items[idx].nl_after {
-                            idx += 1;
-                        }
-                        idx += 1;
                     }
-                    Err(Flow::ArithAbort(s)) => {
-                        st = s;
-                        self.status = st;
-                        if self.opts.posix {
-                            return Err(Flow::Exit(self.fatal_status()));
-                        }
-                        while idx < prog.items.len() && !prog.items[idx].nl_after {
-                            idx += 1;
-                        }
-                        idx += 1;
+                }
+                if let Some(e) = err_opt {
+                    if !eof && e.incomplete {
+                        continue;
                     }
-                    Err(Flow::IntArith(s)) if file_top => {
-                        st = s;
-                        self.status = st;
-                        while idx < prog.items.len() && !prog.items[idx].nl_after {
-                            idx += 1;
-                        }
-                        idx += 1;
+                    let warns = parser.take_warnings();
+                    let io_w = cur.as_ref().unwrap_or(io);
+                    if !warns.is_empty() {
+                        self.emit_parse_warnings(warns, io_w);
                     }
-                    Err(Flow::IntArith(s)) => return Err(Flow::Exit(s)),
-                    Err(e) => return Err(e),
+                    let saved = self.line;
+                    self.line = e.line;
+                    self.errmsg(io_w, &e.msg);
+                    self.line = saved;
+                    return Err(Flow::Exit(2));
+                }
+                let warns = parser.take_warnings();
+                if !warns.is_empty() {
+                    let io_w = cur.as_ref().unwrap_or(io);
+                    self.emit_parse_warnings(warns, io_w);
+                }
+                start_line += pending.bytes().filter(|&b| b == b'\n').count();
+                pending.clear();
+                if !self.opts.noexec {
+                    for items in &parsed_items {
+                        self.run_top_line(items, io, &mut cur, &mut pver, true, &mut st)?;
+                    }
+                }
+                if eof {
+                    break;
                 }
             }
             Ok(st)
@@ -1739,28 +1924,7 @@ impl Shell {
 
     /// Run a script source string, optionally with script-file top-level recovery semantics.
     pub fn run_source_mode(&mut self, src: &str, io: &Io, file_top: bool) -> R<i32> {
-        match crate::parser::parse_script_with_warnings(src) {
-            Ok((p, warnings)) => {
-                for (wline, wmsg) in warnings {
-                    let saved = self.line;
-                    self.line = wline;
-                    self.errmsg(io, &wmsg);
-                    self.line = saved;
-                }
-                if self.opts.noexec {
-                    Ok(0)
-                } else {
-                    self.run_program_top(&p, io, file_top)
-                }
-            }
-            Err(e) => {
-                let saved = self.line;
-                self.line = e.line;
-                self.errmsg(io, &e.msg);
-                self.line = saved;
-                Err(Flow::Exit(2))
-            }
-        }
+        self.run_source_incremental(src, io, file_top, true, None)
     }
 
     fn run_background(&mut self, ao: &Arc<AndOr>, io: &Io) -> i32 {
@@ -1959,6 +2123,20 @@ impl Shell {
 
     /// $PIPESTATUS (r4). Only rewritten when it changes, so plain loops pay nothing.
     fn set_pipestatus(&mut self, v: &[i32]) {
+        // Immutable check first so subshells sharing CoW `Arc<Globals>` do NOT trigger
+        // `Arc::make_mut` (deep-cloning large arrays/maps) when PIPESTATUS is already `v`.
+        if let Some(Var { val: Value::Arr(m), unset: false, readonly: false, exported: false, integer: false, case: 0, nref: false }) =
+            self.globals.get("PIPESTATUS")
+        {
+            if m.len() == v.len() && m.last_key_value().is_some_and(|(&k, _)| k == v.len() - 1) {
+                if v == [0] && m.first_key_value().is_some_and(|(_, s)| s == "0") {
+                    return;
+                }
+                if m.values().zip(v).all(|(a, b)| a.parse::<i32>().ok() == Some(*b)) {
+                    return;
+                }
+            }
+        }
         // Same shape as last time (a plain 0..n array): rewrite only the changed elements in
         // place, no new map, keys or strings. Anything unusual falls through to a fresh array.
         if let Some(Var { val: Value::Arr(m), unset: false, readonly: false, exported: false, integer: false, case: 0, nref: false }) =
@@ -2977,6 +3155,65 @@ impl Shell {
                         return builtins::declare(self, &name, dargs, &io2);
                     }
                     return self.with_temps(temps, |s| builtins::declare(s, &name, dargs, &io2));
+                }
+            }
+        }
+        if sc.decl_assigns.is_empty()
+            && sc.redirs.is_empty()
+            && !self.opts.xtrace
+            && !self.has_nref
+            && !sc.words.is_empty()
+            && sc.words.len() <= 16
+            && matches!(sc.words[0].parts.as_slice(), [WordPart::Lit(t)] if t == "read")
+            && (self.funcs.is_empty() || !self.funcs.contains_key("read"))
+            && sc.assigns.len() <= 1
+        {
+            let plain_ifs: Option<Option<&str>> = if sc.assigns.is_empty() {
+                Some(None)
+            } else {
+                let a = &sc.assigns[0];
+                if a.name == "IFS"
+                    && a.index.is_none()
+                    && !a.append
+                    && !self.lookup("IFS").is_some_and(|v| v.readonly)
+                {
+                    match &a.value {
+                        AssignValue::Scalar(w) => match w.parts.as_slice() {
+                            [] => Some(Some("")),
+                            [WordPart::Lit(s)] | [WordPart::SQ(s)] => Some(Some(s.as_str())),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(ifs_ovr) = plain_ifs {
+                let mut args_buf = [""; 15];
+                let mut ok = true;
+                let n = sc.words.len() - 1;
+                for (i, w) in sc.words[1..].iter().enumerate() {
+                    let s = match w.parts.as_slice() {
+                        [] => "",
+                        [WordPart::Lit(s)] | [WordPart::SQ(s)] => s.as_str(),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if ifs_ovr.is_some() && (s == "IFS" || s.starts_with("IFS[")) {
+                        ok = false;
+                        break;
+                    }
+                    args_buf[i] = s;
+                }
+                if ok {
+                    self.last_arg.clear();
+                    self.last_arg.push_str(if n > 0 { args_buf[n - 1] } else { "read" });
+                    let r = builtins::read_fast(self, &args_buf[..n], ifs_ovr, io);
+                    self.after_builtin(io)?;
+                    return r;
                 }
             }
         }
@@ -5204,4 +5441,37 @@ pub(crate) fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result
         db.mode(0o700);
     }
     db.create(path)
+}
+
+/// Read exactly one line (up to and including `\n`) from `io`'s stdin one byte at a time so
+/// subsequent `read` builtins in a `-s` script observe the immediately following stdin line.
+fn read_one_stdin_line(io: &Io) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut stdin_lock;
+    let mut file_ref;
+    let reader: &mut dyn Read = match &io.fds[0] {
+        Some(f) => {
+            file_ref = f.as_ref();
+            &mut file_ref
+        }
+        None => {
+            stdin_lock = std::io::stdin().lock();
+            &mut stdin_lock
+        }
+    };
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return if buf.is_empty() { None } else { Some(buf) },
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Some(buf);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return if buf.is_empty() { None } else { Some(buf) },
+        }
+    }
 }

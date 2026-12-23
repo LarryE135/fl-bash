@@ -221,8 +221,6 @@ pub struct AndOr {
 pub struct ListItem {
     pub cmd: Arc<AndOr>,
     pub background: bool,
-    /// True when terminated by a newline or EOF (Bash top-level error recovery boundary).
-    pub nl_after: bool,
 }
 
 #[derive(Debug, Default)]

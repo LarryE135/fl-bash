@@ -657,8 +657,9 @@ impl GrepRegex {
         };
         Ok(Self { utf8, src, bytes_only, word, line_match: false, bytes: std::sync::OnceLock::new(), utf8_ml, lit, exact_lit, whole_buf_ok, whole_only_ok, posix_alts, backref: None })
     }
-    fn from_backref(brs: Vec<crate::applets::sed::BackrefRegex>, word: bool, line_match: bool) -> Self {
+    fn from_backref(brs: Vec<crate::applets::sed::BackrefRegex>, word: bool, line_match: bool, allow_whole: bool) -> Self {
         let utf8 = Regex::new(r"\b\B").unwrap();
+        let whole_buf_ok = allow_whole && brs.len() == 1 && brs[0].best_req_finder().is_some();
         Self {
             utf8,
             src: String::new(),
@@ -669,11 +670,15 @@ impl GrepRegex {
             utf8_ml: None,
             lit: None,
             exact_lit: false,
-            whole_buf_ok: false,
+            whole_buf_ok,
             whole_only_ok: false,
             posix_alts: None,
             backref: Some(brs),
         }
+    }
+    #[inline]
+    fn has_backref_prefilter(&self) -> bool {
+        self.backref.as_ref().is_some_and(|b| b.len() == 1 && b[0].best_req_finder().is_some())
     }
     fn is_backref_match(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> bool {
         if self.line_match {
@@ -823,6 +828,27 @@ impl GrepRegex {
     }
     #[inline]
     fn find_whole(&self, buf: &[u8], pos: usize, strip_cr: bool) -> Option<(usize, usize)> {
+        if let Some(ref brs) = self.backref {
+            if brs.len() == 1 {
+                if let Some(finder) = brs[0].best_req_finder() {
+                    let mut p = pos;
+                    while p < buf.len() {
+                        let rel = finder.find(&buf[p..])?;
+                        let hit = p + rel;
+                        let ls = memchr::memrchr(b'\n', &buf[p..hit]).map_or(p, |r| p + r + 1);
+                        let le = memchr::memchr(b'\n', &buf[hit..]).map_or(buf.len(), |r| hit + r);
+                        let raw = &buf[ls..le];
+                        let line = if strip_cr { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
+                        if self.is_backref_match(brs, line) {
+                            return Some((ls, le));
+                        }
+                        p = if le < buf.len() { le + 1 } else { buf.len() };
+                    }
+                    return None;
+                }
+            }
+            return None;
+        }
         if let Some(ref f) = self.lit {
             if !self.exact_lit {
                 return f.find(&buf[pos..]).map(|r| (pos + r, pos + r + f.needle().len()));
@@ -1104,7 +1130,13 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     let pat_lines: Vec<&str> = patterns.iter().flat_map(|p| p.split('\n')).collect();
     let use_backref = o.mode != 'F' && !pat_lines.is_empty() && pat_lines.iter().any(|p| match o.mode {
         'E' => crate::applets::sed::has_backref(p),
-        'P' => crate::applets::sed::has_backref(p) || p.contains("(?=") || p.contains("(?!"),
+        'P' => {
+            crate::applets::sed::has_backref(p)
+                || p.contains("(?=")
+                || p.contains("(?!")
+                || p.contains("(?<=")
+                || p.contains("(?<!")
+        }
         _ => crate::applets::sed::has_backref(&bre_to_ere(p)),
     });
     let pcre_word_brs = if !use_backref && o.mode == 'P' && o.word && !o.zero && !pat_lines.is_empty() {
@@ -1123,6 +1155,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
     } else {
         None
     };
+    let allow_br_whole = !o.zero && !o.invert && !o.initial_tab;
     let re = if use_backref {
         let mut brs = Vec::with_capacity(pat_lines.len());
         for p in &pat_lines {
@@ -1138,9 +1171,9 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io) -> i32 {
                 }
             }
         }
-        GrepRegex::from_backref(brs, o.word, o.line)
+        GrepRegex::from_backref(brs, o.word, o.line, allow_br_whole)
     } else if let Some(brs) = pcre_word_brs {
-        GrepRegex::from_backref(brs, o.word, o.line)
+        GrepRegex::from_backref(brs, o.word, o.line, allow_br_whole)
     } else {
         let mut src = String::new();
         if o.zero { src.push_str("(?s)"); }
@@ -1583,7 +1616,10 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
                                     m_end + memchr::memchr(b'\n', &complete[m_end..]).unwrap_or(complete.len() - 1 - m_end) + 1
                                 };
                             }
-                        } else if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', complete).is_none())) {
+                        } else if re.lit.is_some()
+                            || re.has_backref_prefilter()
+                            || (re.backref.is_none() && chunk_ascii && (!strip_cr || memchr::memchr(b'\r', complete).is_none()))
+                        {
                             let mut p = 0usize;
                             while p < complete.len() {
                                 let Some((_, m_end)) = re.find_whole(complete, p, strip_cr) else { break };
@@ -1663,7 +1699,7 @@ fn scan_regular_file(
             && !o.list
             && !o.list_non
             && o.max.is_none()
-            && re.whole_buf_ok
+            && (re.whole_buf_ok || re.backref.is_some())
             && !o.zero
             && !o.invert
             && !o.has_context
@@ -1978,7 +2014,7 @@ fn grep_stream(
                 if stop.is_none() && pos < avail.len() && carry.is_empty() {
                     let slice = &avail[pos..];
                     let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
-                    if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
+                    if re.lit.is_some() || re.has_backref_prefilter() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
                         if let Some(last_nl) = memchr::memrchr(b'\n', slice) {
                             let complete = &slice[..=last_nl];
                             let mut p = 0usize;
@@ -2151,7 +2187,7 @@ fn grep_stream(
                 if stop.is_none() && pos < avail.len() && carry.is_empty() {
                     let slice = &avail[pos..];
                     let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
-                    if re.lit.is_some() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
+                    if re.lit.is_some() || re.has_backref_prefilter() || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none())) {
                         if whole_file && pos == 0 && re.find_whole(slice, 0, strip_cr).is_none() {
                             let n = avail.len();
                             rd.consume(n);

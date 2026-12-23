@@ -3777,3 +3777,274 @@ printf 'aa aa\nab\n' | grep -G -w -e 'a\|aa'
         ),
     );
 }
+
+#[test]
+fn v114_perf_and_compat_regressions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let w = Work::new();
+
+    // 1. Incremental line-by-line parsing, alias/unalias/BASH_ALIASES, and streaming -s stdin.
+    let out_inc = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["-c", "echo line1\nif then"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(out_inc.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&out_inc.stdout), "line1\n");
+
+    let out_same = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["-c", "echo line1; if then"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(out_same.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&out_same.stdout), "");
+
+    w.check(
+        &[
+            "-c",
+            r#"
+shopt -s expand_aliases
+alias greet='echo hello'
+greet world
+alias run='echo '
+alias target='WORLD'
+run target
+alias echo='echo prefix'
+echo hi
+unalias echo
+printf '%s\n' "${BASH_ALIASES[greet]}"
+alias a='echo 1'
+alias a
+unalias a
+alias a 2>/dev/null; echo "rc1=$?"
+unalias -a
+echo "cnt=${#BASH_ALIASES[@]}"
+"#,
+        ],
+        0,
+        concat!(
+            "hello world\n",
+            "WORLD\n",
+            "prefix hi\n",
+            "echo hello\n",
+            "alias a='echo 1'\n",
+            "rc1=1\n",
+            "cnt=0\n",
+        ),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .arg("-s")
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"if true; then\nread -r line\necho \"got:<$line>\"\nfi\npayload line\n")
+        .unwrap();
+    let out_s = child.wait_with_output().unwrap();
+    assert_eq!(out_s.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out_s.stdout), "got:<payload line>\n");
+
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .arg("-s")
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"IFS= read -r x; printf '<%s>\\n' \"$x\"\nsecond line data\n")
+        .unwrap();
+    let out_s2 = child2.wait_with_output().unwrap();
+    assert_eq!(out_s2.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out_s2.stdout), "<second line data>\n");
+
+    // 2. grep -P lookbehind (fixed & variable length), SIMD prefilter, and parallel -c (>4 MiB).
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'foo123\nbar456\nbaz789\nbar12 bar34\n' | grep -Po '(?<=bar)[0-9]+'
+printf 'foobar\nbazbar\nbar\n' | grep -Po '(?<!foo)bar'
+printf 'a1\nbc2\nd3\n' | grep -Po '(?<=a|bc)[0-9]+'
+printf 'ababab\n' | grep -Po '(?<=ab)a'
+"#,
+        ],
+        0,
+        "456\n12\n34\nbar\nbar\n1\n2\na\na\n",
+    );
+    let mut big_p = Vec::with_capacity(4_500_000);
+    for i in 0..60_000 {
+        let lvl = if i % 10 == 0 { "ERROR" } else { "INFO " };
+        let svc = i % 12;
+        let line = format!("2026-12-23T00:00:00Z {} svc-{:02} req={:07} padding_payload_abcdefghijkl\n", lvl, svc, i);
+        big_p.extend_from_slice(line.as_bytes());
+    }
+    fs::write(w.0.join("big_pcre.log"), &big_p).unwrap();
+    w.check(
+        &[
+            "-c",
+            "grep -Pc 'ERROR(?=.*svc-06)' big_pcre.log; grep -Po '(?<=ERROR svc-06 req=)[0-9]+' big_pcre.log | wc -l",
+        ],
+        0,
+        "1000\n1000\n",
+    );
+
+    // 3. awk PROCINFO["sorted_in"], 3-arg match reuse/reset, FPAT gawk empty-field parity, regex FS LUT, and for-in safety.
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN{
+    a["c"]=1; a["a"]=3; a["b"]=2
+    PROCINFO["sorted_in"]="@ind_str_asc"
+    for(k in a) printf "%s=%d ", k, a[k]; print ""
+    PROCINFO["sorted_in"]="@val_num_desc"
+    for(k in a) printf "%s=%d ", k, a[k]; print ""
+    PROCINFO["sorted_in"]="@ind_str_desc"
+    for(k in a) { if(k=="b") delete a["a"]; printf "%s ", k }; print ""
+}'
+printf 'req=10\nno_match\nreq=25\n' | awk '{r=match($0, /req=([0-9]+)/, m); print r, RSTART, RLENGTH, m[0], m[1], m[1,"start"], m[1,"length"]}'
+printf '"a, 1","b",3,"c"\na,,b\n,a,\n,\n"",a,"b,c"d,e\n' | awk 'BEGIN{FPAT="([^,]*)|(\"[^\"]+\")"} {printf "%d:", NF; for(i=1;i<=NF;i++) printf "<%s>", $i; print ""}'
+printf '1,foo_bar,3,42.5,end\n,a__b,,99,\n' | awk -F'[,_]+' '{print NF, $1, $2, $4, $5}'
+"#,
+        ],
+        0,
+        concat!(
+            "a=3 b=2 c=1 \n",
+            "a=3 b=2 c=1 \n",
+            "c b \n",
+            "1 1 6 req=10 10 5 2\n",
+            "0 0 -1    \n",
+            "1 1 6 req=25 25 5 2\n",
+            "4:<\"a, 1\"><\"b\"><3><\"c\">\n",
+            "3:<a><><b>\n",
+            "3:<><a><>\n",
+            "2:<><>\n",
+            "5:<\"\"><a><\"b,c\"><d><e>\n",
+            "6 1 foo 3 42.5\n",
+            "5  a 99 \n",
+        ),
+    );
+
+    // 4. Shell CoW subshell, fused globstar, IFS=, read fast path (incl. IFS target), and fast applet cmdsub.
+    fs::create_dir_all(w.0.join("gt/sub1/deep")).unwrap();
+    fs::create_dir_all(w.0.join("gt/.hid")).unwrap();
+    w.write("gt/top.txt", "1\n");
+    w.write("gt/sub1/mid.txt", "2\n");
+    w.write("gt/sub1/deep/bot.txt", "3\n");
+    w.write("gt/.hid/secret.txt", "4\n");
+    w.write("wc_in.txt", "l1\nl2\nl3\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+declare -A big=([k1]=v1 [k2]=v2)
+( : )
+( big[k1]=changed )
+echo "${big[k1]}:${big[k2]}"
+shopt -s globstar
+g=(gt/**/*.txt)
+printf '%s\n' "${g[@]}"
+IFS=','
+IFS=: read -r IFS b <<< "1:2"
+echo "ifs=<$IFS> b=<$b>"
+printf 'a,b,c,d,e\n1,2,3,,\n' | while IFS=, read -r x1 x2 x3 x4 x5; do echo "$x1|$x2|$x3|$x4|$x5"; done
+n=$(wc -l < wc_in.txt)
+echo "n=$n"
+m=$(wc -l < no_such_file_v114 2>/dev/null); echo "mrc=$? m=<$m>"
+"#,
+        ],
+        0,
+        concat!(
+            "v1:v2\n",
+            "gt/sub1/deep/bot.txt\n",
+            "gt/sub1/mid.txt\n",
+            "gt/top.txt\n",
+            "ifs=<,> b=<2>\n",
+            "a|b|c|d|e\n",
+            "1|2|3||\n",
+            "n=3\n",
+            "mrc=1 m=<>\n",
+        ),
+    );
+
+    // 5. sed UTF-8 y///, SIMD range delete, l [WIDTH]; cmp EOF quotes; diff -x/-E/-Z/-p/-e/-y/-W; xargs -I; declare -a/-A='(...)'.
+    w.write("y1.txt", "测试数据");
+    w.write("y2.txt", "测试\n");
+    w.write("d_in.txt", "1\n2\n3\n4\n5");
+    w.write("cmp_a", "abc");
+    w.write("cmp_b", "abcd");
+    fs::create_dir_all(w.0.join("dx1")).unwrap();
+    fs::create_dir_all(w.0.join("dx2")).unwrap();
+    w.write("dx1/keep.txt", "1\n");
+    w.write("dx1/skip.log", "1\n");
+    w.write("dx2/keep.txt", "1\n");
+    w.write("dx2/skip.log", "2\n");
+    w.write("de1", "a\nb\nc\n");
+    w.write("de2", "a\nB\nc\nd\n");
+    w.write("dy1", "a\nb\n");
+    w.write("dy2", "a\nc\n");
+    w.write("dz1", "hello   \n");
+    w.write("dz2", "hello\n");
+    w.write("dtab1", "a\tb\n");
+    w.write("dtab2", "a       b\n");
+    w.write("dp1", "int foo() {\n  a;\n  b;\n  c;\n  d;\n  e;\n}\n");
+    w.write("dp2", "int foo() {\n  a;\n  b;\n  c;\n  d;\n  E;\n}\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+sed 'y/测试数据/甲乙丙丁/' y1.txt y2.txt
+sed '2,3d' d_in.txt; echo
+printf 'a\tb\007c\n' | sed -n 'l 10'
+printf '12345678901234567890\n' | sed -n 'l 10'
+LC_ALL=C cmp cmp_a cmp_b 2>&1; echo "cmprc=$?"
+LC_ALL=C.UTF-8 cmp cmp_a cmp_b 2>&1; echo "cmprc2=$?"
+diff -r -x '*.log' dx1 dx2; echo "dxrc=$?"
+diff -e de1 de2; echo "derc=$?"
+diff -y -W 20 dy1 dy2; echo "dyrc=$?"
+diff -Z dz1 dz2; echo "dzrc=$?"
+diff -E dtab1 dtab2; echo "dErc=$?"
+diff -up dp1 dp2 | grep '^@@'
+printf '  a b  \n' | xargs -I{} echo '<{}>'
+declare -a ca='(1 2 3)'
+declare -A cm='([x]=1 [y]="a b")'
+echo "${#ca[@]}:${ca[1]}|${#cm[@]}:${cm[x]}:${cm[y]}"
+"#,
+        ],
+        0,
+        concat!(
+            "甲乙丙丁\n甲乙\n",
+            "1\n4\n5\n",
+            "a\\tb\\ac$\n",
+            "123456789\\\n012345678\\\n90$\n",
+            "cmp: EOF on 'cmp_a' after byte 3, in line 1\ncmprc=1\n",
+            "cmp: EOF on \u{2018}cmp_a\u{2019} after byte 3, in line 1\ncmprc2=1\n",
+            "dxrc=0\n",
+            "3a\nd\n.\n2c\nB\n.\nderc=1\n",
+            "a\ta\nb     |\tc\ndyrc=1\n",
+            "dzrc=0\n",
+            "dErc=0\n",
+            "@@ -3,5 +3,5 @@ int foo() {\n",
+            "<a b  >\n",
+            "3:2|2:1:a b\n",
+        ),
+    );
+}

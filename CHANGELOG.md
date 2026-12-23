@@ -2,6 +2,37 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.4] - 2026-12-23
+
+### Added & Fixed
+- **Incremental line-by-line parsing, `alias`/`unalias`/`BASH_ALIASES`, and streaming `-s` stdin (`src/{parser,shell,expand,builtins,main,ast}.rs`)**:
+  - Switched top-level scripts, `eval`, and `source` to Bash's incremental logical-line parse-and-execute loop (`parse_next_line`), fixing same-line vs next-line syntax-error boundaries (`grammar/parse-incremental`) and mid-script `set -n`.
+  - Implemented `shopt -s expand_aliases`, `alias` / `unalias` (`-p`, `-a`, `--`, trailing-space alias chaining, non-recursive expansion guard), and `BASH_ALIASES` associative-array access (`scope/alias-parse`).
+  - Switched `-s` / bare stdin execution to line-by-line streaming (`run_stdin_stream`), allowing `read` inside piped scripts to consume subsequent stdin lines and supporting multi-line compound commands and heredocs (`cli/stdin-read`, `launch-env/cli-stdin-read-data-on-next-line`, bringing `compat-edge` `cli` to **22/22 zero diffs** and eliminating all remaining non-Windows behavior diffs in `compat-edge --suite all`).
+- **`grep -P` lookbehind (`(?<=...)`/`(?<!...)`) & PCRE escapes (`src/applets/{sed,grep}.rs`)**:
+  - Added fixed-width (O(1) offset) and variable-width positive/negative lookbehind assertions in `BackrefRegex` plus PCRE `\t`/`\n`/`\r`, wired into `grep -P`.
+- **`awk` `PROCINFO["sorted_in"]` and gawk-exact `FPAT` empty-field handling (`src/applets/awk.rs`)**:
+  - Added predefined `PROCINFO` array and `PROCINFO["sorted_in"]` across all 10 standard gawk sort orders (`@ind_str_*`, `@ind_num_*`, `@val_type_*`, `@val_str_*`, `@val_num_*`, `@unsorted`).
+  - Fixed `FPAT` zero-length match skipping immediately after a non-empty match (`prev_nonempty`), matching `gawk` exactly on `([^,]*)|("[^"]+")`, `a,,b`, `,a,`, `,`, `""`, and `[a-z]*`.
+- **`cmp`, `diff`, `sed`, `xargs`, and `declare` compatibility (`src/applets/{small,diff,sed,xargs,mod}.rs`, `src/{fast,builtins}.rs`)**:
+  - **`cmp`**: Quoted EOF filenames locale-awarely (`'file'` under `LC_ALL=C`, `‘file’` in UTF-8), fixing the last remaining Linux Conformance case `p5-cmp-basic` (**490/490 = 100.0%** on Linux).
+  - **`diff`**: Added `-x PAT`/`--exclude=PAT`, `-E`/`--ignore-tab-expansion`, `-Z`/`--ignore-trailing-space`, `-p`/`--show-c-function`, `-e`/`--ed` (including literal `.` escaping), and `-y`/`--side-by-side` + `-W N`/`--width=N` (matching GNU diffutils 8-column tab layout).
+  - **`sed`**: Added optional numeric wrap-width argument to `l [WIDTH]` (default 70, `0` disables wrapping).
+  - **`xargs`**: Fixed `-I` replacement mode to strip only leading blanks (`' '`/`'\t'`), preserving trailing spaces.
+  - **`declare`**: Supported quoted compound array initialization (`declare -a a='(1 2 3)'`, `declare -A m='([x]=1 [y]="a b")'`).
+
+### Performance
+- **Targeted bottleneck speedups across 11 Shell/grep/awk/sed workloads (`1.57×–30.60×` vs `v1.1.3` Dist in paired 5-run A/B, 0 regressions across 7 core guard workloads)**:
+  - **`grep -P` SIMD prefilter, TLS frame pool & parallel `-c` (`src/applets/{sed,grep}.rs`)**: Compiled required literal prefixes/substrings into `memchr::memmem::Finder` for `BackrefRegex`, pooled VM scratch frames per thread, and enabled whole-buffer scanning + multi-threaded `-c` (`grep -Pc 'ERROR(?=.*svc-05)'` 22 MB `669.7 → 21.9 ms`, **30.60×**, ~7× faster than GNU `grep`).
+  - **`awk` hotpaths (`src/applets/awk.rs`)**: Zero-alloc `match($k, /re/, m)` with in-place `OrdMap` reuse (`match_ngroups`), cached group keys, `fixed_cap1`, and reusable `CaptureLocations` (300k `972.6 → 164.5 ms`, **5.91×**); cached `FPAT` + in-place field reuse + anchored POSIX alternations + fast CSV `memchr` scanner (150k `340.6 → 53.7 ms`, **6.35×**); cached regex `FS` + ASCII `[...]+` 256-byte LUT field hop (200k `243.3 → 39.3 ms`, **6.19×**); `OrdMap::del_gen`, in-place `for`-var reuse, and `forin_hint` direct index read (300k unique `c[$4]++` + `for (k in c)` `342.0 → 217.6 ms`, **1.57×**, faster than `gawk`).
+  - **Shell core (`src/{shell,expand,builtins}.rs`)**: Read-only `set_pipestatus` check avoiding `Arc::make_mut` deep copies of global maps in subshells (5k assoc + 200 `( : )` `163.3 → 19.9 ms`, **8.21×**); fused `**/PAT` single-pass `globstar` using `DirEntry::file_type()` (2k files `177.4 → 32.4 ms`, **5.48×**); single-thread fast applet `$(...)` supporting `< file` redirection (500× `$(wc -l < file)` `129.4 → 67.1 ms`, **1.93×**); allocation-free plain `IFS=.. read` fast path avoiding temp `locals` frames (50k CSV rows `129.2 → 67.3 ms`, **1.92×**).
+  - **`sed` streaming fast paths (`src/applets/sed.rs`)**: SIMD `memchr` chunk-skipping `try_fast_range_delete` for `A,Bd`/`Nd`/`A,$d` (22 MB `92.5 → 22.7 ms`, **4.08×**); self-synchronizing UTF-8 lead-byte 256-entry filter for chunked `y///` (12 MB `146.3 → 56.8 ms`, **2.58×**).
+- **Zero new Cargo dependencies** (17 Windows crates / 18 total in `Cargo.lock`); Windows x64 Dist (`BUILD_STD=1`): **2,321,408 B** (2.21 MiB).
+
+### Verification
+- Added integration test `v114_perf_and_compat_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **89/89** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 41 integration, 0 warnings), **181/181** `jq`, **30/30** Windows special, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (`cli` **22/22 = 0 diffs**, `file` 2 Windows-only, `c`/`standby`/`--no-inproc` 3 Windows-only; 0 non-Windows behavior diffs), `conformance` `p5-cmp-basic` fixed (**+1**, 0 regressions), and **11/11** paired `v1.1.3` Dist vs `v1.1.4` Dist A/B workloads accelerated (**1.57×–30.60×**) with **7/7** core guard workloads flat (`0.94×–1.05×`).
+
 ## [1.1.3] - 2026-12-23
 
 ### Added & Fixed
