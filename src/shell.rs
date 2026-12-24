@@ -318,8 +318,13 @@ fn dup_std(n: i32) -> Option<File> {
 }
 
 pub fn make_pipe() -> std::io::Result<(File, File)> {
+    make_pipe_sized(256 * 1024)
+}
+
+pub fn make_pipe_sized(win_buf: u32) -> std::io::Result<(File, File)> {
     #[cfg(unix)]
     {
+        let _ = win_buf;
         use std::os::fd::OwnedFd;
         let (r, w) = std::io::pipe()?;
         Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
@@ -329,11 +334,9 @@ pub fn make_pipe() -> std::io::Result<(File, File)> {
         use std::os::windows::io::{FromRawHandle, RawHandle};
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::Pipes::CreatePipe;
-        // 256 KiB kernel buffer (vs 4 KiB default from std::io::pipe) cuts syscall/wakeup
-        // round-trips by 64x on multi-megabyte pipelines while staying non-inheritable.
         let mut r: HANDLE = std::ptr::null_mut();
         let mut w: HANDLE = std::ptr::null_mut();
-        let ok = unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 256 * 1024) };
+        let ok = unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), win_buf) };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -663,6 +666,8 @@ pub struct Shell {
     pub exit_trap_done: bool,
     /// True while executing a top-level script file (not `-c` / eval / subshell).
     pub in_file_top: bool,
+    /// Sticky flag set if `FUNCNEST` was ever defined, letting `call_function` skip lookup.
+    pub has_funcnest: bool,
     /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
     pub rare: Option<Box<RareShell>>,
 }
@@ -778,6 +783,7 @@ impl Shell {
             temp_frame: false,
             exit_trap_done: false,
             in_file_top: false,
+            has_funcnest: false,
             rare: None,
         };
         for (k, v) in std::env::vars_os() {
@@ -808,6 +814,9 @@ impl Shell {
                 }
             }
             let k = if path::IS_WIN && k.eq_ignore_ascii_case("PATH") { "PATH".to_string() } else { k };
+            if k == "FUNCNEST" {
+                sh.has_funcnest = true;
+            }
             let mut var = Var::new(v);
             var.exported = true;
             sh.globals.insert(k, var);
@@ -1106,13 +1115,17 @@ impl Shell {
                 self.rare.get_or_insert_with(Default::default).seconds_base = Some((std::time::Instant::now(), base));
                 Some(Ok(()))
             }
+            "FUNCNEST" => {
+                self.has_funcnest = true;
+                None
+            }
             "SHELLOPTS" | "BASHOPTS" => Some(Err(err_readonly(name))),
             _ => None,
         }
     }
 
     fn set_scalar_mode(&mut self, name: &str, val: String, global: bool, append: bool) -> Result<(), String> {
-        if name.len() >= 4 && matches!(name.as_bytes()[0], b'B' | b'O' | b'P' | b'R' | b'S') {
+        if name.len() >= 4 && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S') {
             if let Some(r) = self.handle_special_write(name, &val, append) {
                 return r;
             }
@@ -1192,8 +1205,8 @@ impl Shell {
     /// loops so 1M-line reads allocate zero `String`s per iteration).
     pub fn set_var_str(&mut self, name: &str, val: &str) -> Result<(), String> {
         let is_special = name.len() >= 6
-            && matches!(name.as_bytes()[0], b'B' | b'O' | b'R' | b'S')
-            && matches!(name, "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS");
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'R' | b'S')
+            && matches!(name, "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
         if !is_special {
             let allexport = self.opts.allexport;
             if let Some(Var { val: Value::Str(s), readonly: false, integer: false, case: 0, unset, exported, .. }) = self.lookup_mut(name) {
@@ -1215,8 +1228,8 @@ impl Shell {
 
     pub fn set_var_int_scoped(&mut self, name: &str, v: i64, global: bool) -> Result<(), String> {
         let is_special = name.len() >= 3
-            && matches!(name.as_bytes()[0], b'B' | b'I' | b'O' | b'R' | b'S')
-            && matches!(name, "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS");
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'I' | b'O' | b'R' | b'S')
+            && matches!(name, "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
         if !is_special {
             let allexport = self.opts.allexport;
             if let Some(var) = self.binding_mut(name, global) {
@@ -1322,10 +1335,7 @@ impl Shell {
     }
 
     pub fn set_array(&mut self, name: &str, vals: Vec<String>) -> Result<(), String> {
-        let mut m = BTreeMap::new();
-        for (i, v) in vals.into_iter().enumerate() {
-            m.insert(i, v);
-        }
+        let mut m: BTreeMap<usize, String> = vals.into_iter().enumerate().collect();
         if let Some(v) = self.lookup_mut(name) {
             if v.readonly {
                 return Err(err_readonly(name));
@@ -1378,6 +1388,9 @@ impl Shell {
         if len == 0 || self.locals[len - 1].contains_key(name) { return; }
         let global_var = self.globals.get(name);
         if global_var.is_some_and(|v| v.readonly) { return; }
+        if name == "FUNCNEST" {
+            self.has_funcnest = true;
+        }
         if name == "OPTIND" {
             self.getopts_sub = 1;
             self.optind_local = true;
@@ -2647,7 +2660,7 @@ impl Shell {
                 if self.arith_cmd(init, io)?.is_none() {
                     return Ok(1);
                 }
-                // Pre-compile static `cond` and `step` once outside the loop.
+                // Pre-compile static `cond`, `step`, and single-`((...))` body once outside the loop.
                 let cond_static = match cond.parts.as_slice() {
                     [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c)),
                     _ => None,
@@ -2656,8 +2669,79 @@ impl Shell {
                     [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c)),
                     _ => None,
                 };
+                let body_arith_static: Option<(&str, Option<crate::arith::Compiled>, usize)> = if !self.opts.errexit
+                    && !self.opts.xtrace
+                    && !self.traps.contains_key("ERR")
+                    && !self.traps.contains_key("DEBUG")
+                    && body.items.len() == 1
+                    && !body.items[0].background
+                    && body.items[0].cmd.rest.is_empty()
+                    && !body.items[0].cmd.first.negate
+                    && body.items[0].cmd.first.time.is_none()
+                    && body.items[0].cmd.first.cmds.len() == 1
+                {
+                    if let Command::Compound(Compound::Arith(bw, bline), redirs) = &*body.items[0].cmd.first.cmds[0] {
+                        if redirs.is_empty() {
+                            match bw.parts.as_slice() {
+                                [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c, *bline)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.loop_depth += 1;
                 let r = (|| -> R<i32> {
+                    if let Some((bsrc, ref bc_opt, bline)) = body_arith_static {
+                        loop {
+                            let empty = cond.parts.is_empty();
+                            if !empty {
+                                let cv = match &cond_static {
+                                    Some((_, None)) => Some(0),
+                                    Some((src, Some(e))) => {
+                                        let r = crate::arith::eval_compiled_cmd(e, src, self);
+                                        self.arith_eval_result(r, io)?
+                                    }
+                                    None => self.arith_cmd(cond, io)?,
+                                };
+                                match cv {
+                                    Some(0) => break,
+                                    Some(_) => {}
+                                    None => return Ok(1),
+                                }
+                            }
+                            self.line = bline;
+                            let bv = match bc_opt {
+                                None => Some(0),
+                                Some(e) => {
+                                    let r = crate::arith::eval_compiled_cmd(e, bsrc, self);
+                                    self.arith_eval_result(r, io)?
+                                }
+                            };
+                            st = match bv {
+                                Some(v) if v != 0 => 0,
+                                _ => 1,
+                            };
+                            self.status = st;
+                            let sv = match &step_static {
+                                Some((_, None)) => Some(0),
+                                Some((src, Some(e))) => {
+                                    let r = crate::arith::eval_compiled_cmd(e, src, self);
+                                    self.arith_eval_result(r, io)?
+                                }
+                                None => self.arith_cmd(step, io)?,
+                            };
+                            if sv.is_none() {
+                                return Ok(1);
+                            }
+                        }
+                        return Ok(st);
+                    }
                     loop {
                         let empty = cond.parts.is_empty();
                         if !empty {
@@ -3098,8 +3182,45 @@ impl Shell {
                 && !self.funcs.contains_key("local")
             {
                 let mut st = 0;
-                let inherit = self.opts.misc_shopt.iter().any(|x| x == "localvar_inherit");
+                let inherit = !self.opts.misc_shopt.is_empty()
+                    && self.opts.misc_shopt.iter().any(|x| x == "localvar_inherit");
+                let top_idx = self.locals.len() - 1;
                 for (_, a) in &sc.decl_assigns {
+                    if !inherit
+                        && !self.has_nref
+                        && !self.opts.allexport
+                        && !a.append
+                        && a.name != "OPTIND"
+                        && a.name != "FUNCNEST"
+                        && !self.locals[top_idx].contains_key(&a.name)
+                        && !self.globals.contains_key(&a.name)
+                        && !self.locals[..top_idx].iter().any(|f| f.contains_key(&a.name))
+                    {
+                        if let AssignValue::Scalar(w) = &a.value {
+                            let val_opt = match w.parts.as_slice() {
+                                [WordPart::Param(pe)]
+                                    if matches!(pe.sub, Subscript::None)
+                                        && matches!(pe.op, ParamOp::Plain)
+                                        && pe.name.len() == 1
+                                        && matches!(pe.name.as_bytes()[0], b'1'..=b'9') =>
+                                {
+                                    let idx = (pe.name.as_bytes()[0] - b'1') as usize;
+                                    match self.pos.get(idx) {
+                                        Some(s) => Some(s.clone()),
+                                        None if !self.opts.nounset => Some(String::new()),
+                                        None => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let val = match val_opt {
+                                Some(v) => v,
+                                None => self.expand_nosplit(w, io)?,
+                            };
+                            self.locals[top_idx].insert(a.name.clone(), Var::new(val));
+                            continue;
+                        }
+                    }
                     self.declare_local_inherit(&a.name, inherit);
                     if self.lookup(&a.name).map_or(false, |v| v.readonly) {
                         self.errf(io, format_args!("{}: readonly variable", a.name));
@@ -3217,6 +3338,197 @@ impl Shell {
                 }
             }
         }
+        if sc.assigns.is_empty() && sc.redirs.is_empty() && !self.opts.xtrace {
+            // Fast path for no-op `:` / `true` / `false` (zero argv Vec allocation in loops).
+            if sc.words.len() == 1 {
+                if let [WordPart::Lit(cmd)] = sc.words[0].parts.as_slice() {
+                    if (cmd == ":" || cmd == "true" || cmd == "false")
+                        && (self.funcs.is_empty() || !self.funcs.contains_key(cmd.as_str()))
+                    {
+                        self.last_arg.clear();
+                        self.last_arg.push_str(cmd);
+                        return Ok(if cmd == "false" { 1 } else { 0 });
+                    }
+                }
+            }
+            // Zero-allocation fast path for `printf -v VAR FMT args...` with plain literals / simple scalar vars.
+            if sc.words.len() >= 4
+                && sc.words.len() <= 12
+                && (self.funcs.is_empty() || !self.funcs.contains_key("printf"))
+            {
+                if let (
+                    [WordPart::Lit(cmd)],
+                    [WordPart::Lit(flag)],
+                    [WordPart::Lit(vname)] | [WordPart::SQ(vname)],
+                ) = (
+                    sc.words[0].parts.as_slice(),
+                    sc.words[1].parts.as_slice(),
+                    sc.words[2].parts.as_slice(),
+                ) {
+                    let vname_ok = matches!(sc.words[2].parts.as_slice(), [WordPart::SQ(_)])
+                        || vname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                    let fmt_lit: Option<&str> = if cmd == "printf" && flag == "-v" && vname_ok {
+                        match sc.words[3].parts.as_slice() {
+                            [WordPart::Lit(f)]
+                                if !f.starts_with('-')
+                                    && !f.as_bytes().iter().any(|&b| matches!(b, b'{' | b'*' | b'?' | b'[')) =>
+                            {
+                                Some(f.as_str())
+                            }
+                            [WordPart::SQ(f)] if !f.starts_with('-') => Some(f.as_str()),
+                            [WordPart::DQ(parts)] => match parts.as_slice() {
+                                [] => Some(""),
+                                [WordPart::SQ(f)] | [WordPart::Lit(f)] if !f.starts_with('-') => Some(f.as_str()),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(fmt_s) = fmt_lit {
+                        let mut stack_buf = [0u8; 256];
+                        let mut stack_pos = 0usize;
+                        let mut arg_ranges = [(0usize, 0usize); 8];
+                        let mut is_stack = [false; 8];
+                        let mut borrowed = [""; 8];
+                        let nargs = sc.words.len() - 4;
+                        let default_ifs = self.lookup("IFS").is_none();
+                        let mut ok = true;
+                        for (idx, w) in sc.words[4..].iter().enumerate() {
+                            let (simple_param, quoted): (Option<&str>, bool) = match w.parts.as_slice() {
+                                [WordPart::Param(pe)]
+                                    if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) =>
+                                {
+                                    (Some(pe.name.as_str()), false)
+                                }
+                                [WordPart::DQ(inner)] => match inner.as_slice() {
+                                    [WordPart::Param(pe)]
+                                        if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) =>
+                                    {
+                                        (Some(pe.name.as_str()), true)
+                                    }
+                                    _ => (None, true),
+                                },
+                                _ => (None, false),
+                            };
+                            if let Some(pn) = simple_param {
+                                if !self.has_nref && !may_be_special_read(pn) && (quoted || default_ifs) {
+                                    match self.lookup(pn) {
+                                        Some(Var { val: Value::Int(nv), unset: false, .. }) if stack_pos + 24 <= stack_buf.len() => {
+                                            let neg = *nv < 0;
+                                            let mut mag = nv.unsigned_abs();
+                                            let mut tmp = [0u8; 24];
+                                            let mut pos = 24usize;
+                                            if mag == 0 {
+                                                pos -= 1;
+                                                tmp[pos] = b'0';
+                                            } else {
+                                                while mag > 0 {
+                                                    pos -= 1;
+                                                    tmp[pos] = b'0' + (mag % 10) as u8;
+                                                    mag /= 10;
+                                                }
+                                            }
+                                            if neg {
+                                                pos -= 1;
+                                                tmp[pos] = b'-';
+                                            }
+                                            let len = 24 - pos;
+                                            stack_buf[stack_pos..stack_pos + len].copy_from_slice(&tmp[pos..]);
+                                            arg_ranges[idx] = (stack_pos, stack_pos + len);
+                                            stack_pos += len;
+                                            is_stack[idx] = true;
+                                            continue;
+                                        }
+                                        Some(Var { val: Value::Str(sv), unset: false, .. })
+                                            if stack_pos + sv.len() <= stack_buf.len()
+                                                && (quoted
+                                                    || (!sv.is_empty()
+                                                        && !sv.as_bytes().iter().any(|&b| {
+                                                            matches!(b, b' ' | b'\t' | b'\n' | b'*' | b'?' | b'[')
+                                                        }))) =>
+                                        {
+                                            let len = sv.len();
+                                            stack_buf[stack_pos..stack_pos + len].copy_from_slice(sv.as_bytes());
+                                            arg_ranges[idx] = (stack_pos, stack_pos + len);
+                                            stack_pos += len;
+                                            is_stack[idx] = true;
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                ok = false;
+                                break;
+                            }
+                            match w.parts.as_slice() {
+                                [] => {
+                                    borrowed[idx] = "";
+                                }
+                                [WordPart::Lit(s)] if !s.as_bytes().iter().any(|&b| matches!(b, b'{' | b'*' | b'?' | b'[')) => {
+                                    borrowed[idx] = s.as_str();
+                                }
+                                [WordPart::SQ(s)] => {
+                                    borrowed[idx] = s.as_str();
+                                }
+                                [WordPart::DQ(inner)] => match inner.as_slice() {
+                                    [] => borrowed[idx] = "",
+                                    [WordPart::SQ(s)] | [WordPart::Lit(s)] => borrowed[idx] = s.as_str(),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let mut slices = [""; 8];
+                            for idx in 0..nargs {
+                                slices[idx] = if is_stack[idx] {
+                                    let (s, e) = arg_ranges[idx];
+                                    std::str::from_utf8(&stack_buf[s..e]).unwrap()
+                                } else {
+                                    borrowed[idx]
+                                };
+                            }
+                            if builtins::printf_v_fast(self, vname, fmt_s, &slices[..nargs]) {
+                                self.last_arg.clear();
+                                self.last_arg.push_str(if nargs > 0 { slices[nargs - 1] } else { fmt_s });
+                                self.after_builtin(io)?;
+                                return Ok(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fast function-call path: avoids allocating argv[0] (the function name) and double-cloning argv[1..].
+        if !self.funcs.is_empty()
+            && sc.assigns.is_empty()
+            && sc.redirs.is_empty()
+            && sc.decl_assigns.is_empty()
+            && !self.opts.xtrace
+        {
+            if let Some([WordPart::Lit(fname)]) = sc.words.first().map(|w| w.parts.as_slice()) {
+                if !fname.as_bytes().iter().any(|&b| matches!(b, b'{' | b'*' | b'?' | b'[' | b'~')) {
+                    if let Some(entry) = self.funcs.get(fname).cloned() {
+                        let mut pos = POS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+                        pos.clear();
+                        if sc.words.len() > 1 {
+                            self.expand_words_into(&sc.words[1..], io, &mut pos)?;
+                        }
+                        self.last_arg.clear();
+                        self.last_arg.push_str(pos.last().map_or(fname.as_str(), String::as_str));
+                        return self.call_function_owned(fname, entry, pos, io);
+                    }
+                }
+            }
+        }
         let mut argv = self.expand_words(&sc.words, io)?;
         if argv.is_empty() {
             // assignments only (+ redirections). `$?` inside still reads the previous status.
@@ -3283,6 +3595,33 @@ impl Shell {
         let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
         let func_entry = if self.funcs.is_empty() { None } else { self.funcs.get(name).cloned() };
         let is_bi = func_entry.is_none() && builtins::is_builtin(name);
+        // Zero-syscall fast path for `read ... <<< ...` / `read ... << ...` on fd 0
+        // (avoids creating an OS pipe + kernel ReadFile/WriteFile round-trip on every loop iteration).
+        if is_bi
+            && name == "read"
+            && sc.redirs.len() == 1
+            && matches!(sc.redirs[0].op, RedirOp::HereString | RedirOp::HereDoc)
+            && sc.redirs[0].fd.unwrap_or(0) == 0
+            && sc.redirs[0].fd_var.is_none()
+            && !argv[1..].iter().any(|a| a.starts_with('-') && a.len() > 1 && (a.contains('u') || a.contains('t')))
+        {
+            let r = &sc.redirs[0];
+            let text = if r.op == RedirOp::HereDoc {
+                let w = r.heredoc.as_ref().and_then(|s| s.get().cloned()).unwrap_or(Word { parts: vec![] });
+                self.expand_heredoc(&w, io)?
+            } else {
+                let mut s = self.expand_nosplit(&r.target, io)?;
+                if let Some(z) = s.find('\0') {
+                    s.truncate(z);
+                }
+                s.push('\n');
+                s
+            };
+            let bytes = decode_raw_bytes(&text);
+            let res = self.with_temps(temps, |s| builtins::read_from_slice(s, &argv[1..], &bytes, io));
+            self.after_builtin(io)?;
+            return res;
+        }
         let redir_res = if func_entry.is_none() && !is_bi && !sc.redirs.is_empty() && redirs_may_mutate(&sc.redirs) {
             self.subshell_clone().apply_redirs(&sc.redirs, io).map(std::borrow::Cow::Owned)
         } else {
@@ -3555,13 +3894,22 @@ impl Shell {
     }
 
     pub fn call_function(&mut self, name: &str, entry: Arc<FuncEntry>, argv: &[String], io: &Io) -> R<i32> {
-        let user_limit = self
-            .lookup("FUNCNEST")
-            .and_then(|v| match &v.val {
+        let mut pos = POS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        pos.clear();
+        pos.extend_from_slice(&argv[1..]);
+        self.call_function_owned(name, entry, pos, io)
+    }
+
+    pub fn call_function_owned(&mut self, name: &str, entry: Arc<FuncEntry>, pos: Vec<String>, io: &Io) -> R<i32> {
+        let user_limit = if self.has_funcnest {
+            self.lookup("FUNCNEST").and_then(|v| match &v.val {
                 Value::Int(n) if !v.unset => Some(*n as usize).filter(|_| *n > 0),
                 Value::Str(s) if !v.unset => s.trim().parse::<usize>().ok().filter(|&n| n > 0),
                 _ => v.scalar().and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0),
-            });
+            })
+        } else {
+            None
+        };
         // Hard cap protects both the main stack (8 MiB on Windows GNU) and 2 MiB pipeline/test worker stacks.
         const HARD_MAX_NEST: usize = 200;
         let limit = user_limit.map(|n| n.min(HARD_MAX_NEST)).unwrap_or(HARD_MAX_NEST);
@@ -3569,7 +3917,7 @@ impl Shell {
             self.errf(io, format_args!("{}: maximum function nesting level exceeded ({})", name, limit));
             return Err(Flow::Exit(1));
         }
-        let saved = std::mem::replace(&mut self.pos, argv[1..].to_vec());
+        let saved = std::mem::replace(&mut self.pos, pos);
         let saved_pos_replaced = std::mem::replace(&mut self.pos_replaced, false);
         let saved_optind_local = std::mem::replace(&mut self.optind_local, false);
         let saved_getopts_sub = self.getopts_sub;
@@ -3602,7 +3950,16 @@ impl Shell {
         }
         self.release_frame();
         self.pos_replaced = saved_pos_replaced;
-        self.pos = saved;
+        let mut finished_pos = std::mem::replace(&mut self.pos, saved);
+        if finished_pos.capacity() <= 32 {
+            finished_pos.clear();
+            POS_POOL.with(|p| {
+                let mut p = p.borrow_mut();
+                if p.len() < 16 {
+                    p.push(finished_pos);
+                }
+            });
+        }
         match r {
             Ok(s) => Ok(s),
             Err(Flow::Return(s)) => {
@@ -3899,12 +4256,25 @@ impl Shell {
                     s.push('\n');
                     s
                 };
-                let bytes = decode_raw_bytes(&text).into_owned();
-                let (rd, wr) = make_pipe().map_err(|e| RedirErr::Msg(e.to_string()))?;
-                std::thread::spawn(move || {
-                    let mut wr = wr;
+                let bytes = decode_raw_bytes(&text);
+                // Small heredocs/herestrings fit directly inside the pipe's kernel buffer
+                // without spawning an OS writer thread (eliminates thread-creation overhead).
+                const INLINE_LIMIT: usize = if cfg!(windows) { 64 * 1024 } else { 4096 };
+                let pipe_cap = if bytes.len() <= INLINE_LIMIT {
+                    (bytes.len().max(4096) as u32).min(64 * 1024)
+                } else {
+                    256 * 1024
+                };
+                let (rd, mut wr) = make_pipe_sized(pipe_cap).map_err(|e| RedirErr::Msg(e.to_string()))?;
+                if bytes.len() <= INLINE_LIMIT {
                     let _ = wr.write_all(&bytes);
-                });
+                    drop(wr);
+                } else {
+                    let owned = bytes.into_owned();
+                    std::thread::spawn(move || {
+                        let _ = wr.write_all(&owned);
+                    });
+                }
                 let rd = Arc::new(rd);
                 builtins::register_owned(&rd);
                 out.set_fd(fd, Some(rd.clone()));
@@ -4096,6 +4466,36 @@ impl Shell {
                         let n = self.arith_word(aw, io)?;
                         return Ok(self.set_var_int_scoped(&a.name, n, global));
                     }
+                    // Zero-allocation fast path for `y=${x##*/}` / `z=${y%.*}` on short scalar strings.
+                    if !global && !self.has_nref {
+                        if let [WordPart::Param(pe)] = w.parts.as_slice() {
+                            if matches!(pe.sub, Subscript::None)
+                                && matches!(pe.op, ParamOp::RemPrefix(..) | ParamOp::RemSuffix(..))
+                                && !may_be_special_read(&pe.name)
+                            {
+                                let mut stack = [0u8; 128];
+                                let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
+                                    self.lookup(&pe.name)
+                                {
+                                    crate::expand::try_fast_strip_bounds(src, &pe.op).and_then(|(lo, hi)| {
+                                        let len = hi - lo;
+                                        if len <= stack.len() {
+                                            stack[..len].copy_from_slice(&src.as_bytes()[lo..hi]);
+                                            Some(len)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(len) = slice_len {
+                                    let s = std::str::from_utf8(&stack[..len]).unwrap();
+                                    return Ok(self.set_var_str(&a.name, s));
+                                }
+                            }
+                        }
+                    }
                 }
                 let v = self.expand_nosplit(w, io)?;
                 if let Some(idx) = &a.index {
@@ -4129,12 +4529,20 @@ impl Shell {
                     // first word. Expand all words before replacing the old map.
                     let explicit = ws.first().is_some_and(|w| split_compound_elem(w).is_some());
                     let mut entries: Vec<(String, bool, String)> = Vec::with_capacity(ws.len());
+                    let mut mixed_err: Option<String> = None;
                     if explicit {
                         for w in ws {
                             if let Some((kw, app, vw)) = split_compound_elem(w) {
                                 let k = self.expand_nosplit(&kw, io)?;
                                 let v = self.expand_nosplit(&vw, io)?;
                                 entries.push((k, app, v));
+                            } else {
+                                let bad = self.expand_nosplit(w, io)?;
+                                mixed_err = Some(format!(
+                                    "{}: {}: must use subscript when assigning associative array",
+                                    a.name, bad
+                                ));
+                                break;
                             }
                         }
                     } else {
@@ -4190,6 +4598,45 @@ impl Shell {
                             map.insert(key, val);
                         }
                     }
+                    if let Some(e) = mixed_err {
+                        return Ok(Err(e));
+                    }
+                    return Ok(Ok(()));
+                }
+                // Fast path: plain non-append indexed array with no `[k]=` subscripts (`a=({1..20000})`).
+                let has_sub = ws.iter().any(|w| split_compound_elem(w).is_some());
+                if !has_sub && !a.append {
+                    let expanded = self.expand_words(ws, io)?;
+                    let mut is_int = false;
+                    let mut case = 0u8;
+                    if let Some(var) = self.binding(&a.name, global) {
+                        if var.readonly {
+                            return Ok(Err(err_readonly(&a.name)));
+                        }
+                        is_int = var.integer;
+                        case = var.case;
+                    }
+                    let mut m = BTreeMap::new();
+                    for (idx, mut val) in expanded.into_iter().enumerate() {
+                        if is_int {
+                            val = match self.eval_int_val(&val, false, None) {
+                                Ok(s) => s,
+                                Err(e) => return Ok(Err(e)),
+                            };
+                        }
+                        val = match case {
+                            b'u' => val.to_uppercase(),
+                            b'l' => val.to_lowercase(),
+                            _ => val,
+                        };
+                        m.insert(idx, val);
+                    }
+                    if let Some(var) = self.binding_mut(&a.name, global) {
+                        var.val = Value::Arr(m);
+                        var.unset = false;
+                    } else {
+                        self.globals.insert(a.name.clone(), Var { val: Value::Arr(m), ..Var::new(String::new()) });
+                    }
                     return Ok(Ok(()));
                 }
                 let mut vals: Vec<(Option<i64>, bool, String)> = vec![];
@@ -4200,7 +4647,7 @@ impl Shell {
                         vals.push((Some(i), app, v));
                         continue;
                     }
-                    for s in self.expand_word(w, io)? {
+                    for s in self.expand_words(std::slice::from_ref(w), io)? {
                         vals.push((None, false, s));
                     }
                 }
@@ -4436,11 +4883,79 @@ impl Shell {
 struct CondRegex {
     re: regex::Regex,
     posix_alts: Option<Vec<regex::Regex>>,
+    fixed_cap1: Option<(usize, usize)>,
+    cap_locs: std::cell::RefCell<Option<regex::CaptureLocations>>,
+}
+
+/// If `pat` is case-sensitive and has the shape `PREFIX(INNER)SUFFIX` with plain literal
+/// `PREFIX`/`SUFFIX` and a single non-nested capturing group `(INNER)`, returns `Some((pre, suf))`
+/// so `[[ $s =~ pat ]]` can use pure-DFA `find` instead of the NFA capture engine.
+fn cond_single_fixed_cap1(pat: &str, nocase: bool) -> Option<(usize, usize)> {
+    if nocase {
+        return None;
+    }
+    let bs = pat.as_bytes();
+    let mut open = None;
+    for (i, &b) in bs.iter().enumerate() {
+        if b == b'(' {
+            open = Some(i);
+            break;
+        }
+        if b >= 0x80 || b == b'\n' || b"^$.[]|)*+?{}\\".contains(&b) {
+            return None;
+        }
+    }
+    let open = open?;
+    if bs.get(open + 1) == Some(&b'?') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut in_class = false;
+    let mut close = None;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(i + 1) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if bs.get(i + 1) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                b'(' => return None,
+                b')' => {
+                    close = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close = close?;
+    let suffix = &bs[close + 1..];
+    if suffix.iter().any(|&b| b >= 0x80 || b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b)) {
+        return None;
+    }
+    Some((open, suffix.len()))
 }
 
 thread_local! {
     /// emptied function-local variable tables, reused by call_function
     static FRAME_POOL: std::cell::RefCell<Vec<HashMap<String, Var>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// emptied positional-argument Vecs, reused by call_function_owned
+    static POS_POOL: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// bounded O(1) cache for `[[ =~ ]]` compiled regexes (avoids recompiling and preserves DFA cache via Rc)
     static COND_RE_CACHE: std::cell::RefCell<crate::applets::grep::BoundedReCache<Option<std::rc::Rc<CondRegex>>>> =
         std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(2048));
@@ -4469,7 +4984,7 @@ fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
             return hit;
         }
         let pat = crate::applets::grep::ere_to_rust(raw);
-        let src = if nocase { format!("(?i){}", pat) } else { pat };
+        let src = if nocase { format!("(?i){}", pat) } else { pat.clone() };
         let compiled = regex::Regex::new(&src).ok().map(|re| {
             let posix_alts = crate::applets::grep::expand_posix_alts(raw, 64).and_then(|branches| {
                 let mut v = Vec::with_capacity(branches.len());
@@ -4480,7 +4995,12 @@ fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
                 }
                 Some(v)
             });
-            std::rc::Rc::new(CondRegex { re, posix_alts })
+            let fixed_cap1 = if posix_alts.is_none() {
+                cond_single_fixed_cap1(&pat, nocase)
+            } else {
+                None
+            };
+            std::rc::Rc::new(CondRegex { re, posix_alts, fixed_cap1, cap_locs: std::cell::RefCell::new(None) })
         });
         c.borrow_mut().insert(raw, nocase, compiled.clone());
         compiled
@@ -4509,6 +5029,53 @@ fn set_rematch_from_captures(sh: &mut Shell, c: &regex::Captures<'_>) {
     }
     let v: Vec<String> = (0..c.len())
         .map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string()))
+        .collect();
+    let _ = sh.set_array("BASH_REMATCH", v);
+}
+
+fn set_rematch_pair(sh: &mut Shell, s0: &str, s1: &str) {
+    if let Some(Var { val: Value::Arr(arr), readonly: false, case: 0, nref: false, unset, .. }) =
+        sh.lookup_mut("BASH_REMATCH")
+    {
+        *unset = false;
+        for (i, text) in [(0usize, s0), (1usize, s1)] {
+            if let Some(slot) = arr.get_mut(&i) {
+                slot.clear();
+                slot.push_str(text);
+            } else {
+                arr.insert(i, text.to_string());
+            }
+        }
+        if arr.len() > 2 {
+            arr.split_off(&2);
+        }
+        return;
+    }
+    let _ = sh.set_array("BASH_REMATCH", vec![s0.to_string(), s1.to_string()]);
+}
+
+fn set_rematch_from_locs(sh: &mut Shell, hay: &str, locs: &regex::CaptureLocations) {
+    let n = locs.len();
+    if let Some(Var { val: Value::Arr(arr), readonly: false, case: 0, nref: false, unset, .. }) =
+        sh.lookup_mut("BASH_REMATCH")
+    {
+        *unset = false;
+        for i in 0..n {
+            let text = locs.get(i).map_or("", |(s, e)| &hay[s..e]);
+            if let Some(slot) = arr.get_mut(&i) {
+                slot.clear();
+                slot.push_str(text);
+            } else {
+                arr.insert(i, text.to_string());
+            }
+        }
+        if arr.len() > n {
+            arr.split_off(&n);
+        }
+        return;
+    }
+    let v: Vec<String> = (0..n)
+        .map(|i| locs.get(i).map_or(String::new(), |(s, e)| hay[s..e].to_string()))
         .collect();
     let _ = sh.set_array("BASH_REMATCH", v);
 }
@@ -4603,10 +5170,11 @@ fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool
                         Some(false)
                     }
                 }
-            } else {
-                match cr.re.captures(l) {
-                    Some(c) => {
-                        set_rematch_from_captures(sh, &c);
+            } else if let Some((pre, suf)) = cr.fixed_cap1 {
+                match cr.re.find(l) {
+                    Some(m) => {
+                        let (ms, me) = (m.start(), m.end());
+                        set_rematch_pair(sh, &l[ms..me], &l[ms + pre..me - suf]);
                         Some(true)
                     }
                     None => {
@@ -4614,6 +5182,16 @@ fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool
                         Some(false)
                     }
                 }
+            } else {
+                let mut locs = cr.cap_locs.borrow_mut().take().unwrap_or_else(|| cr.re.capture_locations());
+                let matched = cr.re.captures_read(&mut locs, l).is_some();
+                if matched {
+                    set_rematch_from_locs(sh, l, &locs);
+                } else {
+                    clear_rematch(sh);
+                }
+                *cr.cap_locs.borrow_mut() = Some(locs);
+                Some(matched)
             }
         }
         None => {
@@ -5145,6 +5723,25 @@ impl crate::arith::ArithEnv for Shell {
     fn get_key_int_fast(&self, name: &str, key: &str) -> Option<i64> {
         if let Some(Var { val: Value::Assoc(m), unset: false, .. }) = self.lookup(name) {
             return match m.get(key) {
+                Some(s) => crate::arith::plain_int(s),
+                None if !self.opts.nounset => Some(0),
+                None => None,
+            };
+        }
+        None
+    }
+    fn get_arr_int_fast(&self, name: &str, idx: i64) -> Option<i64> {
+        if let Some(Var { val: Value::Arr(m), unset: false, .. }) = self.lookup(name) {
+            let k = if idx >= 0 {
+                idx as usize
+            } else {
+                let r = m.keys().last().map_or(0, |k| *k as i64 + 1) + idx;
+                if r < 0 {
+                    return None;
+                }
+                r as usize
+            };
+            return match m.get(&k) {
                 Some(s) => crate::arith::plain_int(s),
                 None if !self.opts.nounset => Some(0),
                 None => None,

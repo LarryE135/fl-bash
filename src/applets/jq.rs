@@ -771,7 +771,7 @@ fn push_i64_fast(out: &mut String, n: i64) {
     }
 }
 
-fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize) {
+fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize, sort_keys: bool) {
     if level > MAX_PRINT_DEPTH {
         out.push_str("<skipped: too deep>");
         return;
@@ -802,7 +802,7 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize) {
                     out.push(',');
                 }
                 newline(out, indent, level + 1);
-                dump(out, x, indent, level + 1);
+                dump(out, x, indent, level + 1, sort_keys);
             }
             newline(out, indent, level);
             out.push(']');
@@ -813,17 +813,35 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize) {
                 return;
             }
             out.push('{');
-            for (i, (k, x)) in o.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            if sort_keys && o.len() > 1 {
+                let mut order: Vec<usize> = (0..o.len()).collect();
+                order.sort_by(|&a, &b| o.pairs[a].0.as_bytes().cmp(o.pairs[b].0.as_bytes()));
+                for (i, idx) in order.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    newline(out, indent, level + 1);
+                    let (k, x) = &o.pairs[idx];
+                    put_str(out, k);
+                    out.push(':');
+                    if indent.is_some() {
+                        out.push(' ');
+                    }
+                    dump(out, x, indent, level + 1, sort_keys);
                 }
-                newline(out, indent, level + 1);
-                put_str(out, k);
-                out.push(':');
-                if indent.is_some() {
-                    out.push(' ');
+            } else {
+                for (i, (k, x)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    newline(out, indent, level + 1);
+                    put_str(out, k);
+                    out.push(':');
+                    if indent.is_some() {
+                        out.push(' ');
+                    }
+                    dump(out, x, indent, level + 1, sort_keys);
                 }
-                dump(out, x, indent, level + 1);
             }
             newline(out, indent, level);
             out.push('}');
@@ -1575,7 +1593,7 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
 /// Short rendering of a value for error messages (jq truncates long ones).
 fn short(v: &J) -> String {
     let mut s = String::new();
-    dump(&mut s, v, None, 0);
+    dump(&mut s, v, None, 0, false);
     if s.len() > 11 {
         let mut end = 10;
         while !s.is_char_boundary(end) {
@@ -1628,12 +1646,31 @@ fn collect(f: &F, v: &J, env: &Env) -> Result<Vec<J>, JE> {
     Ok(acc)
 }
 
+thread_local! {
+    static ENTRY_KEYS: (Rc<str>, Rc<str>) = (Rc::from("key"), Rc::from("value"));
+}
+
 /// jq 1.7: `[keys_unsorted[] as $k | {key: $k, value: .[$k]}]`
 fn to_entries(v: &J) -> Result<J, JE> {
-    let ent = |k: J, val: J| J::Obj(Rc::new(JObj::from_vec(vec![("key".into(), k), ("value".into(), val)])));
+    let (kk, kv) = ENTRY_KEYS.with(|p| (Rc::clone(&p.0), Rc::clone(&p.1)));
+    let ent = |k: J, val: J| {
+        J::Obj(Rc::new(JObj::from_vec(vec![(Rc::clone(&kk), k), (Rc::clone(&kv), val)])))
+    };
     match v {
-        J::Obj(o) => Ok(J::Arr(Rc::new(o.iter().map(|(k, x)| ent(J::Str(k.clone()), x.clone())).collect()))),
-        J::Arr(a) => Ok(J::Arr(Rc::new(a.iter().enumerate().map(|(i, x)| ent(J::num(i as f64), x.clone())).collect()))),
+        J::Obj(o) => {
+            let mut out = Vec::with_capacity(o.len());
+            for (k, x) in o.iter() {
+                out.push(ent(J::Str(Rc::clone(k)), x.clone()));
+            }
+            Ok(J::Arr(Rc::new(out)))
+        }
+        J::Arr(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (i, x) in a.iter().enumerate() {
+                out.push(ent(J::num(i as f64), x.clone()));
+            }
+            Ok(J::Arr(Rc::new(out)))
+        }
         _ => Err(format!("{} ({}) has no keys", v.kind(), short(v)).into()),
     }
 }
@@ -1641,34 +1678,46 @@ fn to_entries(v: &J) -> Result<J, JE> {
 /// jq 1.7 (checked entry by entry against the real binary): each entry becomes
 /// `{(.key // .name // .Name // .Key): .value}`, later keys win; the key must be a string
 /// ("Cannot use number (1) as object key"). Unlike jq 1.6, `k`, `K` and a `.v` value are not read.
-fn from_entries(v: &J) -> Result<J, JE> {
-    let field = |x: &J, k: &str| -> Result<J, JE> {
-        match x {
-            J::Obj(_) => Ok(x.get(k).cloned().unwrap_or(J::Null)),
-            J::Null => Ok(J::Null),
-            _ => Err(format!("Cannot index {} with string \"{}\"", x.kind(), k).into()),
-        }
-    };
-    let mut m = JObj::default();
-    for x in iter_items(v)? {
-        let mut key = J::Null;
-        for k in ["key", "name", "Name", "Key"] {
-            key = field(&x, k)?;
-            if key.truthy() {
-                break;
+fn from_entries_slice(items: &[J]) -> Result<J, JE> {
+    let mut m = JObj::with_capacity(items.len());
+    for x in items {
+        let (ks, val): (Rc<str>, J) = match x {
+            J::Obj(o) => {
+                let mut key_ref: Option<&J> = None;
+                for k in ["key", "name", "Name", "Key"] {
+                    if let Some(kv) = o.get(k) {
+                        key_ref = Some(kv);
+                        if kv.truthy() {
+                            break;
+                        }
+                    } else {
+                        key_ref = None;
+                    }
+                }
+                let ks = match key_ref {
+                    Some(J::Str(s)) => Rc::clone(s),
+                    Some(other) => return Err(format!("Cannot use {} ({}) as object key", other.kind(), short(other)).into()),
+                    None => return Err("Cannot use null (null) as object key".to_string().into()),
+                };
+                let val = o.get("value").or_else(|| o.get("Value")).cloned().unwrap_or(J::Null);
+                (ks, val)
             }
-        }
-        let ks: Rc<str> = match &key {
-            J::Str(s) => s.clone(),
-            other => return Err(format!("Cannot use {} ({}) as object key", other.kind(), short(other)).into()),
-        };
-        let val = match &x {
-            J::Obj(_) => x.get("value").or_else(|| x.get("Value")).cloned().unwrap_or(J::Null),
-            _ => field(&x, "value")?,
+            J::Null => return Err("Cannot use null (null) as object key".to_string().into()),
+            _ => return Err(format!("Cannot index {} with string \"key\"", x.kind()).into()),
         };
         m.insert(ks, val);
     }
     Ok(J::Obj(Rc::new(m)))
+}
+
+fn from_entries(v: &J) -> Result<J, JE> {
+    match v {
+        J::Arr(a) => from_entries_slice(a),
+        _ => {
+            let owned = iter_items(v)?;
+            from_entries_slice(&owned)
+        }
+    }
 }
 
 fn cmp_key_vecs(a: &[J], b: &[J]) -> std::cmp::Ordering {
@@ -2176,11 +2225,18 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             "from_entries" => out(from_entries(v)?),
             "with_entries" => {
                 // to_entries | map(f) | from_entries
-                let mut res = vec![];
-                for x in &iter_items(&to_entries(v)?)? {
-                    res.extend(collect(&args[0], x, env)?);
+                let entries = to_entries(v)?;
+                let mut res = Vec::new();
+                if let J::Arr(a) = &entries {
+                    res.reserve(a.len());
+                    for x in a.iter() {
+                        eval(&args[0], x, env, &mut |y| {
+                            res.push(y);
+                            Ok(())
+                        })?;
+                    }
                 }
-                out(from_entries(&J::Arr(Rc::new(res)))?)
+                out(from_entries_slice(&res)?)
             }
             "map" => match v {
                 J::Arr(a) => {
@@ -2249,6 +2305,181 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             },
             "sort_by" | "group_by" | "unique_by" => match v {
                 J::Arr(a) => {
+                    // Zero-clone borrowed-key fast path for `sort_by(.field)` / `group_by(.field)` / `unique_by(.field)`
+                    // on arrays of JSON objects/nulls (avoids cloning 50k+ key strings and invoking `eval` per item).
+                    let simple_field: Option<&str> = match &args[0] {
+                        F::Index(base, kf, _) if matches!(**base, F::Identity) => match &**kf {
+                            F::Lit(J::Str(k)) => Some(k.as_ref()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(fk) = simple_field {
+                        if a.iter().all(|x| matches!(x, J::Obj(_) | J::Null)) {
+                            let first_k = a.first().and_then(|x| x.get(fk));
+                            // Fast path 1: all keys are finite canonical numbers (inline f64 sort, zero pointer chase).
+                            if matches!(first_k, Some(J::Num(f, None)) if !f.is_nan()) {
+                                let mut num_keys: Vec<(f64, usize)> = Vec::with_capacity(a.len());
+                                let mut all_num = true;
+                                for (idx, x) in a.iter().enumerate() {
+                                    match x.get(fk) {
+                                        Some(J::Num(f, None)) if !f.is_nan() => {
+                                            num_keys.push((if *f == 0.0 { 0.0 } else { *f }, idx));
+                                        }
+                                        _ => {
+                                            all_num = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_num {
+                                    num_keys.sort_by(|(ka, _), (kb, _)| ka.total_cmp(kb));
+                                    return match *name {
+                                        "sort_by" => {
+                                            let res = num_keys.into_iter().map(|(_, i)| a[i].clone()).collect();
+                                            out(J::Arr(Rc::new(res)))
+                                        }
+                                        "unique_by" => {
+                                            let mut res = Vec::new();
+                                            let mut prev: Option<f64> = None;
+                                            for (k, i) in num_keys {
+                                                if prev.is_none_or(|p| p != k) {
+                                                    res.push(a[i].clone());
+                                                    prev = Some(k);
+                                                }
+                                            }
+                                            out(J::Arr(Rc::new(res)))
+                                        }
+                                        _ => {
+                                            let mut groups: Vec<J> = Vec::new();
+                                            let mut cur: Vec<J> = Vec::new();
+                                            let mut prev: Option<f64> = None;
+                                            for (k, i) in num_keys {
+                                                if let Some(p) = prev {
+                                                    if p != k {
+                                                        groups.push(J::Arr(Rc::new(std::mem::take(&mut cur))));
+                                                        prev = Some(k);
+                                                    }
+                                                } else {
+                                                    prev = Some(k);
+                                                }
+                                                cur.push(a[i].clone());
+                                            }
+                                            if !cur.is_empty() {
+                                                groups.push(J::Arr(Rc::new(cur)));
+                                            }
+                                            out(J::Arr(Rc::new(groups)))
+                                        }
+                                    };
+                                }
+                            }
+                            // Fast path 2: all keys are strings (inline &str sort, zero J::rank/cmp dispatch).
+                            if matches!(first_k, Some(J::Str(_))) {
+                                let mut str_keys: Vec<(&str, usize)> = Vec::with_capacity(a.len());
+                                let mut all_str = true;
+                                for (idx, x) in a.iter().enumerate() {
+                                    match x.get(fk) {
+                                        Some(J::Str(s)) => str_keys.push((s.as_ref(), idx)),
+                                        _ => {
+                                            all_str = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_str {
+                                    str_keys.sort_by(|(ka, _), (kb, _)| ka.as_bytes().cmp(kb.as_bytes()));
+                                    return match *name {
+                                        "sort_by" => {
+                                            let res = str_keys.into_iter().map(|(_, i)| a[i].clone()).collect();
+                                            out(J::Arr(Rc::new(res)))
+                                        }
+                                        "unique_by" => {
+                                            let mut res = Vec::new();
+                                            let mut prev: Option<&str> = None;
+                                            for (k, i) in str_keys {
+                                                if prev.is_none_or(|p| p.as_bytes() != k.as_bytes()) {
+                                                    res.push(a[i].clone());
+                                                    prev = Some(k);
+                                                }
+                                            }
+                                            out(J::Arr(Rc::new(res)))
+                                        }
+                                        _ => {
+                                            let mut groups: Vec<J> = Vec::new();
+                                            let mut cur: Vec<J> = Vec::new();
+                                            let mut prev: Option<&str> = None;
+                                            for (k, i) in str_keys {
+                                                if let Some(p) = prev {
+                                                    if p.as_bytes() != k.as_bytes() {
+                                                        groups.push(J::Arr(Rc::new(std::mem::take(&mut cur))));
+                                                        prev = Some(k);
+                                                    }
+                                                } else {
+                                                    prev = Some(k);
+                                                }
+                                                cur.push(a[i].clone());
+                                            }
+                                            if !cur.is_empty() {
+                                                groups.push(J::Arr(Rc::new(cur)));
+                                            }
+                                            out(J::Arr(Rc::new(groups)))
+                                        }
+                                    };
+                                }
+                            }
+                            #[inline]
+                            fn cmp_opt_j(a: Option<&J>, b: Option<&J>) -> std::cmp::Ordering {
+                                match (a, b) {
+                                    (Some(x), Some(y)) => cmp(x, y),
+                                    (None, None) => std::cmp::Ordering::Equal,
+                                    (None, Some(y)) => cmp(&J::Null, y),
+                                    (Some(x), None) => cmp(x, &J::Null),
+                                }
+                            }
+                            let mut keyed: Vec<(Option<&J>, usize)> = Vec::with_capacity(a.len());
+                            for (idx, x) in a.iter().enumerate() {
+                                keyed.push((x.get(fk), idx));
+                            }
+                            keyed.sort_by(|(ka, _), (kb, _)| cmp_opt_j(*ka, *kb));
+                            return match *name {
+                                "sort_by" => {
+                                    let res = keyed.into_iter().map(|(_, i)| a[i].clone()).collect();
+                                    out(J::Arr(Rc::new(res)))
+                                }
+                                "unique_by" => {
+                                    let mut res = Vec::new();
+                                    let mut prev: Option<Option<&J>> = None;
+                                    for (k, i) in keyed {
+                                        if prev.is_none_or(|p| !cmp_opt_j(p, k).is_eq()) {
+                                            res.push(a[i].clone());
+                                            prev = Some(k);
+                                        }
+                                    }
+                                    out(J::Arr(Rc::new(res)))
+                                }
+                                _ => {
+                                    let mut groups: Vec<J> = Vec::new();
+                                    let mut cur: Vec<J> = Vec::new();
+                                    let mut prev: Option<Option<&J>> = None;
+                                    for (k, i) in keyed {
+                                        if let Some(p) = prev {
+                                            if !cmp_opt_j(p, k).is_eq() {
+                                                groups.push(J::Arr(Rc::new(std::mem::take(&mut cur))));
+                                                prev = Some(k);
+                                            }
+                                        } else {
+                                            prev = Some(k);
+                                        }
+                                        cur.push(a[i].clone());
+                                    }
+                                    if !cur.is_empty() {
+                                        groups.push(J::Arr(Rc::new(cur)));
+                                    }
+                                    out(J::Arr(Rc::new(groups)))
+                                }
+                            };
+                        }
+                    }
                     enum SortKey {
                         One(J),
                         Many(Vec<J>),
@@ -2559,6 +2790,8 @@ struct Opts {
     exit_status: bool,
     null_input: bool,
     slurp: bool,
+    raw_input: bool,
+    sort_keys: bool,
 }
 
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
@@ -2567,7 +2800,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
 
 pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Option<Vec<(String, String)>>) -> i32 {
     let errw = |s: &str| io.write(2, s.as_bytes());
-    let mut o = Opts { raw: false, join: false, compact: false, exit_status: false, null_input: false, slurp: false };
+    let mut o = Opts { raw: false, join: false, compact: false, exit_status: false, null_input: false, slurp: false, raw_input: false, sort_keys: false };
     let mut vars: Vec<(String, J)> = vec![];
     let mut filter: Option<String> = None;
     let mut files: Vec<String> = vec![];
@@ -2595,6 +2828,49 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
             "--exit-status" => o.exit_status = true,
             "--null-input" => o.null_input = true,
             "--slurp" => o.slurp = true,
+            "--raw-input" => o.raw_input = true,
+            "--sort-keys" => o.sort_keys = true,
+            "--rawfile" | "--slurpfile" => {
+                if i + 1 >= args.len() {
+                    io.errf(format_args!("jq: {} takes two parameters (e.g. {} varname filename)\n", a, a));
+                    return 2;
+                }
+                let name = args[i].clone();
+                let fname = &args[i + 1];
+                i += 2;
+                let p = crate::path::resolve(&cwd, fname);
+                let data = match std::fs::read(&p) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        io.errf(format_args!("jq: error: Could not open file {}: {}\n", fname, crate::shell::io_err_text(&e)));
+                        return 2;
+                    }
+                };
+                if a == "--rawfile" {
+                    let s = String::from_utf8_lossy(&data);
+                    vars.push((name, J::Str(s.as_ref().into())));
+                } else {
+                    let mut parser = Parser::new(&data);
+                    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                        parser.i = 3;
+                    }
+                    let mut vals = Vec::new();
+                    loop {
+                        parser.ws();
+                        if parser.i >= parser.s.len() {
+                            break;
+                        }
+                        match parser.value(0) {
+                            Ok(v) => vals.push(v),
+                            Err(e) => {
+                                io.errf(format_args!("jq: parse error: {} in --slurpfile {}\n", e, fname));
+                                return 2;
+                            }
+                        }
+                    }
+                    vars.push((name, J::Arr(Rc::new(vals))));
+                }
+            }
             "--arg" | "--argjson" => {
                 if i + 1 >= args.len() {
                     io.errf(format_args!("jq: {} takes two parameters (e.g. {} varname value)\n", a, a));
@@ -2636,6 +2912,8 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                         'e' => o.exit_status = true,
                         'n' => o.null_input = true,
                         's' => o.slurp = true,
+                        'R' => o.raw_input = true,
+                        'S' => o.sort_keys = true,
                         _ => {
                             io.errf(format_args!("jq: error: unsupported option -{}\n", c));
                             return 2;
@@ -2677,7 +2955,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
             last = Some(v.truthy());
             match (v, o.raw) {
                 (J::Str(s), true) => out.push_str(s),
-                _ => dump(out, v, if o.compact { None } else { Some(2) }, 0),
+                _ => dump(out, v, if o.compact { None } else { Some(2) }, 0, o.sort_keys),
             }
             if !o.join {
                 out.push('\n');
@@ -2695,7 +2973,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
             last = Some(r.truthy());
             match (&r, o.raw) {
                 (J::Str(s), true) => out.push_str(s),
-                _ => dump(out, &r, if o.compact { None } else { Some(2) }, 0),
+                _ => dump(out, &r, if o.compact { None } else { Some(2) }, 0, o.sort_keys),
             }
             if !o.join {
                 out.push('\n');
@@ -2751,12 +3029,33 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                     }
                 }
             };
+            let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', &data).count());
+            if o.raw_input {
+                let text = String::from_utf8_lossy(&data);
+                if o.slurp {
+                    all.push(J::Str(text.as_ref().into()));
+                } else {
+                    let s = text.as_ref();
+                    let mut pos = 0usize;
+                    let bytes = s.as_bytes();
+                    while pos < bytes.len() {
+                        let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
+                        let line_end = if end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+                        let v = J::Str(s[pos..line_end].into());
+                        if !run_one(&v, &loc_fn, &mut out) {
+                            broken = true;
+                            break 'files;
+                        }
+                        pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+                    }
+                }
+                continue;
+            }
             let mut p = Parser::new(&data);
             // a UTF-8 byte order mark is skipped
             if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 p.i = 3;
             }
-            let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', &data).count());
             loop {
                 p.ws();
                 if p.i >= p.s.len() {
@@ -2791,7 +3090,17 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
             }
         }
         if o.slurp && !parse_failed {
-            let v = J::Arr(Rc::new(all));
+            let v = if o.raw_input {
+                let mut joined = String::new();
+                for item in all {
+                    if let J::Str(s) = item {
+                        joined.push_str(&s);
+                    }
+                }
+                J::Str(joined.into())
+            } else {
+                J::Arr(Rc::new(all))
+            };
             broken = !run_one(&v, &|| "<unknown>".to_string(), &mut out);
         }
     }
@@ -2873,7 +3182,7 @@ mod tests {
             v = J::Arr(Rc::new(vec![v]));
         }
         let mut s = String::new();
-        dump(&mut s, &v, None, 0);
+        dump(&mut s, &v, None, 0, false);
         assert_eq!(s, format!("{}<skipped: too deep>{}", "[".repeat(257), "]".repeat(257)));
         // filter text: nesting capped, long flat chains fine, very long filters refused
         assert!(compile(&format!("{}.{}", "(".repeat(255), ")".repeat(255))).is_ok());
@@ -3174,32 +3483,45 @@ fn setpath_owned(v: J, p: &[J], new: J) -> Result<J, JE> {
 /// the path is deleted); `lhs = rhs` and `lhs op= rhs` run once per output `$x` of `rhs` (taken
 /// on the original input) and set each path to `$x` / `getpath op $x` / `getpath // $x`.
 fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
-    // Fast path for single-field literal updates like `.score += 1`, `.x = 0`, `.a //= "d"`:
+    // Fast path for single-field updates like `.score += 1`, `.x = 0`, `.extra = .cat`, `.a //= "d"`:
     // skips all_paths Vec<Path>, collect(rhs) Vec<J>, and double key lookup.
     if o != "|=" {
-        if let (F::Index(t, k, false), F::Lit(rhs_val)) = (lhs, rhs) {
+        if let F::Index(t, k, false) = lhs {
             if matches!(**t, F::Identity) {
                 if let F::Lit(J::Str(key)) = &**k {
                     if let J::Obj(obj_rc) = v {
-                        let mut m = (**obj_rc).clone();
-                        match m.pos(key) {
-                            Some(i) => {
-                                let new = match o {
-                                    "=" => rhs_val.clone(),
-                                    "//=" => if m.pairs[i].1.truthy() { m.pairs[i].1.clone() } else { rhs_val.clone() },
-                                    _ => arith(&o[..o.len() - 1], &m.pairs[i].1, rhs_val)?,
-                                };
-                                m.pairs[i].1 = new;
+                        let rhs_fast: Option<J> = match rhs {
+                            F::Lit(rhs_val) => Some(rhs_val.clone()),
+                            F::Index(rt, rk, false) if matches!(**rt, F::Identity) => {
+                                if let F::Lit(J::Str(rkey)) = &**rk {
+                                    Some(obj_rc.get(rkey).cloned().unwrap_or(J::Null))
+                                } else {
+                                    None
+                                }
                             }
-                            None => {
-                                let new = match o {
-                                    "=" | "//=" => rhs_val.clone(),
-                                    _ => arith(&o[..o.len() - 1], &J::Null, rhs_val)?,
-                                };
-                                m.insert(key.clone(), new);
+                            _ => None,
+                        };
+                        if let Some(rhs_val) = rhs_fast {
+                            let mut m = (**obj_rc).clone();
+                            match m.pos(key) {
+                                Some(i) => {
+                                    let new = match o {
+                                        "=" => rhs_val,
+                                        "//=" => if m.pairs[i].1.truthy() { m.pairs[i].1.clone() } else { rhs_val },
+                                        _ => arith(&o[..o.len() - 1], &m.pairs[i].1, &rhs_val)?,
+                                    };
+                                    m.pairs[i].1 = new;
+                                }
+                                None => {
+                                    let new = match o {
+                                        "=" | "//=" => rhs_val,
+                                        _ => arith(&o[..o.len() - 1], &J::Null, &rhs_val)?,
+                                    };
+                                    m.insert(key.clone(), new);
+                                }
                             }
+                            return out(J::Obj(Rc::new(m)));
                         }
-                        return out(J::Obj(Rc::new(m)));
                     }
                 }
             }

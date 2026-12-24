@@ -1023,6 +1023,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
     let mut target_dir: Option<String> = None;
     let mut no_target_dir = false;
+    let mut parents = false;
     let mut ops = Vec::new();
     let mut done = false;
     let mut i = 0;
@@ -1081,6 +1082,7 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
             else if a == "--dereference" { opts.deref = CpDeref::Always; }
             else if a == "--no-dereference" { opts.deref = CpDeref::Never; }
             else if a == "--no-target-directory" { no_target_dir = true; }
+            else if a == "--parents" { parents = true; }
             else if a == "--target-directory" {
                 i += 1;
                 target_dir = args.get(i).cloned();
@@ -1157,6 +1159,10 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
 
     let dst_base = path::resolve(cwd, &dst_str);
+    if parents && !dst_base.is_dir() {
+        io.err("cp: with --parents, the destination must be a directory\n");
+        return 1;
+    }
     if into_dir && !dst_base.is_dir() {
         io.errf(format_args!("cp: target '{}' is not a directory\n", dst_str));
         return 1;
@@ -1166,7 +1172,28 @@ pub fn cp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let top_deref = matches!(opts.deref, CpDeref::Always | CpDeref::CmdLine);
     for s in sources {
         let sp = path::resolve(cwd, &s);
-        let (dp, dst_disp) = if into_dir {
+        let (dp, dst_disp) = if parents {
+            let trimmed = s.trim_end_matches(|c| c == '/' || (path::IS_WIN && c == '\\'));
+            let rel = trimmed.trim_start_matches(|c| c == '/' || (path::IS_WIN && c == '\\'));
+            let rel_clean = if path::IS_WIN && rel.len() >= 2 && rel.as_bytes()[1] == b':' {
+                rel[2..].trim_start_matches(|c| c == '/' || c == '\\')
+            } else {
+                rel
+            };
+            let target_p = dst_base.join(rel_clean);
+            // Verify source exists before creating parent directories in destination.
+            let src_exists = if top_deref { fs::metadata(&sp).is_ok() } else { fs::symlink_metadata(&sp).is_ok() };
+            if src_exists {
+                if let Some(par) = target_p.parent() {
+                    if let Err(e) = fs::create_dir_all(par) {
+                        crate::applets::err_io(io, "cp", &par.to_string_lossy(), &e);
+                        st = 1;
+                        continue;
+                    }
+                }
+            }
+            (target_p, join_disp(&dst_str, rel_clean))
+        } else if into_dir {
             match sp.file_name() {
                 Some(name) => (dst_base.join(name), join_disp(&dst_str, &name.to_string_lossy())),
                 None => (dst_base.clone(), dst_str.clone()),

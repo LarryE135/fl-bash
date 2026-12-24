@@ -1131,9 +1131,56 @@ pub fn printf_capture(sh: &mut Shell, args: &[String], io: &Io) -> Option<(Vec<u
     Some((out, st))
 }
 
+thread_local! {
+    static PRINTF_FAST_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(128));
+}
+
+/// Zero-allocation fast path for `printf -v VAR FMT args...` on plain ASCII formats and scalar vars.
+/// Returns `true` if handled completely (status 0), `false` to fall back to general `printf_builtin`.
+pub fn printf_v_fast(sh: &mut Shell, var: &str, fmt: &str, args: &[&str]) -> bool {
+    if var.is_empty() || var.contains('[') || !crate::parser::is_name(var) {
+        return false;
+    }
+    let mut buf = PRINTF_FAST_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.clear();
+    let ok = try_format_printf_fast_into(fmt, args, &mut buf);
+    if !ok || memchr::memchr(0, &buf).is_some() {
+        buf.clear();
+        PRINTF_FAST_BUF.with(|b| *b.borrow_mut() = buf);
+        return false;
+    }
+    let handled = if let Ok(s_utf8) = std::str::from_utf8(&buf) {
+        if !sh.has_nref {
+            if let Some(v) = sh.lookup_mut_raw(var) {
+                if !v.readonly && !v.integer && v.case == 0 {
+                    if let Value::Str(ref mut dst) = v.val {
+                        dst.clear();
+                        dst.push_str(s_utf8);
+                        v.unset = false;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                sh.set_var(var, s_utf8.to_string()).is_ok()
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    buf.clear();
+    PRINTF_FAST_BUF.with(|b| *b.borrow_mut() = buf);
+    handled
+}
+
 fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let mut args = args;
-    let mut var = None;
+    let mut var: Option<&str> = None;
     while let Some(a) = args.first().map(|s| s.as_str()) {
         if a == "--" {
             args = &args[1..];
@@ -1148,10 +1195,10 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
                 return Ok(2);
             }
-            var = Some(args[1].clone());
+            var = Some(args[1].as_str());
             args = &args[2..];
         } else if let Some(rest) = a.strip_prefix("-v") {
-            var = Some(rest.to_string());
+            var = Some(rest);
             args = &args[1..];
         } else {
             let bad = a.chars().nth(1).unwrap_or('?');
@@ -1164,6 +1211,17 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         sh.errmsg(io, "printf: usage: printf [-v var] format [arguments]");
         return Ok(2);
     }
+    if let Some(vname) = var {
+        if args.len() <= 17 {
+            let mut refs = [""; 16];
+            for (i, a) in args[1..].iter().enumerate() {
+                refs[i] = a.as_str();
+            }
+            if printf_v_fast(sh, vname, &args[0], &refs[..args.len() - 1]) {
+                return Ok(0);
+            }
+        }
+    }
     let (out, st, errs) = format_printf_bytes(sh, &args[0], &args[1..]);
     for e in errs {
         sh.err_kv(io, "printf", &(e));
@@ -1175,7 +1233,7 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             let out_str = crate::shell::encode_raw_bytes(truncated);
             // `printf -v 'a[SUB]'`: SUB is evaluated like an assignment's; an error fails the
             // command instead of writing to element 0 or using the raw text as a key
-            let r = match sh.elem_target(&v, io)? {
+            let r = match sh.elem_target(v, io)? {
                 Ok(crate::expand::ElemTarget::Var(n)) => sh.set_var(&n, out_str),
                 Ok(crate::expand::ElemTarget::Elem(n, k, i)) => sh.set_elem(&n, &k, i, out_str),
                 Ok(crate::expand::ElemTarget::All) => Err(format!("{}: bad array subscript", v)),
@@ -1876,10 +1934,10 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
 
 /// Fast zero-temporary-allocation formatter for common ASCII `printf` formats containing only
 /// literals, `\n`/`\t`/`\r`/`\\`, `%%`, `%[-][width]s`, and `%[-+ 0][width][diu]` with plain
-/// decimal arguments. Returns `None` to fall back to the full general `format_printf_bytes`.
-fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
+/// decimal arguments. Returns `false` to fall back to the full general `format_printf_bytes`.
+fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> bool {
     if !fmt.is_ascii() {
-        return None;
+        return false;
     }
     let fb = fmt.as_bytes();
     // Validate format string first so we never return partial output on fallback.
@@ -1890,14 +1948,14 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
             b'\\' => {
                 p += 1;
                 if p >= fb.len() || !matches!(fb[p], b'n' | b't' | b'r' | b'\\') {
-                    return None;
+                    return false;
                 }
                 p += 1;
             }
             b'%' => {
                 p += 1;
                 if p >= fb.len() {
-                    return None;
+                    return false;
                 }
                 if fb[p] == b'%' {
                     p += 1;
@@ -1911,10 +1969,10 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
                     p += 1;
                 }
                 if p - ws > 4 {
-                    return None;
+                    return false;
                 }
                 if p >= fb.len() || !matches!(fb[p], b's' | b'd' | b'i' | b'u') {
-                    return None;
+                    return false;
                 }
                 has_spec = true;
                 p += 1;
@@ -1922,7 +1980,7 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
             _ => p += 1,
         }
     }
-    let mut out = Vec::with_capacity(fb.len() + args.iter().map(|a| a.len()).sum::<usize>() + 8);
+    out.reserve(fb.len() + args.iter().map(|a| a.len()).sum::<usize>() + 8);
     let mut ai = 0usize;
     loop {
         let start_ai = ai;
@@ -1970,16 +2028,16 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
             }
             let conv = fb[i];
             i += 1;
-            let arg = args.get(ai).map(String::as_str);
+            let arg = args.get(ai).copied();
             ai += 1;
             match conv {
                 b's' => {
                     if zero || plus || space {
-                        return None;
+                        return false;
                     }
                     let s = arg.unwrap_or("");
                     if !s.is_ascii() {
-                        return None;
+                        return false;
                     }
                     let sb = s.as_bytes();
                     let pad = width.saturating_sub(sb.len());
@@ -1994,12 +2052,12 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
                 b'd' | b'i' | b'u' => {
                     let s = arg.unwrap_or("0");
                     if s.is_empty() {
-                        return None;
+                        return false;
                     }
                     let sb = s.as_bytes();
                     let (neg, digs) = if sb[0] == b'-' {
                         if conv == b'u' {
-                            return None;
+                            return false;
                         }
                         (true, &sb[1..])
                     } else {
@@ -2012,7 +2070,7 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
                         || (digs.len() > 1 && digs[0] == b'0')
                         || !digs.iter().all(|b| b.is_ascii_digit())
                     {
-                        return None;
+                        return false;
                     }
                     let sign: Option<u8> = if neg {
                         Some(b'-')
@@ -2039,14 +2097,29 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
                         out.resize(out.len() + pad, b' ');
                     }
                 }
-                _ => return None,
+                _ => return false,
             }
         }
         if !has_spec || ai >= args.len() || ai == start_ai {
             break;
         }
     }
-    Some(out)
+    true
+}
+
+fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let ok = if args.len() <= 16 {
+        let mut refs = [""; 16];
+        for (i, a) in args.iter().enumerate() {
+            refs[i] = a.as_str();
+        }
+        try_format_printf_fast_into(fmt, &refs[..args.len()], &mut out)
+    } else {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        try_format_printf_fast_into(fmt, &refs, &mut out)
+    };
+    if ok { Some(out) } else { None }
 }
 
 /// Byte-accurate printf formatter. Returns (raw output bytes, status, error messages).
@@ -4862,14 +4935,36 @@ fn read_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         for (i, a) in args.iter().enumerate() {
             buf[i] = a.as_str();
         }
-        read_fast(sh, &buf[..args.len()], None, io)
+        read_fast_impl(sh, &buf[..args.len()], None, None, io)
     } else {
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        read_fast(sh, &refs, None, io)
+        read_fast_impl(sh, &refs, None, None, io)
     }
 }
 
+pub fn read_from_slice(sh: &mut Shell, args: &[String], input: &[u8], io: &Io) -> R<i32> {
+    let st = if args.len() <= 16 {
+        let mut buf = [""; 16];
+        for (i, a) in args.iter().enumerate() {
+            buf[i] = a.as_str();
+        }
+        read_fast_impl(sh, &buf[..args.len()], None, Some(input), io)?
+    } else {
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        read_fast_impl(sh, &refs, None, Some(input), io)?
+    };
+    if let Some(c) = sh.pending_exit.take() {
+        crate::shell::flush_out();
+        return Err(Flow::Exit(c));
+    }
+    Ok(st)
+}
+
 pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: &Io) -> R<i32> {
+    read_fast_impl(sh, args, ifs_override, None, io)
+}
+
+fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inline_input: Option<&[u8]>, io: &Io) -> R<i32> {
     let mut timeout: Option<std::time::Duration> = None;
     let mut raw = false;
     let mut prompt: Option<&str> = None;
@@ -5004,7 +5099,118 @@ pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: 
             return Ok(1);
         }
     }
+    let mut timed_out = false;
+    let mut buf = READ_LINE_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    let mut got_delim = false;
+    let mut eof = false;
+    let mut escaped_positions: Vec<usize> = Vec::new();
+    if let Some(in_bytes) = inline_input {
+        buf.clear();
+        let skip_nul = delim != Some(0);
+        if !exact && nchars.is_none() {
+            if let Some(d) = delim {
+                if raw {
+                    if let Some(pos) = memchr::memchr(d, in_bytes) {
+                        let slice = &in_bytes[..pos];
+                        if skip_nul && memchr::memchr(0, slice).is_some() {
+                            for &b in slice {
+                                if b != 0 {
+                                    buf.push(b);
+                                }
+                            }
+                        } else {
+                            buf.extend_from_slice(slice);
+                        }
+                        got_delim = true;
+                    } else {
+                        if skip_nul && memchr::memchr(0, in_bytes).is_some() {
+                            for &b in in_bytes {
+                                if b != 0 {
+                                    buf.push(b);
+                                }
+                            }
+                        } else {
+                            buf.extend_from_slice(in_bytes);
+                        }
+                        eof = true;
+                    }
+                } else {
+                    let mut p = 0usize;
+                    while p < in_bytes.len() {
+                        let b = in_bytes[p];
+                        p += 1;
+                        if skip_nul && b == 0 {
+                            continue;
+                        }
+                        if b == b'\\' {
+                            if p >= in_bytes.len() {
+                                eof = true;
+                                break;
+                            }
+                            let nx = in_bytes[p];
+                            p += 1;
+                            if nx == b'\n' || (skip_nul && nx == 0) {
+                                continue;
+                            }
+                            escaped_positions.push(buf.len());
+                            buf.push(nx);
+                        } else if b == d {
+                            got_delim = true;
+                            break;
+                        } else {
+                            buf.push(b);
+                        }
+                    }
+                    if !got_delim {
+                        eof = true;
+                    }
+                }
+            }
+        } else {
+            let mut chars = 0usize;
+            let mut start = 0usize;
+            let mut p = 0usize;
+            while nchars != Some(chars) {
+                if p >= in_bytes.len() {
+                    eof = true;
+                    break;
+                }
+                let b = in_bytes[p];
+                p += 1;
+                if skip_nul && b == 0 {
+                    continue;
+                }
+                let b = if !raw && b == b'\\' {
+                    if p >= in_bytes.len() {
+                        eof = true;
+                        break;
+                    }
+                    let nx = in_bytes[p];
+                    p += 1;
+                    if nx == b'\n' || (skip_nul && nx == 0) {
+                        continue;
+                    }
+                    escaped_positions.push(buf.len());
+                    nx
+                } else if !exact && Some(b) == delim {
+                    got_delim = true;
+                    break;
+                } else {
+                    b
+                };
+                buf.push(b);
+                if nchars.is_some() {
+                    if !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
+                        continue;
+                    }
+                    chars += 1;
+                    start = buf.len();
+                }
+            }
+        }
+    } else {
     if io.get_fd(fd).is_none() {
+        READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
         sh.errf(
             io,
             format_args!(
@@ -5023,6 +5229,7 @@ pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: 
         }
     }
     if timeout == Some(std::time::Duration::ZERO) {
+        READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
         // -t 0: only report whether input is waiting; nothing is read. A deferred hand-back is
         // settled first: bytes already used would otherwise count as waiting
         settle_read_window();
@@ -5032,11 +5239,6 @@ pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: 
         return Ok(if wait_readable(io, fd, timeout) { 0 } else { 1 });
     }
     let deadline = timeout.map(|t| std::time::Instant::now() + t);
-    let mut timed_out;
-    let mut buf = READ_LINE_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    let mut got_delim;
-    let mut eof;
-    let mut escaped_positions: Vec<usize> = Vec::new();
     let mut attempt = 0;
     'parse: loop {
     timed_out = false;
@@ -5117,6 +5319,7 @@ pub fn read_fast(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, io: 
     }
     // a pipe prediction was wrong: the bytes really taken are parked, parse them again
     attempt += 1;
+    }
     }
 
     let status = if timed_out {
@@ -5727,8 +5930,38 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         if let Some(f) = io.get_fd(fd) {
             let mut data = take_pushback(f);
             let _ = (&**f).read_to_end(&mut data);
-            for rec in data.split_inclusive(|&b| b == delim).skip(skip) {
-                items.push(value(rec));
+            if !data.is_empty() {
+                // Fast SIMD path: valid UTF-8 with no NUL bytes (the common text-file case).
+                // Avoids byte-by-byte split_inclusive + per-line NUL scan + per-line UTF-8 validation.
+                if delim < 0x80 && memchr::memchr(0, &data).is_none() {
+                    if let Ok(text) = std::str::from_utf8(&data) {
+                        let bytes = text.as_bytes();
+                        items.reserve(bytes.len() / 64 + 16);
+                        let mut pos = 0usize;
+                        let mut skipped = 0usize;
+                        for end in memchr::memchr_iter(delim, bytes) {
+                            if skipped < skip {
+                                skipped += 1;
+                                pos = end + 1;
+                                continue;
+                            }
+                            let slice_end = if trim { end } else { end + 1 };
+                            items.push(text[pos..slice_end].to_owned());
+                            pos = end + 1;
+                        }
+                        if pos < bytes.len() && skipped >= skip {
+                            items.push(text[pos..].to_owned());
+                        }
+                    } else {
+                        for rec in data.split_inclusive(|&b| b == delim).skip(skip) {
+                            items.push(value(rec));
+                        }
+                    }
+                } else {
+                    for rec in data.split_inclusive(|&b| b == delim).skip(skip) {
+                        items.push(value(rec));
+                    }
+                }
             }
         }
     } else if callback.is_none() && io.get_fd(fd).is_some_and(|f| kind_cached(f) == SrcKind::File) {
@@ -5901,8 +6134,13 @@ fn times_builtin(io: &Io) -> i32 {
     0
 }
 
-fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool) -> Option<(String, String)> {
-    // (kind, path-ish)
+fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool) -> Option<(String, String)> {
+    // (kind, path-ish or alias value)
+    if check_aliases && sh.opts.expand_aliases {
+        if let Some(val) = sh.rare.as_deref().and_then(|r| r.aliases.get(n)) {
+            return Some(("alias".into(), val.clone()));
+        }
+    }
     const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function", "[[", "]]", "{", "}", "!", "in", "time"];
     if KW.contains(&n) {
         return Some(("keyword".into(), n.into()));
@@ -6093,6 +6331,12 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             io.out("\n");
         } else {
             io.out(a);
+            if kind == "alias" {
+                io.out(" is aliased to `");
+                io.out(p);
+                io.out("'\n");
+                return;
+            }
             io.out(match kind {
                 "keyword" => " is a shell keyword\n",
                 "function" => " is a function\n",
@@ -6139,6 +6383,11 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
         }
         if aflag {
             let mut all: Vec<(String, String)> = vec![];
+            if name != "which" && sh.opts.expand_aliases {
+                if let Some(val) = sh.rare.as_deref().and_then(|r| r.aliases.get(a.as_str())) {
+                    all.push(("alias".into(), val.clone()));
+                }
+            }
             const KW: &str = "if then else elif fi case esac for while until do done function [[ ]] { } ! in time";
             if KW.split(' ').any(|x| x == a.as_str()) {
                 all.push(("keyword".into(), a.clone()));
@@ -6169,7 +6418,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
                         }
                     }
                 }
-            } else if let Some(d) = describe_cmd_ex(sh, a, fflag) {
+            } else if let Some(d) = describe_cmd_ex(sh, a, fflag, false) {
                 all.push(d);
             }
             if all.is_empty() {
@@ -6183,7 +6432,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             }
             continue;
         }
-        match describe_cmd_ex(sh, a, fflag) {
+        match describe_cmd_ex(sh, a, fflag, name != "which") {
             None => {
                 if !quiet_missing {
                     sh.err_kv2(io, "type", &(a), "not found");
@@ -6227,11 +6476,13 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     if v || vv {
         let mut any_found = false;
         for a in rest {
-            match describe_cmd_ex(sh, a, false) {
+            match describe_cmd_ex(sh, a, false, true) {
                 Some((kind, p)) => {
                     any_found = true;
                     if vv {
-                        if kind == "function" {
+                        if kind == "alias" {
+                            io.outf(format_args!("{} is aliased to `{}'\n", a, p));
+                        } else if kind == "function" {
                             io.outf(format_args!("{} is a function\n", a));
                             if let Some(entry) = sh.funcs.get(a) {
                                 io.out(&format_func_entry(a, entry));
@@ -6239,6 +6490,8 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                         } else {
                             io.outf(format_args!("{} is {}\n", a, if kind == "file" { p } else { format!("a shell {}", kind) }));
                         }
+                    } else if kind == "alias" {
+                        io.outf(format_args!("alias {}={}\n", a, quote_alias_val(&p)));
                     } else {
                         io.outf(format_args!("{}\n", if kind == "file" { p } else { a.clone() }));
                     }

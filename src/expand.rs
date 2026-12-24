@@ -138,26 +138,33 @@ impl Shell {
     /// Expand words into argv (with splitting and globbing).
     pub fn expand_words(&mut self, ws: &[Word], io: &Io) -> R<Vec<String>> {
         let mut out = Vec::with_capacity(ws.len());
+        self.expand_words_into(ws, io, &mut out)?;
+        Ok(out)
+    }
+
+    /// Expand words, appending fields directly into `out` (allows caller to reuse a pooled Vec).
+    pub fn expand_words_into(&mut self, ws: &[Word], io: &Io, out: &mut Vec<String>) -> R<()> {
         for w in ws {
             // most words have no `{`: expand them in place instead of cloning the AST
             if self.opts.nobraceexpand || !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
-                self.expand_word_into(w, io, &mut out)?;
+                self.expand_word_into(w, io, out)?;
                 continue;
             }
+            // Fast zero-AST path for a single plain literal brace expression (e.g. `{1..20000}`, `x{a,b}y`)
+            // containing no nested braces, no `$`, and no glob metacharacters.
+            if let [WordPart::Lit(t)] = w.parts.as_slice() {
+                if try_expand_plain_brace(t, out) {
+                    continue;
+                }
+            }
             for bw in brace_expand(w) {
-                self.expand_word_into(&bw, io, &mut out)?;
+                self.expand_word_into(&bw, io, out)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    pub fn expand_word(&mut self, w: &Word, io: &Io) -> R<Vec<String>> {
-        let mut out = Vec::new();
-        self.expand_word_into(w, io, &mut out)?;
-        Ok(out)
-    }
-
-    /// expand_word, appending the fields to `out` (no Vec per word).
+    /// Expand one word (after brace expansion), appending the fields to `out` (no Vec per word).
     fn expand_word_into(&mut self, w: &Word, io: &Io, out: &mut Vec<String>) -> R<()> {
         // perf: plain text (`-lt`, `100000`, `'quoted'`) is the field itself
         match w.parts.as_slice() {
@@ -1121,6 +1128,45 @@ impl Shell {
                     return Ok(());
                 }
             }
+            ParamOp::Substr(off, len)
+                if matches!(pe.sub, Subscript::At | Subscript::Star)
+                    && is_plain_scalar_name(&pe.name) =>
+            {
+                if matches!(self.lookup(&pe.name).filter(|v| !v.unset).map(|v| &v.val), Some(Value::Arr(_))) {
+                    let o = self.arith_word(off, io)?;
+                    let take_n: Option<usize> = match len {
+                        Some(lw) => {
+                            let n = self.arith_word(lw, io)?;
+                            if n < 0 {
+                                self.errf(io, format_args!("{}: substring expression < 0", n));
+                                return Err(Flow::ArithAbort(1));
+                            }
+                            Some(n as usize)
+                        }
+                        None => None,
+                    };
+                    if let Some(crate::shell::Var { val: Value::Arr(m), unset: false, .. }) = self.lookup(&pe.name) {
+                        let sl: Vec<String> = if m.is_empty() || take_n == Some(0) {
+                            Vec::new()
+                        } else {
+                            let max_k = *m.keys().next_back().unwrap() as i64;
+                            let start = if o < 0 { max_k + 1 + o } else { o };
+                            if start < 0 {
+                                Vec::new()
+                            } else {
+                                let iter = m.range(start as usize..).map(|(_, v)| v.clone());
+                                match take_n {
+                                    Some(n) => iter.take(n).collect(),
+                                    None => iter.collect(),
+                                }
+                            }
+                        };
+                        let star = u8::from(matches!(pe.sub, Subscript::Star));
+                        self.emit_val(PVal::List(sl, star), dq, acc);
+                        return Ok(());
+                    }
+                }
+            }
             _ => {}
         }
         let val = self.param_value(pe, io)?;
@@ -1214,7 +1260,20 @@ impl Shell {
                 if let ParamOp::Substr(off, len) = &pe.op {
                     // slice of the list (sparse-key aware for indexed arrays)
                     let o = self.arith_word(off, io)?;
-                    let mut sl: Vec<String> = if pe.name == "@" || pe.name == "*" {
+                    let take_n: Option<usize> = match len {
+                        Some(lw) => {
+                            let n = self.arith_word(lw, io)?;
+                            if n < 0 {
+                                self.errf(io, format_args!("{}: substring expression < 0", n));
+                                return Err(Flow::ArithAbort(1));
+                            }
+                            Some(n as usize)
+                        }
+                        None => None,
+                    };
+                    let sl: Vec<String> = if take_n == Some(0) {
+                        Vec::new()
+                    } else if pe.name == "@" || pe.name == "*" {
                         let mut items = vec![self.arg0.clone()];
                         items.extend(l);
                         let start = if o < 0 {
@@ -1223,7 +1282,11 @@ impl Shell {
                         } else {
                             o as usize
                         };
-                        items.into_iter().skip(start).collect()
+                        let iter = items.into_iter().skip(start);
+                        match take_n {
+                            Some(n) => iter.take(n).collect(),
+                            None => iter.collect(),
+                        }
                     } else if let Some(crate::shell::Var { val: Value::Arr(m), unset: false, .. }) = self.lookup(&pe.name) {
                         if m.is_empty() {
                             vec![]
@@ -1233,7 +1296,11 @@ impl Shell {
                             if start < 0 {
                                 vec![]
                             } else {
-                                m.range(start as usize..).map(|(_, v)| v.clone()).collect()
+                                let iter = m.range(start as usize..).map(|(_, v)| v.clone());
+                                match take_n {
+                                    Some(n) => iter.take(n).collect(),
+                                    None => iter.collect(),
+                                }
                             }
                         }
                     } else {
@@ -1243,14 +1310,12 @@ impl Shell {
                         } else {
                             o as usize
                         };
-                        l.into_iter().skip(start).collect()
-                    };
-                    if let Some(lw) = len {
-                        let n = self.arith_word(lw, io)?;
-                        if n >= 0 {
-                            sl.truncate(n as usize);
+                        let iter = l.into_iter().skip(start);
+                        match take_n {
+                            Some(n) => iter.take(n).collect(),
+                            None => iter.collect(),
                         }
-                    }
+                    };
                     PVal::List(sl, star)
                 } else {
                     let mut out = vec![];
@@ -1719,6 +1784,26 @@ impl Shell {
                             return Ok(out);
                         }
                         return Ok(s);
+                    }
+                }
+                // Cached glob pattern + plain-literal replacement fast path (e.g. `${x//_[0-9]*_/X}`).
+                if let [WordPart::Lit(pat_lit)] = pw.parts.as_slice() {
+                    if !pat_lit.is_empty() && !pat_lit.contains('\\') {
+                        let plain_rep: Option<&str> = match rw.parts.as_slice() {
+                            [] => Some(""),
+                            [WordPart::Lit(r)] if !r.bytes().any(|b| b == b'&' || b == b'\\') => Some(r.as_str()),
+                            [WordPart::SQ(r)] => Some(r.as_str()),
+                            [WordPart::DQ(inner)] => match inner.as_slice() {
+                                [] => Some(""),
+                                [WordPart::SQ(r)] | [WordPart::Lit(r)] if !r.bytes().any(|b| b == b'&' || b == b'\\') => Some(r.as_str()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(rep_s) = plain_rep {
+                            let pat = cached_replace_pattern(pat_lit, self.opts.extglob(), self.opts.nocasematch);
+                            return Ok(replace_pattern_plain_rep(&s, &pat, rep_s, *mode));
+                        }
                     }
                 }
                 let pat_chars = self.expand_tagged(pw, true, io)?;
@@ -2329,8 +2414,191 @@ fn replace_pattern(s: &str, pat: &Pattern, pat_empty: bool, rep: &[(char, bool)]
     out
 }
 
-/// Keep slices of the original expansion. Empty quotes matter at their exact
-/// position: $x"" and ""$x are different when x starts/ends with IFS space.
+thread_local! {
+    /// Small MRU cache for compiled glob patterns in `${var//pat/rep}` hot loops.
+    static PAT_SUB_CACHE: std::cell::RefCell<Vec<(String, bool, bool, std::rc::Rc<Pattern>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn cached_replace_pattern(raw: &str, extglob: bool, nocase: bool) -> std::rc::Rc<Pattern> {
+    PAT_SUB_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(s, e, nc, _)| *e == extglob && *nc == nocase && s == raw) {
+            if pos > 0 {
+                let item = cache.remove(pos);
+                cache.insert(0, item);
+            }
+            return std::rc::Rc::clone(&cache[0].3);
+        }
+        let tagged: Vec<(char, bool)> = raw.chars().map(|c| (c, false)).collect();
+        let mut pat = pattern::compile_ext(&tagged, extglob);
+        pat.nocase = nocase;
+        let rc = std::rc::Rc::new(pat);
+        if cache.len() >= 16 {
+            cache.pop();
+        }
+        cache.insert(0, (raw.to_string(), extglob, nocase, std::rc::Rc::clone(&rc)));
+        rc
+    })
+}
+
+fn replace_pattern_plain_rep_chars(cs: &[char], s: &str, pat: &Pattern, rep: &str, mode: u8) -> String {
+    let mut out = String::with_capacity(s.len());
+    if mode == 3 {
+        let Some(start) = pat.match_suffix(cs, true) else { return s.to_owned(); };
+        out.extend(&cs[..start]);
+        out.push_str(rep);
+        return out;
+    }
+    if mode == 2 {
+        let Some(n) = pat.match_prefix(cs, true) else { return s.to_owned(); };
+        out.push_str(rep);
+        out.extend(&cs[n..]);
+        return out;
+    }
+    let has_ext = pat.has_ext();
+    let has_star = pat.has_star();
+    let fixed_len = if !has_ext && !has_star { Some(pat.len()) } else { None };
+    let mut i = 0;
+    while i < cs.len() {
+        let end_opt = if let Some(plen) = fixed_len {
+            if i + plen <= cs.len() && pat.match_chars(&cs[i..i + plen]) {
+                Some(i + plen)
+            } else {
+                None
+            }
+        } else if !has_ext {
+            let (m, exhausted) = pat.match_prefix_status(&cs[i..], true);
+            if m.is_none() && exhausted {
+                out.extend(&cs[i..]);
+                break;
+            }
+            m.map(|len| i + len)
+        } else {
+            (i..=cs.len()).rev().find(|&end| pat.match_chars(&cs[i..end]))
+        };
+        if let Some(end) = end_opt {
+            out.push_str(rep);
+            if end > i {
+                i = end;
+                if mode == 0 {
+                    out.extend(&cs[i..]);
+                    break;
+                }
+            } else {
+                if mode == 0 {
+                    out.extend(&cs[i..]);
+                    break;
+                }
+                out.push(cs[i]);
+                i += 1;
+            }
+        } else {
+            out.push(cs[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn replace_pattern_plain_rep(s: &str, pat: &Pattern, rep: &str, mode: u8) -> String {
+    if s.len() <= 64 {
+        let mut buf = ['\0'; 64];
+        let mut n = 0usize;
+        for c in s.chars() {
+            buf[n] = c;
+            n += 1;
+        }
+        replace_pattern_plain_rep_chars(&buf[..n], s, pat, rep, mode)
+    } else {
+        let cs: Vec<char> = s.chars().collect();
+        replace_pattern_plain_rep_chars(&cs, s, pat, rep, mode)
+    }
+}
+
+/// Zero-allocation byte-range computation for `y=${x##*/}` / `z=${y%.*}` assignments.
+/// Returns `Some((lo, hi))` byte slice bounds into `src` if handled by the fast path.
+pub fn try_fast_strip_bounds(src: &str, op: &ParamOp) -> Option<(usize, usize)> {
+    match op {
+        ParamOp::RemPrefix(longest, w) => {
+            let (pat, quoted) = simple_pat_word(w)?;
+            if quoted {
+                return Some(if !pat.is_empty() && src.starts_with(pat) { (pat.len(), src.len()) } else { (0, src.len()) });
+            }
+            let pb = pat.as_bytes();
+            if pb.iter().any(|&b| matches!(b, b'?' | b'[' | b'\\' | b'(')) {
+                return None;
+            }
+            let Some(star) = memchr::memchr(b'*', pb) else {
+                return Some(if !pat.is_empty() && src.starts_with(pat) { (pat.len(), src.len()) } else { (0, src.len()) });
+            };
+            if memchr::memchr(b'*', &pb[star + 1..]).is_some() {
+                return None;
+            }
+            let head = &pat[..star];
+            let tail = &pat[star + 1..];
+            if !src.starts_with(head) {
+                return Some((0, src.len()));
+            }
+            let rest_off = head.len();
+            let cut = if tail.is_empty() {
+                if *longest { src.len() } else { rest_off }
+            } else {
+                let rest_b = &src.as_bytes()[rest_off..];
+                let found = match (tail.as_bytes(), *longest) {
+                    (&[b], true) => memchr::memrchr(b, rest_b),
+                    (&[b], false) => memchr::memchr(b, rest_b),
+                    (tb, true) => memchr::memmem::rfind(rest_b, tb),
+                    (tb, false) => memchr::memmem::find(rest_b, tb),
+                };
+                match found {
+                    Some(pos) => rest_off + pos + tail.len(),
+                    None => 0,
+                }
+            };
+            Some((cut, src.len()))
+        }
+        ParamOp::RemSuffix(longest, w) => {
+            let (pat, quoted) = simple_pat_word(w)?;
+            if quoted {
+                return Some(if !pat.is_empty() && src.ends_with(pat) { (0, src.len() - pat.len()) } else { (0, src.len()) });
+            }
+            let pb = pat.as_bytes();
+            if pb.iter().any(|&b| matches!(b, b'?' | b'[' | b'\\' | b'(')) {
+                return None;
+            }
+            let Some(star) = memchr::memchr(b'*', pb) else {
+                return Some(if !pat.is_empty() && src.ends_with(pat) { (0, src.len() - pat.len()) } else { (0, src.len()) });
+            };
+            if memchr::memchr(b'*', &pb[star + 1..]).is_some() {
+                return None;
+            }
+            let head = &pat[..star];
+            let tail = &pat[star + 1..];
+            if !src.ends_with(tail) {
+                return Some((0, src.len()));
+            }
+            let end = src.len() - tail.len();
+            let keep = if head.is_empty() {
+                if *longest { 0 } else { end }
+            } else {
+                let prefix_b = &src.as_bytes()[..end];
+                let found = match (head.as_bytes(), *longest) {
+                    (&[b], true) => memchr::memchr(b, prefix_b),
+                    (&[b], false) => memchr::memrchr(b, prefix_b),
+                    (hb, true) => memchr::memmem::find(prefix_b, hb),
+                    (hb, false) => memchr::memmem::rfind(prefix_b, hb),
+                };
+                match found {
+                    Some(pos) => pos,
+                    None => src.len(),
+                }
+            };
+            Some((0, keep))
+        }
+        _ => None,
+    }
+}
 fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]> {
     let mut out = vec![];
     let mut start = 0;
@@ -2359,6 +2627,135 @@ fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]
 /// Brace expansion `{a,b}` / `{1..5}` / `{a..e}`. Only unquoted literal `{`, `,`, `}` are
 /// structural; quoted text and expansions inside the braces travel with their alternative
 /// (`{a,"b c"}` -> `a`, `b c`).
+/// Direct expansion for a single plain-literal brace expression (`{1..20000}`, `p{a,b}s`)
+/// with no nested `{`, no `$`, no `\`, and no glob metacharacters (`*`, `?`, `[`).
+fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
+    let bs = s.as_bytes();
+    let Some(open) = memchr::memchr(b'{', bs) else {
+        return false;
+    };
+    if open > 0 && bs[open - 1] == b'$' {
+        return false;
+    }
+    let Some(rel_close) = memchr::memchr(b'}', &bs[open + 1..]) else {
+        return false;
+    };
+    let close = open + 1 + rel_close;
+    let pre = &s[..open];
+    let inner = &s[open + 1..close];
+    let post = &s[close + 1..];
+    // Bail out if another `{`, `}`, `\`, `~`, `(`, or glob character exists anywhere.
+    if inner.as_bytes().iter().any(|&b| matches!(b, b'{' | b'}' | b'\\' | b'*' | b'?' | b'[' | b'(' | b'~'))
+        || pre.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[' | b'(' | b'~'))
+        || post.as_bytes().iter().any(|&b| matches!(b, b'{' | b'}' | b'\\' | b'*' | b'?' | b'[' | b'('))
+    {
+        return false;
+    }
+    let push_joined = |out: &mut Vec<String>, item: &str| {
+        if pre.is_empty() && post.is_empty() {
+            if !item.is_empty() {
+                out.push(item.to_string());
+            }
+        } else {
+            let mut buf = String::with_capacity(pre.len() + item.len() + post.len());
+            buf.push_str(pre);
+            buf.push_str(item);
+            buf.push_str(post);
+            out.push(buf);
+        }
+    };
+    if inner.contains(',') {
+        let mut count = 1usize;
+        for &b in inner.as_bytes() {
+            if b == b',' {
+                count += 1;
+            }
+        }
+        out.reserve(count);
+        for part in inner.split(',') {
+            push_joined(out, part);
+        }
+        return true;
+    }
+    let mut parts_it = inner.split("..");
+    let (Some(p0), Some(p1)) = (parts_it.next(), parts_it.next()) else {
+        return false;
+    };
+    let p2 = parts_it.next();
+    if parts_it.next().is_some() {
+        return false;
+    }
+    let step: i64 = match p2 {
+        Some(ps) => match ps.parse::<i64>() {
+            Ok(v) if v == 0 => 1,
+            Ok(v) => v.abs(),
+            Err(_) => return false,
+        },
+        None => 1,
+    };
+    if let (Ok(a), Ok(b)) = (p0.parse::<i64>(), p1.parse::<i64>()) {
+        let width = if (p0.starts_with('0') && p0.len() > 1) || (p1.starts_with('0') && p1.len() > 1) {
+            p0.len().max(p1.len())
+        } else {
+            0
+        };
+        let span = a.abs_diff(b) / (step as u64) + 1;
+        let cap = (span as usize).min(100_001);
+        out.reserve(cap);
+        let mut x = a;
+        let mut n = 0usize;
+        let mut num_buf = [0u8; 24];
+        loop {
+            if width > 0 {
+                let s_num = format!("{:0w$}", x, w = width);
+                push_joined(out, &s_num);
+            } else {
+                let s_num = fmt_i64_stack(x, &mut num_buf);
+                push_joined(out, s_num);
+            }
+            n += 1;
+            if n > 100_000 {
+                break;
+            }
+            if a <= b {
+                match x.checked_add(step) {
+                    Some(nx) if nx <= b => x = nx,
+                    _ => break,
+                }
+            } else {
+                match x.checked_sub(step) {
+                    Some(nx) if nx >= b => x = nx,
+                    _ => break,
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap()
+}
+
 pub fn brace_expand(w: &Word) -> Vec<Word> {
     if !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
         return vec![w.clone()];

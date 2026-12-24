@@ -117,7 +117,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "nproc" => Some(small::nproc_with_omp(args, io, tz)),
         "cmp" => Some(small::cmp_with_locale(args, io, cwd, tz == Some("C"))),
         "find" if !find_needs_subprocess(args) => {
-            Some(crate::applets::find::run_inproc_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C")))
+            Some(crate::applets::find::run_inproc_with_ctx(args.to_vec(), io, cwd.to_path_buf(), tz))
         }
         _ => None,
     }
@@ -187,7 +187,15 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
                 Some(s) => Some(s.to_string()),
             }
         }
-        "sed" | "find" | "expr" | "cut" | "nl" | "join" | "cmp" => {
+        "find" => {
+            let c = sh.is_c_locale(temps);
+            let tz = sh.get_exported("TZ", temps).or_else(|| sh.get_str("TZ"));
+            match (c, tz) {
+                (false, None) => None,
+                (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
+            }
+        }
+        "sed" | "expr" | "cut" | "nl" | "join" | "cmp" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "ls" | "basename" | "dirname" => {

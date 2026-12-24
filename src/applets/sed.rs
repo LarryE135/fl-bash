@@ -273,6 +273,112 @@ impl PosixCls {
     }
 }
 
+/// Expand PCRE `\Q...\E` literal quoting (and stray `\E`) before handing a `-P` pattern
+/// to Rust `regex` or `BackrefRegex`.
+pub(crate) fn pcre_preprocess(pat: &str) -> String {
+    if !pat.contains("\\Q") && !pat.contains("\\E") {
+        return pat.to_string();
+    }
+    let cs: Vec<char> = pat.chars().collect();
+    let mut out = String::with_capacity(pat.len());
+    let mut i = 0usize;
+    let mut in_br = false;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '\\' && i + 1 < cs.len() {
+            match cs[i + 1] {
+                'Q' => {
+                    i += 2;
+                    while i < cs.len() {
+                        if cs[i] == '\\' && i + 1 < cs.len() && cs[i + 1] == 'E' {
+                            i += 2;
+                            break;
+                        }
+                        let ch = cs[i];
+                        let need_esc = if in_br {
+                            matches!(ch, '\\' | ']' | '-' | '^' | '[')
+                        } else {
+                            matches!(ch, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$')
+                        };
+                        if need_esc {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                        i += 1;
+                    }
+                    continue;
+                }
+                'E' => {
+                    i += 2;
+                    continue;
+                }
+                next => {
+                    out.push('\\');
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if !in_br && c == '[' {
+            in_br = true;
+            out.push('[');
+            i += 1;
+            if i < cs.len() && cs[i] == '^' {
+                out.push('^');
+                i += 1;
+            }
+            if i < cs.len() && cs[i] == ']' {
+                out.push(']');
+                i += 1;
+            }
+            continue;
+        }
+        if in_br && c == ']' {
+            in_br = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Returns `true` if `pat` contains an unescaped PCRE `\K` match-reset outside `[...]`.
+pub(crate) fn has_pcre_reset_k(pat: &str) -> bool {
+    if !pat.contains("\\K") {
+        return false;
+    }
+    let cs: Vec<char> = pat.chars().collect();
+    let mut i = 0usize;
+    let mut in_br = false;
+    while i < cs.len() {
+        let c = cs[i];
+        if !in_br {
+            if c == '\\' && i + 1 < cs.len() {
+                if cs[i + 1] == 'K' {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if c == '[' {
+                in_br = true;
+                i += 1;
+                if i < cs.len() && cs[i] == '^' { i += 1; }
+                if i < cs.len() && cs[i] == ']' { i += 1; }
+                continue;
+            }
+        } else if c == '\\' && i + 1 < cs.len() {
+            i += 2;
+            continue;
+        } else if c == ']' {
+            in_br = false;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[derive(Clone)]
 enum BrNode {
     Seq(Vec<BrNode>),
@@ -283,6 +389,7 @@ enum BrNode {
     AnchorStart,
     AnchorEnd,
     WordBound(bool), // true = \b, false = \B
+    ResetStart,      // PCRE \K
     Group(usize, Box<BrNode>),
     Lookahead(bool, Box<BrNode>),
     Lookbehind(bool, Box<BrNode>),
@@ -295,6 +402,49 @@ struct BrClass {
     neg: bool,
     ranges: Vec<(char, char)>,
     classes: Vec<PosixCls>,
+    /// Precomputed 128-bit ASCII match mask (already accounts for `neg` and `icase`).
+    ascii_lo: u64,
+    ascii_hi: u64,
+}
+
+impl BrClass {
+    fn new(neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, icase: bool) -> Self {
+        let mut ascii_lo = 0u64;
+        let mut ascii_hi = 0u64;
+        for b in 0u8..128 {
+            let ch = b as char;
+            let mut hit = ranges.iter().any(|&(lo, hi)| {
+                if icase {
+                    let cl = ch.to_ascii_lowercase();
+                    let lol = lo.to_ascii_lowercase();
+                    let hil = hi.to_ascii_lowercase();
+                    (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
+                } else {
+                    ch >= lo && ch <= hi
+                }
+            });
+            if !hit {
+                hit = classes.iter().any(|c| c.matches(ch));
+            }
+            if hit != neg {
+                if b < 64 {
+                    ascii_lo |= 1u64 << b;
+                } else {
+                    ascii_hi |= 1u64 << (b - 64);
+                }
+            }
+        }
+        Self { neg, ranges, classes, ascii_lo, ascii_hi }
+    }
+
+    #[inline]
+    fn matches_ascii(&self, b: u8) -> bool {
+        if b < 64 {
+            ((self.ascii_lo >> b) & 1) != 0
+        } else {
+            ((self.ascii_hi >> (b - 64)) & 1) != 0
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -305,6 +455,7 @@ enum BrInst {
     AnchorStart,
     AnchorEnd,
     WordBound(bool),
+    ResetStart,
     GroupStart(usize),
     GroupEnd(usize),
     Lookahead { want: bool, body: usize, after: usize },
@@ -379,6 +530,7 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
         BrNode::AnchorStart
         | BrNode::AnchorEnd
         | BrNode::WordBound(_)
+        | BrNode::ResetStart
         | BrNode::Lookahead(..)
         | BrNode::Lookbehind(..) => Some(0),
         _ => None,
@@ -546,12 +698,13 @@ impl BrCompiler {
             BrNode::Any => self.prog.push(BrInst::Any),
             BrNode::Class { neg, ranges, classes } => {
                 let id = self.classes.len();
-                self.classes.push(BrClass { neg, ranges, classes });
+                self.classes.push(BrClass::new(neg, ranges, classes, self.icase));
                 self.prog.push(BrInst::Class(id));
             }
             BrNode::AnchorStart => self.prog.push(BrInst::AnchorStart),
             BrNode::AnchorEnd => self.prog.push(BrInst::AnchorEnd),
             BrNode::WordBound(w) => self.prog.push(BrInst::WordBound(w)),
+            BrNode::ResetStart => self.prog.push(BrInst::ResetStart),
             BrNode::Backref(idx) => self.prog.push(BrInst::Backref(idx)),
             BrNode::Group(idx, inner) => {
                 self.prog.push(BrInst::GroupStart(idx));
@@ -633,13 +786,47 @@ struct BrParser {
 }
 
 impl BrParser {
-    fn parse(ere: &str, icase: bool, multiline: bool, pcre: bool) -> Result<BackrefRegex, String> {
-        let mut p = Self { cs: ere.chars().collect(), pos: 0, groups: 0, depth: 0, pcre };
+    fn parse(ere: &str, mut icase: bool, multiline: bool, pcre: bool) -> Result<BackrefRegex, String> {
+        let mut src = ere;
+        if pcre {
+            while let Some(rest) = src.strip_prefix("(?i)") {
+                icase = true;
+                src = rest;
+            }
+        }
+        let mut p = Self { cs: src.chars().collect(), pos: 0, groups: 0, depth: 0, pcre };
         let root = p.parse_alt()?;
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
         }
         Ok(BrCompiler::compile(root, p.groups, icase, multiline, pcre))
+    }
+
+    fn parse_hex_escape(&mut self) -> Result<char, String> {
+        if self.pos < self.cs.len() && self.cs[self.pos] == '{' {
+            self.pos += 1;
+            let start = self.pos;
+            let mut val: u32 = 0;
+            while self.pos < self.cs.len() && self.cs[self.pos] != '}' {
+                let d = self.cs[self.pos].to_digit(16).ok_or_else(|| "invalid hex escape".to_string())?;
+                val = val.checked_mul(16).and_then(|v| v.checked_add(d)).ok_or_else(|| "hex escape out of range".to_string())?;
+                self.pos += 1;
+            }
+            if self.pos == start || self.pos >= self.cs.len() || self.cs[self.pos] != '}' {
+                return Err("unterminated \\x{...} escape".into());
+            }
+            self.pos += 1;
+            return char::from_u32(val).ok_or_else(|| "invalid Unicode code point in \\x{...}".into());
+        }
+        let mut val: u32 = 0;
+        let mut k = 0;
+        while k < 2 && self.pos < self.cs.len() {
+            let Some(d) = self.cs[self.pos].to_digit(16) else { break };
+            val = val * 16 + d;
+            self.pos += 1;
+            k += 1;
+        }
+        Ok(char::from_u32(val).unwrap_or('\0'))
     }
 
     fn parse_alt(&mut self) -> Result<BrNode, String> {
@@ -844,6 +1031,8 @@ impl BrParser {
                     't' if self.pcre => Ok(BrNode::Lit('\t')),
                     'n' if self.pcre => Ok(BrNode::Lit('\n')),
                     'r' if self.pcre => Ok(BrNode::Lit('\r')),
+                    'x' if self.pcre => Ok(BrNode::Lit(self.parse_hex_escape()?)),
+                    'K' if self.pcre => Ok(BrNode::ResetStart),
                     other => Ok(BrNode::Lit(other)),
                 }
             }
@@ -883,7 +1072,18 @@ impl BrParser {
             }
             let ch = if c == '\\' && self.pos + 1 < self.cs.len() {
                 self.pos += 2;
-                self.cs[self.pos - 1]
+                let esc = self.cs[self.pos - 1];
+                if self.pcre {
+                    match esc {
+                        't' => '\t',
+                        'n' => '\n',
+                        'r' => '\r',
+                        'x' => self.parse_hex_escape()?,
+                        other => other,
+                    }
+                } else {
+                    esc
+                }
             } else {
                 self.pos += 1;
                 c
@@ -892,7 +1092,18 @@ impl BrParser {
                 self.pos += 1;
                 let end_ch = if self.cs[self.pos] == '\\' && self.pos + 1 < self.cs.len() {
                     self.pos += 2;
-                    self.cs[self.pos - 1]
+                    let esc = self.cs[self.pos - 1];
+                    if self.pcre {
+                        match esc {
+                            't' => '\t',
+                            'n' => '\n',
+                            'r' => '\r',
+                            'x' => self.parse_hex_escape()?,
+                            other => other,
+                        }
+                    } else {
+                        esc
+                    }
                 } else {
                     let e = self.cs[self.pos];
                     self.pos += 1;
@@ -993,6 +1204,7 @@ enum BrUndo {
     CapStart(usize, usize),
     Cap(usize, Option<(usize, usize)>),
     Rep(usize, usize, usize),
+    ResetStart(Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -1011,6 +1223,8 @@ struct BrFrame {
     trail: Vec<BrUndo>,
     choices: Vec<BrChoice>,
     best_caps: Vec<Option<(usize, usize)>>,
+    reset_start: Option<usize>,
+    best_reset_start: Option<usize>,
 }
 
 struct BrFrameGuard(Option<BrFrame>);
@@ -1104,7 +1318,7 @@ impl BackrefRegex {
             }
             let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
             let f = fg.get_mut();
-            return Ok(self.exec_at(hay, 0, 0, None, word, want_longest, false, &mut steps, f)?.map(|end| (0, end)));
+            return Ok(self.exec_at(hay, 0, 0, None, word, want_longest, false, &mut steps, f)?.map(|end| (f.reset_start.unwrap_or(0), end)));
         }
 
         let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
@@ -1129,7 +1343,7 @@ impl BackrefRegex {
                     && (!word || !prev_is_word(hay, pos, self.pcre))
                 {
                     if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
-                        return Ok(Some((pos, end)));
+                        return Ok(Some((f.reset_start.unwrap_or(pos), end)));
                     }
                 }
             }
@@ -1142,7 +1356,7 @@ impl BackrefRegex {
                 && (!word || !prev_is_word(hay, pos, self.pcre))
             {
                 if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
-                    return Ok(Some((pos, end)));
+                    return Ok(Some((f.reset_start.unwrap_or(pos), end)));
                 }
             }
             if pos >= hay.len() {
@@ -1269,6 +1483,8 @@ impl BackrefRegex {
         f.rep_pos.fill(usize::MAX);
         f.trail.clear();
         f.choices.clear();
+        f.reset_start = None;
+        f.best_reset_start = None;
 
         let mut pc = start_pc;
         let mut pos = start_pos;
@@ -1285,7 +1501,9 @@ impl BackrefRegex {
                 match self.prog[pc] {
                     BrInst::Match => {
                         if require_end_at.map_or(true, |end| pos == end)
-                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre))
+                            && (!require_word_end
+                                || (!cur_is_word(hay, pos, self.pcre)
+                                    && f.reset_start.map_or(true, |rs| !prev_is_word(hay, rs, self.pcre))))
                         {
                             if !longest {
                                 return Ok(Some(pos));
@@ -1294,6 +1512,7 @@ impl BackrefRegex {
                                 best_end = Some(pos);
                                 f.best_caps.clear();
                                 f.best_caps.extend_from_slice(&f.caps);
+                                f.best_reset_start = f.reset_start;
                             }
                         }
                     }
@@ -1315,6 +1534,188 @@ impl BackrefRegex {
                     }
                     BrInst::RepStep { slot, min, max, lazy, body, exit } => {
                         let count = f.reps[slot];
+                        // Fast tight loop for terminal greedy ASCII character-class runs (`[0-9]+`, `[a-z]*`, etc.).
+                        if count == 0
+                            && !lazy
+                            && max.is_none()
+                            && !require_word_end
+                            && require_end_at.is_none()
+                            && matches!(self.prog.get(body + 1), Some(BrInst::Jump(j)) if *j == pc)
+                            && matches!(self.prog.get(exit), Some(BrInst::Match))
+                        {
+                            if let Some(&BrInst::Class(cid)) = self.prog.get(body) {
+                                let cls = &self.classes[cid];
+                                let mut p = pos;
+                                let mut n = 0usize;
+                                while p < hay.len() {
+                                    let b0 = hay[p];
+                                    if b0 >= 0x80 {
+                                        break;
+                                    }
+                                    if cls.matches_ascii(b0) {
+                                        p += 1;
+                                        n += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                // Only take the direct jump if the run stopped at EOF or an ASCII non-match
+                                // (if a non-ASCII byte was hit, fall through to the general Unicode loop).
+                                if p == hay.len() || hay[p] < 0x80 {
+                                    if n >= min {
+                                        pos = p;
+                                        pc = exit;
+                                        continue;
+                                    } else if let Some(ch) = f.choices.pop() {
+                                        while f.trail.len() > ch.trail_len {
+                                            match f.trail.pop().unwrap() {
+                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
+                                                BrUndo::Cap(i, v) => f.caps[i] = v,
+                                                BrUndo::Rep(s, c, p) => {
+                                                    f.reps[s] = c;
+                                                    f.rep_pos[s] = p;
+                                                }
+                                                BrUndo::ResetStart(v) => f.reset_start = v,
+                                            }
+                                        }
+                                        pc = ch.pc;
+                                        pos = ch.pos;
+                                        continue;
+                                    } else {
+                                        if let Some(be) = best_end {
+                                            f.caps.copy_from_slice(&f.best_caps);
+                                            f.reset_start = f.best_reset_start;
+                                            return Ok(Some(be));
+                                        }
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        }
+                        // SIMD fast-skip/jump for `.*` / `.+` immediately followed by `\1..\9` or ASCII literal.
+                        if count == 0
+                            && !self.icase
+                            && max.is_none()
+                            && min <= 1
+                            && matches!(self.prog.get(body), Some(BrInst::Any))
+                            && matches!(self.prog.get(body + 1), Some(BrInst::Jump(j)) if *j == pc)
+                        {
+                            let search_start = if min == 0 {
+                                Some(pos)
+                            } else {
+                                next_unit(hay, pos).map(|(_, adv)| pos + adv)
+                            };
+                            if let Some(ss) = search_start {
+                                match self.prog.get(exit) {
+                                    Some(&BrInst::Backref(idx)) => {
+                                        if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
+                                            let cap = &hay[gs..ge];
+                                            if !cap.is_empty() {
+                                                let direct_match = matches!(self.prog.get(exit + 1), Some(BrInst::Match))
+                                                    && require_end_at.is_none()
+                                                    && !require_word_end
+                                                    && !longest;
+                                                if direct_match {
+                                                    let hit = if lazy {
+                                                        memchr::memmem::find(&hay[ss..], cap)
+                                                    } else {
+                                                        memchr::memmem::rfind(&hay[ss..], cap)
+                                                    };
+                                                    if let Some(rel) = hit {
+                                                        pos = ss + rel + cap.len();
+                                                        pc = exit + 1;
+                                                        continue;
+                                                    }
+                                                } else if memchr::memmem::find(&hay[ss..], cap).is_some() {
+                                                    // exists: fall through to normal loop
+                                                } else {
+                                                    // impossible to match `\idx` anywhere ahead: prune immediately
+                                                    // (fall through to choice pop)
+                                                    // jump straight past RepStep block
+                                                    if let Some(ch) = f.choices.pop() {
+                                                        while f.trail.len() > ch.trail_len {
+                                                            match f.trail.pop().unwrap() {
+                                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
+                                                                BrUndo::Cap(i, v) => f.caps[i] = v,
+                                                                BrUndo::Rep(s, c, p) => {
+                                                                    f.reps[s] = c;
+                                                                    f.rep_pos[s] = p;
+                                                                }
+                                                                BrUndo::ResetStart(v) => f.reset_start = v,
+                                                            }
+                                                        }
+                                                        pc = ch.pc;
+                                                        pos = ch.pos;
+                                                        continue;
+                                                    } else {
+                                                        if let Some(be) = best_end {
+                                                            f.caps.copy_from_slice(&f.best_caps);
+                                                            f.reset_start = f.best_reset_start;
+                                                            return Ok(Some(be));
+                                                        }
+                                                        return Ok(None);
+                                                    }
+                                                }
+                                                if direct_match {
+                                                    // No match found in direct_match mode: fail immediately
+                                                    if let Some(ch) = f.choices.pop() {
+                                                        while f.trail.len() > ch.trail_len {
+                                                            match f.trail.pop().unwrap() {
+                                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
+                                                                BrUndo::Cap(i, v) => f.caps[i] = v,
+                                                                BrUndo::Rep(s, c, p) => {
+                                                                    f.reps[s] = c;
+                                                                    f.rep_pos[s] = p;
+                                                                }
+                                                                BrUndo::ResetStart(v) => f.reset_start = v,
+                                                            }
+                                                        }
+                                                        pc = ch.pc;
+                                                        pos = ch.pos;
+                                                        continue;
+                                                    } else {
+                                                        if let Some(be) = best_end {
+                                                            f.caps.copy_from_slice(&f.best_caps);
+                                                            f.reset_start = f.best_reset_start;
+                                                            return Ok(Some(be));
+                                                        }
+                                                        return Ok(None);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(&BrInst::Lit(ch)) if ch.is_ascii() => {
+                                        if memchr::memchr(ch as u8, &hay[ss..]).is_none() {
+                                            if let Some(ch) = f.choices.pop() {
+                                                while f.trail.len() > ch.trail_len {
+                                                    match f.trail.pop().unwrap() {
+                                                        BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
+                                                        BrUndo::Cap(i, v) => f.caps[i] = v,
+                                                        BrUndo::Rep(s, c, p) => {
+                                                            f.reps[s] = c;
+                                                            f.rep_pos[s] = p;
+                                                        }
+                                                        BrUndo::ResetStart(v) => f.reset_start = v,
+                                                    }
+                                                }
+                                                pc = ch.pc;
+                                                pos = ch.pos;
+                                                continue;
+                                            } else {
+                                                if let Some(be) = best_end {
+                                                    f.caps.copy_from_slice(&f.best_caps);
+                                                    f.reset_start = f.best_reset_start;
+                                                    return Ok(Some(be));
+                                                }
+                                                return Ok(None);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         if !(count > min && pos == f.rep_pos[slot]) {
                             let can_more = max.map_or(true, |m| count < m);
                             let can_stop = count >= min;
@@ -1452,6 +1853,12 @@ impl BackrefRegex {
                             continue;
                         }
                     }
+                    BrInst::ResetStart => {
+                        f.trail.push(BrUndo::ResetStart(f.reset_start));
+                        f.reset_start = Some(pos);
+                        pc += 1;
+                        continue;
+                    }
                     BrInst::Any => {
                         if let Some((_, adv)) = next_unit(hay, pos) {
                             pos += adv;
@@ -1469,25 +1876,34 @@ impl BackrefRegex {
                         }
                     }
                     BrInst::Class(cid) => {
-                        if let Some((ch, adv)) = next_unit(hay, pos) {
+                        if pos < hay.len() {
+                            let b0 = hay[pos];
                             let cls = &self.classes[cid];
-                            let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
-                                if self.icase {
-                                    let cl = ch.to_ascii_lowercase();
-                                    let lol = lo.to_ascii_lowercase();
-                                    let hil = hi.to_ascii_lowercase();
-                                    (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
-                                } else {
-                                    ch >= lo && ch <= hi
+                            if b0 < 0x80 {
+                                if cls.matches_ascii(b0) {
+                                    pos += 1;
+                                    pc += 1;
+                                    continue;
                                 }
-                            });
-                            if !hit {
-                                hit = cls.classes.iter().any(|c| c.matches(ch));
-                            }
-                            if hit != cls.neg {
-                                pos += adv;
-                                pc += 1;
-                                continue;
+                            } else if let Some((ch, adv)) = next_unit(hay, pos) {
+                                let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
+                                    if self.icase {
+                                        let cl = ch.to_ascii_lowercase();
+                                        let lol = lo.to_ascii_lowercase();
+                                        let hil = hi.to_ascii_lowercase();
+                                        (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
+                                    } else {
+                                        ch >= lo && ch <= hi
+                                    }
+                                });
+                                if !hit {
+                                    hit = cls.classes.iter().any(|c| c.matches(ch));
+                                }
+                                if hit != cls.neg {
+                                    pos += adv;
+                                    pc += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1514,6 +1930,7 @@ impl BackrefRegex {
                             f.reps[s] = c;
                             f.rep_pos[s] = p;
                         }
+                        BrUndo::ResetStart(v) => f.reset_start = v,
                     }
                 }
                 pc = ch.pc;
@@ -1521,6 +1938,7 @@ impl BackrefRegex {
             } else {
                 if let Some(be) = best_end {
                     f.caps.copy_from_slice(&f.best_caps);
+                    f.reset_start = f.best_reset_start;
                     return Ok(Some(be));
                 }
                 return Ok(None);
@@ -1783,14 +2201,15 @@ fn parse_delimited(chars: &[char], pos: &mut usize, delim: char) -> Result<Strin
 
 fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<SubstRepl>, Option<Vec<u8>>), String> {
     let mut parts: Vec<SubstRepl> = Vec::new();
-    let mut cur = String::new();
+    let mut cur: Vec<u8> = Vec::new();
     let mut simple = true;
+    let mut cbuf = [0u8; 4];
     while *pos < chars.len() {
         let c = chars[*pos];
         if c == delim {
             *pos += 1;
             if !cur.is_empty() {
-                parts.push(SubstRepl::Lit(cur.into_bytes()));
+                parts.push(SubstRepl::Lit(cur));
             }
             let simple_repl = if simple {
                 let mut v = Vec::new();
@@ -1807,7 +2226,7 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
         }
         if c == '&' {
             if !cur.is_empty() {
-                parts.push(SubstRepl::Lit(std::mem::take(&mut cur).into_bytes()));
+                parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
             }
             parts.push(SubstRepl::Group(0));
             simple = false;
@@ -1820,26 +2239,47 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
             match n {
                 '0'..='9' => {
                     if !cur.is_empty() {
-                        parts.push(SubstRepl::Lit(std::mem::take(&mut cur).into_bytes()));
+                        parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
                     }
                     parts.push(SubstRepl::Group((n as u8 - b'0') as usize));
                     simple = false;
                 }
-                'n' => cur.push('\n'),
-                'r' => cur.push('\r'),
-                't' => cur.push('\t'),
+                'a' => cur.push(0x07),
+                'f' => cur.push(0x0c),
+                'n' => cur.push(b'\n'),
+                'r' => cur.push(b'\r'),
+                't' => cur.push(b'\t'),
+                'v' => cur.push(0x0b),
+                'x' => {
+                    let mut val: u8 = 0;
+                    let mut digits = 0usize;
+                    while digits < 2 && *pos < chars.len() {
+                        if let Some(d) = chars[*pos].to_digit(16) {
+                            val = (val << 4) | (d as u8);
+                            *pos += 1;
+                            digits += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if digits > 0 {
+                        cur.push(val);
+                    } else {
+                        cur.push(b'x');
+                    }
+                }
                 'u' | 'U' | 'l' | 'L' | 'E' => {
                     if !cur.is_empty() {
-                        parts.push(SubstRepl::Lit(std::mem::take(&mut cur).into_bytes()));
+                        parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
                     }
                     parts.push(SubstRepl::Case(n));
                     simple = false;
                 }
-                other => cur.push(other),
+                other => cur.extend_from_slice(other.encode_utf8(&mut cbuf).as_bytes()),
             }
             continue;
         }
-        cur.push(c);
+        cur.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
         *pos += 1;
     }
     Err("unterminated `s' command".into())
@@ -2363,6 +2803,37 @@ fn advance_after_empty(hay: &[u8], pos: usize, is_utf8: bool) -> Option<usize> {
 fn push_styled_bytes(bytes: &[u8], mode: &mut u8, out: &mut Vec<u8>) {
     if *mode == 0 {
         out.extend_from_slice(bytes);
+        return;
+    }
+    if bytes.is_ascii() {
+        out.reserve(bytes.len());
+        match *mode {
+            1 => {
+                if let Some((&first, rest)) = bytes.split_first() {
+                    out.push(first.to_ascii_uppercase());
+                    out.extend_from_slice(rest);
+                    *mode = 0;
+                }
+            }
+            2 => {
+                if let Some((&first, rest)) = bytes.split_first() {
+                    out.push(first.to_ascii_lowercase());
+                    out.extend_from_slice(rest);
+                    *mode = 0;
+                }
+            }
+            3 => {
+                for &b in bytes {
+                    out.push(b.to_ascii_uppercase());
+                }
+            }
+            4 => {
+                for &b in bytes {
+                    out.push(b.to_ascii_lowercase());
+                }
+            }
+            _ => out.extend_from_slice(bytes),
+        }
         return;
     }
     let mut i = 0;
@@ -3331,14 +3802,35 @@ fn write_repl_locs(
     sb: &[u8],
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
+    let mut mode = 0u8;
+    let mut styled: Vec<u8> = Vec::new();
     for p in parts {
         match p {
-            SubstRepl::Lit(lit) => out.write_all(lit)?,
-            SubstRepl::Group(g) => {
-                if let Some((gs, ge)) = locs.get(*g) {
-                    out.write_all(&sb[gs..ge])?;
+            SubstRepl::Lit(lit) => {
+                if mode == 0 {
+                    out.write_all(lit)?;
+                } else {
+                    styled.clear();
+                    push_styled_bytes(lit, &mut mode, &mut styled);
+                    out.write_all(&styled)?;
                 }
             }
+            SubstRepl::Group(g) => {
+                if let Some((gs, ge)) = locs.get(*g) {
+                    if mode == 0 {
+                        out.write_all(&sb[gs..ge])?;
+                    } else {
+                        styled.clear();
+                        push_styled_bytes(&sb[gs..ge], &mut mode, &mut styled);
+                        out.write_all(&styled)?;
+                    }
+                }
+            }
+            SubstRepl::Case('u') => mode = 1,
+            SubstRepl::Case('l') => mode = 2,
+            SubstRepl::Case('U') => mode = 3,
+            SubstRepl::Case('L') => mode = 4,
+            SubstRepl::Case('E') => mode = 0,
             SubstRepl::Case(_) => {}
         }
     }
@@ -3348,14 +3840,30 @@ fn write_repl_locs(
 /// Append `repl` parts directly into a byte `Vec` using pre-populated `CaptureLocations`.
 #[inline]
 fn push_repl_locs(parts: &[SubstRepl], locs: &CaptureLocations, sb: &[u8], dst: &mut Vec<u8>) {
+    let mut mode = 0u8;
     for p in parts {
         match p {
-            SubstRepl::Lit(lit) => dst.extend_from_slice(lit),
-            SubstRepl::Group(g) => {
-                if let Some((gs, ge)) = locs.get(*g) {
-                    dst.extend_from_slice(&sb[gs..ge]);
+            SubstRepl::Lit(lit) => {
+                if mode == 0 {
+                    dst.extend_from_slice(lit);
+                } else {
+                    push_styled_bytes(lit, &mut mode, dst);
                 }
             }
+            SubstRepl::Group(g) => {
+                if let Some((gs, ge)) = locs.get(*g) {
+                    if mode == 0 {
+                        dst.extend_from_slice(&sb[gs..ge]);
+                    } else {
+                        push_styled_bytes(&sb[gs..ge], &mut mode, dst);
+                    }
+                }
+            }
+            SubstRepl::Case('u') => mode = 1,
+            SubstRepl::Case('l') => mode = 2,
+            SubstRepl::Case('U') => mode = 3,
+            SubstRepl::Case('L') => mode = 4,
+            SubstRepl::Case('E') => mode = 0,
             SubstRepl::Case(_) => {}
         }
     }
@@ -3438,14 +3946,255 @@ fn single_fixed_capture_offsets(fast: &FastRegex, repl: &[SubstRepl]) -> Option<
     Some((open, suffix.len()))
 }
 
+/// If `fast` is case-sensitive and has the shape `PRE(G1)MID(G2)SUF` with plain-literal
+/// `PRE`/`SUF`, a single ASCII literal byte `MID`, and `G1` being an ASCII bracket class
+/// `[...]+` / `[^...]+` / `\d+` guaranteed not to contain `MID` (and `G2` containing no nested `(`),
+/// returns `Some((pre_len, mid_byte, suf_len))` so both capture groups can be sliced directly
+/// from a pure-DFA `find` match via `memchr(mid_byte)` without invoking the NFA capture engine.
+fn two_fixed_delim_captures(fast: &FastRegex, repl: &[SubstRepl]) -> Option<(usize, u8, usize)> {
+    if fast.icase {
+        return None;
+    }
+    if repl.iter().any(|p| matches!(p, SubstRepl::Group(g) if *g > 2)) {
+        return None;
+    }
+    let bs = fast.raw_pat.as_bytes();
+    let mut open1 = None;
+    for (i, &b) in bs.iter().enumerate() {
+        if b == b'(' {
+            open1 = Some(i);
+            break;
+        }
+        if b == b'\n' || b"^$.[]|)*+?{}\\".contains(&b) {
+            return None;
+        }
+    }
+    let open1 = open1?;
+    if bs.get(open1 + 1) == Some(&b'?') {
+        return None;
+    }
+    // Find closing ')' of group 1 (no nested '(').
+    let mut i = open1 + 1;
+    let mut in_class = false;
+    let mut close1 = None;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(i + 1) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if bs.get(i + 1) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                b'(' => return None,
+                b')' => {
+                    close1 = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close1 = close1?;
+    let g1 = &bs[open1 + 1..close1];
+    // Expect a single plain ASCII delimiter byte immediately followed by '('.
+    let &mid = bs.get(close1 + 1)?;
+    if mid >= 0x80 || mid == b'\n' || b"^$.[]|()*+?{}\\".contains(&mid) {
+        return None;
+    }
+    if bs.get(close1 + 2) != Some(&b'(') || bs.get(close1 + 3) == Some(&b'?') {
+        return None;
+    }
+    // Verify g1 is a simple ASCII class (`[...]+` / `[^...]+` / `\d+`) that cannot match `mid`.
+    let g1_excludes_mid = if g1 == b"\\d+" || g1 == b"\\d*" {
+        !mid.is_ascii_digit()
+    } else if g1.len() >= 4 && g1[0] == b'[' && g1[g1.len() - 2] == b']' && matches!(g1[g1.len() - 1], b'+' | b'*') {
+        let mut body = &g1[1..g1.len() - 2];
+        let neg = if body.first() == Some(&b'^') {
+            body = &body[1..];
+            true
+        } else {
+            false
+        };
+        if body.is_empty() || body.iter().any(|&b| b >= 0x80 || b == b'\\' || b == b']') || body.windows(2).any(|w| w == b"[:") {
+            false
+        } else {
+            let mut in_set = false;
+            let mut k = 0usize;
+            let mut ok = true;
+            while k < body.len() {
+                if k + 2 < body.len() && body[k + 1] == b'-' {
+                    let (lo, hi) = (body[k], body[k + 2]);
+                    if lo > hi {
+                        ok = false;
+                        break;
+                    }
+                    if mid >= lo && mid <= hi {
+                        in_set = true;
+                    }
+                    k += 3;
+                } else {
+                    if body[k] == mid {
+                        in_set = true;
+                    }
+                    k += 1;
+                }
+            }
+            ok && if neg { in_set } else { !in_set }
+        }
+    } else {
+        false
+    };
+    if !g1_excludes_mid {
+        return None;
+    }
+    // Find closing ')' of group 2 (no nested '(').
+    let mut j = close1 + 3;
+    in_class = false;
+    let mut close2 = None;
+    while j < bs.len() {
+        let b = bs[j];
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(j + 1) == Some(&b'^') {
+                        j += 1;
+                    }
+                    if bs.get(j + 1) == Some(&b']') {
+                        j += 1;
+                    }
+                }
+                b'(' => return None,
+                b')' => {
+                    close2 = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    let close2 = close2?;
+    let suffix = &bs[close2 + 1..];
+    if suffix.iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b)) {
+        return None;
+    }
+    Some((open1, mid, suffix.len()))
+}
+
 #[inline]
-fn push_repl_fixed_cap(parts: &[SubstRepl], sb: &[u8], ms: usize, me: usize, pre: usize, suf: usize, dst: &mut Vec<u8>) {
+fn push_repl_two_delim_cap(
+    parts: &[SubstRepl],
+    sb: &[u8],
+    ms: usize,
+    me: usize,
+    pre: usize,
+    mid: u8,
+    suf: usize,
+    dst: &mut Vec<u8>,
+) {
+    let inner = &sb[ms + pre..me - suf];
+    let split = memchr::memchr(mid, inner).unwrap_or(inner.len());
+    let g1 = &inner[..split];
+    let g2 = if split < inner.len() { &inner[split + 1..] } else { b"" };
+    let mut mode = 0u8;
     for p in parts {
         match p {
-            SubstRepl::Lit(lit) => dst.extend_from_slice(lit),
-            SubstRepl::Group(0) => dst.extend_from_slice(&sb[ms..me]),
-            SubstRepl::Group(1) => dst.extend_from_slice(&sb[ms + pre..me - suf]),
-            SubstRepl::Group(_) | SubstRepl::Case(_) => {}
+            SubstRepl::Lit(lit) => {
+                if mode == 0 {
+                    dst.extend_from_slice(lit);
+                } else {
+                    push_styled_bytes(lit, &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(0) => {
+                if mode == 0 {
+                    dst.extend_from_slice(&sb[ms..me]);
+                } else {
+                    push_styled_bytes(&sb[ms..me], &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(1) => {
+                if mode == 0 {
+                    dst.extend_from_slice(g1);
+                } else {
+                    push_styled_bytes(g1, &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(2) => {
+                if mode == 0 {
+                    dst.extend_from_slice(g2);
+                } else {
+                    push_styled_bytes(g2, &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(_) => {}
+            SubstRepl::Case('u') => mode = 1,
+            SubstRepl::Case('l') => mode = 2,
+            SubstRepl::Case('U') => mode = 3,
+            SubstRepl::Case('L') => mode = 4,
+            SubstRepl::Case('E') => mode = 0,
+            SubstRepl::Case(_) => {}
+        }
+    }
+}
+
+#[inline]
+fn push_repl_fixed_cap(parts: &[SubstRepl], sb: &[u8], ms: usize, me: usize, pre: usize, suf: usize, dst: &mut Vec<u8>) {
+    let mut mode = 0u8;
+    for p in parts {
+        match p {
+            SubstRepl::Lit(lit) => {
+                if mode == 0 {
+                    dst.extend_from_slice(lit);
+                } else {
+                    push_styled_bytes(lit, &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(0) => {
+                if mode == 0 {
+                    dst.extend_from_slice(&sb[ms..me]);
+                } else {
+                    push_styled_bytes(&sb[ms..me], &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(1) => {
+                let slice = &sb[ms + pre..me - suf];
+                if mode == 0 {
+                    dst.extend_from_slice(slice);
+                } else {
+                    push_styled_bytes(slice, &mut mode, dst);
+                }
+            }
+            SubstRepl::Group(_) => {}
+            SubstRepl::Case('u') => mode = 1,
+            SubstRepl::Case('l') => mode = 2,
+            SubstRepl::Case('U') => mode = 3,
+            SubstRepl::Case('L') => mode = 4,
+            SubstRepl::Case('E') => mode = 0,
+            SubstRepl::Case(_) => {}
         }
     }
 }
@@ -3916,10 +4665,10 @@ fn try_fast_subst(
     let mut line_buf = Vec::with_capacity(4096);
     let mut had_read_err = false;
 
-    // Single-pass zero-allocation path for single `s/pat/repl/[g][N][p]` without \u/\U/\l/\L
+    // Single-pass zero-allocation path for single `s/pat/repl/[g][N][p]` (including \u/\U/\l/\L/\E)
     if cmds.len() == 1 {
         if let Action::Subst(sc) = &cmds[0].action {
-            if !sc.repl.iter().any(|p| matches!(p, SubstRepl::Case(_))) {
+            {
                 let fast = match sc.re.as_ref().unwrap() {
                     SedRegex::Fast(f) => f,
                     _ => unreachable!(),
@@ -3944,6 +4693,7 @@ fn try_fast_subst(
                     LitFirst(memchr::memmem::Finder<'a>, &'a [u8], &'a [u8]),
                     ChunkSimpleRegex(&'a [u8]),
                     ChunkFixedCapRegex(usize, usize),
+                    ChunkTwoDelimCapRegex(usize, u8, usize),
                     ChunkCaptureRegex,
                     LineSimpleRegex(&'a [u8]),
                     LineCaptureRegex,
@@ -3968,6 +4718,8 @@ fn try_fast_subst(
                     } else if is_re_chunk_safe(fast) {
                         if let Some((pre, suf)) = single_fixed_capture_offsets(fast, &sc.repl) {
                             Some(DirectMode::ChunkFixedCapRegex(pre, suf))
+                        } else if let Some((pre, mid, suf)) = two_fixed_delim_captures(fast, &sc.repl) {
+                            Some(DirectMode::ChunkTwoDelimCapRegex(pre, mid, suf))
                         } else {
                             Some(DirectMode::ChunkCaptureRegex)
                         }
@@ -4257,6 +5009,49 @@ fn try_fast_subst(
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
                                     }
                                 }
+                                DirectMode::ChunkTwoDelimCapRegex(pre, mid, suf)
+                                    if chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
+                                {
+                                    if unterminated_out {
+                                        if let Err(e) = out.write_all(b"\n") {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                        unterminated_out = false;
+                                    }
+                                    scratch.clear();
+                                    let mut write_pos = 0usize;
+                                    if sc.global {
+                                        for m in fast.utf8.find_iter(chunk) {
+                                            scratch.extend_from_slice(&chunk[write_pos..m.start()]);
+                                            push_repl_two_delim_cap(&sc.repl, chunk, m.start(), m.end(), *pre, *mid, *suf, &mut scratch);
+                                            write_pos = m.end();
+                                        }
+                                    } else {
+                                        let mut search_pos = 0usize;
+                                        while search_pos < chunk.len() {
+                                            let Some(m) = fast.utf8.find_at(chunk, search_pos) else { break };
+                                            scratch.extend_from_slice(&chunk[write_pos..m.start()]);
+                                            push_repl_two_delim_cap(&sc.repl, chunk, m.start(), m.end(), *pre, *mid, *suf, &mut scratch);
+                                            write_pos = m.end();
+                                            search_pos = match memchr::memchr(b'\n', &chunk[m.end()..]) {
+                                                Some(r) => m.end() + r + 1,
+                                                None => break,
+                                            };
+                                        }
+                                    }
+                                    let wr = if write_pos == 0 {
+                                        out.write_all(chunk)
+                                    } else {
+                                        scratch.extend_from_slice(&chunk[write_pos..]);
+                                        out.write_all(&scratch)
+                                    };
+                                    if let Err(e) = wr {
+                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    }
+                                    if eof && cut == valid {
+                                        unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
+                                    }
+                                }
                                 DirectMode::ChunkCaptureRegex
                                     if chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
                                 {
@@ -4270,17 +5065,23 @@ fn try_fast_subst(
                                     let mut write_pos = 0usize;
                                     let mut search_pos = 0usize;
                                     while search_pos < chunk.len() {
-                                        let Some(m) = fast.utf8.captures_read_at(&mut utf8_locs, chunk, search_pos) else {
+                                        let Some(fm) = fast.utf8.find_at(chunk, search_pos) else {
                                             break;
                                         };
-                                        scratch.extend_from_slice(&chunk[write_pos..m.start()]);
-                                        push_repl_locs(&sc.repl, &utf8_locs, chunk, &mut scratch);
-                                        write_pos = m.end();
+                                        let (ms, me) = (fm.start(), fm.end());
+                                        let sub = &chunk[ms..me];
+                                        scratch.extend_from_slice(&chunk[write_pos..ms]);
+                                        if fast.utf8.captures_read(&mut utf8_locs, sub).is_some_and(|cm| cm.start() == 0 && cm.end() == sub.len()) {
+                                            push_repl_locs(&sc.repl, &utf8_locs, sub, &mut scratch);
+                                        } else if fast.utf8.captures_read_at(&mut utf8_locs, chunk, ms).is_some() {
+                                            push_repl_locs(&sc.repl, &utf8_locs, chunk, &mut scratch);
+                                        }
+                                        write_pos = me;
                                         search_pos = if sc.global {
-                                            m.end()
+                                            me
                                         } else {
-                                            match memchr::memchr(b'\n', &chunk[m.end()..]) {
-                                                Some(r) => m.end() + r + 1,
+                                            match memchr::memchr(b'\n', &chunk[me..]) {
+                                                Some(r) => me + r + 1,
                                                 None => break,
                                             }
                                         };
@@ -4369,7 +5170,8 @@ fn try_fast_subst(
                                 }
                                 DirectMode::LineCaptureRegex
                                 | DirectMode::ChunkCaptureRegex
-                                | DirectMode::ChunkFixedCapRegex(_, _) => {
+                                | DirectMode::ChunkFixedCapRegex(_, _)
+                                | DirectMode::ChunkTwoDelimCapRegex(_, _, _) => {
                                     scratch.clear();
                                     if unterminated_out {
                                         scratch.push(b'\n');
@@ -4789,11 +5591,8 @@ fn try_fast_subst(
     }
 
     // Zero-allocation line-by-line ping-pong fast path for multi-command `s/.../.../` scripts
-    // without `\u`/`\U`/`\l`/`\L` case conversion (covers regexes, `-n`, `p`, `nth`, `!global`, `\1`/`&`).
-    let all_no_case = cmds.iter().all(|c| {
-        matches!(&c.action, Action::Subst(sc) if !sc.repl.iter().any(|p| matches!(p, SubstRepl::Case(_))))
-    });
-    if all_no_case {
+    // (covers regexes, `-n`, `p`, `nth`, `!global`, `\1`/`&`, and `\u`/`\U`/`\l`/`\L`/`\E`).
+    {
         struct MultiStep<'a> {
             sc: &'a SubstCmd,
             fast: &'a FastRegex,
@@ -5155,131 +5954,12 @@ fn try_fast_subst(
                 return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
             }
         }
-        return Some(match out.flush() {
+        Some(match out.flush() {
             Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
             Err(e) if is_broken_pipe(&e) => Ok(141),
             Err(e) => Err(e.to_string()),
-        });
+        })
     }
-
-    let mut last_re: Option<SedRegex> = None;
-    let mut pat = Vec::with_capacity(4096);
-    let mut unterminated = false;
-    for entry in files {
-        let mut rd: Box<dyn BufRead> = match entry {
-            None => match stdin.take() {
-                Some(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
-                None => continue,
-            },
-            Some(p) => match sed_open_file(p) {
-                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
-                Err((true, msg)) => {
-                    let _ = out.flush();
-                    return Some(Err(msg));
-                }
-                Err((false, msg)) => {
-                    if abort_on_read_err {
-                        return Some(Err(msg));
-                    }
-                    io.errf(format_args!("sed: {}\n", msg));
-                    had_read_err = true;
-                    continue;
-                }
-            },
-        };
-        loop {
-            line_buf.clear();
-            match rd.read_until(b'\n', &mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
-            }
-            let had_nl = line_buf.last() == Some(&b'\n');
-            if had_nl {
-                line_buf.pop();
-            }
-            let sb = line_buf.as_slice();
-            let any_hit = cmds.iter().any(|c| match &c.action {
-                Action::Subst(sc) => match sc.re.as_ref().unwrap() {
-                    SedRegex::Fast(f) => f.pick(sb).is_match(sb),
-                    SedRegex::Backref(_) | SedRegex::UnicodeCls(_, _) => false,
-                },
-                _ => false,
-            });
-            if !any_hit {
-                if !quiet {
-                    let res = (|| -> std::io::Result<()> {
-                        if unterminated {
-                            out.write_all(b"\n")?;
-                            unterminated = false;
-                        }
-                        out.write_all(sb)?;
-                        if had_nl {
-                            out.write_all(b"\n")?;
-                        } else {
-                            unterminated = true;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
-                    }
-                }
-                continue;
-            }
-            pat.clear();
-            pat.extend_from_slice(sb);
-            for c in cmds {
-                if let Action::Subst(sc) = &c.action {
-                    match apply_subst(sc, &mut pat, &mut last_re) {
-                        Ok(true) if sc.print => {
-                            let res = (|| -> std::io::Result<()> {
-                                if unterminated {
-                                    out.write_all(b"\n")?;
-                                    unterminated = false;
-                                }
-                                out.write_all(&pat)?;
-                                if had_nl {
-                                    out.write_all(b"\n")?;
-                                } else {
-                                    unterminated = true;
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = res {
-                                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => return Some(Err(e)),
-                    }
-                }
-            }
-            if !quiet {
-                let res = (|| -> std::io::Result<()> {
-                    if unterminated {
-                        out.write_all(b"\n")?;
-                        unterminated = false;
-                    }
-                    out.write_all(&pat)?;
-                    if had_nl {
-                        out.write_all(b"\n")?;
-                    } else {
-                        unterminated = true;
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
-                }
-            }
-        }
-    }
-    Some(match out.flush() {
-        Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
-        Err(e) if is_broken_pipe(&e) => Ok(141),
-        Err(e) => Err(e.to_string()),
-    })
 }
 
 /// Fast path for `sed -n 'A,Bp'` / `'Np'` / `'A,+Np'` / `'A,$p'` (single Print command,

@@ -4048,3 +4048,556 @@ echo "${#ca[@]}:${ca[1]}|${#cm[@]}:${cm[x]}:${cm[y]}"
         ),
     );
 }
+
+#[test]
+fn v115_perf_and_compat_regressions() {
+    let w = Work::new();
+
+    // 1. awk: regex RS (per-stream cursor, IGNORECASE, getline isolation), FIELDWIDTHS (ASCII/skip/*/UTF-8),
+    //    split() char-class LUT ([...] vs [...]+), multi-dim subscript, IGNORECASE comparisons,
+    //    positional printf %n$, switch/case/fallthrough/regex, and indirect @fn() calls.
+    w.write("rs_a.txt", "x--y--z");
+    w.write("rs_b.txt", "1--2--3");
+    w.write("gl.txt", "alpha,10\nbeta,20\ngamma,30\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a12b345c' | awk -v RS='[0-9]+' '{printf "<%s:%s>", $0, RT}'; echo
+printf 'aSEP1bsep2c' | awk -v IGNORECASE=1 -v RS='sep[0-9]' '{printf "<%s:%s>", $0, RT}'; echo
+awk -v RS='--' '{getline g < "rs_b.txt"; printf "[%s|%s]", $0, g} END{print ""}' rs_a.txt
+awk 'BEGIN{while((getline line < "gl.txt")>0){n++; last=line} print n, last}'
+printf 'abcdef123456\n' | awk -v FIELDWIDTHS='2 4 *' '{print $1,$2,$3}'
+printf 'XXabYY1234\n' | awk -v FIELDWIDTHS='2:2 2:4' '{print $1,$2}'
+printf '中文测试ab12\n' | awk -v FIELDWIDTHS='2 2 *' '{print $1,$2,$3}'
+printf 'a,,b_c\n' | awk '{n=split($0,a,/[,_]/); printf "%d:%s|%s|%s|%s\n", n, a[1], a[2], a[3], a[4]}'
+printf 'a,,b__c\n' | awk '{n=split($0,a,/[,_]+/); printf "%d:%s|%s|%s\n", n, a[1], a[2], a[3]}'
+printf 'a,,b_c\n' | awk -F'[,_]' '{print NF, $1, $2, $3, $4}'
+printf 'k1,g1,5\nk1,g1,7\nk2,g2,3\n' | awk -F, '{a[$1,$2]+=$3; c[$1,$2]++} END{print a["k1","g1"], c["k1","g1"], (("k2","g2") in a); delete a["k2","g2"]; print (("k2","g2") in a)}'
+awk 'BEGIN{IGNORECASE=1; print ("a"=="A"), ("b">"A"), ("A"<"b"), ("a"!="A")}'
+printf 'Hello\n' | awk 'BEGIN{IGNORECASE=1} {print ($1=="hello"), ("HELLO"==$1)}'
+awk 'BEGIN{printf "%2$s=%1$d|%2$*1$s|\n", 4, "x"}'
+awk 'BEGIN{
+  for (i=1; i<=3; i++) {
+    switch(i) {
+      case 1: printf "one,"; break
+      case 2: printf "two,"; break
+      default: printf "other,"
+    }
+  }
+  x="ab"
+  switch(x) {
+    case /a/: printf "R"
+    case "z": printf "F"; break
+    default: printf "D"
+  }
+  print ""
+}'
+awk 'function dbl(x){return x*2} BEGIN{fn="dbl"; t["op"]="dbl"; b="toupper"; print @fn(21), @t["op"](5), @b("hi")}'
+awk 'BEGIN{print strftime("%Y-%m-%d %H:%M:%S", 0, 1)}'
+"#,
+        ],
+        0,
+        concat!(
+            "<a:12><b:345><c:>\n",
+            "<a:SEP1><b:sep2><c:>\n",
+            "[x|1][y|2][z|3]\n",
+            "3 gamma,30\n",
+            "ab cdef 123456\n",
+            "ab 1234\n",
+            "中文 测试 ab12\n",
+            "4:a||b|c\n",
+            "3:a|b|c\n",
+            "4 a  b c\n",
+            "12 2 1\n0\n",
+            "1 1 1 0\n",
+            "1 1\n",
+            "x=4|   x|\n",
+            "one,two,other,RF\n",
+            "42 10 HI\n",
+            "1970-01-01 00:00:00\n",
+        ),
+    );
+
+    // 2. Shell indexed/positional array slicing fast path & negative length error.
+    w.check(
+        &[
+            "-c",
+            r#"
+a=(a b c d e)
+echo "${a[@]: -3:2}|${a[@]:1:2}|${a[@]:2:0}|${#a[@]}"
+( echo "${a[@]:1:-1}" ) 2>err1.txt; echo "rc1=$?"
+grep -c 'substring expression < 0' err1.txt
+set -- x y z w
+echo "${@:2:2}"
+( echo "${@:2:-1}" ) 2>err2.txt; echo "rc2=$?"
+grep -c 'substring expression < 0' err2.txt
+"#,
+        ],
+        0,
+        concat!(
+            "c d|b c||5\n",
+            "rc1=1\n",
+            "1\n",
+            "y z\n",
+            "rc2=1\n",
+            "1\n",
+        ),
+    );
+
+    // 3. wc -L (SWAR ASCII + tabs + UTF-8), shuf (zero-copy file + sparse -i -n).
+    w.write("shuf_in.txt", "one\ntwo\nthree\nfour\nfive\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'abcd\n\ta\n中文12\n1234567890\n' | wc -lwcLm | awk '{print $1,$2,$3,$4,$5}'
+shuf shuf_in.txt | sort | tr '\n' ','
+echo
+shuf -i 1-1000000 -n 50 | sort -nu | wc -l
+"#,
+        ],
+        0,
+        concat!(
+            "4 4 24 28 10\n",
+            "five,four,one,three,two,\n",
+            "50\n",
+        ),
+    );
+
+    // 4. grep -P \K, \Q...\E, \xHH/\x{HHHH}, -f -, and backref greedy/lazy.
+    w.write("gf.txt", "foo\nbar\nbaz\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'key=val123 key=abc\n' | grep -Po 'key=\K[a-z0-9]+'
+printf 'a:1 b:2\n' | grep -Po '(?<=a:)\K[0-9]+'
+printf 'a.bA\n' | grep -P '\Qa.b\E\x41'
+printf 'helloABworld\n' | grep -Po '\x{41}\x42'
+printf 'a.b=123\n' | grep -Po '\Qa.b=\E\K[0-9]+'
+printf 'bar\n' | grep -f - gf.txt
+printf 'ab1ab2ab\n' | grep -Po '([a-z]{2}).*\1'
+printf 'ab1ab2ab\n' | grep -Po '([a-z]{2}).*?\1'
+"#,
+        ],
+        0,
+        concat!(
+            "val123\nabc\n",
+            "1\n",
+            "a.bA\n",
+            "AB\n",
+            "123\n",
+            "bar\n",
+            "ab1ab2ab\n",
+            "ab1ab\n",
+        ),
+    );
+
+    // 5. find -printf %T TZ support, env -C pwd, diff --suppress-common-lines / -F, cp --parents, jq -R/--slurpfile/--rawfile.
+    fs::create_dir_all(w.0.join("ec")).unwrap();
+    fs::create_dir_all(w.0.join("src/x/y")).unwrap();
+    fs::create_dir_all(w.0.join("dst")).unwrap();
+    w.write("src/x/y/f", "hi\n");
+    w.write("dy1", "a\nb\nc\n");
+    w.write("dy2", "a\nB\nc\n");
+    w.write("df1", "def f():\n a\n b\n c\n d\n e\n");
+    w.write("df2", "def f():\n a\n b\n c\n d\n E\n");
+    w.write("sf.json", "1\n2\n");
+    w.write("rf.txt", "hi\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+touch -d '2025-01-02 03:04:05 UTC' ft.txt
+TZ=UTC find ft.txt -printf '%TY-%Tm-%Td %TH:%TM\n'
+TZ=UTC-8 find ft.txt -printf '%TY-%Tm-%Td %TH:%TM\n'
+env -C ec pwd | xargs basename
+diff -y --suppress-common-lines -W 20 dy1 dy2; echo "dyrc=$?"
+diff -u -F '^def' df1 df2 | grep '^@@'
+cp --parents src/x/y/f dst && cat dst/src/x/y/f
+printf 'a\nb\n' | jq -Rc '.'
+printf 'a\nb\n' | jq -Rsc 'split("\n")'
+jq -cn --slurpfile x sf.json '$x'
+jq -cn --rawfile x rf.txt '$x'
+echo '{"val":5,"cat":"ok"}' | jq -c '.val += 1 | .extra = .cat'
+"#,
+        ],
+        0,
+        concat!(
+            "2025-01-02 03:04\n",
+            "2025-01-02 11:04\n",
+            "ec\n",
+            "b     |\tB\ndyrc=1\n",
+            "@@ -3,4 +3,4 @@ def f():\n",
+            "hi\n",
+            "\"a\"\n\"b\"\n",
+            "[\"a\",\"b\",\"\"]\n",
+            "[1,2]\n",
+            "\"hi\\n\"\n",
+            "{\"val\":6,\"cat\":\"ok\",\"extra\":\"ok\"}\n",
+        ),
+    );
+
+    // 6. Round 2 shell compat: type / command -v / -V with aliases (expand_aliases on & off),
+    // and declare -A mixed subscript/unsubscripted error vs valid kv pairs.
+    w.check(
+        &[
+            "-c",
+            r#"
+alias ll='echo hi'
+alias sq="echo 'it'"
+type -t ll 2>/dev/null; echo "off_t=$?"
+command -v ll 2>/dev/null; echo "off_v=$?"
+shopt -s expand_aliases
+type ll
+type -t ll
+type -p ll; echo "p_rc=$?"
+command -v ll
+command -v sq
+command -V ll
+alias echo='printf %s'
+type -a echo | head -n 2
+unalias echo
+declare -A kv=(k1 v1 k2 v2)
+echo "kv=${kv[k1]}:${kv[k2]}"
+declare -A okm=(a 1 [k]=2)
+echo "okm=${okm[a]}:${#okm[@]}"
+declare -A bad=([k]=1 x) 2>assoc_err1.txt; echo "b1=$?"
+grep -c 'must use subscript when assigning associative array' assoc_err1.txt
+echo "b1k=${!bad[*]}:${bad[k]}"
+declare -A bad2=([k]= x) 2>assoc_err2.txt; echo "b2=$?"
+grep -c 'must use subscript when assigning associative array' assoc_err2.txt
+arr_b=({1..5})
+echo "br1=${#arr_b[@]}:${arr_b[*]}"
+arr_b2=(x{a,b}y [10]={1..2})
+echo "br2=${#arr_b2[@]}:${arr_b2[0]}:${arr_b2[1]}:${arr_b2[10]}"
+(set +B; arr_nb=({1..3}); echo "nbr=${#arr_nb[@]}:${arr_nb[0]}")
+declare -A assoc_nb=({a,b} {1,2})
+echo "anb=${#assoc_nb[@]}:${assoc_nb[{a,b}]}"
+"#,
+        ],
+        0,
+        concat!(
+            "off_t=1\n",
+            "off_v=1\n",
+            "ll is aliased to `echo hi'\n",
+            "alias\n",
+            "p_rc=0\n",
+            "alias ll='echo hi'\n",
+            "alias sq='echo '\\''it'\\'''\n",
+            "ll is aliased to `echo hi'\n",
+            "echo is aliased to `printf %s'\n",
+            "echo is a shell builtin\n",
+            "kv=v1:v2\n",
+            "okm=1:2\n",
+            "b1=1\n",
+            "1\n",
+            "b1k=k:1\n",
+            "b2=1\n",
+            "1\n",
+            "br1=5:1 2 3 4 5\n",
+            "br2=3:xay:xby:{1..2}\n",
+            "nbr=1:{1..3}\n",
+            "anb=1:{1,2}\n",
+        ),
+    );
+
+    // 7. Round 2 awk: patsplit (LUT/regex/seps/UTF-8/empty/aliased), 4-arg split (single-byte/LUT/regex),
+    // getline ERRNO, paragraph mode RS="" (main & getline), and print $0 > literal file.
+    w.write("para.txt", "\n\nalpha\nbeta\n\n\ngamma\n\ndelta");
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a,10,中,30\n,x,\n\n' | awk '{
+  n = patsplit($0, a, /[^,]+/, s)
+  out = n ":"
+  for (i=1; i<=n; i++) out = out a[i] "|"
+  out = out "S:"
+  for (i=0; i<=n; i++) if (i in s) out = out i "=" s[i] ";"
+  print out
+}'
+printf 'k1=10;k2=20\n' | awk '{
+  n = patsplit($0, a, /[a-z0-9]+/)
+  print n, a[1], a[2], a[3], a[4]
+}'
+printf 'a,b,c\n' | awk '{
+  n = split($0, a, /,/, s)
+  print n, a[1], a[2], a[3], length(s), s[1], s[2]
+}'
+printf 'a,;b;;c\n' | awk '{
+  n = split($0, a, /[,;]+/, s)
+  print n, a[1], a[2], a[3], s[1], s[2]
+}'
+awk 'BEGIN { r = (getline x < "no_such_awk_file_r2"); print r, (ERRNO != "") }'
+awk 'BEGIN { RS="" } { gsub(/\n/, "/"); print NR, $0, length(RT) }' para.txt
+awk 'BEGIN { RS=""; while ((getline r < "para.txt") > 0) { gsub(/\n/, "/", r); n++; print n, r, length(RT) } }'
+printf 'line1\nline2\n' | awk '{ print $0 > "awk_r2.out" }'
+cat awk_r2.out
+"#,
+        ],
+        0,
+        concat!(
+            "4:a|10|中|30|S:0=;1=,;2=,;3=,;4=;\n",
+            "1:x|S:0=,;1=,;\n",
+            "0:S:\n",
+            "4 k1 10 k2 20\n",
+            "3 a b c 2 , ,\n",
+            "3 a b c ,; ;;\n",
+            "-1 1\n",
+            "1 alpha/beta 3\n",
+            "2 gamma 2\n",
+            "3 delta 0\n",
+            "1 alpha/beta 3\n",
+            "2 gamma 2\n",
+            "3 delta 0\n",
+            "line1\nline2\n",
+        ),
+    );
+
+    // 8. Round 2 grep -P \K (fixed-lit DFA, regex-prefix capture, lookbehind whole_only_mode),
+    // diff --left-column & parallel diff -rq, uniq -w/-s ASCII & UTF-8, sed \U/\L/\u/\l/\E fast path.
+    w.write(
+        "glog.txt",
+        "ts=1 latency=42 ok\nts=2 latency=7 latency=99\nno match here\nts=3 LATENCY=55\n",
+    );
+    w.write("lc1.txt", "same1\nold\nsame2\n");
+    w.write("lc2.txt", "same1\nnew\nsame2\n");
+    w.write("uq.txt", "prefix_001_a\nprefix_001_b\nprefix_002_a\nää1\nää2\n");
+    fs::create_dir_all(w.0.join("dt1/sub")).unwrap();
+    fs::create_dir_all(w.0.join("dt2/sub")).unwrap();
+    for i in 0..24 {
+        let name = format!("f{:02}.txt", i);
+        let body = format!("same-{}\n", i);
+        w.write(&format!("dt1/{}", name), &body);
+        w.write(
+            &format!("dt2/{}", name),
+            if i == 5 || i == 19 { "changed\n" } else { &body },
+        );
+    }
+    w.write("dt1/sub/z.txt", "only1\n");
+    w.write("dt2/sub/z.txt", "only2\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+grep -Po 'latency=\K[0-9]+' glog.txt | tr '\n' ','
+echo
+grep -Pbo 'latency=\K[0-9]+' glog.txt | tr '\n' ','
+echo
+grep -Poi 'latency=\K[0-9]+' glog.txt | tr '\n' ','
+echo
+grep -Po '[a-z]+=\K[0-9]+' glog.txt | tr '\n' ','
+echo
+grep -Po '(?<=latency=)[0-9]+' glog.txt | tr '\n' ','
+echo
+printf 'ab\n' | grep -Po 'a\K'; echo "ek=$?"
+diff -y --left-column -W 20 lc1.txt lc2.txt; echo "lcrc=$?"
+diff -rq dt1 dt2 | tr '\n' '|'
+echo
+uniq -w 10 uq.txt | tr '\n' ','
+echo
+uniq -s 7 -w 3 uq.txt | tr '\n' ','
+echo
+printf 'cat_12 dog_34 café\n' | sed -E 's/(cat_[0-9]+)/\U\1\E/'
+printf 'hello WORLD\n' | sed -E -e 's/([a-z]+)/\u\1/' -e 's/(WORLD)/\L\1\E/'
+printf 'café\n' | sed -E 's/(café)/\U\1\E/'
+"#,
+        ],
+        0,
+        concat!(
+            "42,7,99,\n",
+            "13:42,32:7,42:99,\n",
+            "42,7,99,55,\n",
+            "1,42,2,7,99,3,\n",
+            "42,7,99,\n",
+            "ek=0\n",
+            "same1 (\nold   |\tnew\nsame2 (\nlcrc=1\n",
+            "Files dt1/f05.txt and dt2/f05.txt differ|Files dt1/f19.txt and dt2/f19.txt differ|Files dt1/sub/z.txt and dt2/sub/z.txt differ|\n",
+            "prefix_001_a,prefix_002_a,ää1,ää2,\n",
+            "prefix_001_a,prefix_002_a,ää1,\n",
+            "CAT_12 dog_34 café\n",
+            "Hello world\n",
+            "CAFÉ\n",
+        ),
+    );
+
+    // 9. Round 3: inline read <<< / << (zero-syscall + small-pipe + large-pipe >64KiB),
+    // cat -n/-b/-s/-E/-A SWAR fast paths, awk typeof/gensub/gsub LUT/sorted_in,
+    // sed \xHH replacement & 2-capture delim fast path, grep -r --include/--exclude.
+    fs::create_dir_all(w.0.join("gr/skip")).unwrap();
+    fs::create_dir_all(w.0.join("gr/keep")).unwrap();
+    for i in 0..20 {
+        w.write(
+            &format!("gr/keep/k{:02}.txt", i),
+            if i == 7 || i == 14 { "hello NEEDLE world\n" } else { "no match here\n" },
+        );
+    }
+    w.write("gr/keep/ignored.log", "NEEDLE in log\n");
+    w.write("gr/skip/s.txt", "NEEDLE in skip\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+IFS=: read -r a b <<< "key:42"
+echo "hs1=$a|$b"
+read -a arr <<< "one two three"
+echo "hs2=${#arr[@]}:${arr[1]}"
+read -n 3 ch <<< "abcdef"
+echo "hs3=$ch"
+read x <<< 'a\ b'
+echo "hs4=$x"
+read -r hd <<EOF
+hello heredoc
+second line
+EOF
+echo "hd=$hd"
+{ read r1; read r2; } <<< $'line1\nline2'
+echo "grp=$r1|$r2"
+big=$(printf '%070000d' 0)
+read -r bvar <<< "$big"
+echo "biglen=${#bvar}"
+printf 'abcdefgh12345678\t\x01\x7f\r\n\n\nend\n' | cat -A
+printf 'a\n\n\nb\n' | cat -nsE
+printf '42 hello\n' | awk '{a[1]=1; x=5; s="hi"; print typeof(a), typeof(x), typeof(s), typeof(u), typeof($1), typeof($2)}'
+printf 'row_1,cat_05,123\n' | awk '{s=gensub(/cat_([0-9]+)/, "C\\1", "g", $0); print s}'
+printf 'a1_b2 c3_d4\n' | awk '{s=gensub(/([a-z])([0-9])/, "\\2\\1", "g"); print s}'
+printf 'abc123def456\n' | awk '{n=gsub(/[0-9]+/, "N"); print n, $0}'
+printf 'a,中,b\n' | awk '{n=gsub(/[^,]+/, "X"); print n, $0}'
+awk 'BEGIN{PROCINFO["sorted_in"]="@ind_str_desc"; a["b"]=1; a["a"]=2; a["c"]=3; for(k in a) o=o k; print o}'
+awk 'BEGIN{PROCINFO["sorted_in"]="@ind_num_asc"; a["10"]=1; a["2"]=2; a["1"]=3; for(k in a) o=o k ","; print o}'
+printf 'A\n' | sed 's/\x41/\x42\x43/'
+printf 'row_12,cat_34,val_56\n' | sed -E 's/([a-z]+)_([0-9]+)/\2:\1/g'
+printf 'row_12,cat_34\n' | sed -E 's/([a-z]+)_([0-9]+)/\U\2:\1\E/'
+printf 'ab12 cd34\n' | sed -E 's/([a-z]+)([0-9]+)/\2-\1/g'
+grep -r --include='*.txt' --exclude-dir=skip 'NEEDLE' gr | sort
+"#,
+        ],
+        0,
+        concat!(
+            "hs1=key|42\n",
+            "hs2=3:two\n",
+            "hs3=abc\n",
+            "hs4=a b\n",
+            "hd=hello heredoc\n",
+            "grp=line1|line2\n",
+            "biglen=70000\n",
+            "abcdefgh12345678^I^A^?^M$\n$\n$\nend$\n",
+            "     1\ta$\n     2\t$\n     3\tb$\n",
+            "array number string untyped strnum string\n",
+            "row_1,C05,123\n",
+            "1a_2b 3c_4d\n",
+            "2 abcNdefN\n",
+            "3 X,X,X\n",
+            "cba\n",
+            "1,2,10,\n",
+            "BC\n",
+            "12:row,34:cat,56:val\n",
+            "12:ROW,cat_34\n",
+            "12-ab 34-cd\n",
+            "gr/keep/k07.txt:hello NEEDLE world\n",
+            "gr/keep/k14.txt:hello NEEDLE world\n",
+        ),
+    );
+
+    // 10. Round 4: arith fast eval & ArithFor single-body fast path, [[ =~ ]] fixed_cap1/cap_locs,
+    // printf -v zero-alloc fast path, direct plain-brace expansion, awk concat/dense/asort, jq sort_by/group_by(.field).
+    w.write(
+        "jq_r4.jsonl",
+        "{\"id\":3,\"cat\":\"b\",\"s\":\"hi\\\"x\"}\n{\"id\":1,\"cat\":\"a\",\"s\":\"ok\"}\n{\"id\":2,\"cat\":\"b\",\"s\":\"z\"}\n{\"id\":4,\"s\":\"noncat\"}\n",
+    );
+    w.check(
+        &[
+            "-c",
+            r#"
+s=0; for ((i=1;i<=100;i++)); do (( s += i * 3 - (i % 7) )); done; echo "af=$s"
+x=10; echo "ar=$((x++))/$x/$((++x))/$((x+=5))/$((x-=2))/$((x*2))/$((x/3))/$((x%4))"
+readonly ro=7
+( (( ro++ )) ) 2>/dev/null; echo "rorc=$?"
+( (( 1 / 0 )) ) 2>/dev/null; echo "dzrc=$?"
+n=0; for ((i=0;i<5;i++)); do t="req_${i}_ok"; [[ $t =~ req_([0-9]+)_ ]] && n=$((n+${BASH_REMATCH[1]})); done; echo "rm1=$n:${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ "ab_99" =~ ([a-z]+)_([0-9]+) ]] && echo "rm2=${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}"
+[[ "nope" =~ req_([0-9]+)_ ]]; echo "rm3=$?:${#BASH_REMATCH[@]}"
+for ((i=0;i<3;i++)); do printf -v pv "%04d:%s" "$i" ok; done; echo "pv=$pv"
+declare -i pvi=0; printf -v pvi "%d" 42; echo "pvi=$pvi"
+( printf -v ro "%d" 1 ) 2>/dev/null; echo "pvro=$?"
+b1=({1..5}); b2=({01..03}); b3=(p{a,b}s); b4=({5..1..2}); b5=({,x})
+echo "br=${b1[*]}|${b2[*]}|${b3[*]}|${b4[*]}|${#b5[@]}:${b5[0]}"
+awk 'BEGIN{for(i=1;i<=5;i++){a[i]="k"((i*3)%5); m["k"((i*3)%5)]=i}; n=asort(a); print n,a[1],a[n],m["k3"],m["k0"]}'
+awk 'BEGIN{a[1]="z"; a[2]=2; a[3]=10; a[4]="a"; n=asort(a); print a[1],a[2],a[3],a[4]}'
+jq -sc 'sort_by(.id) | map(.id)' jq_r4.jsonl
+jq -sc 'group_by(.cat) | map(length)' jq_r4.jsonl
+jq -sc 'unique_by(.cat) | map(.cat)' jq_r4.jsonl
+jq -sc 'group_by(.s) | map(.[0].s)' jq_r4.jsonl
+jq -sc '.[0].s' jq_r4.jsonl
+"#,
+        ],
+        0,
+        concat!(
+            "af=14853\n",
+            "ar=10/11/12/17/15/30/5/3\n",
+            "rorc=1\n",
+            "dzrc=1\n",
+            "rm1=10:req_4_:4\n",
+            "rm2=ab_99|ab|99\n",
+            "rm3=1:0\n",
+            "pv=0002:ok\n",
+            "pvi=42\n",
+            "pvro=1\n",
+            "br=1 2 3 4 5|01 02 03|pas pbs|5 3 1|1:x\n",
+            "5 k0 k4 1 5\n",
+            "2 10 a z\n",
+            "[1,2,3,4]\n",
+            "[1,1,2]\n",
+            "[null,\"a\",\"b\"]\n",
+            "[\"hi\\\"x\",\"noncat\",\"ok\",\"z\"]\n",
+            "\"hi\\\"x\"\n",
+        ),
+    );
+
+    // 11. Round 5: awk fixed_cap2 match & pure/single-return user calls, jq -S/--sort-keys &
+    // to_entries/from_entries/with_entries, arith assoc/array subscript fast eval,
+    // shell function POS_POOL & FUNCNEST, zero-alloc ${x##*/}/${y%.*}, cached ${x//glob/rep}, SIMD mapfile.
+    w.write("mf_r5.txt", "line1\nline2\nline3\nlast");
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'cat_12,val_345\nno_match\ncat_7,val_89\n' | awk '{if(match($0, /cat_([0-9]+),val_([0-9]+)/, m)) print m[0]"|"m[1]"|"m[2]"|"m[1,"start"]"|"m[2,"length"]; else print "MISS|"length(m)}'
+printf 'a_1_b\n' | awk '{if(match($0, /([a-z]+)_([0-9]+)_([a-z]+)/, m)) print m[1],m[2],m[3]}'
+awk 'function f(x){return x*3-1} function g(a, b){b[1]=a+10; return b[1]} BEGIN{s=0; for(i=1;i<=5;i++) s+=f(i); r=g(5, arr); print s, r, arr[1]}'
+printf '{"b":1,"a":{"z":9,"m":2},"c":[1,{"y":3,"x":4}]}\n' | jq -Sc '.'
+printf '{"b":1,"a":2}\n' | jq -c 'to_entries | from_entries'
+printf '{"a":1,"b":2}\n' | jq -c 'with_entries(.value += 10)'
+declare -A am; am[k0]=10; am[k1]=25; s=0; for ((i=0;i<2;i++)); do (( s += am["k$i"] )); done; echo "am=$s"
+ia=(3 7 11); s2=0; for ((i=0;i<3;i++)); do (( s2 += ia[i] )); done; echo "ia=$s2"
+fs=0; f() { local x=$1; (( fs += x )); }; for ((i=1;i<=5;i++)); do f "$i"; done; echo "fn=$fs"
+( FUNCNEST=3; rec() { rec; }; rec ) 2>/dev/null; echo "fnrc=$?"
+p="a/b/c/file.tar.gz"; y=${p##*/}; z=${y%.*}; echo "st=$y|$z"
+g="foo_123_bar_456_baz"; echo "gs=${g//_[0-9]*_/X}|${g/_[0-9]*_/X}"
+mapfile -t mf < mf_r5.txt; echo "mf=${#mf[@]}:${mf[0]}:${mf[3]}"
+mapfile -t -s 1 mf2 < mf_r5.txt; echo "mf2=${#mf2[@]}:${mf2[0]}"
+"#,
+        ],
+        0,
+        concat!(
+            "cat_12,val_345|12|345|5|3\n",
+            "MISS|0\n",
+            "cat_7,val_89|7|89|5|2\n",
+            "a 1 b\n",
+            "40 15 15\n",
+            "{\"a\":{\"m\":2,\"z\":9},\"b\":1,\"c\":[1,{\"x\":4,\"y\":3}]}\n",
+            "{\"b\":1,\"a\":2}\n",
+            "{\"a\":11,\"b\":12}\n",
+            "am=35\n",
+            "ia=21\n",
+            "fn=15\n",
+            "fnrc=1\n",
+            "st=file.tar.gz|file.tar\n",
+            "gs=fooXbaz|fooXbaz\n",
+            "mf=4:line1:last\n",
+            "mf2=3:line2\n",
+        ),
+    );
+}

@@ -1649,6 +1649,32 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     }
     match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !crate::applets::has(prog)
+                && !crate::shell::self_shell(prog)
+                && matches!(prog.as_str(), "pwd" | "echo" | "printf" | "true" | "false" | "test" | "[") =>
+        {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
+            let mut fb = std::process::Command::new(exe);
+            fb.arg("-c").arg(format!("{} \"$@\"", prog)).arg("_").args(rest);
+            fb.current_dir(&cwd);
+            crate::umask::apply_to_command(&mut fb);
+            fb.env_clear();
+            for (k, v) in &env_list {
+                fb.env(k, v);
+            }
+            if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
+                fb.env("FLASH_SH_NO_HOME", "1");
+            }
+            match fb.status() {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(e2) => {
+                    io.errf(format_args!("env: '{}': {}\n", prog, crate::shell::io_err_text(&e2)));
+                    if e2.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
+                }
+            }
+        }
         Err(e) => {
             io.errf(format_args!("env: '{}': {}\n", prog, crate::shell::io_err_text(&e)));
             if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }

@@ -171,7 +171,14 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
             None | Some("C") | Some("POSIX") | Some("C.UTF-8") | Some("C.utf8") => None,
             Some(s) => Some(s.to_string()),
         }
-    } else if matches!(name, "sed" | "find" | "expr" | "cut" | "nl" | "join" | "cmp") && text::is_c_locale_env() {
+    } else if name == "find" {
+        let c = text::is_c_locale_env();
+        let tz = std::env::var("TZ").ok();
+        match (c, tz) {
+            (false, None) => None,
+            (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
+        }
+    } else if matches!(name, "sed" | "expr" | "cut" | "nl" | "join" | "cmp") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if matches!(name, "ls" | "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())

@@ -368,13 +368,35 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return cat_plain(&files, io, cwd, out_fd);
     }
     let mut st = 0;
-    let mut out = match out_writer(io) { Some(w) => w, None => return 1 };
+    let mut out_w = out_fd;
+    let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024 + 4096);
     let mut line_no = 1u64;
     let mut at_bol = true;
     let mut prev_blank = false;
     let mut pending_cr = false;
     let cr_to_caret = show_ends && !show_nonprint;
-    let mut buf = [0u8; 8192];
+    let line_fast = !show_nonprint && !show_tabs;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    #[inline]
+    fn push_cat_lineno(dst: &mut Vec<u8>, mut n: u64) {
+        let mut tmp = [b' '; 20];
+        let mut pos = 20usize;
+        if n == 0 {
+            pos -= 1;
+            tmp[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                tmp[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        let start = pos.min(14);
+        dst.extend_from_slice(&tmp[start..20]);
+        dst.push(b'\t');
+    }
+
     for f in files {
         let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
         loop {
@@ -382,93 +404,217 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => { crate::applets::err_io(io, "cat", f, &e); st = 1; break; }
+                Err(e) => {
+                    if !out_buf.is_empty() {
+                        if let Err(we) = out_w.write_all(&out_buf) {
+                            return finish_w(Err(we), st);
+                        }
+                        out_buf.clear();
+                    }
+                    crate::applets::err_io(io, "cat", f, &e);
+                    st = 1;
+                    break;
+                }
             };
-            let r = (|| -> std::io::Result<()> {
-                let chunk = &buf[..n];
-                let mut p = 0;
+            let chunk = &buf[..n];
+            let mut p = 0usize;
+            if line_fast {
+                // SIMD `memchr(b'\n')` fast path for `-n`/`-b`/`-s`/`-E` (zero per-byte loop, zero core::fmt).
+                while p < chunk.len() {
+                    if let Some(rel) = memchr::memchr(b'\n', &chunk[p..]) {
+                        if rel == 0 {
+                            if at_bol {
+                                if squeeze && prev_blank {
+                                    p += 1;
+                                    continue;
+                                }
+                                prev_blank = true;
+                                if number && !nonblank {
+                                    push_cat_lineno(&mut out_buf, line_no);
+                                    line_no += 1;
+                                }
+                            } else {
+                                prev_blank = false;
+                            }
+                            if pending_cr {
+                                out_buf.extend_from_slice(b"^M");
+                                pending_cr = false;
+                            }
+                            if show_ends {
+                                out_buf.push(b'$');
+                            }
+                            out_buf.push(b'\n');
+                            at_bol = true;
+                            p += 1;
+                        } else {
+                            if pending_cr {
+                                out_buf.push(b'\r');
+                                pending_cr = false;
+                            }
+                            if at_bol {
+                                prev_blank = false;
+                                if number || nonblank {
+                                    push_cat_lineno(&mut out_buf, line_no);
+                                    line_no += 1;
+                                }
+                            }
+                            let seg = &chunk[p..p + rel];
+                            if cr_to_caret && seg[seg.len() - 1] == b'\r' {
+                                out_buf.extend_from_slice(&seg[..seg.len() - 1]);
+                                out_buf.extend_from_slice(b"^M$\n");
+                            } else {
+                                out_buf.extend_from_slice(seg);
+                                if show_ends {
+                                    out_buf.push(b'$');
+                                }
+                                out_buf.push(b'\n');
+                            }
+                            at_bol = true;
+                            p += rel + 1;
+                        }
+                    } else {
+                        if pending_cr {
+                            out_buf.push(b'\r');
+                            pending_cr = false;
+                        }
+                        if at_bol {
+                            prev_blank = false;
+                            if number || nonblank {
+                                push_cat_lineno(&mut out_buf, line_no);
+                                line_no += 1;
+                            }
+                            at_bol = false;
+                        }
+                        let seg = &chunk[p..];
+                        if cr_to_caret && seg[seg.len() - 1] == b'\r' {
+                            out_buf.extend_from_slice(&seg[..seg.len() - 1]);
+                            pending_cr = true;
+                        } else {
+                            out_buf.extend_from_slice(seg);
+                        }
+                        p = chunk.len();
+                    }
+                    if out_buf.len() >= 64 * 1024 {
+                        if let Err(e) = out_w.write_all(&out_buf) {
+                            return finish_w(Err(e), st);
+                        }
+                        out_buf.clear();
+                    }
+                }
+            } else {
+                // 8-byte SWAR printable-ASCII fast path for `-A`/`-v`/`-e`/`-t`/`-T`.
                 while p < chunk.len() {
                     let b = chunk[p];
                     if b == b'\n' {
                         if at_bol {
-                            if squeeze && prev_blank { p += 1; continue; }
+                            if squeeze && prev_blank {
+                                p += 1;
+                                continue;
+                            }
                             prev_blank = true;
                             if number && !nonblank {
-                                write!(out, "{:6}\t", line_no)?;
+                                push_cat_lineno(&mut out_buf, line_no);
                                 line_no += 1;
                             }
                         } else {
                             prev_blank = false;
                         }
                         if pending_cr {
-                            out.write_all(b"^M")?;
+                            out_buf.extend_from_slice(b"^M");
                             pending_cr = false;
                         }
-                        if show_ends { out.write_all(b"$")?; }
-                        out.write_all(b"\n")?;
+                        if show_ends {
+                            out_buf.push(b'$');
+                        }
+                        out_buf.push(b'\n');
                         at_bol = true;
                         p += 1;
-                        continue;
-                    }
-                    if pending_cr {
-                        out.write_all(b"\r")?;
-                        pending_cr = false;
-                    }
-                    if at_bol {
-                        prev_blank = false;
-                        if number || nonblank {
-                            write!(out, "{:6}\t", line_no)?;
-                            line_no += 1;
-                        }
-                        at_bol = false;
-                    }
-                    let start = p;
-                    while p < chunk.len() {
-                        let c = chunk[p];
-                        if c == b'\n'
-                            || (cr_to_caret && c == b'\r')
-                            || (show_tabs && c == b'\t')
-                            || (show_nonprint && c != b'\t' && !(0x20..=0x7e).contains(&c))
-                        {
-                            break;
-                        }
-                        p += 1;
-                    }
-                    if p > start {
-                        out.write_all(&chunk[start..p])?;
-                        continue;
-                    }
-                    let mut tmp = [0u8; 4];
-                    let tlen = if b == b'\r' && cr_to_caret {
-                        pending_cr = true;
-                        0
-                    } else if b == b'\t' && show_tabs {
-                        tmp[0] = b'^'; tmp[1] = b'I'; 2
-                    } else if show_nonprint && b != b'\t' {
-                        let mut k = 0;
-                        let lo = if b >= 128 { tmp[0] = b'M'; tmp[1] = b'-'; k = 2; b - 128 } else { b };
-                        if lo < 32 { tmp[k] = b'^'; tmp[k + 1] = lo + 64; k + 2 }
-                        else if lo == 127 { tmp[k] = b'^'; tmp[k + 1] = b'?'; k + 2 }
-                        else { tmp[k] = lo; k + 1 }
                     } else {
-                        tmp[0] = b; 1
-                    };
-                    if tlen > 0 { out.write_all(&tmp[..tlen])?; }
-                    p += 1;
+                        if pending_cr {
+                            out_buf.push(b'\r');
+                            pending_cr = false;
+                        }
+                        if at_bol {
+                            prev_blank = false;
+                            if number || nonblank {
+                                push_cat_lineno(&mut out_buf, line_no);
+                                line_no += 1;
+                            }
+                            at_bol = false;
+                        }
+                        let start = p;
+                        while p + 8 <= chunk.len() {
+                            let w = u64::from_ne_bytes([
+                                chunk[p], chunk[p + 1], chunk[p + 2], chunk[p + 3],
+                                chunk[p + 4], chunk[p + 5], chunk[p + 6], chunk[p + 7],
+                            ]);
+                            if (w & 0x8080_8080_8080_8080) == 0
+                                && (w.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080) == 0
+                                && (w.wrapping_add(0x0101_0101_0101_0101) & 0x8080_8080_8080_8080) == 0
+                            {
+                                p += 8;
+                            } else {
+                                break;
+                            }
+                        }
+                        while p < chunk.len() {
+                            let c = chunk[p];
+                            if c == b'\n'
+                                || (cr_to_caret && c == b'\r')
+                                || (show_tabs && c == b'\t')
+                                || (show_nonprint && c != b'\t' && !(0x20..=0x7e).contains(&c))
+                            {
+                                break;
+                            }
+                            p += 1;
+                        }
+                        if p > start {
+                            out_buf.extend_from_slice(&chunk[start..p]);
+                        } else {
+                            if b == b'\r' && cr_to_caret {
+                                pending_cr = true;
+                            } else if b == b'\t' && show_tabs {
+                                out_buf.extend_from_slice(b"^I");
+                            } else if show_nonprint && b != b'\t' {
+                                let lo = if b >= 128 {
+                                    out_buf.extend_from_slice(b"M-");
+                                    b - 128
+                                } else {
+                                    b
+                                };
+                                if lo < 32 {
+                                    out_buf.push(b'^');
+                                    out_buf.push(lo + 64);
+                                } else if lo == 127 {
+                                    out_buf.extend_from_slice(b"^?");
+                                } else {
+                                    out_buf.push(lo);
+                                }
+                            } else {
+                                out_buf.push(b);
+                            }
+                            p += 1;
+                        }
+                    }
+                    if out_buf.len() >= 64 * 1024 {
+                        if let Err(e) = out_w.write_all(&out_buf) {
+                            return finish_w(Err(e), st);
+                        }
+                        out_buf.clear();
+                    }
                 }
-                Ok(())
-            })();
-            if let Err(e) = r {
-                return finish_w(Err(e), st);
             }
         }
     }
     if pending_cr {
-        if let Err(e) = out.write_all(b"\r") {
+        out_buf.push(b'\r');
+    }
+    if !out_buf.is_empty() {
+        if let Err(e) = out_w.write_all(&out_buf) {
             return finish_w(Err(e), st);
         }
     }
-    finish_w(out.flush(), st)
+    finish_w(out_w.flush(), st)
 }
 
 // ========================================================================= head / tail
@@ -1239,6 +1385,61 @@ fn wc_count_words_lut(chunk: &[u8], lut: &[u8; 256], in_word: &mut bool) -> u64 
     w_add as u64
 }
 
+/// SWAR check: returns `true` iff every byte in `s` is printable ASCII (`0x20..=0x7E`).
+#[inline]
+fn is_printable_ascii_swar(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    let len = s.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+        // Catch any byte >= 0x7F: either high bit set in w or in w + 0x0101...
+        if ((w.wrapping_add(0x0101_0101_0101_0101) | w) & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        // Given all bytes <= 0x7E, catch any byte < 0x20: subtraction borrows into high bit.
+        if (w.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = s[i];
+        if b < 0x20 || b >= 0x7F {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Fast `wc -L` scanner for chunks of printable ASCII lines delimited by `\n`.
+/// Advances `cur_l` and `max_l` across every leading printable-ASCII line in `chunk`
+/// and returns the byte offset where a non-printable or non-ASCII byte was first encountered
+/// (or `chunk.len()` if the whole chunk was handled).
+#[inline]
+fn wc_max_line_ascii_prefix(chunk: &[u8], cur_l: &mut u64, max_l: &mut u64) -> usize {
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', chunk) {
+        let line = &chunk[start..nl];
+        if !is_printable_ascii_swar(line) {
+            return start;
+        }
+        let w = *cur_l + line.len() as u64;
+        if w > *max_l {
+            *max_l = w;
+        }
+        *cur_l = 0;
+        start = nl + 1;
+    }
+    let tail = &chunk[start..];
+    if is_printable_ascii_swar(tail) {
+        *cur_l += tail.len() as u64;
+        chunk.len()
+    } else {
+        start
+    }
+}
+
 fn wc_count_reader(
     mut rd: &std::fs::File,
     fl: bool,
@@ -1254,7 +1455,6 @@ fn wc_count_reader(
     let mut in_word = false;
     let mut utf8_carry = [0u8; 4];
     let mut utf8_carry_len = 0usize;
-    let need_utf8_base = f_l || (fm && !c_locale);
     let c_lut = if posix { &WC_WS_ASCII } else { &WC_WS_C_NONPOSIX };
     loop {
         let slice: &mut [u8] = if heap_buf.is_empty() { stack_buf.as_mut_slice() } else { heap_buf.as_mut_slice() };
@@ -1274,38 +1474,65 @@ fn wc_count_reader(
                 m += n as u64;
             }
             if f_l {
-                wc_utf8_chunk(
-                    chunk,
-                    &mut utf8_carry,
-                    &mut utf8_carry_len,
-                    true,
-                    posix,
-                    false,
-                    false,
-                    true,
-                    &mut w,
-                    &mut in_word,
-                    &mut m,
-                    &mut cur_l,
-                    &mut max_l,
-                    false,
-                );
+                let done = if utf8_carry_len == 0 {
+                    wc_max_line_ascii_prefix(chunk, &mut cur_l, &mut max_l)
+                } else {
+                    0
+                };
+                if done < chunk.len() {
+                    wc_utf8_chunk(
+                        &chunk[done..],
+                        &mut utf8_carry,
+                        &mut utf8_carry_len,
+                        true,
+                        posix,
+                        false,
+                        false,
+                        true,
+                        &mut w,
+                        &mut in_word,
+                        &mut m,
+                        &mut cur_l,
+                        &mut max_l,
+                        false,
+                    );
+                }
             }
             if fw {
                 w += wc_count_words_lut(chunk, c_lut, &mut in_word);
             }
         } else {
-            let use_utf8_words = fw && (utf8_carry_len > 0 || !chunk.is_ascii());
-            if need_utf8_base || use_utf8_words {
+            let done_l = if f_l && utf8_carry_len == 0 {
+                wc_max_line_ascii_prefix(chunk, &mut cur_l, &mut max_l)
+            } else {
+                0
+            };
+            if f_l && done_l == chunk.len() {
+                // Entire chunk was printable ASCII + `\n`: 1 byte = 1 char and pure ASCII words.
+                if fm {
+                    m += n as u64;
+                }
+                if fw {
+                    w += wc_count_words_lut(chunk, &WC_WS_ASCII, &mut in_word);
+                }
+            } else if f_l {
+                if done_l > 0 {
+                    if fm {
+                        m += done_l as u64;
+                    }
+                    if fw {
+                        w += wc_count_words_lut(&chunk[..done_l], &WC_WS_ASCII, &mut in_word);
+                    }
+                }
                 wc_utf8_chunk(
-                    chunk,
+                    &chunk[done_l..],
                     &mut utf8_carry,
                     &mut utf8_carry_len,
                     false,
                     posix,
                     fw,
                     fm,
-                    f_l,
+                    true,
                     &mut w,
                     &mut in_word,
                     &mut m,
@@ -1314,11 +1541,31 @@ fn wc_count_reader(
                     false,
                 );
             } else {
-                if fm {
-                    m += n as u64;
-                }
-                if fw {
-                    w += wc_count_words_lut(chunk, &WC_WS_ASCII, &mut in_word);
+                let use_utf8 = (fm || fw) && (utf8_carry_len > 0 || !chunk.is_ascii());
+                if use_utf8 {
+                    wc_utf8_chunk(
+                        chunk,
+                        &mut utf8_carry,
+                        &mut utf8_carry_len,
+                        false,
+                        posix,
+                        fw,
+                        fm,
+                        false,
+                        &mut w,
+                        &mut in_word,
+                        &mut m,
+                        &mut cur_l,
+                        &mut max_l,
+                        false,
+                    );
+                } else {
+                    if fm {
+                        m += n as u64;
+                    }
+                    if fw {
+                        w += wc_count_words_lut(chunk, &WC_WS_ASCII, &mut in_word);
+                    }
                 }
             }
         }
@@ -3631,7 +3878,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
         }
         _ => false,
     };
-    let mut mem_in: Option<(Vec<u8>, usize)> = if same_in_out {
+    let mem_in: Option<(Vec<u8>, usize)> = if same_in_out {
         match read_all_input(inp, io, cwd, "uniq") { Ok(b) => Some((b, 0)), Err(()) => return 1 }
     } else {
         None
@@ -3656,36 +3903,41 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
         None => match io.fds[1].as_deref() { Some(f) => f, None => return 1 },
     };
     let mut out = BufWriter::with_capacity(64 * 1024, out_ref);
-    let mut rd = in_file.as_ref().map(|f| BufReader::with_capacity(64 * 1024, f.as_file()));
+    let mut rd = in_file.as_ref().map(|f| BufReader::with_capacity(256 * 1024, f.as_file()));
     let sep = if zero { 0u8 } else { b'\n' };
     let sep_b = [sep];
 
     let mut prev = Vec::new();
+    let mut prev_kr: (usize, usize) = (0, 0);
     let mut cur = Vec::new();
     let mut has_prev = false;
     let mut run_cnt: u64 = 0;
     let mut first_group = true;
     let mut emitted_prev = false;
 
-    fn uniq_key<'a>(l: &'a [u8], skip_fields: usize, skip_chars: usize, check_chars: Option<usize>, c_locale: bool) -> &'a [u8] {
+    #[inline]
+    fn uniq_key_range(l: &[u8], skip_fields: usize, skip_chars: usize, check_chars: Option<usize>, c_locale: bool) -> (usize, usize) {
         let mut p = 0;
         for _ in 0..skip_fields {
             while p < l.len() && matches!(l[p], b' ' | b'\t' | b'\n') { p += 1; }
             while p < l.len() && !matches!(l[p], b' ' | b'\t' | b'\n') { p += 1; }
         }
         let s = &l[p.min(l.len())..];
-        let s = if skip_chars == 0 {
-            s
-        } else if c_locale {
-            &s[skip_chars.min(s.len())..]
+        let skip_b = if skip_chars == 0 {
+            0
+        } else if c_locale || s.get(..skip_chars).map_or_else(|| s.is_ascii(), |pref| pref.is_ascii()) {
+            skip_chars.min(s.len())
         } else {
-            &s[utf8_char_offset(s, skip_chars)..]
+            utf8_char_offset(s, skip_chars)
         };
-        match check_chars {
-            Some(w) if c_locale => &s[..w.min(s.len())],
-            Some(w) => &s[..utf8_char_offset(s, w)],
-            None => s,
-        }
+        let ks = p.min(l.len()) + skip_b;
+        let rem = &l[ks..];
+        let len_b = match check_chars {
+            Some(w) if c_locale || rem.get(..w).map_or_else(|| rem.is_ascii(), |pref| pref.is_ascii()) => w.min(rem.len()),
+            Some(w) => utf8_char_offset(rem, w),
+            None => rem.len(),
+        };
+        (ks, ks + len_b)
     }
 
     let write_counted = |out: &mut BufWriter<&File>, cnt: u64, line: &[u8]| -> std::io::Result<()> {
@@ -3697,111 +3949,162 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
     };
 
     let mut wr: std::io::Result<()> = Ok(());
-    loop {
-        let next_rec = if let Some((buf, pos)) = mem_in.as_mut() {
-            if *pos >= buf.len() {
-                Ok(None)
-            } else {
-                cur.clear();
-                if let Some(rel) = memchr::memchr(sep, &buf[*pos..]) {
-                    cur.extend_from_slice(&buf[*pos..*pos + rel]);
-                    *pos += rel + 1;
-                    Ok(Some(true))
-                } else {
-                    cur.extend_from_slice(&buf[*pos..]);
-                    *pos = buf.len();
-                    Ok(Some(false))
-                }
-            }
-        } else {
-            read_record(rd.as_mut().unwrap(), sep, &mut cur)
-        };
-        match next_rec {
-            Ok(None) => break,
-            Ok(Some(_)) => {}
-            Err(e) => {
-                crate::applets::err_io(io, "uniq", inp, &e);
-                let _ = out.flush();
-                return 1;
-            }
-        }
+    let mut feed_line = |line: &[u8]| -> std::io::Result<()> {
         if !has_prev {
-            std::mem::swap(&mut prev, &mut cur);
+            prev.clear();
+            prev.extend_from_slice(line);
+            prev_kr = uniq_key_range(&prev, skip_fields, skip_chars, check_chars, c_locale);
             has_prev = true;
             run_cnt = 1;
             emitted_prev = false;
             if grouping != 0 {
                 if grouping == 2 || grouping == 4 {
-                    wr = out.write_all(&sep_b);
-                    if wr.is_err() { break; }
+                    out.write_all(&sep_b)?;
                 }
                 first_group = false;
-                wr = out.write_all(&prev).and_then(|_| out.write_all(&sep_b));
-                if wr.is_err() { break; }
+                out.write_all(&prev)?;
+                out.write_all(&sep_b)?;
                 emitted_prev = true;
             }
-            continue;
+            return Ok(());
         }
-        let k1 = uniq_key(&prev, skip_fields, skip_chars, check_chars, c_locale);
-        let k2 = uniq_key(&cur, skip_fields, skip_chars, check_chars, c_locale);
+        let k1 = &prev[prev_kr.0..prev_kr.1];
+        let kr2 = uniq_key_range(line, skip_fields, skip_chars, check_chars, c_locale);
+        let k2 = &line[kr2.0..kr2.1];
         let same = if icase { uniq_eq_icase(k1, k2, tr_mode) } else { k1 == k2 };
         if same {
             run_cnt += 1;
             if grouping != 0 {
-                wr = out.write_all(&cur).and_then(|_| out.write_all(&sep_b));
-                if wr.is_err() { break; }
+                out.write_all(line)?;
+                out.write_all(&sep_b)?;
             } else if out_later_rep {
                 if !emitted_prev {
                     if delimit_groups != 0 {
                         if delimit_groups == 1 || !first_group {
-                            wr = out.write_all(&sep_b);
-                            if wr.is_err() { break; }
+                            out.write_all(&sep_b)?;
                         }
                         first_group = false;
                     }
                     if out_first_rep {
-                        wr = out.write_all(&prev).and_then(|_| out.write_all(&sep_b));
-                        if wr.is_err() { break; }
+                        out.write_all(&prev)?;
+                        out.write_all(&sep_b)?;
                     }
                     emitted_prev = true;
                 }
-                wr = out.write_all(&cur).and_then(|_| out.write_all(&sep_b));
-                if wr.is_err() { break; }
+                out.write_all(line)?;
+                out.write_all(&sep_b)?;
             }
         } else {
             if grouping == 0 {
                 if run_cnt == 1 {
                     if out_unique {
-                        wr = write_counted(&mut out, 1, &prev);
-                        if wr.is_err() { break; }
+                        write_counted(&mut out, 1, &prev)?;
                     }
                 } else if !out_later_rep && out_first_rep {
                     if delimit_groups != 0 {
                         if delimit_groups == 1 || !first_group {
-                            wr = out.write_all(&sep_b);
-                            if wr.is_err() { break; }
+                            out.write_all(&sep_b)?;
                         }
                         first_group = false;
                     }
-                    wr = write_counted(&mut out, run_cnt, &prev);
-                    if wr.is_err() { break; }
+                    write_counted(&mut out, run_cnt, &prev)?;
                 }
             }
-            std::mem::swap(&mut prev, &mut cur);
+            prev.clear();
+            prev.extend_from_slice(line);
+            prev_kr = kr2;
             run_cnt = 1;
             emitted_prev = false;
             if grouping != 0 {
                 if grouping == 2 || grouping == 4 || ((grouping == 1 || grouping == 3) && !first_group) {
-                    wr = out.write_all(&sep_b);
-                    if wr.is_err() { break; }
+                    out.write_all(&sep_b)?;
                 }
                 first_group = false;
-                wr = out.write_all(&prev).and_then(|_| out.write_all(&sep_b));
-                if wr.is_err() { break; }
+                out.write_all(&prev)?;
+                out.write_all(&sep_b)?;
                 emitted_prev = true;
             }
         }
+        Ok(())
+    };
+
+    if let Some((buf, _)) = mem_in.as_ref() {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let line = if let Some(rel) = memchr::memchr(sep, &buf[pos..]) {
+                let s = &buf[pos..pos + rel];
+                pos += rel + 1;
+                s
+            } else {
+                let s = &buf[pos..];
+                pos = buf.len();
+                s
+            };
+            wr = feed_line(line);
+            if wr.is_err() {
+                break;
+            }
+        }
+    } else {
+        let r = rd.as_mut().unwrap();
+        loop {
+            let mut consumed = 0usize;
+            let mut hit_eof = false;
+            let mut use_fallback = false;
+            match r.fill_buf() {
+                Ok([]) => {
+                    hit_eof = true;
+                }
+                Ok(avail) => {
+                    if let Some(last_sep) = memchr::memrchr(sep, avail) {
+                        let complete = &avail[..=last_sep];
+                        let mut start = 0usize;
+                        for end in memchr::memchr_iter(sep, complete) {
+                            wr = feed_line(&complete[start..end]);
+                            if wr.is_err() {
+                                break;
+                            }
+                            start = end + 1;
+                        }
+                        consumed = last_sep + 1;
+                    } else {
+                        use_fallback = true;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    drop(feed_line);
+                    crate::applets::err_io(io, "uniq", inp, &e);
+                    let _ = out.flush();
+                    return 1;
+                }
+            }
+            if consumed > 0 {
+                r.consume(consumed);
+            }
+            if hit_eof || wr.is_err() {
+                break;
+            }
+            if use_fallback {
+                match read_record(r, sep, &mut cur) {
+                    Ok(None) => break,
+                    Ok(Some(_)) => {
+                        wr = feed_line(&cur);
+                        if wr.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        drop(feed_line);
+                        crate::applets::err_io(io, "uniq", inp, &e);
+                        let _ = out.flush();
+                        return 1;
+                    }
+                }
+            }
+        }
     }
+    drop(feed_line);
     if wr.is_ok() && has_prev {
         if grouping != 0 {
             if grouping == 3 || grouping == 4 {
@@ -7080,15 +7383,6 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
     };
 
     let sep = if zero { 0u8 } else { b'\n' };
-    let mut items: Vec<Vec<u8>> = if echo_mode {
-        rest.into_iter().map(|s| s.into_bytes()).collect()
-    } else if let Some((lo, hi)) = range {
-        (lo..=hi).map(|n| n.to_string().into_bytes()).collect()
-    } else {
-        let inp = rest.first().map(|s| s.as_str()).unwrap_or("-");
-        let data = match read_all_input(inp, io, cwd, "shuf") { Ok(d) => d, Err(()) => return 1 };
-        split_records(&data, sep).into_iter().map(|s| s.to_vec()).collect()
-    };
 
     let mut st: u64 = if let Some((ref buf, _)) = rand_bytes {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -7126,39 +7420,127 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         Ok(st)
     };
 
-    let mut out_bytes = Vec::new();
-    if repeat {
-        if items.is_empty() {
-            if head_count != Some(0) {
-                io.err("shuf: no lines to repeat\n");
-                return 1;
-            }
-            // head_count == Some(0): write empty output (truncating -o file if given).
+    #[inline]
+    fn push_u64_sep(out: &mut Vec<u8>, mut v: u64, sep: u8) {
+        let mut tmp = [0u8; 21];
+        let mut k = 20usize;
+        tmp[k] = sep;
+        if v == 0 {
+            k -= 1;
+            tmp[k] = b'0';
         } else {
-            let lim = head_count.unwrap_or(items.len());
+            while v > 0 {
+                k -= 1;
+                tmp[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        out.extend_from_slice(&tmp[k..]);
+    }
+
+    let mut out_bytes: Vec<u8>;
+    if let Some((lo, hi)) = range {
+        let span = (hi as u128 - lo as u128) + 1;
+        let lim_u128 = match head_count {
+            Some(n) => if repeat { n as u128 } else { (n as u128).min(span) },
+            None => span,
+        };
+        let lim = lim_u128.min(usize::MAX as u128) as usize;
+        out_bytes = Vec::with_capacity(lim.saturating_mul(12).min(64 * 1024 * 1024));
+        if repeat {
             for _ in 0..lim {
                 let Ok(rv) = next_rand() else {
                     io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
                     return 1;
                 };
-                let idx = (rv as usize) % items.len();
-                out_bytes.extend_from_slice(&items[idx]);
-                out_bytes.push(sep);
+                let v = lo.wrapping_add(((rv as u128) % span) as u64);
+                push_u64_sep(&mut out_bytes, v, sep);
+            }
+        } else if (lim as u128).saturating_mul(4) < span {
+            // Sparse partial Fisher-Yates for small -n over a large -i range (O(n) time & memory).
+            let mut swaps: rustc_hash::FxHashMap<u64, u64> =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(lim.saturating_mul(2), Default::default());
+            for idx in 0..lim as u64 {
+                let Ok(rv) = next_rand() else {
+                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
+                    return 1;
+                };
+                let rem = span - idx as u128;
+                let j = idx + ((rv as u128) % rem) as u64;
+                let vj = swaps.get(&j).copied().unwrap_or_else(|| lo.wrapping_add(j));
+                let vi = swaps.get(&idx).copied().unwrap_or_else(|| lo.wrapping_add(idx));
+                if j != idx {
+                    swaps.insert(j, vi);
+                }
+                push_u64_sep(&mut out_bytes, vj, sep);
+            }
+        } else {
+            let n = span as usize;
+            let mut nums: Vec<u64> = (lo..=hi).collect();
+            for idx in 0..lim {
+                let Ok(rv) = next_rand() else {
+                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
+                    return 1;
+                };
+                let j = idx + ((rv as usize) % (n - idx));
+                nums.swap(idx, j);
+                push_u64_sep(&mut out_bytes, nums[idx], sep);
             }
         }
     } else {
-        for idx in (1..items.len()).rev() {
-            let Ok(rv) = next_rand() else {
-                io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                return 1;
+        let owned_data: Vec<u8>;
+        let mut items: Vec<&[u8]> = if echo_mode {
+            owned_data = Vec::new();
+            rest.iter().map(|s| s.as_bytes()).collect()
+        } else {
+            let inp = rest.first().map(|s| s.as_str()).unwrap_or("-");
+            owned_data = match read_all_input(inp, io, cwd, "shuf") { Ok(d) => d, Err(()) => return 1 };
+            split_records(&owned_data, sep)
+        };
+        if repeat {
+            if items.is_empty() {
+                if head_count != Some(0) {
+                    io.err("shuf: no lines to repeat\n");
+                    return 1;
+                }
+                out_bytes = Vec::new();
+            } else {
+                let lim = head_count.unwrap_or(items.len());
+                let cap = if !owned_data.is_empty() && lim == items.len() {
+                    owned_data.len() + 1
+                } else {
+                    lim.saturating_mul(24).min(64 * 1024 * 1024)
+                };
+                out_bytes = Vec::with_capacity(cap);
+                for _ in 0..lim {
+                    let Ok(rv) = next_rand() else {
+                        io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
+                        return 1;
+                    };
+                    let idx = (rv as usize) % items.len();
+                    out_bytes.extend_from_slice(items[idx]);
+                    out_bytes.push(sep);
+                }
+            }
+        } else {
+            let n = items.len();
+            let lim = head_count.map_or(n, |k| k.min(n));
+            let cap = if !owned_data.is_empty() && lim == n {
+                owned_data.len() + 1
+            } else {
+                lim.saturating_mul(32).min(64 * 1024 * 1024)
             };
-            let j = (rv as usize) % (idx + 1);
-            items.swap(idx, j);
-        }
-        let lim = head_count.map_or(items.len(), |n| n.min(items.len()));
-        for it in &items[..lim] {
-            out_bytes.extend_from_slice(it);
-            out_bytes.push(sep);
+            out_bytes = Vec::with_capacity(cap);
+            for idx in 0..lim {
+                let Ok(rv) = next_rand() else {
+                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
+                    return 1;
+                };
+                let j = idx + ((rv as usize) % (n - idx));
+                items.swap(idx, j);
+                out_bytes.extend_from_slice(items[idx]);
+                out_bytes.push(sep);
+            }
         }
     }
 

@@ -21,6 +21,10 @@ pub trait ArithEnv {
     fn get_key_int_fast(&self, _name: &str, _key: &str) -> Option<i64> {
         None
     }
+    /// Fast path: indexed array element value when it is a plain decimal integer (zero copy).
+    fn get_arr_int_fast(&self, _name: &str, _idx: i64) -> Option<i64> {
+        None
+    }
     fn set_key(&mut self, _name: &str, _key: &str, _v: i64) -> Result<(), String> {
         Ok(())
     }
@@ -691,9 +695,211 @@ fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) ->
     None
 }
 
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[inline]
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Zero-allocation fast evaluator for common simple arithmetic expressions
+/// (`NAME`, `NAME++`, `++NAME`, `NAME op INT|NAME`, `NAME +=|-=|= INT|NAME`, `INT op INT`).
+/// Returns `None` on anything complex, non-integer variables, div/mod by zero, or read-only
+/// mutations so the full parser/evaluator handles exact Bash diagnostics and semantics.
+#[inline]
+fn try_eval_fast(src: &str, env: &mut dyn ArithEnv) -> Option<Result<i64, (String, bool)>> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut end = b.len();
+    while i < end && is_ws(b[i]) {
+        i += 1;
+    }
+    while end > i && is_ws(b[end - 1]) {
+        end -= 1;
+    }
+    if i == end {
+        return Some(Ok(0));
+    }
+    let s = &src[i..end];
+    let sb = s.as_bytes();
+    if let Some(n) = plain_int(s) {
+        return Some(Ok(n));
+    }
+    // Prefix ++NAME / --NAME
+    if sb.len() >= 3 && ((sb[0] == b'+' && sb[1] == b'+') || (sb[0] == b'-' && sb[1] == b'-')) {
+        let inc = sb[0] == b'+';
+        let rest = s[2..].trim_start_matches(|c: char| is_ws(c as u8));
+        let rb = rest.as_bytes();
+        if !rb.is_empty() && is_ident_start(rb[0]) && rb[1..].iter().all(|&c| is_ident_cont(c)) {
+            if env.read_only() {
+                return None;
+            }
+            let cur = env.get_int_fast(rest)?;
+            let nv = if inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
+            return Some(match env.set_var(rest, None, nv) {
+                Ok(()) => Ok(nv),
+                Err(e) => Err((e, false)),
+            });
+        }
+        return None;
+    }
+    // Leading identifier or integer operand
+    let (lhs_name, lhs_val, mut p): (Option<&str>, Option<i64>, usize) = if is_ident_start(sb[0]) {
+        let mut j = 1usize;
+        while j < sb.len() && is_ident_cont(sb[j]) {
+            j += 1;
+        }
+        (Some(&s[..j]), None, j)
+    } else if sb[0].is_ascii_digit() || (sb[0] == b'-' && sb.get(1).is_some_and(|c| c.is_ascii_digit())) {
+        let mut j = if sb[0] == b'-' { 1 } else { 0 };
+        while j < sb.len() && sb[j].is_ascii_digit() {
+            j += 1;
+        }
+        let n = plain_int(&s[..j])?;
+        (None, Some(n), j)
+    } else {
+        return None;
+    };
+    while p < sb.len() && is_ws(sb[p]) {
+        p += 1;
+    }
+    if p == sb.len() {
+        let name = lhs_name?;
+        return env.get_int_fast(name).map(Ok);
+    }
+    // Postfix NAME++ / NAME--
+    if let Some(name) = lhs_name {
+        if &sb[p..] == b"++" || &sb[p..] == b"--" {
+            if env.read_only() {
+                return None;
+            }
+            let inc = sb[p] == b'+';
+            let cur = env.get_int_fast(name)?;
+            let nv = if inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
+            return Some(match env.set_var(name, None, nv) {
+                Ok(()) => Ok(cur),
+                Err(e) => Err((e, false)),
+            });
+        }
+    }
+    // Binary or simple assignment operator
+    let (op, op_len): (u8, usize) = match sb[p] {
+        b'+' if sb.get(p + 1) == Some(&b'=') => (b'A', 2), // +=
+        b'-' if sb.get(p + 1) == Some(&b'=') => (b'S', 2), // -=
+        b'=' if sb.get(p + 1) == Some(&b'=') => (b'E', 2), // ==
+        b'!' if sb.get(p + 1) == Some(&b'=') => (b'N', 2), // !=
+        b'<' if sb.get(p + 1) == Some(&b'=') => (b'L', 2), // <=
+        b'>' if sb.get(p + 1) == Some(&b'=') => (b'G', 2), // >=
+        b'+' if sb.get(p + 1) != Some(&b'+') => (b'+', 1),
+        b'-' if sb.get(p + 1) != Some(&b'-') => (b'-', 1),
+        b'*' if !matches!(sb.get(p + 1), Some(b'*' | b'=')) => (b'*', 1),
+        b'/' if sb.get(p + 1) != Some(&b'=') => (b'/', 1),
+        b'%' if sb.get(p + 1) != Some(&b'=') => (b'%', 1),
+        b'<' if sb.get(p + 1) != Some(&b'<') => (b'<', 1),
+        b'>' if sb.get(p + 1) != Some(&b'>') => (b'>', 1),
+        b'=' => (b'=', 1),
+        _ => return None,
+    };
+    p += op_len;
+    while p < sb.len() && is_ws(sb[p]) {
+        p += 1;
+    }
+    if p >= sb.len() {
+        return None;
+    }
+    let rhs_s = &s[p..];
+    let rhs_b = rhs_s.as_bytes();
+    let rv = if let Some(n) = plain_int(rhs_s) {
+        n
+    } else if is_ident_start(rhs_b[0]) && rhs_b[1..].iter().all(|&c| is_ident_cont(c)) {
+        env.get_int_fast(rhs_s)?
+    } else if rhs_b.len() >= 4 && rhs_b[rhs_b.len() - 1] == b']' && is_ident_start(rhs_b[0]) {
+        let lb = memchr::memchr(b'[', rhs_b)?;
+        if !rhs_b[1..lb].iter().all(|&c| is_ident_cont(c)) {
+            return None;
+        }
+        let arr_name = &rhs_s[..lb];
+        let sub = &rhs_s[lb + 1..rhs_s.len() - 1];
+        if env.is_assoc(arr_name) {
+            if sub.is_empty()
+                || sub.as_bytes().iter().any(|&c| matches!(c, b'\\' | b'$' | b'`' | b'[' | b']' | b'"' | b'\''))
+            {
+                return None;
+            }
+            env.get_key_int_fast(arr_name, sub)?
+        } else {
+            let sub_t = sub.trim();
+            let idx = if let Some(n) = plain_int(sub_t) {
+                n
+            } else if !sub_t.is_empty()
+                && is_ident_start(sub_t.as_bytes()[0])
+                && sub_t.as_bytes()[1..].iter().all(|&c| is_ident_cont(c))
+            {
+                env.get_int_fast(sub_t)?
+            } else {
+                return None;
+            };
+            env.get_arr_int_fast(arr_name, idx)?
+        }
+    } else {
+        return None;
+    };
+    if matches!(op, b'=' | b'A' | b'S') {
+        let name = lhs_name?;
+        if env.read_only() {
+            return None;
+        }
+        let nv = match op {
+            b'=' => rv,
+            b'A' => env.get_int_fast(name)?.wrapping_add(rv),
+            b'S' => env.get_int_fast(name)?.wrapping_sub(rv),
+            _ => unreachable!(),
+        };
+        return Some(match env.set_var(name, None, nv) {
+            Ok(()) => Ok(nv),
+            Err(e) => Err((e, false)),
+        });
+    }
+    let lv = match lhs_val {
+        Some(v) => v,
+        None => env.get_int_fast(lhs_name?)?,
+    };
+    let out = match op {
+        b'+' => lv.wrapping_add(rv),
+        b'-' => lv.wrapping_sub(rv),
+        b'*' => lv.wrapping_mul(rv),
+        b'/' => {
+            if rv == 0 || (lv == i64::MIN && rv == -1) {
+                return None;
+            }
+            lv / rv
+        }
+        b'%' => {
+            if rv == 0 || (lv == i64::MIN && rv == -1) {
+                return None;
+            }
+            lv % rv
+        }
+        b'<' => i64::from(lv < rv),
+        b'>' => i64::from(lv > rv),
+        b'L' => i64::from(lv <= rv),
+        b'G' => i64::from(lv >= rv),
+        b'E' => i64::from(lv == rv),
+        b'N' => i64::from(lv != rv),
+        _ => return None,
+    };
+    Some(Ok(out))
+}
+
 fn eval_depth_cmd(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, (String, bool)> {
     if depth > 1024 {
         return Err((fmt_err(src, "expression recursion level exceeded", 0), false));
+    }
+    if let Some(res) = try_eval_fast(src, env) {
+        return res;
     }
     let e = match compile(src) {
         Ok(Some(e)) => e,

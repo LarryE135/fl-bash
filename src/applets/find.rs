@@ -134,6 +134,7 @@ struct Ctx<'a> {
     xdev: bool,
     root_dev: Option<FsDev>,
     ancestors: Vec<PathBuf>,
+    tz: Option<String>,
     #[cfg(windows)]
     want_win_meta: bool,
 }
@@ -594,16 +595,24 @@ impl<'a> Parser<'a> {
 pub fn main(args: Vec<String>) -> i32 {
     let io = crate::shell::Io::from_std();
     let cwd = std::env::current_dir().unwrap_or_default();
-    run_inproc_with_locale(args, &io, cwd, crate::applets::text::is_c_locale_env())
+    let ctx = crate::applets::env_applet_ctx("find");
+    run_inproc_with_ctx(args, &io, cwd, ctx.as_deref())
 }
 
 #[inline(never)]
-pub fn run_inproc_with_locale(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf, c_locale: bool) -> i32 {
+pub fn run_inproc_with_ctx(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf, ctx: Option<&str>) -> i32 {
     let Some(out_fd) = io.fds[1].as_deref() else { return 1 };
-    run_common(args, out_fd, io, &cwd, c_locale)
+    let (c_locale, tz) = match ctx {
+        Some(s) => match s.split_once('\0') {
+            Some((loc, tz_s)) => (loc == "C", if tz_s.is_empty() { None } else { Some(tz_s.to_string()) }),
+            None => (s == "C", None),
+        },
+        None => (false, None),
+    };
+    run_common(args, out_fd, io, &cwd, c_locale, tz)
 }
 
-fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::shell::Io, cwd: &Path, c_locale: bool) -> i32 {
+fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::shell::Io, cwd: &Path, c_locale: bool, tz: Option<String>) -> i32 {
     let mut i = 0;
     let mut follow = FollowMode::Never;
     while i < args.len() {
@@ -658,6 +667,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         xdev: p.xdev,
         root_dev: None,
         ancestors: vec![],
+        tz,
         #[cfg(windows)]
         want_win_meta: expr_needs_meta(&expr),
     };
@@ -1122,7 +1132,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
                         if sub == '@' {
                             o.push_str(&secs.to_string());
                         } else {
-                            let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(None, false, secs);
+                            let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
                             o.push_str(&crate::applets::sys_ops::format_date(&format!("%{}", sub), secs, 0, off, &tz_name));
                         }
                         i += 1;
@@ -1130,7 +1140,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
                 }
                 't' => {
                     let secs = info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-                    let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(None, false, secs);
+                    let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
                     o.push_str(&crate::applets::sys_ops::format_date("%c", secs, 0, off, &tz_name));
                 }
                 '%' => o.push('%'),
