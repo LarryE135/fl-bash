@@ -103,6 +103,9 @@ fn main() {
                     match c {
                         'c' => command = true,
                         's' => from_stdin = true,
+                        // Invocation-only flags that Bash accepts in clusters (`-lc`, `-ic`).
+                        // flash-sh is non-interactive and ignores login/interactive semantics.
+                        'l' | 'i' => {}
                         'o' | 'O' => {
                             let Some(name) = args.next() else {
                                 eprintln!("flash-sh: -{}: option requires an argument", c);
