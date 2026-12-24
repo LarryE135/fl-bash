@@ -3565,7 +3565,7 @@ enum OutTarget {
 
 enum OutStream {
     File(std::io::BufWriter<std::fs::File>),
-    Cmd(std::process::Child),
+    Cmd(crate::proc::Child, std::fs::File),
 }
 
 enum AwkRd {
@@ -3757,7 +3757,7 @@ impl AwkInput {
 
 enum InStream {
     File(AwkInput),
-    Cmd(std::process::Child, AwkInput),
+    Cmd(crate::proc::Child, AwkInput),
 }
 
 struct Frame {
@@ -7642,7 +7642,9 @@ impl<'a> Interp<'a> {
                         let _ = f.flush();
                     }
                 }
-                let st = match self.shell_cmd(&cmd, true) {
+                let st = match self.shell_cmd(&cmd).and_then(|mut c| {
+                    crate::shell::spawn_with_io(&mut c, self.io, crate::proc::CommandKind::External)
+                }) {
                     Ok(mut c) => {
                         let pid = c.id();
                         let code = c.wait().map(crate::proc::status_code).unwrap_or(127);
@@ -7663,8 +7665,8 @@ impl<'a> Interp<'a> {
                             let _ = f.flush();
                             0.0
                         }
-                        OutStream::Cmd(mut c) => {
-                            drop(c.stdin.take());
+                        OutStream::Cmd(mut c, writer) => {
+                            drop(writer);
                             let pid = c.id();
                             let code = c.wait().map(crate::proc::status_code).unwrap_or(1) as f64;
                             crate::proc::unregister(pid);
@@ -7802,9 +7804,9 @@ impl<'a> Interp<'a> {
         std::env::var("TZ").ok()
     }
 
-    fn shell_cmd(&mut self, cmd: &str, inherit: bool) -> std::io::Result<std::process::Child> {
+    fn shell_cmd(&self, cmd: &str) -> std::io::Result<std::process::Command> {
         let exe = std::env::current_exe()?;
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::inherited_command(exe);
         c.arg("-c").arg(cmd).current_dir(&self.cwd);
         crate::umask::apply_to_command(&mut c);
         if let Some(ref ev) = self.env_override {
@@ -7814,32 +7816,7 @@ impl<'a> Interp<'a> {
             }
         }
         c.env_remove("FLASH_SH_APPLET");
-        let mut io2 = self.io.clone();
-        if !inherit {
-            io2.fds[1] = None;
-        }
-        let mut ch = if inherit {
-            crate::shell::spawn_with_io(&mut c, &io2)?
-        } else {
-            use std::process::Stdio;
-            crate::builtins::hand_off(&self.io);
-            c.stdin(match &self.io.fds[0] {
-                Some(f) => Stdio::from(f.try_clone()?),
-                None => Stdio::null(),
-            });
-            c.stdout(Stdio::piped());
-            c.stderr(match &self.io.fds[2] {
-                Some(f) => Stdio::from(f.try_clone()?),
-                None => Stdio::null(),
-            });
-            crate::proc::configure(&mut c);
-            let ch = c.spawn()?;
-            crate::proc::register(&ch);
-            crate::jobs::note_child(ch.id());
-            ch
-        };
-        let _ = &mut ch;
-        Ok(ch)
+        Ok(c)
     }
 
     fn getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, is_cmd: bool) -> EResult<Val> {
@@ -7876,15 +7853,8 @@ impl<'a> Interp<'a> {
                     None => {
                         let strm = if is_cmd {
                             let _ = self.flush_out_buf();
-                            match self.shell_cmd(key, false) {
-                                Ok(mut c) => {
-                                    let out = c.stdout.take().unwrap();
-                                    #[cfg(windows)]
-                                    let f = std::fs::File::from(std::os::windows::io::OwnedHandle::from(out));
-                                    #[cfg(unix)]
-                                    let f = std::fs::File::from(std::os::unix::io::OwnedFd::from(out));
-                                    InStream::Cmd(c, AwkInput::new(f, 64 * 1024))
-                                }
+                            match self.shell_cmd(key).and_then(|mut c| crate::shell::spawn_piped(&mut c, self.io, 1)) {
+                                Ok((c, f)) => InStream::Cmd(c, AwkInput::new(f, 64 * 1024)),
                                 Err(e) => {
                                     self.globals.insert("ERRNO".into(), Cell::Scalar(val_str(crate::shell::io_err_text(&e))));
                                     return Ok(Val::Num(-1.0));
@@ -8386,11 +8356,9 @@ impl<'a> Interp<'a> {
                                             let _ = write_awk_str(f, line);
                                             let _ = write_awk_str(f, &ors);
                                         }
-                                        OutStream::Cmd(c) => {
-                                            if let Some(i) = c.stdin.as_mut() {
-                                                let _ = write_awk_str(i, line);
-                                                let _ = write_awk_str(i, &ors);
-                                            }
+                                        OutStream::Cmd(_, writer) => {
+                                            let _ = write_awk_str(writer, line);
+                                            let _ = write_awk_str(writer, &ors);
                                         }
                                     }
                                 }
@@ -9105,37 +9073,11 @@ impl<'a> Interp<'a> {
         }
         let stream = if op == "|" {
             let _ = self.flush_out_buf();
-            let exe = std::env::current_exe().map_err(|e| Ctl::Err(e.to_string()))?;
-            let mut c = std::process::Command::new(exe);
-            c.arg("-c").arg(key).current_dir(&self.cwd);
-            crate::umask::apply_to_command(&mut c);
-            if let Some(ref ev) = self.env_override {
-                c.env_clear();
-                for (k, v) in ev {
-                    c.env(k, v);
-                }
-            }
-            c.env_remove("FLASH_SH_APPLET");
-            c.stdin(std::process::Stdio::piped());
-            let mut io2 = self.io.clone();
-            io2.fds[0] = None;
-            let ch = {
-                use std::process::Stdio;
-                c.stdout(match &io2.fds[1] {
-                    Some(f) => Stdio::from(f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?),
-                    None => Stdio::null(),
-                });
-                c.stderr(match &io2.fds[2] {
-                    Some(f) => Stdio::from(f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?),
-                    None => Stdio::null(),
-                });
-                crate::proc::configure(&mut c);
-                let ch = c.spawn().map_err(|e| Ctl::Err(e.to_string()))?;
-                crate::proc::register(&ch);
-                crate::jobs::note_child(ch.id());
-                ch
-            };
-            OutStream::Cmd(ch)
+            let (ch, writer) = self
+                .shell_cmd(key)
+                .and_then(|mut c| crate::shell::spawn_piped(&mut c, self.io, 0))
+                .map_err(|e| Ctl::Err(e.to_string()))?;
+            OutStream::Cmd(ch, writer)
         } else {
             let p = crate::path::resolve(&self.cwd, key);
             let f = if op == ">>" {
@@ -9190,11 +9132,9 @@ impl<'a> Interp<'a> {
                             let _ = write_awk_str(f, s);
                             let _ = write_awk_str(f, ors);
                         }
-                        OutStream::Cmd(c) => {
-                            if let Some(i) = c.stdin.as_mut() {
-                                let _ = write_awk_str(i, s);
-                                let _ = write_awk_str(i, ors);
-                            }
+                        OutStream::Cmd(_, writer) => {
+                            let _ = write_awk_str(writer, s);
+                            let _ = write_awk_str(writer, ors);
                         }
                     },
                 }
@@ -9621,8 +9561,8 @@ impl<'a> Interp<'a> {
                 OutStream::File(mut f) => {
                     let _ = f.flush();
                 }
-                OutStream::Cmd(mut c) => {
-                    drop(c.stdin.take());
+                OutStream::Cmd(mut c, writer) => {
+                    drop(writer);
                     let pid = c.id();
                     let _ = c.wait();
                     crate::proc::unregister(pid);

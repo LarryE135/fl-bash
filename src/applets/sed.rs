@@ -496,7 +496,10 @@ pub(crate) struct BackrefRegex {
 fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
     match node {
         BrNode::Lit(c) => {
-            if !icase || c.is_ascii() {
+            let u = *c as u32;
+            if (0x10FF80..=0x10FFFF).contains(&u) {
+                Some(1)
+            } else if !icase || c.is_ascii() {
                 Some(c.len_utf8())
             } else {
                 None
@@ -540,6 +543,11 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
 fn br_collect_prefix_bytes(node: &BrNode, out: &mut Vec<u8>) -> bool {
     match node {
         BrNode::Lit(c) => {
+            let u = *c as u32;
+            if (0x10FF80..=0x10FFFF).contains(&u) {
+                out.push((u - 0x10FF00) as u8);
+                return true;
+            }
             let mut tmp = [0u8; 4];
             let s = c.encode_utf8(&mut tmp);
             if s == "\n" || s == "\r" {
@@ -598,12 +606,17 @@ fn br_collect_req_lits(node: &BrNode, in_lb: bool, cur: &mut Vec<u8>, out: &mut 
     };
     match node {
         BrNode::Lit(c) => {
-            let mut tmp = [0u8; 4];
-            let s = c.encode_utf8(&mut tmp);
-            if s == "\n" || s == "\r" {
-                flush(cur, in_lb, out);
+            let u = *c as u32;
+            if (0x10FF80..=0x10FFFF).contains(&u) {
+                cur.push((u - 0x10FF00) as u8);
             } else {
-                cur.extend_from_slice(s.as_bytes());
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                if s == "\n" || s == "\r" {
+                    flush(cur, in_lb, out);
+                } else {
+                    cur.extend_from_slice(s.as_bytes());
+                }
             }
         }
         BrNode::Group(_, inner) => br_collect_req_lits(inner, in_lb, cur, out),
@@ -1867,7 +1880,14 @@ impl BackrefRegex {
                         }
                     }
                     BrInst::Lit(target) => {
-                        if let Some((ch, adv)) = next_unit(hay, pos) {
+                        let tu = target as u32;
+                        if (0x10FF80..=0x10FFFF).contains(&tu) {
+                            if pos < hay.len() && hay[pos] == (tu - 0x10FF00) as u8 {
+                                pos += 1;
+                                pc += 1;
+                                continue;
+                            }
+                        } else if let Some((ch, adv)) = next_unit(hay, pos) {
                             if chars_eq(ch, target, self.icase) {
                                 pos += adv;
                                 pc += 1;
@@ -3668,23 +3688,19 @@ impl<'a> ExecState<'a> {
     fn run_sed_exec(&mut self, cmd_str: &str) -> Result<Vec<u8>, String> {
         let _ = self.out.flush();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::inherited_command(exe);
         c.arg("-c").arg(cmd_str).current_dir(&self.cwd);
         c.env_remove("FLASH_SH_APPLET");
         crate::umask::apply_to_command(&mut c);
-        use std::process::Stdio;
-        c.stdin(match &self.io.fds[0] {
-            Some(f) => Stdio::from(f.try_clone().map_err(|e| e.to_string())?),
-            None => Stdio::null(),
-        });
-        c.stdout(Stdio::piped());
-        c.stderr(match &self.io.fds[2] {
-            Some(f) => Stdio::from(f.try_clone().map_err(|e| e.to_string())?),
-            None => Stdio::null(),
-        });
-        crate::proc::configure(&mut c);
-        let output = c.output().map_err(|e| e.to_string())?;
-        Ok(output.stdout)
+        let (mut child, mut pipe) =
+            crate::shell::spawn_piped(&mut c, self.io, 1).map_err(|e| e.to_string())?;
+        let mut output = Vec::new();
+        let read = std::io::Read::read_to_end(&mut pipe, &mut output);
+        drop(pipe);
+        let status = child.wait();
+        crate::proc::unregister(child.id());
+        read.and(status).map_err(|e| e.to_string())?;
+        Ok(output)
     }
 }
 

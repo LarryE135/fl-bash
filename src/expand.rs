@@ -541,7 +541,7 @@ impl Shell {
             buf.pop();
             if path::IS_WIN && buf.last() == Some(&b'\r') { buf.pop(); }
         }
-        String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        String::from_utf8(buf).unwrap_or_else(|e| crate::shell::encode_raw_bytes(e.as_bytes()))
     }
 
     fn try_fast_cmdsub(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<String>> {

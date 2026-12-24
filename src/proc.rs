@@ -6,8 +6,20 @@
 //!   job handle closes and Windows kills the rest.
 //! * Unix: every child gets its own process group (when stdin is not a terminal) and we
 //!   remember it; on timeout / SIGINT / SIGTERM we SIGKILL each group.
-use std::process::{Child, Command};
+use std::io;
+use std::process::Command;
 use std::sync::Mutex;
+
+#[cfg(not(windows))]
+pub(crate) use std::process::Child;
+#[cfg(windows)]
+mod win_spawn;
+#[cfg(windows)]
+pub(crate) use win_spawn::{spawn, Child};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use windows_sys::Win32::System::JobObjects as job;
 
 static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -165,13 +177,13 @@ pub fn ensure_job() {
             if !job.is_null() {
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
+                let configured = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,
                     &info as *const _ as *const core::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                if AssignProcessToJobObject(job, GetCurrentProcess()) != 0 {
+                if configured != 0 && AssignProcessToJobObject(job, GetCurrentProcess()) != 0 {
                     JOB.store(job as isize, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     windows_sys::Win32::Foundation::CloseHandle(job);
@@ -195,6 +207,34 @@ pub fn configure(_cmd: &mut Command) {
     }
 }
 
+/// The native Windows launcher consumes a complete environment from Command::get_envs.
+/// Shell and `env` already build one explicitly. Snapshot inherited variables for the
+/// other applets before they apply their own overrides/removals.
+pub(crate) fn inherited_command(exe: std::path::PathBuf) -> Command {
+    let mut cmd = Command::new(exe);
+    if cfg!(windows) {
+        cmd.env_clear().envs(std::env::vars_os());
+    }
+    cmd
+}
+
+/// `env` and `find -exec` / `xargs` inherit the applet's standard streams.
+pub(crate) fn status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
+    #[cfg(not(windows))]
+    return cmd.status();
+    #[cfg(windows)]
+    {
+        let mut child = crate::shell::spawn_with_io(
+            cmd,
+            &crate::shell::Io::from_std(),
+            CommandKind::External,
+        )?;
+        let result = child.wait();
+        unregister(child.id());
+        result
+    }
+}
+
 pub fn register(c: &Child) {
     CHILDREN.lock().unwrap().push(c.id());
 }
@@ -207,6 +247,128 @@ pub fn unregister(pid: u32) {
         }
     }
     crate::jobs::unnote_child(pid);
+}
+
+pub(crate) enum CommandKind {
+    Background,
+    External,
+    Timeout,
+}
+
+/// One waited command, never the shell's outer JOB or a sibling pipeline stage.
+#[cfg(windows)]
+struct CommandTree {
+    job: OwnedHandle,
+    reap_on_exit: bool,
+}
+
+pub(crate) fn signal(child: &Child, sig: i32) {
+    if !(1..=64).contains(&sig) {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let code = 128 + sig as u32;
+        if let Some(tree) = &child.tree {
+            if job::TerminateJobObject(tree.job.as_raw_handle(), code) != 0 {
+                return;
+            }
+        }
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            child.process.as_raw_handle(),
+            code,
+        );
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pid = child.id();
+        if pid > 1 && pid <= i32::MAX as u32 {
+            libc::kill(-(pid as i32), sig);
+        }
+        if pid > 0 && pid <= i32::MAX as u32 {
+            libc::kill(pid as i32, sig);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl CommandTree {
+    fn prepare(kind: CommandKind) -> io::Result<Option<Self>> {
+        // Thread-backed `cmd &` also waits synchronously. Only a background
+        // `timeout` needs its own job, and only for explicit expiry.
+        // Setting `FLASH_SH_KEEP_DESCENDANTS=1` opts out of reaping surviving
+        // grandchildren when a foreground external command exits.
+        let keep_desc = matches!(
+            std::env::var_os("FLASH_SH_KEEP_DESCENDANTS").as_deref(),
+            Some(v) if v == "1"
+        );
+        let reap_on_exit = crate::jobs::current().is_none() && !keep_desc;
+        if matches!(kind, CommandKind::Background)
+            || (!reap_on_exit && !matches!(kind, CommandKind::Timeout))
+        {
+            return Ok(None);
+        }
+        // NULL security attributes: the shell alone owns this anonymous job.
+        let raw = unsafe { job::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if reap_on_exit && !Self::set_limits(&job, false) {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self { job, reap_on_exit }))
+    }
+
+    /// After saving the root status, before any pipeline / substitution join.
+    fn finish(self) {
+        use std::time::{Duration, Instant};
+        if !self.reap_on_exit || Self::active(&self.job) == Some(0) {
+            return;
+        }
+        // A failed query isn't evidence of an empty tree. KILL_ON_JOB_CLOSE
+        // remains armed even if sealing or termination fails.
+        let _ = Self::set_limits(&self.job, true);
+        if unsafe { job::TerminateJobObject(self.job.as_raw_handle(), 137) } == 0 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while matches!(Self::active(&self.job), Some(n) if n != 0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn set_limits(job: &OwnedHandle, seal: bool) -> bool {
+        let mut info = job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let limits = &mut info.BasicLimitInformation;
+        limits.LimitFlags = job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if seal {
+            limits.LimitFlags |= job::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.ActiveProcessLimit = 0;
+        }
+        unsafe {
+            job::SetInformationJobObject(
+                job.as_raw_handle(),
+                job::JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) != 0
+        }
+    }
+
+    fn active(job: &OwnedHandle) -> Option<u32> {
+        let mut info = job::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            job::QueryInformationJobObject(
+                job.as_raw_handle(),
+                job::JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
 }
 
 pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {

@@ -68,7 +68,7 @@ pub enum Kind {
     // Read-only job metadata visible to `jobs` in a pipeline or $(...).
     Inherited,
     Thread(Option<std::thread::JoinHandle<i32>>),
-    Child(std::process::Child),
+    Child(crate::proc::Child),
 }
 
 pub struct Entry {

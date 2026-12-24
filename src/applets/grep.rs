@@ -165,6 +165,219 @@ impl<V: Clone> BoundedReCache<V> {
     }
 }
 
+/// Fast check for PUA raw-byte tunnel sentinels (`U+10FF80..=U+10FFFF`).
+#[inline]
+fn has_raw_tunnel(s: &str) -> bool {
+    s.as_bytes().contains(&0xF4)
+        && s.chars().any(|c| (0x10FF80..=0x10FFFF).contains(&(c as u32)))
+}
+
+/// Escape a `-F` literal pattern for `regex::bytes::Regex`, restoring any tunneled raw bytes
+/// (`U+10FF80..=U+10FFFF`) to exact single-byte `\xHH` escapes inside `(?-u:...)`.
+fn escape_fixed_raw(p: &str) -> String {
+    if !has_raw_tunnel(p) {
+        return regex::escape(p);
+    }
+    let raw = crate::shell::decode_raw_bytes(p);
+    let mut out = String::with_capacity(raw.len() * 4 + 8);
+    out.push_str("(?-u:");
+    for &b in raw.as_ref() {
+        if (0x20..0x7f).contains(&b) {
+            if matches!(
+                b,
+                b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{'
+                    | b'}' | b'^' | b'$' | b'#' | b'&' | b'-' | b'~'
+            ) {
+                out.push('\\');
+            }
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\x{:02x}", b);
+        }
+    }
+    out.push(')');
+    out
+}
+
+/// Rewrite any PUA raw-byte tunnel sentinels (`U+10FF80..=U+10FFFF`) inside a Rust regex string
+/// into `regex::bytes` single-byte escapes `(?-u:\xHH)` (and byte-mode character classes).
+fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
+    if !has_raw_tunnel(s) {
+        return s.to_owned();
+    }
+    use std::fmt::Write as _;
+    let cs: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    while i < cs.len() {
+        let ch = cs[i];
+        if ch == '\\' && i + 1 < cs.len() {
+            let nx = cs[i + 1] as u32;
+            if (0x10FF80..=0x10FFFF).contains(&nx) {
+                let _ = write!(out, "(?-u:\\x{:02x})", (nx - 0x10FF00) as u8);
+            } else {
+                out.push('\\');
+                out.push(cs[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            // Find matching closing `]` of this Rust regex character class.
+            let start = i;
+            let mut j = i + 1;
+            let mut neg = false;
+            if j < cs.len() && cs[j] == '^' {
+                neg = true;
+                j += 1;
+            }
+            let mut has_raw = false;
+            let mut closed = false;
+            while j < cs.len() {
+                if cs[j] == '\\' && j + 1 < cs.len() {
+                    if (0x10FF80..=0x10FFFF).contains(&(cs[j + 1] as u32)) {
+                        has_raw = true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if cs[j] == '[' && j + 1 < cs.len() && cs[j + 1] == ':' {
+                    j += 2;
+                    while j + 1 < cs.len() && !(cs[j] == ':' && cs[j + 1] == ']') {
+                        j += 1;
+                    }
+                    j = (j + 2).min(cs.len());
+                    continue;
+                }
+                if cs[j] == ']' && j > start + 1 + usize::from(neg) {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                if (0x10FF80..=0x10FFFF).contains(&(cs[j] as u32)) {
+                    has_raw = true;
+                }
+                j += 1;
+            }
+            if closed && has_raw {
+                let inner_start = start + 1 + usize::from(neg);
+                let inner_end = j - 1;
+                let mut byte_items = String::new();
+                let mut utf8_items = String::new();
+                let mut k = inner_start;
+                while k < inner_end {
+                    let c = cs[k];
+                    if c == '\\' && k + 1 < inner_end {
+                        let nx = cs[k + 1] as u32;
+                        if (0x10FF80..=0x10FFFF).contains(&nx) {
+                            let _ = write!(byte_items, "\\x{:02x}", (nx - 0x10FF00) as u8);
+                        } else {
+                            byte_items.push('\\');
+                            byte_items.push(cs[k + 1]);
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    if c == '[' && k + 1 < inner_end && cs[k + 1] == ':' {
+                        let cstart = k;
+                        k += 2;
+                        while k + 1 < inner_end && !(cs[k] == ':' && cs[k + 1] == ']') {
+                            k += 1;
+                        }
+                        k = (k + 2).min(inner_end);
+                        byte_items.extend(cs[cstart..k].iter());
+                        continue;
+                    }
+                    let u = c as u32;
+                    if (0x10FF80..=0x10FFFF).contains(&u) {
+                        let _ = write!(byte_items, "\\x{:02x}", (u - 0x10FF00) as u8);
+                    } else if c.is_ascii() {
+                        byte_items.push(c);
+                    } else if neg {
+                        let mut tmp = [0u8; 4];
+                        for &b in c.encode_utf8(&mut tmp).as_bytes() {
+                            let _ = write!(byte_items, "\\x{:02x}", b);
+                        }
+                    } else {
+                        utf8_items.push(c);
+                    }
+                    k += 1;
+                }
+                if !neg && !utf8_items.is_empty() && !byte_items.is_empty() {
+                    let _ = write!(out, "(?:(?-u:[{}])|[{}])", byte_items, utf8_items);
+                } else if !neg && byte_items.is_empty() {
+                    let _ = write!(out, "[{}]", utf8_items);
+                } else {
+                    let _ = write!(out, "(?-u:[{}{}])", if neg { "^" } else { "" }, byte_items);
+                }
+                i = j;
+                continue;
+            }
+        }
+        let u = ch as u32;
+        if (0x10FF80..=0x10FFFF).contains(&u) {
+            let _ = write!(out, "(?-u:\\x{:02x})", (u - 0x10FF00) as u8);
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// GNU grep BRE/ERE -> Rust regex syntax: unlike `awk`/`sed`, GNU grep BRE/ERE treats
+/// `\t`, `\n`, `\r`, `\f`, `\v`, `\a` outside bracket expressions as literal letters rather
+/// than control characters (only `-P` interprets them as C/Perl escapes).
+fn grep_ere_to_rust(ere: &str) -> String {
+    let mut cleaned = String::with_capacity(ere.len());
+    let cs: Vec<char> = ere.chars().collect();
+    let mut i = 0usize;
+    while i < cs.len() {
+        let ch = cs[i];
+        if ch == '\\' && i + 1 < cs.len() {
+            let nx = cs[i + 1];
+            if matches!(nx, 't' | 'n' | 'r' | 'f' | 'v' | 'a') {
+                cleaned.push(nx);
+            } else {
+                cleaned.push('\\');
+                cleaned.push(nx);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            let st = i;
+            let mut j = i + 1;
+            if j < cs.len() && (cs[j] == '^' || cs[j] == '!') {
+                j += 1;
+            }
+            if j < cs.len() && cs[j] == ']' {
+                j += 1;
+            }
+            while j < cs.len() && cs[j] != ']' {
+                if cs[j] == '[' && j + 1 < cs.len() && matches!(cs[j + 1], ':' | '.' | '=') {
+                    let kind = cs[j + 1];
+                    j += 2;
+                    while j + 1 < cs.len() && !(cs[j] == kind && cs[j + 1] == ']') {
+                        j += 1;
+                    }
+                    j = (j + 2).min(cs.len());
+                    continue;
+                }
+                j += 1;
+            }
+            let end = if j < cs.len() { j + 1 } else { cs.len() };
+            cleaned.extend(cs[st..end].iter());
+            i = end;
+            continue;
+        }
+        cleaned.push(ch);
+        i += 1;
+    }
+    rewrite_raw_tunnel_in_regex(&ere_to_rust(&cleaned))
+}
+
 /// POSIX ERE -> Rust regex syntax (bracket expressions, `\<` `\>`, literal `{`).
 pub fn ere_to_rust(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
@@ -1311,27 +1524,27 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                         'e' => { patterns.push(v); explicit = true; }
                         'f' => {
                             explicit = true;
-                            let read_res = if v == "-" {
+                            let read_res: std::io::Result<Vec<u8>> = if v == "-" {
                                 if let Some(mut h) = io.fds[0].as_deref() {
                                     let mut buf = Vec::new();
-                                    h.read_to_end(&mut buf).map(|_| String::from_utf8_lossy(&buf).into_owned())
+                                    h.read_to_end(&mut buf).map(|_| buf)
                                 } else {
-                                    Ok(String::new())
+                                    Ok(Vec::new())
                                 }
                             } else {
-                                std::fs::read_to_string(rp(&v))
+                                std::fs::read(rp(&v))
                             };
                             match read_res {
-                                Ok(t) => {
-                                    if !t.is_empty() {
-                                        let trimmed = t.strip_suffix('\n').unwrap_or(&t);
-                                        for line in trimmed.split('\n') {
+                                Ok(raw) => {
+                                    if !raw.is_empty() {
+                                        let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                                        for line in trimmed.split(|&b| b == b'\n') {
                                             let p = if cfg!(windows) && !o.binary_raw {
-                                                line.strip_suffix('\r').unwrap_or(line)
+                                                line.strip_suffix(b"\r").unwrap_or(line)
                                             } else {
                                                 line
                                             };
-                                            patterns.push(p.to_owned());
+                                            patterns.push(crate::shell::encode_raw_bytes(p));
                                         }
                                     }
                                 }
@@ -1431,6 +1644,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
     let fast_reset_k: Option<GrepRegex> = if use_backref
         && o.mode == 'P'
         && pat_lines.len() == 1
+        && !has_raw_tunnel(pat_lines[0])
         && !o.line
         && !o.word
         && !o.zero
@@ -1536,10 +1750,10 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             first = false;
             if multi { src.push_str("(?:"); }
             match o.mode {
-                'F' => src.push_str(&regex::escape(p)),
-                'E' => src.push_str(&ere_to_rust(p)),
-                'P' => src.push_str(p),
-                _ => src.push_str(&ere_to_rust(&bre_to_ere(p))),
+                'F' => src.push_str(&escape_fixed_raw(p)),
+                'E' => src.push_str(&grep_ere_to_rust(p)),
+                'P' => src.push_str(&rewrite_raw_tunnel_in_regex(p)),
+                _ => src.push_str(&grep_ere_to_rust(&bre_to_ere(p))),
             }
             if multi { src.push(')'); }
         }
@@ -1555,13 +1769,16 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         let (lit, exact_lit) = if !multi && !o.icase {
             if let Some(p) = patterns.first() {
                 if !o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
-                    (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), false)
+                    let raw = crate::shell::decode_raw_bytes(p);
+                    (Some(memchr::memmem::Finder::new(raw.as_ref()).into_owned()), false)
                 } else if !o.word && o.line && !p.is_empty() && !p.contains('\r') && (o.mode == 'F' || is_plain_lit(p)) {
-                    (Some(memchr::memmem::Finder::new(p.as_bytes()).into_owned()), true)
+                    let raw = crate::shell::decode_raw_bytes(p);
+                    (Some(memchr::memmem::Finder::new(raw.as_ref()).into_owned()), true)
                 } else if !o.word && !o.line && o.mode != 'F' {
                     if let Some(inner) = p.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
                         if is_plain_lit(inner) {
-                            (Some(memchr::memmem::Finder::new(inner.as_bytes()).into_owned()), true)
+                            let raw = crate::shell::decode_raw_bytes(inner);
+                            (Some(memchr::memmem::Finder::new(raw.as_ref()).into_owned()), true)
                         } else {
                             (None, false)
                         }
@@ -1594,7 +1811,10 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             && !o.line
             && !o.word
             && !pat_lines.is_empty()
-            && pat_lines.iter().all(|p| !p.is_empty() && !p.contains('\r') && !p.contains('\n'));
+            && pat_lines.iter().all(|p| {
+                let raw = crate::shell::decode_raw_bytes(p);
+                !raw.is_empty() && !raw.contains(&b'\r') && !raw.contains(&b'\n')
+            });
         let allow_whole = !o.zero
             && !o.invert
             && (!o.line || exact_lit)
@@ -1631,7 +1851,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     if o.zero { bsrc.push_str("(?s)"); }
                     if o.icase { bsrc.push_str("(?i)"); }
                     if o.line { bsrc.push_str("^(?:"); }
-                    bsrc.push_str(&ere_to_rust(&b));
+                    bsrc.push_str(&grep_ere_to_rust(&b));
                     if o.line { bsrc.push_str(")$"); }
                     match regex::bytes::RegexBuilder::new(&bsrc).multi_line(false).unicode(!bytes_only).build() {
                         Ok(r) => compiled.push(r),

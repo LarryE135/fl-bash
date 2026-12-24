@@ -158,7 +158,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = match crate::shell::spawn_with_io(&mut cmd, io) {
+    let mut child = match crate::shell::spawn_with_io(&mut cmd, io, crate::proc::CommandKind::Timeout) {
         Ok(c) => c,
         Err(e) => {
             err(&format!("failed to run command '{}': {}", cmd_argv[0], crate::shell::io_err_text(&e)));
@@ -166,7 +166,6 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         }
     };
     drop(cmd);
-    let tree = Tree::attach(&child);
     let start = Instant::now();
     let deadline = crate::proc::safe_duration(dur).and_then(|d| start.checked_add(d));
     let mut timed_out = false;
@@ -188,7 +187,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             if sig == 9 {
                 killed_with_sig9 = true;
             }
-            tree.signal(sig, child.id());
+            crate::proc::signal(&child, sig);
             kill_deadline = kill_after.and_then(|k| crate::proc::safe_duration(k).and_then(|d| now.checked_add(d)));
         }
         if let Some(kd) = kill_deadline {
@@ -197,7 +196,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                     io.err(&format!("timeout: sending signal KILL to command '{}'\n", cmd_name));
                 }
                 killed_with_sig9 = true;
-                tree.signal(9, child.id());
+                crate::proc::signal(&child, 9);
                 kill_deadline = None;
             }
         }
@@ -209,75 +208,5 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         if killed_with_sig9 { 137 } else { 124 }
     } else {
         status
-    }
-}
-
-/// The child's process tree.
-struct Tree {
-    #[cfg(windows)]
-    job: isize,
-}
-
-impl Tree {
-    #[cfg(windows)]
-    fn attach(child: &std::process::Child) -> Tree {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !job.is_null() {
-                if AssignProcessToJobObject(job, child.as_raw_handle() as _) != 0 {
-                    return Tree { job: job as isize };
-                }
-                CloseHandle(job);
-            }
-            Tree { job: 0 }
-        }
-    }
-    #[cfg(not(windows))]
-    fn attach(_child: &std::process::Child) -> Tree {
-        Tree {}
-    }
-
-    fn signal(&self, sig: i32, pid: u32) {
-        if sig == 0 || !(1..=64).contains(&sig) {
-            return;
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-            if self.job != 0 {
-                TerminateJobObject(self.job as _, 128 + sig as u32);
-            } else if pid != 0 {
-                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if !h.is_null() {
-                    TerminateProcess(h, 128 + sig as u32);
-                    CloseHandle(h);
-                }
-            }
-        }
-        #[cfg(unix)]
-        unsafe {
-            if pid > 1 && pid <= i32::MAX as u32 {
-                libc::kill(-(pid as i32), sig);
-            }
-            if pid > 0 && pid <= i32::MAX as u32 {
-                libc::kill(pid as i32, sig);
-            }
-        }
-    }
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            if self.job != 0 {
-                windows_sys::Win32::Foundation::CloseHandle(self.job as _);
-            }
-        }
     }
 }

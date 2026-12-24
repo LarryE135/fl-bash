@@ -2065,7 +2065,7 @@ impl Shell {
             Ok(c) => c,
             Err(_) => return None,
         };
-        match spawn_with_io(&mut cmd, &io2) {
+        match spawn_with_io(&mut cmd, &io2, proc::CommandKind::Background) {
             Ok(c) => {
                 let pid = c.id();
                 let ctl = Arc::new(crate::jobs::JobCtl::default());
@@ -5062,7 +5062,7 @@ impl Shell {
                 return Ok(code);
             }
         };
-        let child = spawn_with_io(&mut cmd, io);
+        let child = spawn_with_io(&mut cmd, io, proc::CommandKind::External);
         drop(cmd);
         match child {
             Ok(mut c) => {
@@ -6492,27 +6492,52 @@ fn redirs_may_mutate(redirs: &[Redir]) -> bool {
     })
 }
 
-pub fn spawn_with_io(cmd: &mut std::process::Command, io: &Io) -> std::io::Result<std::process::Child> {
-    use std::process::Stdio;
+/// Applet pipelines keep only the parent end. Neither original pipe end is
+/// inheritable; the child receives its end through the normal stdio path.
+pub(crate) fn spawn_piped(
+    cmd: &mut std::process::Command,
+    io: &Io,
+    fd: usize,
+) -> std::io::Result<(proc::Child, File)> {
+    let (read, write) = make_pipe()?;
+    let (child_end, parent_end) = if fd == 0 { (read, write) } else { (write, read) };
+    let mut streams = io.clone();
+    streams.fds[fd] = Some(Arc::new(child_end));
+    let child = spawn_with_io(cmd, &streams, proc::CommandKind::External)?;
+    Ok((child, parent_end))
+}
+
+pub(crate) fn spawn_with_io(
+    cmd: &mut std::process::Command,
+    io: &Io,
+    kind: proc::CommandKind,
+) -> std::io::Result<proc::Child> {
     // the child (and whatever it leaves running) can read these: settle `read`'s window first
     // and never defer its hand-back on them again
     builtins::hand_off(io);
-    let mk = |f: &Option<Fd>| -> std::io::Result<Stdio> {
-        match f {
-            Some(f) => Ok(Stdio::from(f.try_clone()?)),
-            None => Ok(Stdio::null()),
-        }
-    };
-    cmd.stdin(mk(&io.fds[0])?);
-    cmd.stdout(mk(&io.fds[1])?);
-    cmd.stderr(mk(&io.fds[2])?);
     flush_out();
     proc::configure(cmd);
-    let c = cmd.spawn()?;
+    #[cfg(windows)]
+    let c = proc::spawn(cmd, io, kind)?;
+    #[cfg(not(windows))]
+    let c = {
+        use std::process::Stdio;
+        let _ = kind;
+        let mk = |f: &Option<Fd>| -> std::io::Result<Stdio> {
+            match f {
+                Some(f) => Ok(Stdio::from(f.try_clone()?)),
+                None => Ok(Stdio::null()),
+            }
+        };
+        cmd.stdin(mk(&io.fds[0])?)
+            .stdout(mk(&io.fds[1])?)
+            .stderr(mk(&io.fds[2])?);
+        let child = cmd.spawn()?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        child
+    };
     proc::register(&c);
     crate::jobs::note_child(c.id());
-    // release our copies of the stdio handles held inside `cmd`
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     Ok(c)
 }
 

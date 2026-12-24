@@ -5026,3 +5026,71 @@ unset un_v; k=5; (( k += ${#un_v} )); echo "unset_len=$k"
         ),
     );
 }
+
+#[test]
+fn issues_13_15_16_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# Issue #15: command substitution preserves arbitrary non-UTF-8 raw bytes across all fast & pipe paths
+printf '\272\317\262\242\n' > raw.bin
+w1=$(printf '\272\317')
+w2=$(echo -n $'\272\317')
+w3=$(cat raw.bin)
+w4=$(< raw.bin)
+w5=$(printf '\272\317\262\242\n' | tr '\272' 'X')
+v=$(printf '\345\220\210')
+echo "i15_1=$(printf '%s' "$w1" | od -An -tx1 | tr -s ' ')"
+echo "i15_2=$(printf '%s' "$w2" | od -An -tx1 | tr -s ' ')"
+echo "i15_3=$(printf '%s' "$w3" | od -An -tx1 | tr -s ' ')"
+echo "i15_4=$(printf '%s' "$w4" | od -An -tx1 | tr -s ' ')"
+echo "i15_5=$(printf '%s' "$w5" | od -An -tx1 | tr -s ' ')"
+echo "i15_u=$(printf '%s' "$v" | od -An -tx1 | tr -s ' ')"
+
+# Issue #16: built-in grep raw-byte patterns match consistently across CLI, -F, -E, -P, -f file, -f -, and backrefs
+printf '\272\317\n' > pat.bin
+printf '\272\317\nNOPE\n' > pats2.bin
+printf '\377\376a\000b\000\n' > u16.bin
+echo "g_bre=$(printf '\272\317\262\242\n' | grep -c $'\272\317'):$?"
+echo "g_fix=$(printf '\272\317\262\242\n' | grep -Fc $'\272\317'):$?"
+echo "g_txt=$(printf '\272\317\262\242\n' | grep -ac $'\272\317'):$?"
+echo "g_igb=$(printf '\272\317\262\242\n' | grep -Ic $'\272\317'):$?"
+echo "g_ics=$(printf 'AbC\272\317\n' | grep -Fic $'abc\272\317'):$?"
+echo "g_ere=$(printf '\272\317\262\242\n' | grep -Ec $'\272.+\242'):$?"
+echo "g_cls=$(printf 'x\272\317y\n' | grep -Eo $'[\272\317]+' | od -An -tx1 | tr -s ' ')"
+echo "g_pcr=$(printf '\272\317\262\242\n' | grep -Pc $'\272\317'):$?"
+echo "g_bkr=$(printf '\272\272\n' | grep -Ec $'(\272)''\1'):$?"
+echo "g_f1=$(printf '\272\317\262\242\n' | grep -c -f pat.bin):$?"
+echo "g_f2=$(printf '\272\317\262\242\n' | grep -Fc -f pats2.bin):$?"
+echo "g_ps=$(printf '\272\317\262\242\n' | grep -c -f <(printf '\272\317')):$?"
+echo "g_u16=$(cat u16.bin | grep -aFc -f u16.bin):$?"
+echo "g_bt=$(printf 'a\tb\natb\n' | grep '\t'):$(printf 'a\tb\natb\n' | grep -E '\t'):$(printf 'a\tb\natb\n' | grep -P '\t' | tr '\t' 'T')"
+"#,
+        ],
+        0,
+        concat!(
+            "i15_1= ba cf\n",
+            "i15_2= ba cf\n",
+            "i15_3= ba cf b2 a2\n",
+            "i15_4= ba cf b2 a2\n",
+            "i15_5= 58 cf b2 a2\n",
+            "i15_u= e5 90 88\n",
+            "g_bre=1:0\n",
+            "g_fix=1:0\n",
+            "g_txt=1:0\n",
+            "g_igb=1:0\n",
+            "g_ics=1:0\n",
+            "g_ere=1:0\n",
+            "g_cls= ba cf 0a\n",
+            "g_pcr=1:0\n",
+            "g_bkr=1:0\n",
+            "g_f1=1:0\n",
+            "g_f2=1:0\n",
+            "g_ps=1:0\n",
+            "g_u16=1:0\n",
+            "g_bt=atb:atb:aTb\n",
+        ),
+    );
+}
