@@ -89,6 +89,18 @@ fn noexec_checks_syntax_without_expansion_or_side_effects() {
 }
 
 #[test]
+fn clustered_login_and_interactive_flags_are_accepted() {
+    let w = Work::new();
+    w.check(&["-lc", "echo ok"], 0, "ok\n");
+    w.check(&["-ilc", "echo ok"], 0, "ok\n");
+    w.check(&["-cl", "echo ok"], 0, "ok\n");
+    w.check(&["-l", "-c", "echo ok"], 0, "ok\n");
+    w.check(&["--login", "-c", "echo ok"], 0, "ok\n");
+    w.check(&["-lc"], 2, "");
+    w.check(&["-lc", "echo $0:$1", "runner", "arg"], 0, "runner:arg\n");
+}
+
+#[test]
 fn redirect_requires_exactly_one_field_before_opening() {
     let w = Work::new();
     let original = w.0.join("a b");
