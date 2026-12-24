@@ -692,6 +692,22 @@ fn perf_fastpath_correctness_regressions() {
     w.check(&["-c", r#"printf '' | base64 | wc -c; printf 'abcdef' | base64 -w 4; printf 'abcdef' | base64 -w 5; printf 'abcdef' | base64 -w 0; echo"#], 0, "0\nYWJj\nZGVm\nYWJjZ\nGVm\nYWJjZGVm\n");
     fs::write(w.0.join("b64in.bin"), (0..200_000u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>()).unwrap();
     w.check(&["-c", "base64 b64in.bin | base64 -d | cmp -s - b64in.bin; echo $?"], 0, "0\n");
+    // Large wrapped streams: aligned small wraps and partial final lines across chunks.
+    w.check(&["-c", "base64 -w 16 b64in.bin | base64 -d | cmp -s - b64in.bin; echo $?"], 0, "0\n");
+    w.check(&["-c", "base64 -w 4 b64in.bin | base64 -d | cmp -s - b64in.bin; echo $?"], 0, "0\n");
+    // Exact AVX2/scalar block-boundary coverage: every byte value 0..=255.
+    fs::write(w.0.join("b64all.bin"), (0u8..=255).collect::<Vec<u8>>()).unwrap();
+    w.check(
+        &["-c", "base64 -w0 b64all.bin"],
+        0,
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==",
+    );
+    w.check(
+        &["-c", "base64 b64all.bin"],
+        0,
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4\nOTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3Bx\ncnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmq\nq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj\n5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==\n",
+    );
+    w.check(&["-c", "base64 -w0 b64all.bin | base64 -d | cmp -s - b64all.bin; echo $?"], 0, "0\n");
 
     // awk fast single-byte RS / field_slice_fast / RT change / sub default $0
     w.check(&["-c", r#"printf 'a 10 2\nb 20 3\nc 30 4' | awk '{s+=$2; c+=$3; r=RT} END{printf "%d:%d:<%s>\n", s, c, r}'"#], 0, "60:9:<>\n");
