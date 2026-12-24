@@ -26,6 +26,52 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(windows)]
 static JOB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+#[cfg(windows)]
+const STD_HANDLES: [u32; 3] = [
+    windows_sys::Win32::System::Console::STD_INPUT_HANDLE,
+    windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE,
+    windows_sys::Win32::System::Console::STD_ERROR_HANDLE,
+];
+
+#[cfg(windows)]
+fn std_stream_is_console(which: u32) -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle};
+    unsafe {
+        let h = GetStdHandle(which);
+        let mut mode = 0u32;
+        !h.is_null() && h as isize != -1 && GetConsoleMode(h, &mut mode) != 0
+    }
+}
+
+/// Whether this process has a console (visible, headless, or ConPTY).
+#[cfg(windows)]
+fn console_attached() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleOutputCP, GetConsoleWindow};
+    unsafe {
+        if GetConsoleCP() != 0 || GetConsoleOutputCP() != 0 || !GetConsoleWindow().is_null() {
+            return true;
+        }
+    }
+    STD_HANDLES.into_iter().any(std_stream_is_console)
+}
+
+/// Detach from an owned visible console when stdio is fully redirected.
+#[cfg(windows)]
+pub fn hide_own_console_if_noninteractive() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    if unsafe { GetConsoleWindow() }.is_null() || STD_HANDLES.into_iter().any(std_stream_is_console) {
+        return;
+    }
+    let mut pids = [0u32; 64];
+    // Only detach when we are the sole attached process (never hide a shared terminal).
+    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } == 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_own_console_if_noninteractive() {}
+
 #[cfg(unix)]
 static OWN_GROUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

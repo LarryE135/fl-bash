@@ -212,6 +212,9 @@ fn create(
         si.lpAttributeList = attrs.ptr();
         let mut pi = PROCESS_INFORMATION::default();
         let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        if !super::console_attached() {
+            flags |= CREATE_NO_WINDOW;
+        }
         if suspended {
             flags |= CREATE_SUSPENDED;
         }
