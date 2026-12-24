@@ -14,6 +14,77 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(windows)]
 static JOB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// Keep console children from popping a new visible console window on Windows.
+///
+/// When flash-sh itself runs without a visible console (Claude Code / Codex and other
+/// hosts that spawn bash detached, hooks, IDE tasks, ...), a child console process
+/// started with default creation flags gets a brand-new visible console window, which
+/// shows up as a black terminal flashing (or lingering for long commands). If our own
+/// console is absent or hidden, start children with CREATE_NO_WINDOW instead. In an
+/// interactive terminal (visible console) children keep inheriting it as before.
+#[cfg(windows)]
+fn hide_child_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    unsafe {
+        let hwnd = windows_sys::Win32::System::Console::GetConsoleWindow();
+        if hwnd.is_null()
+            || windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_child_console(_cmd: &mut Command) {}
+
+/// Build a `Command` with the console-window guard already applied.
+///
+/// Use this instead of `std::process::Command::new` for every child process so
+/// that new spawn sites cannot forget `hide_child_console`.
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    hide_child_console(&mut cmd);
+    cmd
+}
+
+/// Hide flash-sh's own console window when it was spawned non-interactively.
+///
+/// Some hosts spawn the shell with default creation flags from a console-less
+/// process, so Windows hands flash-sh a fresh visible console window. If neither
+/// stdin nor stdout is a real console (both are pipes/files/NUL), nobody is
+/// looking at that window: hide it right away. A console attached to an
+/// interactive terminal is left untouched (even with stdout redirected).
+#[cfg(windows)]
+pub fn hide_own_console_if_noninteractive() {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetConsoleWindow, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        let mut mode = 0u32;
+        let stdin_console = {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            !h.is_null() && GetConsoleMode(h, &mut mode) != 0
+        };
+        let stdout_console = {
+            let h = GetStdHandle(STD_OUTPUT_HANDLE);
+            !h.is_null() && GetConsoleMode(h, &mut mode) != 0
+        };
+        if !stdin_console && !stdout_console {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_own_console_if_noninteractive() {}
+
 #[cfg(unix)]
 static OWN_GROUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

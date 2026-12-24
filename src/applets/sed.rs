@@ -3652,7 +3652,7 @@ impl<'a> ExecState<'a> {
     fn run_sed_exec(&mut self, cmd_str: &str) -> Result<Vec<u8>, String> {
         let _ = self.out.flush();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::hidden_command(exe);
         c.arg("-c").arg(cmd_str).current_dir(&self.cwd);
         c.env_remove("FLASH_SH_APPLET");
         crate::umask::apply_to_command(&mut c);

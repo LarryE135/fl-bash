@@ -4081,7 +4081,7 @@ impl Shell {
             }
             Resolved::Applet => {
                 let exe = self_exe().map_err(|e| (126, e))?;
-                let mut c = std::process::Command::new(exe);
+                let mut c = crate::proc::hidden_command(exe);
                 c.arg(name);
                 // These applets either handle paths themselves or take text.
                 // In particular, /x/,/x/p is a sed program, not a drive path.
@@ -4098,7 +4098,7 @@ impl Shell {
                 // the script / -c text and its arguments go through untouched: flash-sh reads
                 // POSIX and native paths itself
                 let exe = self_exe().map_err(|e| (126, e))?;
-                let mut c = std::process::Command::new(exe);
+                let mut c = crate::proc::hidden_command(exe);
                 c.args(&argv[1..]);
                 c
             }
@@ -4106,7 +4106,7 @@ impl Shell {
                 let mut c = None;
                 if path::IS_WIN {
                     if let Some((interp, extra)) = shebang_for(&p, self) {
-                        let mut cc = std::process::Command::new(interp);
+                        let mut cc = crate::proc::hidden_command(interp);
                         for e in extra {
                             cc.arg(e);
                         }
@@ -4114,7 +4114,7 @@ impl Shell {
                         c = Some(cc);
                     }
                 }
-                let mut c = c.unwrap_or_else(|| std::process::Command::new(&p));
+                let mut c = c.unwrap_or_else(|| crate::proc::hidden_command(&p));
                 for x in &argv[1..] {
                     c.arg(path::convert_arg(x));
                 }

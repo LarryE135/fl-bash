@@ -1215,7 +1215,7 @@ fn run_cmd_in(argv: &[String], dir: Option<&Path>) -> i32 {
             return 127;
         }
     };
-    let mut c = std::process::Command::new(exe);
+    let mut c = crate::proc::hidden_command(exe);
     c.arg("-c").arg("\"$@\"").arg("flash-sh");
     crate::umask::apply_to_command(&mut c);
     for a in argv {

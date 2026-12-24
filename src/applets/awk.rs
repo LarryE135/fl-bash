@@ -7095,7 +7095,7 @@ impl<'a> Interp<'a> {
 
     fn shell_cmd(&mut self, cmd: &str, inherit: bool) -> std::io::Result<std::process::Child> {
         let exe = std::env::current_exe()?;
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::hidden_command(exe);
         c.arg("-c").arg(cmd).current_dir(&self.cwd);
         crate::umask::apply_to_command(&mut c);
         if let Some(ref ev) = self.env_override {
@@ -8380,7 +8380,7 @@ impl<'a> Interp<'a> {
         let stream = if op == "|" {
             let _ = self.flush_out_buf();
             let exe = std::env::current_exe().map_err(|e| Ctl::Err(e.to_string()))?;
-            let mut c = std::process::Command::new(exe);
+            let mut c = crate::proc::hidden_command(exe);
             c.arg("-c").arg(key).current_dir(&self.cwd);
             crate::umask::apply_to_command(&mut c);
             if let Some(ref ev) = self.env_override {

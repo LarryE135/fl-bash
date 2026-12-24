@@ -1618,16 +1618,16 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     // Apply env changes to a Command; resolve flash-sh applets and sh/bash self-shell too!
     let mut cmd = if crate::applets::has(prog) && !crate::applets::path_first(prog) {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::hidden_command(exe);
         c.arg(prog).args(rest).env("FLASH_SH_APPLET", "1");
         c
     } else if crate::shell::self_shell(prog) {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
-        let mut c = std::process::Command::new(exe);
+        let mut c = crate::proc::hidden_command(exe);
         c.args(rest);
         c
     } else {
-        let mut c = std::process::Command::new(path::to_native(prog));
+        let mut c = crate::proc::hidden_command(path::to_native(prog));
         for a in rest {
             c.arg(path::convert_arg(a));
         }
@@ -1656,7 +1656,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
                 && matches!(prog.as_str(), "pwd" | "echo" | "printf" | "true" | "false" | "test" | "[") =>
         {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
-            let mut fb = std::process::Command::new(exe);
+            let mut fb = crate::proc::hidden_command(exe);
             fb.arg("-c").arg(format!("{} \"$@\"", prog)).arg("_").args(rest);
             fb.current_dir(&cwd);
             crate::umask::apply_to_command(&mut fb);
