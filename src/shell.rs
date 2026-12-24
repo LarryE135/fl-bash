@@ -397,6 +397,9 @@ impl AMap {
     pub fn get(&self, k: &str) -> Option<&String> {
         self.m.get(k).map(|x| &x.1)
     }
+    pub fn get_mut(&mut self, k: &str) -> Option<&mut String> {
+        self.m.get_mut(k).map(|x| &mut x.1)
+    }
     pub fn insert(&mut self, k: String, v: String) {
         match self.m.entry(k) {
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -604,7 +607,7 @@ pub struct RareShell {
 pub struct Shell {
     pub local_opts: Option<SetOpts>,
     pub globals: Globals,
-    pub locals: Vec<HashMap<String, Var>>,
+    pub locals: Vec<Option<HashMap<String, Var>>>,
     pub funcs: HashMap<String, Arc<FuncEntry>>,
     pub pos: Vec<String>,
     pub arg0: String,
@@ -668,6 +671,8 @@ pub struct Shell {
     pub in_file_top: bool,
     /// Sticky flag set if `FUNCNEST` was ever defined, letting `call_function` skip lookup.
     pub has_funcnest: bool,
+    /// Cached flag: true when global `PIPESTATUS` is a plain `[0]` array (skips HashMap+BTreeMap checks per command).
+    pub pipestatus_zero: bool,
     /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
     pub rare: Option<Box<RareShell>>,
 }
@@ -784,6 +789,7 @@ impl Shell {
             exit_trap_done: false,
             in_file_top: false,
             has_funcnest: false,
+            pipestatus_zero: false,
             rare: None,
         };
         for (k, v) in std::env::vars_os() {
@@ -877,7 +883,7 @@ impl Shell {
     }
 
     pub fn lookup_raw(&self, name: &str) -> Option<&Var> {
-        for f in self.locals.iter().rev() {
+        for f in self.locals.iter().rev().flatten() {
             if let Some(v) = f.get(name) {
                 return Some(v);
             }
@@ -913,7 +919,7 @@ impl Shell {
         // One hash lookup per frame, no unsafe: `find_map` hands the `&mut` out through the
         // iterator, and `globals` is a field disjoint from `locals`, so both borrows are fine.
         // (Returning `f.get_mut(name)` from inside a `for` loop is what NLL rejects.)
-        self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)).or_else(|| self.globals.get_mut(name))
+        self.locals.iter_mut().rev().flatten().find_map(|f| f.get_mut(name)).or_else(|| self.globals.get_mut(name))
     }
 
     pub fn is_nameref(&self, name: &str) -> bool {
@@ -1100,6 +1106,10 @@ impl Shell {
                 if let Some(r) = self.rare.as_deref_mut() { r.hash_tbl.clear(); }
                 None
             }
+            "PIPESTATUS" => {
+                self.pipestatus_zero = false;
+                None
+            }
             "RANDOM" => {
                 let seed: u64 = val.trim().parse().unwrap_or(0);
                 RNG.store(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1, std::sync::atomic::Ordering::SeqCst);
@@ -1147,6 +1157,26 @@ impl Shell {
                     }
                     if allexport { v.exported = true; }
                     return Ok(());
+                }
+            }
+        } else if !self.has_nref {
+            // Amortized O(1) in-place string append (`s+="..."`), avoiding O(N²) full-string copies.
+            // Variables with case conversion (-u/-l) must fall through so Bash converts the entire
+            // combined string (e.g. `x=old; declare -u x; x+=a` -> `OLDA`).
+            if let Some(v) = self.binding_mut(name, global) {
+                if v.readonly {
+                    return Err(err_readonly(name));
+                }
+                if !v.integer && v.case == 0 {
+                    if let Value::Str(s) = &mut v.val {
+                        if v.unset {
+                            s.clear();
+                            v.unset = false;
+                        }
+                        s.push_str(&val);
+                        if allexport { v.exported = true; }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1204,9 +1234,9 @@ impl Shell {
     /// Like `set_var`, reusing an existing `Value::Str` heap allocation in place (used by `read`
     /// loops so 1M-line reads allocate zero `String`s per iteration).
     pub fn set_var_str(&mut self, name: &str, val: &str) -> Result<(), String> {
-        let is_special = name.len() >= 6
-            && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'R' | b'S')
-            && matches!(name, "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
+        let is_special = name.len() >= 4
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
+            && matches!(name, "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
         if !is_special {
             let allexport = self.opts.allexport;
             if let Some(Var { val: Value::Str(s), readonly: false, integer: false, case: 0, unset, exported, .. }) = self.lookup_mut(name) {
@@ -1228,8 +1258,8 @@ impl Shell {
 
     pub fn set_var_int_scoped(&mut self, name: &str, v: i64, global: bool) -> Result<(), String> {
         let is_special = name.len() >= 3
-            && matches!(name.as_bytes()[0], b'B' | b'F' | b'I' | b'O' | b'R' | b'S')
-            && matches!(name, "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'I' | b'O' | b'P' | b'R' | b'S')
+            && matches!(name, "PIPESTATUS" | "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
         if !is_special {
             let allexport = self.opts.allexport;
             if let Some(var) = self.binding_mut(name, global) {
@@ -1263,6 +1293,9 @@ impl Shell {
         let name = resolved.as_deref().unwrap_or(name);
         if self.has_nref && name.contains('[') {
             return Err(err_bad_sub(name, None));
+        }
+        if name == "PIPESTATUS" {
+            self.pipestatus_zero = false;
         }
         let (is_ro, is_int, is_assoc) = match self.lookup_raw(name) {
             Some(v) => (v.readonly, v.integer, matches!(v.val, Value::Assoc(_))),
@@ -1335,6 +1368,9 @@ impl Shell {
     }
 
     pub fn set_array(&mut self, name: &str, vals: Vec<String>) -> Result<(), String> {
+        if name == "PIPESTATUS" {
+            self.pipestatus_zero = false;
+        }
         let mut m: BTreeMap<usize, String> = vals.into_iter().enumerate().collect();
         if let Some(v) = self.lookup_mut(name) {
             if v.readonly {
@@ -1364,8 +1400,12 @@ impl Shell {
         if name == "PATH" {
             if let Some(r) = self.rare.as_deref_mut() { r.hash_tbl.clear(); }
         }
+        if name == "PIPESTATUS" {
+            self.pipestatus_zero = false;
+        }
         let current = self.locals.len();
-        for (i, frame) in self.locals.iter_mut().enumerate().rev() {
+        for (i, slot) in self.locals.iter_mut().enumerate().rev() {
+            let Some(frame) = slot.as_mut() else { continue };
             if let Some(v) = frame.get_mut(name) {
                 // A local in a caller is removed, exposing the next outer binding.
                 // The current frame (or localvar_unset) keeps an unset shadow.
@@ -1385,7 +1425,7 @@ impl Shell {
 
     pub fn declare_local_inherit(&mut self, name: &str, inherit: bool) {
         let len = self.locals.len();
-        if len == 0 || self.locals[len - 1].contains_key(name) { return; }
+        if len == 0 || self.locals[len - 1].as_ref().is_some_and(|f| f.contains_key(name)) { return; }
         let global_var = self.globals.get(name);
         if global_var.is_some_and(|v| v.readonly) { return; }
         if name == "FUNCNEST" {
@@ -1396,7 +1436,7 @@ impl Shell {
             self.optind_local = true;
         }
         let var = if inherit {
-            match self.locals[..len - 1].iter().rev().find_map(|f| f.get(name)).or(global_var) {
+            match self.locals[..len - 1].iter().rev().flatten().find_map(|f| f.get(name)).or(global_var) {
                 Some(v) => {
                     let mut c = v.clone();
                     c.readonly = false;
@@ -1406,17 +1446,20 @@ impl Shell {
             }
         } else {
             let exported = global_var.is_some_and(|v| v.exported)
-                || self.locals[..len - 1].iter().rev().any(|f| f.get(name).is_some_and(|v| v.exported));
+                || self.locals[..len - 1].iter().rev().flatten().any(|f| f.get(name).is_some_and(|v| v.exported));
             Var { unset: true, exported, ..Var::new(String::new()) }
         };
-        self.locals[len - 1].insert(name.to_string(), var);
+        let top = self.locals[len - 1].get_or_insert_with(|| {
+            FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default()
+        });
+        top.insert(name.to_string(), var);
     }
 
     pub fn get_exported(&self, k: &str, temps: &[(String, String)]) -> Option<String> {
         if let Some((_, v)) = temps.iter().rev().find(|(tk, _)| tk == k) {
             return Some(v.clone());
         }
-        for f in self.locals.iter().rev() {
+        for f in self.locals.iter().rev().flatten() {
             if let Some(v) = f.get(k) {
                 if v.exported {
                     if let Some(s) = v.scalar() { return Some(s); }
@@ -1446,7 +1489,7 @@ impl Shell {
                 }
             }
         }
-        for f in &self.locals {
+        for f in self.locals.iter().flatten() {
             for (k, v) in f {
                 if v.exported {
                     if let Some(s) = v.scalar() {
@@ -2135,7 +2178,16 @@ impl Shell {
     }
 
     /// $PIPESTATUS (r4). Only rewritten when it changes, so plain loops pay nothing.
+    #[inline]
     fn set_pipestatus(&mut self, v: &[i32]) {
+        if self.pipestatus_zero && !self.has_nref && v == [0] {
+            return;
+        }
+        self.set_pipestatus_slow(v);
+    }
+
+    #[inline(never)]
+    fn set_pipestatus_slow(&mut self, v: &[i32]) {
         // Immutable check first so subshells sharing CoW `Arc<Globals>` do NOT trigger
         // `Arc::make_mut` (deep-cloning large arrays/maps) when PIPESTATUS is already `v`.
         if let Some(Var { val: Value::Arr(m), unset: false, readonly: false, exported: false, integer: false, case: 0, nref: false }) =
@@ -2143,9 +2195,11 @@ impl Shell {
         {
             if m.len() == v.len() && m.last_key_value().is_some_and(|(&k, _)| k == v.len() - 1) {
                 if v == [0] && m.first_key_value().is_some_and(|(_, s)| s == "0") {
+                    self.pipestatus_zero = true;
                     return;
                 }
                 if m.values().zip(v).all(|(a, b)| a.parse::<i32>().ok() == Some(*b)) {
+                    self.pipestatus_zero = v == [0];
                     return;
                 }
             }
@@ -2158,7 +2212,10 @@ impl Shell {
             // A dense map of n nonnegative keys has maximum n-1. In the
             // common one-command success case avoid two tree walks and parsing.
             if m.len() == v.len() && m.last_key_value().is_some_and(|(&k, _)| k == v.len() - 1) {
-                if v == [0] && m.first_key_value().is_some_and(|(_, s)| s == "0") { return; }
+                if v == [0] && m.first_key_value().is_some_and(|(_, s)| s == "0") {
+                    self.pipestatus_zero = true;
+                    return;
+                }
                 use std::fmt::Write as _;
                 for (a, b) in m.values_mut().zip(v) {
                     if a.parse::<i32>().ok() != Some(*b) {
@@ -2166,6 +2223,7 @@ impl Shell {
                         let _ = write!(a, "{}", b);
                     }
                 }
+                self.pipestatus_zero = v == [0];
                 return;
             }
         }
@@ -2174,6 +2232,7 @@ impl Shell {
             m.insert(i, s.to_string());
         }
         self.globals.insert("PIPESTATUS".into(), Var { val: Value::Arr(m), ..Var::new(String::new()) });
+        self.pipestatus_zero = v == [0];
     }
 
     /// True if a `Word` can be expanded without mutating shell state, running commands, or
@@ -2232,7 +2291,38 @@ impl Shell {
         Ok(Some((argv, tz)))
     }
 
-    /// Zero-pipe fusion for common 2-stage stateless pipelines when `!lastpipe && !pipefail`.
+    /// Run a single pure in-memory pipeline stage (`&[u8]` -> `Vec<u8>`) without OS pipes or threads.
+    /// Returns `None` if the applet or its arguments require files, external env, or fallback.
+    pub fn try_run_in_mem_stage(&self, name: &str, args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>, i32)> {
+        let ctx = crate::fast::applet_ctx(self, name, &[]);
+        match name {
+            "tr" => Some(match crate::applets::text::tr_in_mem(args, input, io) {
+                Ok(out) => (out, 0),
+                Err(st) => (Vec::new(), st),
+            }),
+            "wc" => crate::applets::text::wc_in_mem(args, input, ctx.as_deref()),
+            "cut" => crate::applets::text::cut_in_mem(args, input, ctx.as_deref() == Some("C")),
+            "base64" => crate::applets::text::base64_in_mem(args, input, io),
+            "head" => crate::applets::text::head_in_mem(args, input),
+            "tail" => crate::applets::text::tail_in_mem(args, input),
+            "sed" => crate::applets::sed::run_in_mem(args, input, ctx.as_deref() == Some("C"), io, self.cwd.clone()),
+            "awk" | "gawk" => crate::applets::awk::run_in_mem(args, input, io, self.cwd.clone()),
+            "jq" => crate::applets::jq::run_in_mem(args, input, io, self.cwd.clone()),
+            "grep" | "egrep" | "fgrep" => {
+                let mut a: Vec<String> = Vec::with_capacity(args.len() + 1);
+                match name {
+                    "egrep" => a.push("-E".into()),
+                    "fgrep" => a.push("-F".into()),
+                    _ => {}
+                }
+                a.extend_from_slice(args);
+                crate::applets::grep::run_in_mem(a, input, io, self.cwd.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-pipe fusion for common 2..=8 stage stateless pipelines when `!lastpipe && !pipefail`.
     #[inline(never)]
     fn try_fuse_pipeline(&mut self, cmds: &[Arc<Command>], io: &Io) -> Option<(i32, Vec<i32>, Option<Flow>)> {
         fn lit_stage(cmd: &Command) -> Option<(&str, usize)> {
@@ -2261,7 +2351,7 @@ impl Shell {
         }
         let (n0, w0) = lit_stage(&cmds[0])?;
         let (n1, w1) = lit_stage(&cmds[1])?;
-        if n0 == "cat" && (w0 == 2 || w0 == 3) && matches!(n1, "grep" | "egrep" | "fgrep") {
+        if cmds.len() == 2 && n0 == "cat" && (w0 == 2 || w0 == 3) && matches!(n1, "grep" | "egrep" | "fgrep") {
             let Ok(Some((argv0, _))) = self.try_prepare_fast_stage(&cmds[0], io) else { return None };
             let cf = match &argv0[1..] {
                 [f] if !f.starts_with('-') => f.as_str(),
@@ -2282,7 +2372,7 @@ impl Shell {
                 Ok(None) => return None,
             }
         }
-        if n0 == "sort" && n1 == "head" && w1 <= 4 {
+        if cmds.len() == 2 && n0 == "sort" && n1 == "head" && w1 <= 4 {
             let Ok(Some((argv0, _))) = self.try_prepare_fast_stage(&cmds[0], io) else { return None };
             if argv0[1..].iter().any(|a| a == "--zero-terminated" || (a.starts_with('-') && !a.starts_with("--") && a.contains('z'))) {
                 return None;
@@ -2293,6 +2383,89 @@ impl Shell {
             let st0 = crate::applets::text::sort_limit_with_ctx(&argv0[1..], Some(k), io, &self.cwd, sort_ctx.as_deref());
             flush_out();
             return Some(if st0 == 141 { (141, vec![141, 141], None) } else { (0, vec![st0, 0], None) });
+        }
+        if matches!(n0, "echo" | "printf")
+            && self.traps.is_empty()
+            && !self.has_nref
+            && !self.opts.nounset
+            && !self.opts.failglob
+            && (self.funcs.is_empty() || !self.funcs.contains_key(n0))
+        {
+            if let Command::Simple(sc0) = &*cmds[0] {
+                if sc0.words[1..].iter().all(|w| self.is_pure_pipeline_word(w)) {
+                    let mut stages: Vec<(Vec<String>, Option<String>)> = Vec::with_capacity(cmds.len() - 1);
+                    let mut all_ok = true;
+                    for c in &cmds[1..] {
+                        if let Ok(Some(st)) = self.try_prepare_fast_stage(c, io) {
+                            stages.push(st);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        if let Ok(args0) = self.expand_words(&sc0.words[1..], io) {
+                            let produced = if n0 == "echo" {
+                                Some((builtins::echo_bytes(&args0, self.opts.xpg_echo), 0))
+                            } else {
+                                builtins::printf_capture(self, &args0, io)
+                            };
+                            if let Some((in_bytes, st0)) = produced {
+                                // Try running the entire stage chain purely in RAM.
+                                let mut cur = in_bytes;
+                                let mut statuses = Vec::with_capacity(cmds.len());
+                                statuses.push(st0);
+                                let mut chain_ok = true;
+                                for (argv_k, _) in &stages {
+                                    if let Some((next, st_k)) = self.try_run_in_mem_stage(&argv_k[0], &argv_k[1..], &cur, io) {
+                                        cur = next;
+                                        statuses.push(st_k);
+                                    } else {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                }
+                                if chain_ok {
+                                    let last_st = *statuses.last().unwrap_or(&0);
+                                    let st_out = if cur.is_empty() {
+                                        last_st
+                                    } else {
+                                        use std::io::Write as _;
+                                        if let Some(f) = io.fds[1].as_deref() {
+                                            let mut w = f;
+                                            match w.write_all(&cur) {
+                                                Ok(()) => last_st,
+                                                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
+                                                Err(_) => 1,
+                                            }
+                                        } else {
+                                            1
+                                        }
+                                    };
+                                    if let Some(last) = statuses.last_mut() {
+                                        *last = st_out;
+                                    }
+                                    flush_out();
+                                    return Some((st_out, statuses, None));
+                                }
+                                if cmds.len() == 2 && cur.len() <= 3500 {
+                                    let (ref argv1, ref tz1) = stages[0];
+                                    if let Ok((r, mut w)) = make_pipe() {
+                                        use std::io::Write as _;
+                                        let _ = w.write_all(&cur);
+                                        drop(w);
+                                        let mut io_g = io.clone();
+                                        io_g.fds[0] = Some(Arc::new(r));
+                                        let st1 = crate::fast::try_run_stateless(argv1, &self.cwd, tz1.as_deref(), &io_g).unwrap_or(1);
+                                        flush_out();
+                                        return Some((st1, vec![st0, st1], None));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -2307,7 +2480,7 @@ impl Shell {
         let lastpipe = self.opts.lastpipe && !self.opts.monitor;
         // the stages run at the same time (see builtins::Window: deferred `read` hand-back)
         builtins::hand_off_pipeline(io);
-        if n == 2 && !lastpipe && !self.opts.pipefail && crate::fast::enabled() && !self.opts.xtrace {
+        if (2..=8).contains(&n) && !lastpipe && !self.opts.pipefail && crate::fast::enabled() && !self.opts.xtrace {
             if let Some(res) = self.try_fuse_pipeline(cmds, io) {
                 return res;
             }
@@ -2625,9 +2798,59 @@ impl Shell {
                     Some(ws) => self.expand_words(ws, io)?,
                     None => self.pos.clone(),
                 };
+                // Pre-compile a single-`((...))` loop body once outside the loop (mirrors ArithFor).
+                let body_arith_static: Option<(&str, Option<crate::arith::Compiled>, usize)> = if !self.opts.errexit
+                    && !self.opts.xtrace
+                    && !self.traps.contains_key("ERR")
+                    && !self.traps.contains_key("DEBUG")
+                    && body.items.len() == 1
+                    && !body.items[0].background
+                    && body.items[0].cmd.rest.is_empty()
+                    && !body.items[0].cmd.first.negate
+                    && body.items[0].cmd.first.time.is_none()
+                    && body.items[0].cmd.first.cmds.len() == 1
+                {
+                    if let Command::Compound(Compound::Arith(bw, bline), redirs) = &*body.items[0].cmd.first.cmds[0] {
+                        if redirs.is_empty() {
+                            match bw.parts.as_slice() {
+                                [WordPart::Lit(t)] => crate::arith::compile(t).ok().map(|c| (t.as_str(), c, *bline)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let mut st = 0;
                 self.loop_depth += 1;
                 let r = (|| -> R<i32> {
+                    if let Some((b_src, ref b_comp, b_line)) = body_arith_static {
+                        for it in list {
+                            if let Err(e) = self.set_var(var, it) {
+                                self.errmsg(io, &e);
+                                return Ok(1);
+                            }
+                            self.line = b_line;
+                            let bv = match b_comp {
+                                None => Some(0),
+                                Some(e) => {
+                                    let r = crate::arith::eval_compiled_cmd(e, b_src, self);
+                                    self.arith_eval_result(r, io)?
+                                }
+                            };
+                            st = match bv {
+                                Some(v) if v != 0 => 0,
+                                _ => 1,
+                            };
+                            self.status = st;
+                            self.set_pipestatus(&[st]);
+                        }
+                        return Ok(st);
+                    }
                     for it in list {
                         if let Err(e) = self.set_var(var, it) {
                             self.errmsg(io, &e);
@@ -2698,6 +2921,93 @@ impl Shell {
                 self.loop_depth += 1;
                 let r = (|| -> R<i32> {
                     if let Some((bsrc, ref bc_opt, bline)) = body_arith_static {
+                        // Ultra-fast register-file VM for pure-integer `for ((...)); do ((...)); done` loops.
+                        if !cond.parts.is_empty()
+                            && !self.opts.allexport
+                            && !self.has_nref
+                            && self.traps.is_empty()
+                        {
+                            if let Some((_, Some(ref cond_c))) = cond_static {
+                                let step_c_opt = match &step_static {
+                                    Some((_, opt)) => Some(opt.as_ref()),
+                                    None if step.parts.is_empty() => Some(None),
+                                    None => None,
+                                };
+                                if let Some(step_c) = step_c_opt {
+                                    if let Some(rl) = crate::arith::try_compile_reg_loop(cond_c, step_c, bc_opt.as_ref()) {
+                                        let mut regs = [0i64; 8];
+                                        let mut init_ok = true;
+                                        let all_written = rl.cond_written | rl.iter_written;
+                                        for (ri, vname) in rl.vars.iter().enumerate() {
+                                            let is_w = (all_written & (1u8 << ri)) != 0;
+                                            match self.lookup_raw(vname) {
+                                                Some(v) if !v.unset => {
+                                                    if (is_w && v.readonly) || v.nref || v.case != 0 {
+                                                        init_ok = false;
+                                                        break;
+                                                    }
+                                                    match &v.val {
+                                                        Value::Int(n) => regs[ri] = *n,
+                                                        Value::Str(s) => match crate::arith::plain_int(s) {
+                                                            Some(n) => regs[ri] = n,
+                                                            None => {
+                                                                init_ok = false;
+                                                                break;
+                                                            }
+                                                        },
+                                                        _ => {
+                                                            init_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Some(v) => {
+                                                    if self.opts.nounset || (is_w && v.readonly) || v.nref || v.case != 0 {
+                                                        init_ok = false;
+                                                        break;
+                                                    }
+                                                    regs[ri] = 0;
+                                                }
+                                                None => {
+                                                    if self.opts.nounset {
+                                                        init_ok = false;
+                                                        break;
+                                                    }
+                                                    regs[ri] = 0;
+                                                }
+                                            }
+                                        }
+                                        if init_ok {
+                                            match crate::arith::run_reg_loop(&rl, &mut regs) {
+                                                Ok((loop_st, ran_any)) => {
+                                                    let mask = if ran_any { all_written } else { rl.cond_written };
+                                                    for (ri, vname) in rl.vars.iter().enumerate() {
+                                                        if (mask & (1u8 << ri)) != 0 {
+                                                            let _ = self.set_var_int(vname, regs[ri]);
+                                                        }
+                                                    }
+                                                    if ran_any {
+                                                        self.line = bline;
+                                                        self.status = loop_st;
+                                                    }
+                                                    return Ok(loop_st);
+                                                }
+                                                Err((loop_st, ran_any)) => {
+                                                    // Flush last clean state and let the standard loop emit the exact Bash error.
+                                                    let mask = if ran_any { all_written } else { rl.cond_written };
+                                                    for (ri, vname) in rl.vars.iter().enumerate() {
+                                                        if (mask & (1u8 << ri)) != 0 {
+                                                            let _ = self.set_var_int(vname, regs[ri]);
+                                                        }
+                                                    }
+                                                    st = loop_st;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         loop {
                             let empty = cond.parts.is_empty();
                             if !empty {
@@ -2792,7 +3102,67 @@ impl Shell {
                 r
             }
             Compound::Case(word, arms) => {
-                let subject = self.expand_nosplit(word, io)?;
+                // Zero-allocation stack subject for plain scalar `$x` / `"$x"` (up to 256 B) and
+                // stack-formatted integers (`Value::Int`), immune to body mutations on `;;&`.
+                let mut subj_stack = [0u8; 256];
+                let stack_len: Option<usize> = if !self.has_nref {
+                    let pe_opt = match word.parts.as_slice() {
+                        [WordPart::Param(pe)] => Some(pe),
+                        [WordPart::DQ(inner)] => match inner.as_slice() {
+                            [WordPart::Param(pe)] => Some(pe),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(pe) = pe_opt {
+                        if matches!(pe.sub, Subscript::None)
+                            && matches!(pe.op, ParamOp::Plain)
+                            && !may_be_special_read(&pe.name)
+                        {
+                            match self.lookup(&pe.name) {
+                                Some(Var { val: Value::Int(n), unset: false, .. }) => {
+                                    let mut tmp = [0u8; 24];
+                                    let mut v = n.unsigned_abs();
+                                    let mut pos = tmp.len();
+                                    loop {
+                                        pos -= 1;
+                                        tmp[pos] = b'0' + (v % 10) as u8;
+                                        v /= 10;
+                                        if v == 0 { break; }
+                                    }
+                                    if *n < 0 {
+                                        pos -= 1;
+                                        tmp[pos] = b'-';
+                                    }
+                                    let len = tmp.len() - pos;
+                                    subj_stack[..len].copy_from_slice(&tmp[pos..]);
+                                    Some(len)
+                                }
+                                Some(Var { val: Value::Str(s), unset: false, .. }) if s.len() <= subj_stack.len() => {
+                                    subj_stack[..s.len()].copy_from_slice(s.as_bytes());
+                                    Some(s.len())
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let subject_owned;
+                let subject: &str = match stack_len {
+                    Some(len) => std::str::from_utf8(&subj_stack[..len]).unwrap(),
+                    None => {
+                        subject_owned = self.expand_nosplit(word, io)?;
+                        subject_owned.as_str()
+                    }
+                };
+                let nocase = self.opts.nocasematch;
+                let extglob = self.opts.extglob();
                 let mut i = 0;
                 let mut fall = false;
                 let mut st = 0;
@@ -2802,13 +3172,23 @@ impl Shell {
                     if !hit {
                         for p in pats {
                             let matched = match p.parts.as_slice() {
-                                [WordPart::Lit(ps)] => cond_glob_get(ps, self.opts.nocasematch).matches(&subject),
-                                [WordPart::SQ(ps)] if !self.opts.nocasematch => subject.as_str() == ps.as_str(),
+                                [WordPart::Lit(ps)] => {
+                                    if !nocase {
+                                        if let Some(m) = fast_case_lit_match(subject, ps, extglob) {
+                                            m
+                                        } else {
+                                            cond_glob_get(ps, false).matches(subject)
+                                        }
+                                    } else {
+                                        cond_glob_get(ps, true).matches(subject)
+                                    }
+                                }
+                                [WordPart::SQ(ps)] if !nocase => subject == ps.as_str(),
                                 [WordPart::SQ(ps)] if subject.is_ascii() && ps.is_ascii() => subject.eq_ignore_ascii_case(ps),
                                 _ => {
                                     let mut pat = self.expand_pattern(p, io)?;
-                                    pat.nocase = self.opts.nocasematch;
-                                    pat.matches(&subject)
+                                    pat.nocase = nocase;
+                                    pat.matches(subject)
                                 }
                             };
                             if matched {
@@ -2851,11 +3231,258 @@ impl Shell {
         }
     }
 
+    /// Zero-parse integer read for `$1`..`$9`, plain scalar `$x`, `${x:-N}`, `${m[$k]:-N}`, `${m[$k]}`.
+    /// Only returns `Some(n)` when the value is strictly a plain decimal integer (no expressions,
+    /// no nounset errors, no namerefs) so all error / complex cases fall through to the full parser.
+    fn try_param_as_i64(&self, pe: &ParamExp) -> Option<i64> {
+        if self.has_nref {
+            return None;
+        }
+        let default_int = |op: &ParamOp| -> Option<(bool, i64)> {
+            if let ParamOp::Default(colon, w) = op {
+                let s = match w.parts.as_slice() {
+                    [WordPart::Lit(t)] | [WordPart::SQ(t)] => t.as_str(),
+                    _ => return None,
+                };
+                return Some((*colon, crate::arith::plain_int(s)?));
+            }
+            None
+        };
+        match &pe.sub {
+            Subscript::None => {
+                if matches!(pe.op, ParamOp::Plain)
+                    && pe.name.len() == 1
+                    && (b'1'..=b'9').contains(&pe.name.as_bytes()[0])
+                {
+                    let idx = (pe.name.as_bytes()[0] - b'1') as usize;
+                    return self.pos.get(idx).and_then(|s| crate::arith::plain_int(s));
+                }
+                if may_be_special_read(&pe.name) {
+                    return None;
+                }
+                if matches!(pe.op, ParamOp::Plain) {
+                    return match self.lookup(&pe.name) {
+                        Some(Var { val: Value::Int(n), unset: false, .. }) => Some(*n),
+                        Some(Var { val: Value::Str(s), unset: false, .. }) => crate::arith::plain_int(s),
+                        _ => None,
+                    };
+                }
+                if matches!(pe.op, ParamOp::Length) {
+                    return match self.lookup(&pe.name) {
+                        Some(Var { val: Value::Str(s), unset: false, .. }) => {
+                            Some((if s.is_ascii() { s.len() } else { s.chars().count() }) as i64)
+                        }
+                        Some(Var { val: Value::Int(n), unset: false, .. }) => {
+                            let mut nb = [0u8; 24];
+                            Some(fmt_i64_bytes(*n, &mut nb) as i64)
+                        }
+                        Some(Var { unset: true, .. }) | None if !self.opts.nounset => Some(0),
+                        _ => None,
+                    };
+                }
+                let (colon, def_n) = default_int(&pe.op)?;
+                match self.lookup(&pe.name) {
+                    Some(Var { val: Value::Int(n), unset: false, .. }) => Some(*n),
+                    Some(Var { val: Value::Str(s), unset: false, .. }) => {
+                        if s.is_empty() && colon {
+                            Some(def_n)
+                        } else {
+                            crate::arith::plain_int(s)
+                        }
+                    }
+                    Some(Var { unset: true, .. }) | None => Some(def_n),
+                    _ => None,
+                }
+            }
+            Subscript::Index(idx_w) => {
+                if may_be_special_read(&pe.name) {
+                    return None;
+                }
+                let is_plain = matches!(pe.op, ParamOp::Plain);
+                let def_opt = if is_plain { None } else { Some(default_int(&pe.op)?) };
+                let Some(Var { val: Value::Assoc(map), unset: false, .. }) = self.lookup(&pe.name) else {
+                    return None;
+                };
+                let mut kbuf = [0u8; 128];
+                let key_s: &str = match idx_w.parts.as_slice() {
+                    [WordPart::Lit(t)] | [WordPart::SQ(t)] if !t.is_empty() => t.as_str(),
+                    [WordPart::Param(kp)]
+                        if matches!(kp.sub, Subscript::None)
+                            && matches!(kp.op, ParamOp::Plain)
+                            && !may_be_special_read(&kp.name) =>
+                    {
+                        match self.lookup(&kp.name) {
+                            Some(Var { val: Value::Str(s), unset: false, .. }) if !s.is_empty() => s.as_str(),
+                            Some(Var { val: Value::Int(n), unset: false, .. }) => {
+                                let len = fmt_i64_bytes(*n, &mut kbuf);
+                                std::str::from_utf8(&kbuf[..len]).unwrap()
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                match map.get(key_s) {
+                    Some(s) => {
+                        if s.is_empty() {
+                            if let Some((true, def_n)) = def_opt {
+                                Some(def_n)
+                            } else {
+                                None
+                            }
+                        } else {
+                            crate::arith::plain_int(s)
+                        }
+                    }
+                    None => def_opt.map(|(_, d)| d),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-parse fast path for `(( var op= $param ))` / `(( var = $param ))` (e.g. `(( s += $1 ))`).
+    /// Bypasses string concatenation, lexing, AST allocation, and `PARSE_CACHE` thrashing.
+    fn try_fast_param_arith_cmd(&mut self, w: &Word) -> Option<i64> {
+        if self.has_nref || self.opts.allexport {
+            return None;
+        }
+        let (pre, pe) = match w.parts.as_slice() {
+            [WordPart::Lit(pre), WordPart::Param(pe)] => (pre.as_str(), pe),
+            [WordPart::Lit(pre), WordPart::Param(pe), WordPart::Lit(post)] if post.trim().is_empty() => {
+                (pre.as_str(), pe)
+            }
+            _ => return None,
+        };
+        let pre = pre.trim();
+        let (var_part, op) = if let Some(v) = pre.strip_suffix("+=") {
+            (v, b'+')
+        } else if let Some(v) = pre.strip_suffix("-=") {
+            (v, b'-')
+        } else if let Some(v) = pre.strip_suffix("*=") {
+            (v, b'*')
+        } else if let Some(v) = pre.strip_suffix("/=") {
+            (v, b'/')
+        } else if let Some(v) = pre.strip_suffix("%=") {
+            (v, b'%')
+        } else if let Some(v) = pre.strip_suffix('=') {
+            if matches!(v.as_bytes().last(), Some(b'=' | b'!' | b'<' | b'>' | b'&' | b'^' | b'|')) {
+                return None;
+            }
+            (v, b'=')
+        } else {
+            return None;
+        };
+        let var = var_part.trim();
+        let vb = var.as_bytes();
+        if vb.is_empty()
+            || !(vb[0].is_ascii_alphabetic() || vb[0] == b'_')
+            || !vb[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || may_be_special_read(var)
+            || matches!(var, "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "SHELLOPTS" | "BASHOPTS")
+        {
+            return None;
+        }
+        let rhs = self.try_param_as_i64(pe)?;
+        if matches!(op, b'/' | b'%') && rhs == 0 {
+            return None;
+        }
+        let old = match self.lookup_raw(var) {
+            Some(v) => {
+                if v.readonly || v.nref || v.case != 0 {
+                    return None;
+                }
+                if op == b'=' {
+                    0
+                } else if v.unset {
+                    if self.opts.nounset {
+                        return None;
+                    }
+                    0
+                } else {
+                    match &v.val {
+                        Value::Int(n) => *n,
+                        Value::Str(s) => {
+                            if s.trim().is_empty() {
+                                0
+                            } else {
+                                crate::arith::plain_int(s)?
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            None => {
+                if op != b'=' && self.opts.nounset {
+                    return None;
+                }
+                0
+            }
+        };
+        if matches!(op, b'/' | b'%') && old == i64::MIN && rhs == -1 {
+            return None;
+        }
+        let nv = match op {
+            b'=' => rhs,
+            b'+' => old.wrapping_add(rhs),
+            b'-' => old.wrapping_sub(rhs),
+            b'*' => old.wrapping_mul(rhs),
+            b'/' => old.wrapping_div(rhs),
+            b'%' => old.wrapping_rem(rhs),
+            _ => unreachable!(),
+        };
+        self.set_var_int(var, nv).ok()?;
+        Some(nv)
+    }
+
+    /// Zero-parse fast path for `$(( $param op CONST ))` / `$(( ${m[$k]:-0} + 1 ))` / `$(( CONST op $param ))`.
+    fn try_fast_param_arith_word(&self, w: &Word) -> Option<i64> {
+        if self.has_nref {
+            return None;
+        }
+        let apply_op = |lhs: i64, op: u8, rhs: i64| -> Option<i64> {
+            match op {
+                b'+' => Some(lhs.wrapping_add(rhs)),
+                b'-' => Some(lhs.wrapping_sub(rhs)),
+                b'*' => Some(lhs.wrapping_mul(rhs)),
+                b'/' if rhs != 0 && !(lhs == i64::MIN && rhs == -1) => Some(lhs.wrapping_div(rhs)),
+                b'%' if rhs != 0 && !(lhs == i64::MIN && rhs == -1) => Some(lhs.wrapping_rem(rhs)),
+                _ => None,
+            }
+        };
+        let tail_opt: Option<(&ParamExp, &str)> = match w.parts.as_slice() {
+            [WordPart::Param(pe), WordPart::Lit(tail)] => Some((pe, tail.as_str())),
+            [WordPart::Lit(lead), WordPart::Param(pe), WordPart::Lit(tail)] if lead.trim().is_empty() => {
+                Some((pe, tail.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((pe, tail)) = tail_opt {
+            let t = tail.trim();
+            let tb = t.as_bytes();
+            if tb.len() >= 2 && matches!(tb[0], b'+' | b'-' | b'*' | b'/' | b'%') {
+                let op = tb[0];
+                let next = tb[1];
+                if next == b'=' || next == op {
+                    return None;
+                }
+                let rhs = crate::arith::plain_int(t[1..].trim())?;
+                let lhs = self.try_param_as_i64(pe)?;
+                return apply_op(lhs, op, rhs);
+            }
+        }
+        None
+    }
+
     /// The `(( ))` command and the three parts of `for (( ; ; ))`: like bash, an evaluation
     /// error there (readonly variable, division by 0, bad syntax) prints the message and
     /// makes the command fail with status 1 (`None`) instead of ending the script. An
     /// expansion error, and `set -u` on an unset name, still go the fatal way as before.
     pub fn arith_cmd(&mut self, w: &Word, io: &Io) -> R<Option<i64>> {
+        if let Some(v) = self.try_fast_param_arith_cmd(w) {
+            return Ok(Some(v));
+        }
         let owned;
         let s: &str = match w.parts.as_slice() {
             [WordPart::Lit(t)] => t.as_str(),
@@ -2901,6 +3528,9 @@ impl Shell {
     }
 
     pub fn arith_word(&mut self, w: &Word, io: &Io) -> R<i64> {
+        if let Some(v) = self.try_fast_param_arith_word(w) {
+            return Ok(v);
+        }
         // `(( i < 10 ))`: plain text needs no expansion - evaluate it in place, no copy
         let owned;
         let s: &str = match w.parts.as_slice() {
@@ -2952,6 +3582,42 @@ impl Shell {
         }
     }
 
+    /// Zero-allocation helper reading a plain decimal literal or scalar integer variable from a `Word`.
+    /// Used by `[[ $i -gt N ]]` and `[ "$i" -gt N ]` hot loops.
+    fn try_word_as_i64(&self, w: &Word, allow_unquoted_var: bool) -> Option<i64> {
+        match w.parts.as_slice() {
+            [WordPart::Lit(s)] | [WordPart::SQ(s)] => crate::arith::plain_int(s),
+            [WordPart::DQ(inner)] => match inner.as_slice() {
+                [WordPart::SQ(s)] | [WordPart::Lit(s)] => crate::arith::plain_int(s),
+                [WordPart::Param(pe)]
+                    if matches!(pe.sub, Subscript::None)
+                        && matches!(pe.op, ParamOp::Plain)
+                        && !(may_be_special_read(&pe.name) && is_special_arith_var(&pe.name)) =>
+                {
+                    match self.lookup_raw(&pe.name) {
+                        Some(Var { val: Value::Int(n), unset: false, .. }) => Some(*n),
+                        Some(Var { val: Value::Str(s), unset: false, .. }) => crate::arith::plain_int(s),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            [WordPart::Param(pe)]
+                if allow_unquoted_var
+                    && matches!(pe.sub, Subscript::None)
+                    && matches!(pe.op, ParamOp::Plain)
+                    && !(may_be_special_read(&pe.name) && is_special_arith_var(&pe.name)) =>
+            {
+                match self.lookup_raw(&pe.name) {
+                    Some(Var { val: Value::Int(n), unset: false, .. }) => Some(*n),
+                    Some(Var { val: Value::Str(s), unset: false, .. }) => crate::arith::plain_int(s),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn eval_cond(&mut self, e: &CondExpr, io: &Io) -> R<Option<bool>> {
         Ok(Some(match e {
             CondExpr::And(a, b) => match self.eval_cond(a, io)? {
@@ -2982,6 +3648,18 @@ impl Shell {
                 builtins::test_unary(self, op, &v)
             }
             CondExpr::Binary(op, a, b) => {
+                if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") && !self.has_nref {
+                    if let (Some(li), Some(ri)) = (self.try_word_as_i64(a, true), self.try_word_as_i64(b, true)) {
+                        return Ok(Some(match op.as_str() {
+                            "-eq" => li == ri,
+                            "-ne" => li != ri,
+                            "-lt" => li < ri,
+                            "-le" => li <= ri,
+                            "-gt" => li > ri,
+                            _ => li >= ri,
+                        }));
+                    }
+                }
                 if matches!(op.as_str(), "==" | "=" | "!=") && !self.has_nref {
                     if let [WordPart::Param(pe)] = a.parts.as_slice() {
                         if matches!(pe.sub, Subscript::None)
@@ -3192,9 +3870,9 @@ impl Shell {
                         && !a.append
                         && a.name != "OPTIND"
                         && a.name != "FUNCNEST"
-                        && !self.locals[top_idx].contains_key(&a.name)
+                        && !self.locals[top_idx].as_ref().is_some_and(|f| f.contains_key(&a.name))
                         && !self.globals.contains_key(&a.name)
-                        && !self.locals[..top_idx].iter().any(|f| f.contains_key(&a.name))
+                        && !self.locals[..top_idx].iter().flatten().any(|f| f.contains_key(&a.name))
                     {
                         if let AssignValue::Scalar(w) = &a.value {
                             let val_opt = match w.parts.as_slice() {
@@ -3217,7 +3895,10 @@ impl Shell {
                                 Some(v) => v,
                                 None => self.expand_nosplit(w, io)?,
                             };
-                            self.locals[top_idx].insert(a.name.clone(), Var::new(val));
+                            let top = self.locals[top_idx].get_or_insert_with(|| {
+                                FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default()
+                            });
+                            top.insert(a.name.clone(), Var::new(val));
                             continue;
                         }
                     }
@@ -3348,6 +4029,105 @@ impl Shell {
                         self.last_arg.clear();
                         self.last_arg.push_str(cmd);
                         return Ok(if cmd == "false" { 1 } else { 0 });
+                    }
+                }
+            }
+            // Zero-allocation fast path for common `[ LHS OP RHS ]` / `test LHS OP RHS` integer/string checks.
+            if !self.has_nref && sc.words.len() >= 3 && sc.words.len() <= 5 {
+                if let [WordPart::Lit(cmd)] = sc.words[0].parts.as_slice() {
+                    let is_bracket = cmd == "[";
+                    if (is_bracket || cmd == "test")
+                        && (self.funcs.is_empty() || !self.funcs.contains_key(cmd.as_str()))
+                        && (!is_bracket || matches!(sc.words.last().unwrap().parts.as_slice(), [WordPart::Lit(t)] if t == "]"))
+                    {
+                        let targs = if is_bracket {
+                            &sc.words[1..sc.words.len() - 1]
+                        } else {
+                            &sc.words[1..]
+                        };
+                        let default_ifs = self.lookup_raw("IFS").is_none();
+                        if targs.len() == 3 {
+                            if let [WordPart::Lit(op)] = targs[1].parts.as_slice() {
+                                if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
+                                    if let (Some(li), Some(ri)) = (
+                                        self.try_word_as_i64(&targs[0], default_ifs),
+                                        self.try_word_as_i64(&targs[2], default_ifs),
+                                    ) {
+                                        let ok = match op.as_str() {
+                                            "-eq" => li == ri,
+                                            "-ne" => li != ri,
+                                            "-lt" => li < ri,
+                                            "-le" => li <= ri,
+                                            "-gt" => li > ri,
+                                            _ => li >= ri,
+                                        };
+                                        self.last_arg.clear();
+                                        if is_bracket {
+                                            self.last_arg.push(']');
+                                        } else {
+                                            let mut b = [0u8; 24];
+                                            let mut mag = ri.unsigned_abs();
+                                            let mut pos = 24;
+                                            if mag == 0 {
+                                                pos -= 1;
+                                                b[pos] = b'0';
+                                            } else {
+                                                while mag > 0 {
+                                                    pos -= 1;
+                                                    b[pos] = b'0' + (mag % 10) as u8;
+                                                    mag /= 10;
+                                                }
+                                            }
+                                            if ri < 0 {
+                                                pos -= 1;
+                                                b[pos] = b'-';
+                                            }
+                                            self.last_arg.push_str(std::str::from_utf8(&b[pos..]).unwrap());
+                                        }
+                                        return Ok(if ok { 0 } else { 1 });
+                                    }
+                                }
+                            }
+                        } else if targs.len() == 2 {
+                            if let [WordPart::Lit(op)] = targs[0].parts.as_slice() {
+                                if op == "-z" || op == "-n" {
+                                    let empty_opt: Option<(bool, Option<&str>)> = match targs[1].parts.as_slice() {
+                                        [WordPart::DQ(inner)] => match inner.as_slice() {
+                                            [] => Some((true, Some(""))),
+                                            [WordPart::SQ(s)] | [WordPart::Lit(s)] => Some((s.is_empty(), Some(s.as_str()))),
+                                            [WordPart::Param(pe)]
+                                                if matches!(pe.sub, Subscript::None)
+                                                    && matches!(pe.op, ParamOp::Plain)
+                                                    && !may_be_special_read(&pe.name) =>
+                                            {
+                                                match self.lookup_raw(&pe.name) {
+                                                    Some(Var { val: Value::Str(s), unset: false, .. }) => {
+                                                        Some((s.is_empty(), if is_bracket { None } else { Some(s.as_str()) }))
+                                                    }
+                                                    Some(Var { val: Value::Int(_), unset: false, .. }) if is_bracket => {
+                                                        Some((false, None))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    };
+                                    if let Some((is_emp, last_s)) = empty_opt {
+                                        let ok = if op == "-z" { is_emp } else { !is_emp };
+                                        let last_copy = last_s.map(|s| s.to_owned());
+                                        self.last_arg.clear();
+                                        if is_bracket {
+                                            self.last_arg.push(']');
+                                        } else if let Some(ls) = last_copy {
+                                            self.last_arg.push_str(&ls);
+                                        }
+                                        return Ok(if ok { 0 } else { 1 });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3518,9 +4298,46 @@ impl Shell {
                 if !fname.as_bytes().iter().any(|&b| matches!(b, b'{' | b'*' | b'?' | b'[' | b'~')) {
                     if let Some(entry) = self.funcs.get(fname).cloned() {
                         let mut pos = POS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-                        pos.clear();
-                        if sc.words.len() > 1 {
+                        if sc.words.len() == 2 && !self.has_nref {
+                            let mut fast_pushed = false;
+                            let (pe_opt, quoted) = match sc.words[1].parts.as_slice() {
+                                [WordPart::Param(pe)] => (Some(pe), false),
+                                [WordPart::DQ(inner)] => match inner.as_slice() {
+                                    [WordPart::Param(pe)] => (Some(pe), true),
+                                    _ => (None, true),
+                                },
+                                _ => (None, false),
+                            };
+                            if let Some(pe) = pe_opt {
+                                if matches!(pe.sub, Subscript::None)
+                                    && matches!(pe.op, ParamOp::Plain)
+                                    && !may_be_special_read(&pe.name)
+                                    && (quoted || self.ifs_str() == " \t\n")
+                                {
+                                    if let Some(Var { val: Value::Int(n), unset: false, .. }) = self.lookup(&pe.name) {
+                                        let mut nb = [0u8; 24];
+                                        let len = fmt_i64_bytes(*n, &mut nb);
+                                        let ns = std::str::from_utf8(&nb[..len]).unwrap();
+                                        if let Some(first) = pos.first_mut() {
+                                            first.clear();
+                                            first.push_str(ns);
+                                            pos.truncate(1);
+                                        } else {
+                                            pos.push(ns.to_owned());
+                                        }
+                                        fast_pushed = true;
+                                    }
+                                }
+                            }
+                            if !fast_pushed {
+                                pos.clear();
+                                self.expand_words_into(&sc.words[1..], io, &mut pos)?;
+                            }
+                        } else if sc.words.len() > 1 {
+                            pos.clear();
                             self.expand_words_into(&sc.words[1..], io, &mut pos)?;
+                        } else {
+                            pos.clear();
                         }
                         self.last_arg.clear();
                         self.last_arg.push_str(pos.last().map_or(fname.as_str(), String::as_str));
@@ -3711,7 +4528,7 @@ impl Shell {
             return Ok(vec![(a.name.clone(), v)]);
         }
         let frame = FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        self.locals.push(frame);
+        self.locals.push(Some(frame));
         let mut temps = Vec::with_capacity(assigns.len());
         let res: R<()> = (|| {
             for a in assigns {
@@ -3719,7 +4536,7 @@ impl Shell {
                     AssignValue::Scalar(w) => self.expand_nosplit(w, io)?,
                     AssignValue::Array(ws) => self.expand_words(ws, io)?.join(" "),
                 };
-                if let Some(f) = self.locals.last_mut() {
+                if let Some(Some(f)) = self.locals.last_mut() {
                     let mut var = Var::new(v.clone());
                     var.exported = true;
                     f.insert(a.name.clone(), var);
@@ -3818,7 +4635,7 @@ impl Shell {
             var.exported = true;
             frame.insert(k, var);
         }
-        self.locals.push(frame);
+        self.locals.push(Some(frame));
         let prev_tf = std::mem::replace(&mut self.temp_frame, true);
         let r = f(self);
         self.temp_frame = prev_tf;
@@ -3827,7 +4644,7 @@ impl Shell {
     }
 
     fn release_frame(&mut self) {
-        if let Some(mut f) = self.locals.pop() {
+        if let Some(Some(mut f)) = self.locals.pop() {
             if f.capacity() <= 64 {
                 f.clear();
                 FRAME_POOL.with(|p| {
@@ -3895,8 +4712,17 @@ impl Shell {
 
     pub fn call_function(&mut self, name: &str, entry: Arc<FuncEntry>, argv: &[String], io: &Io) -> R<i32> {
         let mut pos = POS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        pos.clear();
-        pos.extend_from_slice(&argv[1..]);
+        let src = &argv[1..];
+        let reuse = pos.len().min(src.len());
+        for i in 0..reuse {
+            pos[i].clear();
+            pos[i].push_str(&src[i]);
+        }
+        if src.len() > reuse {
+            pos.extend_from_slice(&src[reuse..]);
+        } else {
+            pos.truncate(src.len());
+        }
         self.call_function_owned(name, entry, pos, io)
     }
 
@@ -3921,16 +4747,39 @@ impl Shell {
         let saved_pos_replaced = std::mem::replace(&mut self.pos_replaced, false);
         let saved_optind_local = std::mem::replace(&mut self.optind_local, false);
         let saved_getopts_sub = self.getopts_sub;
-        // reuse an emptied local-variable table (keeps its allocation) instead of a new one per call
-        let frame = FRAME_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        self.locals.push(frame);
+        // Lazy local frame: `None` skips TLS `FRAME_POOL` access and empty-HashMap lookups for functions with no locals.
+        self.locals.push(None);
         self.func_depth += 1;
         self.call_frames.push(CallFrame::Func { entry: Arc::clone(&entry), call_line: self.line });
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
         let outer_opts = self.local_opts.take();
         let r = if self.traps.is_empty() {
             let entry_ft = self.opts.functrace;
-            let mut r = self.run_command(&entry.body, io);
+            // Fast path for single-statement `{ cmd; }` function bodies when no traps/errexit/xtrace/io_dirty.
+            let mut r = if !self.opts.errexit && !self.opts.xtrace && self.io_dirty == 0 {
+                if let Command::Compound(Compound::Brace(prog), redirs) = &*entry.body {
+                    if redirs.is_empty()
+                        && prog.items.len() == 1
+                        && !prog.items[0].background
+                        && prog.items[0].cmd.rest.is_empty()
+                        && !prog.items[0].cmd.first.negate
+                        && prog.items[0].cmd.first.time.is_none()
+                        && prog.items[0].cmd.first.cmds.len() == 1
+                    {
+                        self.run_stage(&prog.items[0].cmd.first.cmds[0], io).map(|(st, _)| {
+                            self.set_pipestatus(&[st]);
+                            self.status = st;
+                            st
+                        })
+                    } else {
+                        self.run_command(&entry.body, io)
+                    }
+                } else {
+                    self.run_command(&entry.body, io)
+                }
+            } else {
+                self.run_command(&entry.body, io)
+            };
             if !self.traps.is_empty() {
                 self.finish_func_traps(entry_ft, &mut r, io);
             }
@@ -3952,7 +4801,11 @@ impl Shell {
         self.pos_replaced = saved_pos_replaced;
         let mut finished_pos = std::mem::replace(&mut self.pos, saved);
         if finished_pos.capacity() <= 32 {
-            finished_pos.clear();
+            finished_pos.truncate(4);
+            finished_pos.retain(|s| s.capacity() <= 64);
+            for s in &mut finished_pos {
+                s.clear();
+            }
             POS_POOL.with(|p| {
                 let mut p = p.borrow_mut();
                 if p.len() < 16 {
@@ -3998,8 +4851,11 @@ impl Shell {
         // Remembered lookups (like bash's `hash`): a PATH search costs one file-system probe per
         // directory and per PATHEXT extension, hundreds on Windows. A hit is re-checked with a
         // single probe; the table is dropped when PATH (or, for relative entries, the cwd) changes.
-        if let Some(p) = cmd_cache_get(&pathv, &self.cwd, name) {
-            return Resolved::Path(p);
+        if let Some(cached) = cmd_cache_get(&pathv, &self.cwd, name) {
+            return match cached {
+                Some(p) => Resolved::Path(p),
+                None => Resolved::Applet,
+            };
         }
         for dir in split_path_list(&pathv) {
             if dir.is_empty() {
@@ -4007,11 +4863,14 @@ impl Shell {
             }
             let d = path::resolve(&self.cwd, &dir);
             if let Some(f) = find_exe_variant(&d.join(name), self) {
-                cmd_cache_put(&pathv, &self.cwd, name, &f);
+                cmd_cache_put(&pathv, &self.cwd, name, Some(&f));
                 return Resolved::Path(f);
             }
         }
         if applets::has(name) {
+            if applets::path_first(name) {
+                cmd_cache_put(&pathv, &self.cwd, name, None);
+            }
             return Resolved::Applet;
         }
         if (name == "sh" || name == "bash") && std::env::var("FLASH_SH_SELF_SH").as_deref() != Ok("0") {
@@ -4466,32 +5325,182 @@ impl Shell {
                         let n = self.arith_word(aw, io)?;
                         return Ok(self.set_var_int_scoped(&a.name, n, global));
                     }
-                    // Zero-allocation fast path for `y=${x##*/}` / `z=${y%.*}` on short scalar strings.
+                    // Zero-allocation fast path for `k="prefix$((arith))"` (e.g. `k="k$((i%100))"`).
                     if !global && !self.has_nref {
-                        if let [WordPart::Param(pe)] = w.parts.as_slice() {
-                            if matches!(pe.sub, Subscript::None)
-                                && matches!(pe.op, ParamOp::RemPrefix(..) | ParamOp::RemSuffix(..))
-                                && !may_be_special_read(&pe.name)
-                            {
-                                let mut stack = [0u8; 128];
-                                let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
-                                    self.lookup(&pe.name)
-                                {
-                                    crate::expand::try_fast_strip_bounds(src, &pe.op).and_then(|(lo, hi)| {
-                                        let len = hi - lo;
-                                        if len <= stack.len() {
-                                            stack[..len].copy_from_slice(&src.as_bytes()[lo..hi]);
-                                            Some(len)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                } else {
-                                    None
-                                };
-                                if let Some(len) = slice_len {
-                                    let s = std::str::from_utf8(&stack[..len]).unwrap();
+                        if let [WordPart::DQ(inner)] = w.parts.as_slice() {
+                            if let [WordPart::Lit(pre), WordPart::Arith(aw)] = inner.as_slice() {
+                                if pre.len() <= 96 {
+                                    let n = self.arith_word(aw, io)?;
+                                    let mut stack = [0u8; 128];
+                                    stack[..pre.len()].copy_from_slice(pre.as_bytes());
+                                    let mut nb = [0u8; 24];
+                                    let nlen = fmt_i64_bytes(n, &mut nb);
+                                    stack[pre.len()..pre.len() + nlen].copy_from_slice(&nb[..nlen]);
+                                    let s = std::str::from_utf8(&stack[..pre.len() + nlen]).unwrap();
                                     return Ok(self.set_var_str(&a.name, s));
+                                }
+                            }
+                        }
+                    }
+                    // Zero-allocation fast paths for `y=${x##*/}`, `z=${y%.*}`, `t=${s//pat/rep}`,
+                    // and `t=pre${s//pat/rep}suf` (unquoted or double-quoted).
+                    if !global && !self.has_nref {
+                        let parts_slice: &[WordPart] = match w.parts.as_slice() {
+                            [WordPart::DQ(inner)] => inner.as_slice(),
+                            other => other,
+                        };
+                        let (pre_s, pe_opt, suf_s): (&str, Option<&ParamExp>, &str) = match parts_slice {
+                            [WordPart::Param(pe)] => ("", Some(pe), ""),
+                            [WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => ("", Some(pe), suf.as_str()),
+                            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe)] => (pre.as_str(), Some(pe), ""),
+                            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => {
+                                (pre.as_str(), Some(pe), suf.as_str())
+                            }
+                            _ => ("", None, ""),
+                        };
+                        if let Some(pe) = pe_opt {
+                            if matches!(pe.sub, Subscript::None) && !may_be_special_read(&pe.name) {
+                                if pre_s.is_empty() && suf_s.is_empty() && matches!(pe.op, ParamOp::RemPrefix(..) | ParamOp::RemSuffix(..)) {
+                                    let mut stack = [0u8; 128];
+                                    let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
+                                        self.lookup(&pe.name)
+                                    {
+                                        crate::expand::try_fast_strip_bounds(src, &pe.op).and_then(|(lo, hi)| {
+                                            let len = hi - lo;
+                                            if len <= stack.len() {
+                                                stack[..len].copy_from_slice(&src.as_bytes()[lo..hi]);
+                                                Some(len)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(len) = slice_len {
+                                        let s = std::str::from_utf8(&stack[..len]).unwrap();
+                                        return Ok(self.set_var_str(&a.name, s));
+                                    }
+                                } else if !self.opts.nocasematch
+                                    && matches!(pe.op, ParamOp::Replace(..))
+                                    && pre_s.len() + suf_s.len() < 256
+                                {
+                                    let mut stack = [0u8; 256];
+                                    let pre_b = pre_s.as_bytes();
+                                    let suf_b = suf_s.as_bytes();
+                                    stack[..pre_b.len()].copy_from_slice(pre_b);
+                                    let avail = stack.len() - pre_b.len() - suf_b.len();
+                                    let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
+                                        self.lookup(&pe.name)
+                                    {
+                                        crate::expand::try_fast_replace_into(
+                                            src,
+                                            &pe.op,
+                                            &mut stack[pre_b.len()..pre_b.len() + avail],
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(mid_len) = slice_len {
+                                        let end_mid = pre_b.len() + mid_len;
+                                        stack[end_mid..end_mid + suf_b.len()].copy_from_slice(suf_b);
+                                        let s = std::str::from_utf8(&stack[..end_mid + suf_b.len()]).unwrap();
+                                        return Ok(self.set_var_str(&a.name, s));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if a.index.is_none() && a.append && !global && !self.has_nref {
+                    // Zero-allocation in-place append for `s+="lit"` / `s+='lit'` / `s+=lit`.
+                    let lit_opt: Option<&str> = match w.parts.as_slice() {
+                        [] => Some(""),
+                        [WordPart::Lit(t)] | [WordPart::SQ(t)] => Some(t.as_str()),
+                        [WordPart::DQ(inner)] => match inner.as_slice() {
+                            [] => Some(""),
+                            [WordPart::SQ(t)] | [WordPart::Lit(t)] => Some(t.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(lit) = lit_opt {
+                        let is_special = a.name.len() >= 4
+                            && matches!(a.name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
+                            && matches!(
+                                a.name.as_str(),
+                                "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "SHELLOPTS" | "BASHOPTS"
+                            );
+                        if !is_special {
+                            let allexport = self.opts.allexport;
+                            if let Some(v) = self.binding_mut(&a.name, false) {
+                                if !v.readonly && !v.integer && v.case == 0 {
+                                    if let Value::Str(s) = &mut v.val {
+                                        if v.unset {
+                                            s.clear();
+                                            v.unset = false;
+                                        }
+                                        s.push_str(lit);
+                                        if allexport {
+                                            v.exported = true;
+                                        }
+                                        return Ok(Ok(()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Zero-allocation in-place associative-array update for `m[$k]=$(( ... ))`.
+                if !global && !a.append && !self.has_nref {
+                    if let (Some(idx), [WordPart::Arith(aw)]) = (&a.index, w.parts.as_slice()) {
+                        let is_assoc = matches!(self.lookup(&a.name).map(|v| &v.val), Some(Value::Assoc(_)));
+                        if is_assoc {
+                            let mut kbuf = [0u8; 128];
+                            let klen: Option<usize> = match idx.parts.as_slice() {
+                                [WordPart::Lit(t)] | [WordPart::SQ(t)] if !t.is_empty() && t.len() <= kbuf.len() => {
+                                    kbuf[..t.len()].copy_from_slice(t.as_bytes());
+                                    Some(t.len())
+                                }
+                                [WordPart::Param(kp)]
+                                    if matches!(kp.sub, Subscript::None)
+                                        && matches!(kp.op, ParamOp::Plain)
+                                        && !may_be_special_read(&kp.name) =>
+                                {
+                                    match self.lookup(&kp.name) {
+                                        Some(Var { val: Value::Str(s), unset: false, .. })
+                                            if !s.is_empty() && s.len() <= kbuf.len() =>
+                                        {
+                                            kbuf[..s.len()].copy_from_slice(s.as_bytes());
+                                            Some(s.len())
+                                        }
+                                        Some(Var { val: Value::Int(n), unset: false, .. }) => {
+                                            Some(fmt_i64_bytes(*n, &mut kbuf))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(kl) = klen {
+                                let n = self.arith_word(aw, io)?;
+                                let mut nbuf = [0u8; 24];
+                                let nl = fmt_i64_bytes(n, &mut nbuf);
+                                let key_s = std::str::from_utf8(&kbuf[..kl]).unwrap();
+                                let num_s = std::str::from_utf8(&nbuf[..nl]).unwrap();
+                                if let Some(var) = self.lookup_mut_raw(&a.name) {
+                                    if !var.readonly && !var.integer && var.case == 0 {
+                                        if let Value::Assoc(m) = &mut var.val {
+                                            if let Some(slot) = m.get_mut(key_s) {
+                                                slot.clear();
+                                                slot.push_str(num_s);
+                                            } else {
+                                                m.insert(key_s.to_owned(), num_s.to_owned());
+                                            }
+                                            var.unset = false;
+                                            return Ok(Ok(()));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4506,7 +5515,11 @@ impl Shell {
                             if let Some(var) = self.lookup_mut_raw(&a.name) {
                                 if !var.readonly && !var.integer && var.case == 0 {
                                     if let Value::Assoc(m) = &mut var.val {
-                                        m.insert(key, v);
+                                        if let Some(slot) = m.get_mut(&key) {
+                                            *slot = v;
+                                        } else {
+                                            m.insert(key, v);
+                                        }
                                         var.unset = false;
                                         return Ok(Ok(()));
                                     }
@@ -4561,6 +5574,9 @@ impl Shell {
                         None => return Ok(Ok(())),
                     };
                     if is_ro { return Ok(Err(err_readonly(&a.name))); }
+                    if a.name == "PIPESTATUS" {
+                        self.pipestatus_zero = false;
+                    }
                     if let Some(var) = self.binding_mut(&a.name, global) {
                         if let Value::Assoc(map) = &mut var.val {
                             if !a.append { *map = AMap::default(); }
@@ -4630,6 +5646,9 @@ impl Shell {
                             _ => val,
                         };
                         m.insert(idx, val);
+                    }
+                    if a.name == "PIPESTATUS" {
+                        self.pipestatus_zero = false;
                     }
                     if let Some(var) = self.binding_mut(&a.name, global) {
                         var.val = Value::Arr(m);
@@ -4719,6 +5738,9 @@ impl Shell {
                         match self.eval_int_val(&v, elem_append, old.as_deref()) {
                             Ok(s) => s,
                             Err(e) => {
+                                if a.name == "PIPESTATUS" {
+                                    self.pipestatus_zero = false;
+                                }
                                 if let Some(var) = self.binding_mut(&a.name, global) {
                                     var.val = Value::Arr(m);
                                     var.unset = false;
@@ -4738,6 +5760,9 @@ impl Shell {
                     };
                     m.insert(idx, v);
                     next = idx + 1;
+                }
+                if a.name == "PIPESTATUS" {
+                    self.pipestatus_zero = false;
                 }
                 if let Some(v) = self.binding_mut(&a.name, global) {
                     v.val = Value::Arr(m);
@@ -4852,6 +5877,7 @@ impl Shell {
         self.status = st;
         self.line = line;
         if let Some(ps) = saved_ps {
+            self.pipestatus_zero = false;
             self.globals.insert("PIPESTATUS".into(), ps);
         }
         match r {
@@ -4964,6 +5990,28 @@ thread_local! {
         std::cell::RefCell::new(crate::applets::grep::BoundedReCache::new(1024));
 }
 
+#[inline]
+fn fmt_i64_bytes(n: i64, dst: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 24];
+    let mut v = n.unsigned_abs();
+    let mut pos = tmp.len();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    let len = tmp.len() - pos;
+    dst[..len].copy_from_slice(&tmp[pos..]);
+    len
+}
+
 fn cond_glob_get(raw: &str, nocase: bool) -> std::rc::Rc<crate::pattern::Pattern> {
     COND_GLOB_CACHE.with(|c| {
         if let Some(hit) = c.borrow().get(raw, nocase) {
@@ -4976,6 +6024,39 @@ fn cond_glob_get(raw: &str, nocase: bool) -> std::rc::Rc<crate::pattern::Pattern
         c.borrow_mut().insert(raw, nocase, rc.clone());
         rc
     })
+}
+
+#[inline]
+fn fast_case_lit_match(subject: &str, pat: &str, extglob: bool) -> Option<bool> {
+    let pb = pat.as_bytes();
+    if pb == b"*" {
+        return Some(true);
+    }
+    let has_meta = |s: &[u8]| {
+        s.iter().any(|&b| {
+            matches!(b, b'*' | b'?' | b'[' | b'\\') || (extglob && b == b'(')
+        })
+    };
+    if !has_meta(pb) {
+        return Some(subject == pat);
+    }
+    if pb[0] == b'*' {
+        let rest = &pb[1..];
+        if !rest.is_empty() && rest[rest.len() - 1] == b'*' {
+            let mid = &rest[..rest.len() - 1];
+            if !has_meta(mid) {
+                return Some(mid.is_empty() || memchr::memmem::find(subject.as_bytes(), mid).is_some());
+            }
+        } else if !has_meta(rest) {
+            return Some(subject.as_bytes().ends_with(rest));
+        }
+    } else if pb[pb.len() - 1] == b'*' {
+        let pre = &pb[..pb.len() - 1];
+        if !has_meta(pre) {
+            return Some(subject.as_bytes().starts_with(pre));
+        }
+    }
+    None
 }
 
 fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
@@ -5438,7 +6519,8 @@ pub fn spawn_with_io(cmd: &mut std::process::Command, io: &Io) -> std::io::Resul
 struct CmdCache {
     path: String,
     cwd: PathBuf,
-    map: Vec<(String, PathBuf)>,
+    /// `Some(path)` = cached external executable on PATH; `None` = cached `path_first` applet fallback.
+    map: Vec<(String, Option<PathBuf>)>,
 }
 
 static CMD_CACHE: Mutex<Option<CmdCache>> = Mutex::new(None);
@@ -5447,21 +6529,26 @@ fn path_has_relative(pathv: &str) -> bool {
     split_path_list(pathv).iter().any(|d| d.is_empty() || !(d.starts_with('/') || std::path::Path::new(d).is_absolute()))
 }
 
-fn cmd_cache_get(pathv: &str, cwd: &std::path::Path, name: &str) -> Option<PathBuf> {
+fn cmd_cache_get(pathv: &str, cwd: &std::path::Path, name: &str) -> Option<Option<PathBuf>> {
     let g = CMD_CACHE.lock().ok()?;
     let c = g.as_ref()?;
     if c.path != pathv || (c.cwd != cwd && path_has_relative(pathv)) {
         return None;
     }
-    let (_, p) = c.map.iter().find(|(k, _)| k == name)?;
-    if p.is_file() {
-        Some(p.clone())
-    } else {
-        None
+    let (_, entry) = c.map.iter().find(|(k, _)| k == name)?;
+    match entry {
+        Some(p) => {
+            if p.is_file() {
+                Some(Some(p.clone()))
+            } else {
+                None
+            }
+        }
+        None => Some(None),
     }
 }
 
-fn cmd_cache_put(pathv: &str, cwd: &std::path::Path, name: &str, p: &std::path::Path) {
+fn cmd_cache_put(pathv: &str, cwd: &std::path::Path, name: &str, p: Option<&std::path::Path>) {
     if let Ok(mut g) = CMD_CACHE.lock() {
         let fresh = match g.as_ref() {
             Some(c) => c.path != pathv || c.cwd != cwd,
@@ -5471,10 +6558,11 @@ fn cmd_cache_put(pathv: &str, cwd: &std::path::Path, name: &str, p: &std::path::
             *g = Some(CmdCache { path: pathv.to_string(), cwd: cwd.to_path_buf(), map: Vec::new() });
         }
         if let Some(c) = g.as_mut() {
+            let val = p.map(|x| x.to_path_buf());
             if let Some(slot) = c.map.iter_mut().find(|(k, _)| k == name) {
-                slot.1 = p.to_path_buf();
+                slot.1 = val;
             } else {
-                c.map.push((name.to_string(), p.to_path_buf()));
+                c.map.push((name.to_string(), val));
             }
         }
     }

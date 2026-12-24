@@ -1121,6 +1121,377 @@ fn binop(op: &str, l: i64, r: i64) -> Result<i64, &'static str> {
     })
 }
 
+/// Compact stack-machine opcodes for pure-integer `for ((...)); do ((...)); done` loops
+/// evaluated directly on a local `[i64; 8]` register file (zero HashMap lookups per iteration).
+#[derive(Clone, Copy, Debug)]
+enum RegOp {
+    Push(i64),
+    Load(u8),
+    Store(u8),
+    PreInc(u8),
+    PostInc(u8),
+    PreDec(u8),
+    PostDec(u8),
+    Neg,
+    Not,
+    BitNot,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Pop,
+    Jump(u32),
+    JumpIfZero(u32),
+    JumpIfNonZero(u32),
+}
+
+pub struct RegLoop {
+    pub vars: Vec<String>,
+    pub cond_written: u8,
+    pub iter_written: u8,
+    cond_ops: Vec<RegOp>,
+    step_ops: Option<Vec<RegOp>>,
+    body_ops: Option<Vec<RegOp>>,
+}
+
+fn reg_special_var(name: &str) -> bool {
+    matches!(
+        name,
+        "RANDOM" | "SRANDOM" | "EPOCHSECONDS" | "EPOCHREALTIME" | "_" | "SECONDS" | "LINENO"
+        | "BASHPID" | "BASH_SUBSHELL" | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO"
+        | "SHELLOPTS" | "BASHOPTS" | "DIRSTACK" | "BASH_EXECUTION_STRING"
+        | "OPTIND" | "PATH" | "IFS" | "FUNCNEST"
+    )
+}
+
+fn intern_reg(vars: &mut Vec<String>, name: &str) -> Option<u8> {
+    if reg_special_var(name) {
+        return None;
+    }
+    if let Some(pos) = vars.iter().position(|v| v == name) {
+        return Some(pos as u8);
+    }
+    if vars.len() >= 8 {
+        return None;
+    }
+    let idx = vars.len() as u8;
+    vars.push(name.to_string());
+    Some(idx)
+}
+
+fn bin_to_reg_op(op: &str) -> Option<RegOp> {
+    Some(match op {
+        "+" => RegOp::Add,
+        "-" => RegOp::Sub,
+        "*" => RegOp::Mul,
+        "/" => RegOp::Div,
+        "%" => RegOp::Mod,
+        "**" => RegOp::Pow,
+        "<<" => RegOp::Shl,
+        ">>" => RegOp::Shr,
+        "<" => RegOp::Lt,
+        "<=" => RegOp::Le,
+        ">" => RegOp::Gt,
+        ">=" => RegOp::Ge,
+        "==" => RegOp::Eq,
+        "!=" => RegOp::Ne,
+        "&" => RegOp::BitAnd,
+        "^" => RegOp::BitXor,
+        "|" => RegOp::BitOr,
+        _ => return None,
+    })
+}
+
+fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut Vec<RegOp>) -> Option<()> {
+    match e {
+        E::Num(n) => ops.push(RegOp::Push(*n)),
+        E::Var(name, None) => {
+            let r = intern_reg(vars, name)?;
+            ops.push(RegOp::Load(r));
+        }
+        E::Var(_, Some(_)) | E::SubSrc(_) => return None,
+        E::Un(op, x) => {
+            compile_reg_expr(x, vars, written, ops)?;
+            match *op {
+                "+" => {}
+                "-" => ops.push(RegOp::Neg),
+                "!" => ops.push(RegOp::Not),
+                "~" => ops.push(RegOp::BitNot),
+                _ => return None,
+            }
+        }
+        E::Bin("&&", a, b, _) => {
+            compile_reg_expr(a, vars, written, ops)?;
+            let jz = ops.len();
+            ops.push(RegOp::JumpIfZero(0));
+            compile_reg_expr(b, vars, written, ops)?;
+            ops.push(RegOp::Push(0));
+            ops.push(RegOp::Ne);
+            let jmp_end = ops.len();
+            ops.push(RegOp::Jump(0));
+            let false_pc = ops.len() as u32;
+            ops.push(RegOp::Push(0));
+            let end_pc = ops.len() as u32;
+            ops[jz] = RegOp::JumpIfZero(false_pc);
+            ops[jmp_end] = RegOp::Jump(end_pc);
+        }
+        E::Bin("||", a, b, _) => {
+            compile_reg_expr(a, vars, written, ops)?;
+            let jnz = ops.len();
+            ops.push(RegOp::JumpIfNonZero(0));
+            compile_reg_expr(b, vars, written, ops)?;
+            ops.push(RegOp::Push(0));
+            ops.push(RegOp::Ne);
+            let jmp_end = ops.len();
+            ops.push(RegOp::Jump(0));
+            let true_pc = ops.len() as u32;
+            ops.push(RegOp::Push(1));
+            let end_pc = ops.len() as u32;
+            ops[jnz] = RegOp::JumpIfNonZero(true_pc);
+            ops[jmp_end] = RegOp::Jump(end_pc);
+        }
+        E::Bin(op, a, b, _) => {
+            compile_reg_expr(a, vars, written, ops)?;
+            compile_reg_expr(b, vars, written, ops)?;
+            ops.push(bin_to_reg_op(op)?);
+        }
+        E::Assign(op, name, None, rhs, _) => {
+            let r = intern_reg(vars, name)?;
+            *written |= 1u8 << r;
+            if *op == "=" {
+                compile_reg_expr(rhs, vars, written, ops)?;
+                ops.push(RegOp::Store(r));
+            } else {
+                ops.push(RegOp::Load(r));
+                compile_reg_expr(rhs, vars, written, ops)?;
+                ops.push(bin_to_reg_op(&op[..op.len() - 1])?);
+                ops.push(RegOp::Store(r));
+            }
+        }
+        E::Assign(_, _, Some(_), _, _) => return None,
+        E::IncDec(pre, inc, name, None) => {
+            let r = intern_reg(vars, name)?;
+            *written |= 1u8 << r;
+            ops.push(match (*pre, *inc) {
+                (true, true) => RegOp::PreInc(r),
+                (false, true) => RegOp::PostInc(r),
+                (true, false) => RegOp::PreDec(r),
+                (false, false) => RegOp::PostDec(r),
+            });
+        }
+        E::IncDec(_, _, _, Some(_)) => return None,
+        E::Tern(c, a, b) => {
+            compile_reg_expr(c, vars, written, ops)?;
+            let jz = ops.len();
+            ops.push(RegOp::JumpIfZero(0));
+            compile_reg_expr(a, vars, written, ops)?;
+            let jmp_end = ops.len();
+            ops.push(RegOp::Jump(0));
+            let else_pc = ops.len() as u32;
+            compile_reg_expr(b, vars, written, ops)?;
+            let end_pc = ops.len() as u32;
+            ops[jz] = RegOp::JumpIfZero(else_pc);
+            ops[jmp_end] = RegOp::Jump(end_pc);
+        }
+        E::Comma(a, b) => {
+            compile_reg_expr(a, vars, written, ops)?;
+            ops.push(RegOp::Pop);
+            compile_reg_expr(b, vars, written, ops)?;
+        }
+    }
+    Some(())
+}
+
+pub fn try_compile_reg_loop(
+    cond: &Compiled,
+    step: Option<&Compiled>,
+    body: Option<&Compiled>,
+) -> Option<RegLoop> {
+    let mut vars = Vec::new();
+    let mut cond_written = 0u8;
+    let mut iter_written = 0u8;
+    let mut cond_ops = Vec::with_capacity(16);
+    compile_reg_expr(&cond.0, &mut vars, &mut cond_written, &mut cond_ops)?;
+    if cond_ops.len() > 128 {
+        return None;
+    }
+    let step_ops = match step {
+        None => None,
+        Some(c) => {
+            let mut ops = Vec::with_capacity(16);
+            compile_reg_expr(&c.0, &mut vars, &mut iter_written, &mut ops)?;
+            if ops.len() > 128 {
+                return None;
+            }
+            Some(ops)
+        }
+    };
+    let body_ops = match body {
+        None => None,
+        Some(c) => {
+            let mut ops = Vec::with_capacity(16);
+            compile_reg_expr(&c.0, &mut vars, &mut iter_written, &mut ops)?;
+            if ops.len() > 128 {
+                return None;
+            }
+            Some(ops)
+        }
+    };
+    Some(RegLoop { vars, cond_written, iter_written, cond_ops, step_ops, body_ops })
+}
+
+#[inline(always)]
+fn exec_reg_ops(ops: &[RegOp], regs: &mut [i64; 8], stack: &mut [i64; 32]) -> Option<i64> {
+    let mut sp = 0usize;
+    let mut pc = 0usize;
+    let len = ops.len();
+    while pc < len {
+        match ops[pc] {
+            RegOp::Push(n) => {
+                if sp >= 32 { return None; }
+                stack[sp] = n;
+                sp += 1;
+            }
+            RegOp::Load(r) => {
+                if sp >= 32 { return None; }
+                stack[sp] = regs[r as usize];
+                sp += 1;
+            }
+            RegOp::Store(r) => {
+                regs[r as usize] = stack[sp - 1];
+            }
+            RegOp::PreInc(r) => {
+                if sp >= 32 { return None; }
+                let nv = regs[r as usize].wrapping_add(1);
+                regs[r as usize] = nv;
+                stack[sp] = nv;
+                sp += 1;
+            }
+            RegOp::PostInc(r) => {
+                if sp >= 32 { return None; }
+                let ov = regs[r as usize];
+                regs[r as usize] = ov.wrapping_add(1);
+                stack[sp] = ov;
+                sp += 1;
+            }
+            RegOp::PreDec(r) => {
+                if sp >= 32 { return None; }
+                let nv = regs[r as usize].wrapping_sub(1);
+                regs[r as usize] = nv;
+                stack[sp] = nv;
+                sp += 1;
+            }
+            RegOp::PostDec(r) => {
+                if sp >= 32 { return None; }
+                let ov = regs[r as usize];
+                regs[r as usize] = ov.wrapping_sub(1);
+                stack[sp] = ov;
+                sp += 1;
+            }
+            RegOp::Neg => stack[sp - 1] = stack[sp - 1].wrapping_neg(),
+            RegOp::Not => stack[sp - 1] = i64::from(stack[sp - 1] == 0),
+            RegOp::BitNot => stack[sp - 1] = !stack[sp - 1],
+            RegOp::Add => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_add(stack[sp]); }
+            RegOp::Sub => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_sub(stack[sp]); }
+            RegOp::Mul => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_mul(stack[sp]); }
+            RegOp::Div => {
+                sp -= 1;
+                let r = stack[sp];
+                if r == 0 { return None; }
+                stack[sp - 1] = stack[sp - 1].wrapping_div(r);
+            }
+            RegOp::Mod => {
+                sp -= 1;
+                let r = stack[sp];
+                if r == 0 { return None; }
+                stack[sp - 1] = stack[sp - 1].wrapping_rem(r);
+            }
+            RegOp::Pow => {
+                sp -= 1;
+                let r = stack[sp];
+                if r < 0 { return None; }
+                stack[sp - 1] = stack[sp - 1].wrapping_pow(r.min(u32::MAX as i64) as u32);
+            }
+            RegOp::Shl => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_shl(stack[sp] as u32); }
+            RegOp::Shr => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_shr(stack[sp] as u32); }
+            RegOp::Lt => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] < stack[sp]); }
+            RegOp::Le => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] <= stack[sp]); }
+            RegOp::Gt => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] > stack[sp]); }
+            RegOp::Ge => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] >= stack[sp]); }
+            RegOp::Eq => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] == stack[sp]); }
+            RegOp::Ne => { sp -= 1; stack[sp - 1] = i64::from(stack[sp - 1] != stack[sp]); }
+            RegOp::BitAnd => { sp -= 1; stack[sp - 1] &= stack[sp]; }
+            RegOp::BitXor => { sp -= 1; stack[sp - 1] ^= stack[sp]; }
+            RegOp::BitOr => { sp -= 1; stack[sp - 1] |= stack[sp]; }
+            RegOp::Pop => sp -= 1,
+            RegOp::Jump(target) => { pc = target as usize; continue; }
+            RegOp::JumpIfZero(target) => {
+                sp -= 1;
+                if stack[sp] == 0 { pc = target as usize; continue; }
+            }
+            RegOp::JumpIfNonZero(target) => {
+                sp -= 1;
+                if stack[sp] != 0 { pc = target as usize; continue; }
+            }
+        }
+        pc += 1;
+    }
+    Some(stack[sp - 1])
+}
+
+/// Run a compiled `RegLoop` over `regs`. Returns `Ok((exit_status, ran_any))` on normal termination,
+/// or `Err((exit_status, ran_any))` with `regs` rolled back to the start of the failing iteration so
+/// the caller can flush `regs` and let the standard evaluator raise the exact Bash diagnostic.
+pub fn run_reg_loop(rl: &RegLoop, regs: &mut [i64; 8]) -> Result<(i32, bool), (i32, bool)> {
+    let mut stack = [0i64; 32];
+    let mut st = 0i32;
+    let mut ran_any = false;
+    loop {
+        let iter_start_regs = *regs;
+        let cv = match exec_reg_ops(&rl.cond_ops, regs, &mut stack) {
+            Some(v) => v,
+            None => {
+                *regs = iter_start_regs;
+                return Err((st, ran_any));
+            }
+        };
+        if cv == 0 {
+            return Ok((st, ran_any));
+        }
+        let bv = match rl.body_ops.as_deref() {
+            None => 0,
+            Some(ops) => match exec_reg_ops(ops, regs, &mut stack) {
+                Some(v) => v,
+                None => {
+                    *regs = iter_start_regs;
+                    return Err((st, ran_any));
+                }
+            },
+        };
+        ran_any = true;
+        st = if bv != 0 { 0 } else { 1 };
+        if let Some(ops) = rl.step_ops.as_deref() {
+            if exec_reg_ops(ops, regs, &mut stack).is_none() {
+                *regs = iter_start_regs;
+                return Err((st, ran_any));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

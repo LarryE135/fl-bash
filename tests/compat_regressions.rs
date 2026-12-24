@@ -4601,3 +4601,428 @@ mapfile -t -s 1 mf2 < mf_r5.txt; echo "mf2=${#mf2[@]}:${mf2[0]}"
         ),
     );
 }
+
+#[test]
+fn v116_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. Negative zero-padded brace sequence expansion (sh_brace_neg_pad)
+echo "bp=$(echo {-03..2} {02..-02})"
+# 2. In-place string append (plain, readonly, declare -i, declare -u / persistent)
+s=""; for ((i=0;i<200;i++)); do s+="ab"; done; echo "sa=${#s}:${s:0:4}"
+declare -u su="a"; su+="bc"; echo "su=$su"
+su2="old"; declare -u su2; su2+="a"; echo "su2=$su2"
+declare -i si=10; si+=5; echo "si=$si"
+readonly sro="x"; ( sro+="y" ) 2>/dev/null; echo "sro=$?"
+# 3. Register-VM ArithFor: normal, 0-iter unset preservation, status=1 on 0 body, div-by-0 error
+tot=0; for ((i=1;i<=100;i++)); do (( tot += i * 3 - (i % 7) )); done; echo "rf1=$tot:$?"
+unset untouched; for ((i=10;i<5;i++)); do (( untouched += 1 )); done; echo "rf2=${untouched-UNSET}:$?"
+for ((i=0;i<3;i++)); do (( i < 2 )); done; echo "rf3=$?"
+( for ((i=2;i>=0;i--)); do (( x = 10 / i )); done ) 2>/dev/null; echo "rf4=$?"
+# 4. Zero-alloc [ ] / test / [[ ]] integer & unary checks
+c1=0; c2=0; for ((i=0;i<20;i++)); do [ "$i" -ge 10 ] && ((c1++)); [[ $i -lt 5 ]] && ((c2++)); done
+echo "tc=$c1:$c2"
+z=""; nz="ok"; [ -z "$z" ] && [ -n "$nz" ] && echo "tu=ok"
+# 5. sed ASCII class+ LUT (positive, negated, global, non-global, UTF-8)
+printf 'a123b456\nhello\nc9d\n' | sed -E 's/[0-9]+/N/g'
+printf 'a123b456\n' | sed -E 's/[0-9]+/N/'
+printf 'aa,bb,cc\n' | sed -E 's/[^,]+/X/g'
+# 6. awk SIMD FS=" " & count_nf & in-place s=sprintf / s=gensub
+printf '  a\t b   c \nno_spaces_here\n\n' | awk '{s+=NF} END{print "nf="s}'
+printf '  a\t b   c \nno_spaces_here\n' | awk '{print NF ":" $1 "|" $2 "|" $3}'
+printf 'cat_1,42\ncat_2,7\n' | awk -F, '{s=sprintf("%s_%04d",$1,$2+0); g=gensub(/cat_([0-9]+)/,"C\\1",1,$1); print s "|" g}'
+"#,
+        ],
+        0,
+        concat!(
+            "bp=-03 -02 -01 000 001 002 002 001 000 -01 -02\n",
+            "sa=400:abab\n",
+            "su=ABC\n",
+            "su2=OLDA\n",
+            "si=15\n",
+            "sro=1\n",
+            "rf1=14853:0\n",
+            "rf2=UNSET:0\n",
+            "rf3=1\n",
+            "rf4=1\n",
+            "tc=10:5\n",
+            "tu=ok\n",
+            "aNbN\n",
+            "hello\n",
+            "cNd\n",
+            "aNb456\n",
+            "X,X,X\n",
+            "nf=4\n",
+            "3:a|b|c\n",
+            "1:no_spaces_here||\n",
+            "cat_1_0042|C1\n",
+            "cat_2_0007|C2\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r2_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. grep -w literal, grep -i / -iw ASCII literal, UTF-8 fallback, grep -F -f multi
+printf 'foo\nfoo_bar\nfoo-bar\n_foo\n1foo\nFOO\n' > gw.txt
+printf 'gw1=%s\n' "$(grep -wc foo gw.txt)"
+printf 'gw2=%s\n' "$(grep -iwc foo gw.txt)"
+printf 'gi1=%s\n' "$(grep -ic foo gw.txt)"
+printf 'foo\nbar\nbaz\nqux\n' > gff.txt
+printf 'bar\nqux\n' > gpats.txt
+printf 'gff=%s\n' "$(grep -F -f gpats.txt -c gff.txt)"
+printf 'α\nK\nk\n' > guni.txt
+printf 'guni=%s\n' "$(grep -ic k guni.txt)"
+# 2. awk lazy $0 rebuild (OFS timing!), in-place sub/gsub on $k & var, compound a[$1]+=$3
+printf 'a b c\n' | awk 'BEGIN{OFS=","} {$1="X"; OFS=":"; print $0}'
+printf 'cat_1,10,5\ncat_2,20,7\ncat_1,30,3\n' | awk -F, '{n+=gsub(/cat_/,"C",$1); a[$1]+=$2; c[$1]++} END{print n, a["C1"], a["C2"], c["C1"]}'
+printf 'a b c\n' | awk '{sub(/b/,"B",$2); print $0 "|" length() "|" $2}'
+printf 'hello_world\n' | awk '{x=$1; n=gsub(/_/,"-",x); print n "|" x}'
+# 3. sed multi -e chained chunk pipeline (fixed-cap + literal + ASCII class+)
+printf 'cat_12,val_3,TAG_99\nno_match\ncat_7,val_8,TAG_1\n' | sed -E -e 's/cat_([0-9]+)/C\1/' -e 's/TAG_([0-9]+)/T\1/'
+printf 'a12b34\nc56\n' | sed -E -e 's/[0-9]+/N/' -e 's/b/B/g'
+# 4. Zero-alloc ${s//pat/rep} assign (all/first/prefix/suffix/& fallback) & zero-alloc case
+s="foo_bar_baz"; t=${s//_/-}; u=${s/_/-}; v=${s/#foo/F}; z=${s/%baz/Z}; amp=${s/bar/[&]}
+echo "sub=$t|$u|$v|$z|$amp"
+c=0; for ((i=0;i<50;i++)); do case $i in *0|*5) ((c++));; *) ;; esac; done
+x="hello_world"; case $x in foo*) r=1;; *lo_wo*) r=2;; *) r=3;; esac
+y="abc"; case $y in a*) y="zzz"; r2="A";;& a*) r2+="B";; z*) r2+="Z";; esac
+echo "case=$c:$r:$r2"
+"#,
+        ],
+        0,
+        concat!(
+            "gw1=2\n",
+            "gw2=3\n",
+            "gi1=6\n",
+            "gff=2\n",
+            "guni=2\n",
+            "X,b,c\n",
+            "3 40 20 2\n",
+            "a B c|5|B\n",
+            "1|hello-world\n",
+            "C12,val_3,T99\n",
+            "no_match\n",
+            "C7,val_8,T1\n",
+            "aNB34\n",
+            "cN\n",
+            "sub=foo-bar-baz|foo-bar_baz|F_bar_baz|foo_bar_Z|foo_[bar]_baz\n",
+            "case=10:2:AB\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r3_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. sed regex-free PREFIX([class]+)SUFFIX capture (single & multi -e, overlapping prefix, suffix check)
+printf 'cat_cat_123,TAG_9\nid=42;id=7,\n' | sed -E 's/cat_([0-9]+)/C\1/'
+printf 'cat_12,TAG_99\ncat_cat_5,TAG_0\n' | sed -E -e 's/cat_([0-9]+)/C\1/' -e 's/TAG_([0-9]+)/T\1/'
+printf 'id=42;id=7,\n' | sed -E 's/id=([0-9]+),/[\1]/g'
+printf 'a=foo,b=bar\n' | sed -E 's/a=([^,]+),/A:\1|/g'
+# 2. jq direct projection, select(and/or/not) | {id, cat}, in-place update chain, errors & dup keys
+printf '{"id":1,"cat":"c1","val":600,"ok":true}\n{"id":2,"cat":"c2","val":100,"ok":true}\n{"id":3,"cat":"c3","val":900,"ok":false}\n' > j3.jsonl
+jq -r '.id' j3.jsonl | tr '\n' ','; echo
+jq -c 'select(.ok and .val > 500) | {id, cat}' j3.jsonl
+jq -c 'select((.ok | not) or .val < 200) | {id}' j3.jsonl | tr '\n' '|' ; echo
+jq -c '.val += 1 | .cat = "x"' j3.jsonl | head -n 1
+printf '{"a":1}\n' | jq -c '{x: .a, x: 9}'
+printf '123\n' | jq '.id' 2>/dev/null; echo "jerr=$?"
+printf '{"v":"str"}\n' | jq -c '.v += 1' 2>/dev/null; echo "juerr=$?"
+# 3. sort -V multi-component VerRec edge cases & sort -t, -k1,1 -k3,3n (>70k parallel key extraction)
+printf 'pkg-1.2.10\npkg-1.2.3\npkg-1.02.3\npkg-1.2.3~rc1\npkg-1.2.tar\n.dot\n..\n' | sort -V | tr '\n' '|' ; echo
+printf 'b pkg-1.10.0\na pkg-1.2.0\na pkg-1.10.0\n' | sort -k2,2V | tr '\n' '|' ; echo
+awk 'BEGIN{for(i=70000;i>=1;i--) printf "k%02d,x,%d\n", i%5, (i*17)%1000}' | sort -t, -k1,1 -k3,3n | awk 'NR==1{a=$0} NR==70000{b=$0} END{print a "|" b}'
+# 4. awk single-pass printf + rollback on dynamic %*d
+awk 'BEGIN{printf "%s:%04d|%*d\n", "ok", 7, 4, 9}'
+"#,
+        ],
+        0,
+        concat!(
+            "cat_C123,TAG_9\n",
+            "id=42;id=7,\n",
+            "C12,T99\n",
+            "cat_C5,T0\n",
+            "id=42;[7]\n",
+            "A:foo|b=bar\n",
+            "1,2,3,\n",
+            "{\"id\":1,\"cat\":\"c1\"}\n",
+            "{\"id\":2}|{\"id\":3}|\n",
+            "{\"id\":1,\"cat\":\"x\",\"val\":601,\"ok\":true}\n",
+            "{\"x\":9}\n",
+            "jerr=5\n",
+            "juerr=5\n",
+            "..|.dot|pkg-1.2.tar|pkg-1.2.3~rc1|pkg-1.02.3|pkg-1.2.3|pkg-1.2.10|\n",
+            "a pkg-1.2.0|a pkg-1.10.0|b pkg-1.10.0|\n",
+            "k00,x,0|k04,x,998\n",
+            "ok:0007|   9\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r4_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. Zero-parse param arithmetic, assoc in-place update, small-arg func call & error edges
+add() { (( s += $1 )); }
+s=0; for ((i=1;i<=100;i++)); do add $i; done; echo "fn=$s"
+( add ) 2>/dev/null; echo "fn_empty=$?"
+add "1+2" && echo "fn_expr=$s"
+declare -A m
+for ((i=0;i<200;i++)); do k="k$((i%7))"; m[$k]=$(( ${m[$k]:-0} + 1 )); done
+echo "assoc=${m[k0]}:${m[k6]}"
+declare -A m2=([a]="" [b]="10")
+echo "def=$(( ${m2[a]:-5} + 1 )):$(( ${m2[b]:-5} * 2 )):$(( ${m2[missing]:-9} - 4 ))"
+readonly ro_v=1; ( (( ro_v += $s )) ) 2>/dev/null; echo "ro=$?"
+( x=1; (( x /= 0 )) ) 2>/dev/null; echo "div0=$?"
+# 2. jq fused map(select(...) | .v) | add + non-numeric fallback + standalone map
+printf '[{"v":10},{"v":60},{"v":80},{"v":20}]\n' | jq -c 'map(select(.v > 50) | .v) | add'
+printf '[{"v":10},{"v":60},{"v":80}]\n' | jq -c 'map(select(.v > 50) | .v)'
+printf '[{"s":"a"},{"s":"b"}]\n' | jq -c 'map(.s) | add'
+printf '[]\n' | jq -c 'map(select(.v > 0) | .v) | add'
+# 3. diff aligned-line intern_lines (insertions, deletions, identical middle)
+printf 'a\nb\nc\nd\ne\nf\n' > da.txt
+printf 'a\nX\nb\nc\nd\nY\nf\n' > db.txt
+diff -u da.txt db.txt | grep -E '^(@@|[-+][^-+])' | tr '\n' '|'; echo
+# 4. join batched output + default blank + -t delim + multi-match + -e empty
+printf 'a 1 2\nb 3\nb 4\nc 5\n' > j1.txt
+printf 'a x\nb y\nd z\n' > j2.txt
+join j1.txt j2.txt | tr '\n' '|'; echo
+printf 'a,1,2\nb,3,4\n' > jc1.txt
+printf 'a,x\nb,y\n' > jc2.txt
+join -t, jc1.txt jc2.txt | tr '\n' '|'; echo
+"#,
+        ],
+        0,
+        concat!(
+            "fn=5050\n",
+            "fn_empty=1\n",
+            "fn_expr=5053\n",
+            "assoc=29:28\n",
+            "def=6:20:5\n",
+            "ro=1\n",
+            "div0=1\n",
+            "140\n",
+            "[60,80]\n",
+            "\"ab\"\n",
+            "null\n",
+            "@@ -1,6 +1,7 @@|+X|-e|+Y|\n",
+            "a 1 2 x|b 3 y|b 4 y|\n",
+            "a,1,2,x|b,3,4,y|\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r5_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. In-memory $(echo/printf | tr) & pipeline fusion + safety boundaries
+x=$(echo hello | tr a-z A-Z); echo "cmdsub_tr=$x"
+y=$(printf 'aaabbb123\n' | tr -s 'a-z'); echo "cmdsub_tr_s=$y"
+z=$(printf 'a1b2c3\n' | tr -d '0-9'); echo "cmdsub_tr_d=$z"
+leak=orig; w=$(printf -v leak hacked | tr a-z A-Z); echo "leak=$leak:$w"
+bad=$(echo hi | tr -Z 2>/dev/null); echo "bad_tr=$?:$bad"
+echo "hello world" | tr a-z A-Z
+echo "alpha" | grep -q ph; echo "pipe_grep=$?:${PIPESTATUS[*]}"
+# 2. Lazy local frames, pipestatus_zero invalidation, eval local, and single-stmt Brace func
+x=top
+g() { echo "g=$x"; x=mut; }
+f() { local x=mid; g; echo "f=$x"; }
+f; echo "top=$x"
+ev() { eval "local z=99"; echo "ev=$z"; }
+z=out; ev; echo "z=$z"
+s=0; add() { (( s += $1 )); }
+for ((i=1;i<=50;i++)); do add $i; done; echo "add=$s"
+ret7() { return 7; }; ret7; echo "ret=$?:${PIPESTATUS[*]}"
+false; echo "ps_fail=${PIPESTATUS[*]}"
+PIPESTATUS=(9 8); echo "ps_user=${PIPESTATUS[*]}"
+unset PIPESTATUS; true; echo "ps_after_unset=${PIPESTATUS[*]}"
+# 3. awk AwkPrefixClassCap (gensub + sub/gsub), looks_numeric fast int, eval_num length
+printf 'ID-001 x ID-099\n' | awk '{ print gensub(/ID-([0-9]+)/, "N:\\1", "g"), "|", gensub(/ID-([0-9]+)/, "N:\\1", 2) }'
+printf 'aaa12 x12z x34y\n' | awk '{ print gensub(/aa([0-9]+)/, "[\\1]", "g"), "|", gensub(/x([0-9]+)y/, "<\\1>", "g") }'
+printf 'id-42\n' | awk 'BEGIN{IGNORECASE=1} { print gensub(/ID-([0-9]+)/, "K:\\1", "g") }'
+printf 'ID-7 ID-8\n' | awk '{ n = gsub(/ID-[0-9]+/, "[&]"); print n, $0 }'
+printf 'user1,123,-45,2026-01-05,12345678901234567890\n' | awk '{ n=split($0,a,","); print n, (a[2]+0), (a[3]+0), (a[4]==2026), (a[5]==a[5]) }'
+printf 'ABC\n' | awk '{ print length(tolower($0)), length(toupper($0)) }'
+# 4. jq inline JObj (0, 1, 4, 5, 36 keys), duplicate keys, del, and NDJSON Rc<JObj> recycling
+printf '{}\n{"a":1,"b":2,"a":3}\n{"a":1,"b":2,"c":3,"d":4}\n{"a":1,"b":2,"c":3,"d":4,"e":5}\n' | jq -c '.b |= empty' | tr '\n' '|'; echo
+printf '{"id":1,"k":"a","v":10,"ok":true}\n{"id":2,"k":"b","v":20,"ok":false}\n' | jq -c '.v += 5 | .k = "x" | .z = 99' | tr '\n' '|'; echo
+awk 'BEGIN{printf "{"; for(i=1;i<=36;i++){printf "%s\"k%d\":%d",(i>1?",":""),i,i}; print "}"}' | jq -c '.k1 + .k36'
+"#,
+        ],
+        0,
+        concat!(
+            "cmdsub_tr=HELLO\n",
+            "cmdsub_tr_s=ab123\n",
+            "cmdsub_tr_d=abc\n",
+            "leak=orig:\n",
+            "bad_tr=1:\n",
+            "HELLO WORLD\n",
+            "pipe_grep=0:0 0\n",
+            "g=mid\n",
+            "f=mut\n",
+            "top=top\n",
+            "ev=99\n",
+            "z=out\n",
+            "add=1275\n",
+            "ret=7:7\n",
+            "ps_fail=1\n",
+            "ps_user=0\n",
+            "ps_after_unset=0\n",
+            "N:001 x N:099 | ID-001 x N:099\n",
+            "a[12] x12z x34y | aaa12 x12z <34>\n",
+            "K:42\n",
+            "2 [ID-7] [ID-8]\n",
+            "5 123 -45 0 1\n",
+            "3 3\n",
+            "{}|{\"a\":3}|{\"a\":1,\"c\":3,\"d\":4}|{\"a\":1,\"c\":3,\"d\":4,\"e\":5}|\n",
+            "{\"id\":1,\"k\":\"x\",\"v\":15,\"ok\":true,\"z\":99}|{\"id\":2,\"k\":\"x\",\"v\":25,\"ok\":false,\"z\":99}|\n",
+            "37\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r6_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.write("c1.txt", "hello\n");
+    w.write("c2.txt", "world\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. $(cat file...) fast path & error fallback
+echo "cat1=$(cat c1.txt)"
+echo "cat2=$(cat c1.txt c2.txt | tr '\n' '+')"
+badc=$(cat no_such_file_r11 2>/dev/null); echo "cat_err=$?:$badc"
+# 2. In-memory $(echo/printf | wc/cut/base64/sed/awk) & bounded grep
+echo "wc1=$(printf 'a\nb\nc\n' | wc -l)"
+echo "wc3=[$(printf 'a b\nc\n' | wc)]"
+echo "cut=$(echo 'a,b,c,d' | cut -d, -f2,4)"
+echo "cutc=$(echo 'abcdef' | cut -c2-4)"
+b64=$(printf 'Hello!' | base64)
+echo "b64=$b64:$(printf '%s' "$b64" | base64 -d)"
+echo "b64w=$(printf 'abcdef' | base64 -w 4 | tr '\n' '|')"
+badb=$(printf '!!!' | base64 -d 2>/dev/null); echo "b64_err=$?:$badb"
+echo "sed1=$(echo 'foo-123-bar' | sed 's/[0-9][0-9]*/NUM/')"
+echo "sed2=$(printf '1\n2\n3\n' | sed '1!G;h;$!d' | tr '\n' ',')"
+echo "awk1=$(echo '10 20 30' | awk '{print $1+$3}')"
+echo "awk2=$(echo 'a,5,b' | awk -F, -v k=7 '{print $1 ":" ($2+k)}')"
+echo "awkenv=$(FOO_R11=ok awk 'BEGIN{print ENVIRON["FOO_R11"]}')"
+echo "grep1=$(printf 'a\nfoo1\nb\nfoo2\n' | grep foo | tr '\n' '|')"
+gnm=$(printf 'a\nb\n' | grep zzz); echo "grep_nm=$?:$gnm"
+# 3. awk incremental field_spans (out-of-order, empty fields, FS change mid-record, $0 mutation) & PrintfFmt cache
+printf '  alpha\t beta   42  gamma  \n' | awk '{ s = sprintf("%s:%05d:%s:%s", $3, $3, $1, $2); print s, "<"$9">" }'
+printf 'a,,b,\n\n' | awk -F, '{ print NR ":" NF ":" "<"$4"><"$2"><"$1"><"$3"><"$5">" }'
+printf 'x y,z\n' | awk '{ a=$2; FS=","; b=$2; $0=$0; c=$2; print a "|" b "|" c }'
+printf 'a b c\n' | awk '{ x=$3; $0="p q r"; print x ":" $1 ":" $3 }'
+awk 'BEGIN { print sprintf("%.2f|%%|%*d", 3.5, 4, 9) }'
+# 4. Compound::For pre-compiled single-((...)) body (including status=1 on 0)
+a=(10 20 30 0)
+s=0
+for x in "${a[@]}"; do (( s += x )); done
+echo "for_sum=$s st=$? ps=${PIPESTATUS[*]}"
+for x in 1 0; do (( x )); done
+echo "for_zero=$? ps=${PIPESTATUS[*]}"
+"#,
+        ],
+        0,
+        concat!(
+            "cat1=hello\n",
+            "cat2=hello+world+\n",
+            "cat_err=1:\n",
+            "wc1=3\n",
+            "wc3=[      2       3       6]\n",
+            "cut=b,d\n",
+            "cutc=bcd\n",
+            "b64=SGVsbG8h:Hello!\n",
+            "b64w=YWJj|ZGVm|\n",
+            "b64_err=1:\n",
+            "sed1=foo-NUM-bar\n",
+            "sed2=3,2,1,\n",
+            "awk1=40\n",
+            "awk2=a:12\n",
+            "awkenv=ok\n",
+            "grep1=foo1|foo2|\n",
+            "grep_nm=1:\n",
+            "42:00042:alpha:beta <>\n",
+            "1:4:<><><a><b><>\n",
+            "2:0:<><><><><>\n",
+            "y,z|y,z|z\n",
+            "c:p:r\n",
+            "3.50|%|   9\n",
+            "for_sum=60 st=0 ps=0\n",
+            "for_zero=1 ps=1\n",
+        ),
+    );
+}
+
+#[test]
+fn v116_r7_perf_and_compat_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. jq in-memory + CmdCache path_first fallback + error/exit-status/ENV/arg boundaries
+x=$(echo '{"a":1,"b":"hello"}' | jq -r .b); echo "jq_r=$x"
+echo '{"k":10}' | jq -e '.k > 20' >/dev/null; echo "jq_e=$?"
+badj=$(echo '{bad' | jq . 2>/dev/null); echo "jq_bad=$?:$badj"
+echo "jq_arg=$(echo '{}' | jq -r --arg v ok '$v')"
+echo "jq_env=$(FOO_R12=yes jq -rn '$ENV.FOO_R12')"
+# 2. Multi-stage (3..=5 stages) in-memory chains in $(...) and top-level + PIPESTATUS
+echo "c3=$(echo '  foo,bar,baz  ' | tr -d ' ' | cut -d, -f2)"
+echo "c5=$(printf 'a\nfoo1\nb\nfoo2\nfoo3\n' | grep foo | sed 's/foo/F/' | tail -n 2 | head -n 1)"
+printf '1\n2\n3\n' | grep zzz | wc -l; echo "ps3=${PIPESTATUS[*]}"
+echo "ht=$(printf '1\n2\n3\n4\n5\n' | tail -n +2 | head -n 2 | tr '\n' ',')"
+echo "hc=$(printf 'abcdef' | head -c 3):$(printf 'abcdef' | tail -c 2)"
+echo "gflags=$(printf 'Cat\ndog\nCAT\n' | grep -ic cat):$(printf 'a\nb\nc\n' | grep -Ev 'a|c')"
+# 3. ParamOp::Length in zero-parse arithmetic + pre/suf ${x//pat/rep} in-place assign
+s='alpha-123-beta'; y=${s//-/+}_; z="pre_${s//-/+}_suf"
+n=0; (( n += ${#y} )); echo "sub=$y|$z|len=$n"
+u8='你好a'; m=0; (( m += ${#u8} )); echo "u8=$m"
+unset un_v; k=5; (( k += ${#un_v} )); echo "unset_len=$k"
+( set -u; unset un_v2; (( k += ${#un_v2} )) ) 2>/dev/null; echo "nounset_rc=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "jq_r=hello\n",
+            "jq_e=1\n",
+            "jq_bad=5:\n",
+            "jq_arg=ok\n",
+            "jq_env=yes\n",
+            "c3=bar\n",
+            "c5=F2\n",
+            "0\n",
+            "ps3=0 1 0\n",
+            "ht=2,3,\n",
+            "hc=abc:ef\n",
+            "gflags=2:b\n",
+            "sub=alpha+123+beta_|pre_alpha+123+beta_suf|len=15\n",
+            "u8=3\n",
+            "unset_len=5\n",
+            "nounset_rc=1\n",
+        ),
+    );
+}

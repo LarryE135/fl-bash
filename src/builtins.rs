@@ -2812,7 +2812,7 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
 fn sorted_vars(sh: &Shell) -> Vec<(&String, &Var)> {
     let mut names: Vec<_> = sh.globals.iter().collect();
-    for frame in &sh.locals {
+    for frame in sh.locals.iter().flatten() {
         names.retain(|(n, _)| !frame.contains_key(*n));
         names.extend(frame);
     }
@@ -2931,7 +2931,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
     if items.is_empty() {
         if cmd == "local" {
             // Print ONLY variables in the current function's local frame (never globals/env).
-            if let Some(frame) = sh.locals.last() {
+            if let Some(Some(frame)) = sh.locals.last() {
                 let mut vars: Vec<(&String, &Var)> = frame.iter().collect();
                 crate::applets::sort_cold(&mut vars, |a, b| a.0.cmp(b.0));
                 for (k, v) in vars {
@@ -2997,7 +2997,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             continue;
         }
         if flags_on.contains('p') {
-            match temp_env.as_ref().and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)) {
+            match temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)) {
                 Some(v) => {
                     io.outf(format_args!("{}\n", describe_var(&name, v)));
                 }
@@ -3017,8 +3017,11 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             st = 1;
             continue;
         }
+        if name == "PIPESTATUS" {
+            sh.pipestatus_zero = false;
+        }
         if is_local {
-            let exists_here = sh.locals.last().map_or(false, |f| f.contains_key(&name));
+            let exists_here = sh.locals.last().and_then(|o| o.as_ref()).map_or(false, |f| f.contains_key(&name));
             if !exists_here {
                 let inherit = flags_on.contains('I') || sh.opts.misc_shopt.iter().any(|x| x == "localvar_inherit");
                 sh.declare_local_inherit(&name, inherit);
@@ -3123,7 +3126,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     continue;
                 }
             }
-        } else if let Some(tv) = temp_env.as_ref().and_then(|m| m.get(&name)) {
+        } else if let Some(tv) = temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)) {
             // Prefix assignment (`K=inner export K` / `readonly K` / `declare -x K` / `local K`):
             // promote the temporary binding into the target scope (exported for non-local).
             if sh.binding(&name, global).is_some_and(|v| v.readonly) {

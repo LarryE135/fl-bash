@@ -1393,49 +1393,97 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     let mut ids_a = Vec::with_capacity(la.len());
     let mut ids_b = Vec::with_capacity(lb.len());
 
-    let mut intern_side = |lines: &[Line<'_>], side: u8, out: &mut Vec<u32>| {
-        for (idx, l) in lines.iter().enumerate() {
-            let bytes: &[u8] = if transform {
-                normalize_into(l.text, o, &mut scratch);
-                &scratch
-            } else {
-                l.text
-            };
-            let h = hash_key(bytes, l.no_nl);
-            let mut slot = (h as usize) & mask;
-            loop {
-                let cur = buckets[slot];
-                if cur == u32::MAX {
-                    let id = entries.len() as u32;
-                    if transform {
-                        let start = pool.len();
-                        pool.extend_from_slice(bytes);
-                        entries.push((h, start, bytes.len(), l.no_nl, 2));
-                    } else {
-                        entries.push((h, idx, 0, l.no_nl, side));
-                    }
-                    buckets[slot] = id;
-                    out.push(id);
+    // Intern side A first; when interning side B without text normalization, check the aligned
+    // line in A (tracking any insertion/deletion offset) to skip hashing and L3 hash probes on
+    // identical lines (returns the exact same interned ID).
+    for (idx, l) in la.iter().enumerate() {
+        let bytes: &[u8] = if transform {
+            normalize_into(l.text, o, &mut scratch);
+            &scratch
+        } else {
+            l.text
+        };
+        let h = hash_key(bytes, l.no_nl);
+        let mut slot = (h as usize) & mask;
+        loop {
+            let cur = buckets[slot];
+            if cur == u32::MAX {
+                let id = entries.len() as u32;
+                if transform {
+                    let start = pool.len();
+                    pool.extend_from_slice(bytes);
+                    entries.push((h, start, bytes.len(), l.no_nl, 2));
+                } else {
+                    entries.push((h, idx, 0, l.no_nl, 0));
+                }
+                buckets[slot] = id;
+                ids_a.push(id);
+                break;
+            }
+            let (eh, es, el, eno, eside) = entries[cur as usize];
+            if eh == h && eno == l.no_nl {
+                let existing: &[u8] = if eside == 0 { la[es].text } else { &pool[es..es + el] };
+                if existing == bytes {
+                    ids_a.push(cur);
                     break;
                 }
-                let (eh, es, el, eno, eside) = entries[cur as usize];
-                if eh == h && eno == l.no_nl {
-                    let existing: &[u8] = match eside {
-                        0 => la[es].text,
-                        1 => lb[es].text,
-                        _ => &pool[es..es + el],
-                    };
-                    if existing == bytes {
-                        out.push(cur);
-                        break;
-                    }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    let mut shift: isize = 0;
+    for (idx, l) in lb.iter().enumerate() {
+        if !transform {
+            let ai = idx as isize + shift;
+            if ai >= 0 && (ai as usize) < la.len() {
+                let al = &la[ai as usize];
+                if al.no_nl == l.no_nl && al.text == l.text {
+                    ids_b.push(ids_a[ai as usize]);
+                    continue;
                 }
-                slot = (slot + 1) & mask;
             }
         }
-    };
-    intern_side(la, 0, &mut ids_a);
-    intern_side(lb, 1, &mut ids_b);
+        let bytes: &[u8] = if transform {
+            normalize_into(l.text, o, &mut scratch);
+            &scratch
+        } else {
+            l.text
+        };
+        let h = hash_key(bytes, l.no_nl);
+        let mut slot = (h as usize) & mask;
+        loop {
+            let cur = buckets[slot];
+            if cur == u32::MAX {
+                let id = entries.len() as u32;
+                if transform {
+                    let start = pool.len();
+                    pool.extend_from_slice(bytes);
+                    entries.push((h, start, bytes.len(), l.no_nl, 2));
+                } else {
+                    entries.push((h, idx, 0, l.no_nl, 1));
+                }
+                buckets[slot] = id;
+                ids_b.push(id);
+                break;
+            }
+            let (eh, es, el, eno, eside) = entries[cur as usize];
+            if eh == h && eno == l.no_nl {
+                let existing: &[u8] = match eside {
+                    0 => la[es].text,
+                    1 => lb[es].text,
+                    _ => &pool[es..es + el],
+                };
+                if existing == bytes {
+                    ids_b.push(cur);
+                    if !transform && eside == 0 {
+                        shift = es as isize - idx as isize;
+                    }
+                    break;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
     (ids_a, ids_b, entries.len())
 }
 

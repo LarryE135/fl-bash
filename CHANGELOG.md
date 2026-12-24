@@ -2,6 +2,40 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.6] - 2026-12-24
+
+### Fixed
+- **Negative zero-padded brace sequence expansion (`src/expand.rs`)**:
+  - Fixed zero-padded numeric brace sequences with negative bounds (e.g. `echo {-03..2}` → `-03 -02 -01 000 001 002`), matching GNU Bash 5.3.
+- **Persistent scalar case-conversion attributes & `PATH` cache invalidation (`src/shell.rs`)**:
+  - Preserved `declare -u`/`-l` full-string case conversion semantics on scalar `+=` in-place append and guarded `PATH` invalidation on fast-path variable writes.
+- **`path_first` negative-lookup caching (`src/shell.rs`)**:
+  - Upgraded `CmdCache` to `Vec<(String, Option<PathBuf>)>` so `path_first` applets (e.g. `jq`) that are absent from `PATH` cache `None` (invalidated automatically on `PATH` / relative `cwd` / `hash -r` changes), eliminating ~150 Windows filesystem probes per invocation (~3.6 ms/call).
+
+### Performance
+- **Seven rounds of empirical optimization across Shell, `awk`, `sed`, `grep`, `jq`, `sort`, `diff`, `join`, and in-memory multi-stage pipelines (40 targeted workloads accelerated `1.07×–87.59×` vs `v1.1.5` Dist in paired A/B with 0 diffs; 5 core guard workloads `0.95×–1.01×`)**:
+  - **Zero-pipe / zero-thread in-memory multi-stage pipelines & `$(cat file)` (`src/{shell,expand}.rs`, `src/applets/{text,sed,awk,jq,grep}.rs`)**:
+    - Generalized `command_subst` and `try_fuse_pipeline` to fuse **2..=8 stage** pipelines entirely in memory across `tr`, `wc`, `cut`, `base64`, `head`, `tail`, `sed` (with 16-slot TLS `SED_CMD_CACHE`), `awk` (with `AwkRd`/`AwkOut`), `jq` (`run_in_mem`), and `grep` (with 16-slot TLS `GREP_RE_CACHE`), preserving exact per-stage `PIPESTATUS`.
+    - Added direct regular-file fast path for `$(cat file)` (`500×` `108.3 → 54.2 ms`, **2.00×**).
+    - Paired 500-iteration pipeline speedups vs `v1.1.5` Dist: `$(printf | jq -r .a)` (`1,969.7 → 22.5 ms`, **87.59×**), 5-stage chain `tr|cut|sed|head|wc` (`357.7 → 19.7 ms`, **18.17×**), `sed` (`204.5 → 16.9 ms`, **12.12×**), 3-stage chain (`218.9 → 19.0 ms`, **11.54×**), `awk` (`192.6 → 21.1 ms`, **9.14×**), `head` (**8.14×**), `base64` (**7.87×**), `grep` (**7.78×**), `cut` (**7.74×**), `tr` (**7.69×**), `wc` (**7.13×**), `tail` (**6.22×**).
+  - **Shell VM, zero-alloc builtins/conditionals, functions & associative arrays (`src/{arith,parser,shell,expand,builtins}.rs`)**:
+    - Merged adjacent `WordPart::Lit` inside `parse_arith_until_close` and added an 8-register integer stack VM (`RegOp`/`RegLoop`) for `for ((...)); do ((...)); done` loops (`sh_arith_200k` `113.9 → 20.5 ms`, **5.55×**, `29.79×` Bash).
+    - In-place scalar `s+="..."` append eliminating $O(N^2)$ cloning (`50k` `121.0 → 26.6 ms`, **4.55×**, `10.41×` Bash).
+    - Zero-allocation `[ ... ]` / `test` / `[[ ... ]]` integer & unary evaluation (`[ "$i" -gt 50000 ]` 100k `137.7 → 43.6 ms`, **3.16×**, `10.88×` Bash; `[[ $i -gt 50000 ]]` 100k `72.5 → 40.5 ms`, **1.79×**, `8.95×` Bash).
+    - Stack-buffered `try_fast_replace_into` for `${x//pat/rep}` (including `pre_${x//pat/rep}_suf` assignments, 50k `66.5 → 34.8 ms`, **1.91×**, `9.76×` Bash) and zero-parse `${#var}` in `try_param_as_i64` (50k `38.7 → 28.1 ms`, **1.38×**, `6.67×` Bash).
+    - Lazy local frames (`Vec<Option<HashMap<String, Var>>>`), `pipestatus_zero` fast flag, single-statement function body shortcut, and `POS_POOL` string buffer reuse (`sh_func_50k` `65.7 → 36.8 ms`, **1.78×**, `9.61×` Bash); in-place `AMap::get_mut` + zero-parse param arithmetic (`sh_assoc_50k` `83.5 → 47.8 ms`, **1.75×**, `8.04×` Bash); stack-buffered `case` fast matching (**1.10×–1.44×**) and pre-compiled `for x in ...` `((...))` bodies.
+  - **`sed`, `awk`, `grep`, `jq`, `sort`, `diff`, and `join` (`src/applets/{sed,awk,grep,jq,text,diff}.rs`)**:
+    - **`sed`**: 256 B ASCII-class `+` LUT chunk substitution (`s/[0-9]+/N/g` 200k `126.7 → 30.3 ms`, **4.18×**, `11.20×` GNU), regex-free `PREFIX([class]+)SUFFIX` SIMD `memmem` + LUT capture substitution (`sed_1cap_re_200k` **1.64×**, `15.39×` GNU), and generalized 256 KiB ping-pong multi-`-e` pipeline (`sed_multi_re_200k` `75.2 → 31.2 ms`, **2.41×**, `16.71×` GNU).
+    - **`awk`**: SIMD `memchr3` whitespace `FS` + zero-copy `count_nf` (`awk_fs_ws_200k` `66.5 → 33.8 ms`, **1.97×**, `3.33×` gawk), regex-free `AwkPrefixClassCap` SIMD capture path for `gensub`/`sub`/`gsub` (`awk_gensub_200k` `95.1 → 52.0 ms`, **1.83×**, `8.72×` gawk), lazy `$0` rebuild + in-place `try_sub_inplace` (`awk_gsub_200k` **1.42×**, `7.66×` gawk), pre-compiled `PrintfPart` `fmt_cache` + single-pass `try_printf_simple` (`awk_sprintf_200k` `98.7 → 67.0 ms`, **1.47×**, `3.00×` gawk), lazy `ENVIRON` enumeration, and incremental zero-copy `field_spans` (**1.07×–1.14×**).
+    - **`grep`**: Whole-chunk SIMD `IcaseLit` (`memchr`/`memchr2` rarest-byte anchor with non-ASCII Unicode fallback) for `-i`/`-iw` (22 MB `34.1 → 18.9 ms` **1.81×** / `35.3 → 21.1 ms` **1.67×**), whole-chunk `memmem` + word-boundary check for `-w` (**1.54×**), and fixed multi-pattern `-F -f` chunk/parallel scanning (500 patterns × 22 MB `38.1 → 27.0 ms`, **1.41×**).
+    - **`sort` / `diff` / `join`**: Compact 16-byte register-level `VerRec` parallel version sort (`sort -V` 300k `155.6 → 72.7 ms`, **2.14×**, `2.84×` GNU), parallel 2-key extraction & 64 KiB batched output; shift-tracked aligned-line short-circuit in `diff` `intern_lines` (`diff -u` 100k **1.10×**, `3.55×` GNU); 256 KiB reader + 64 KiB batched writer in `join`.
+    - **`jq`**: Inline 4-slot `Small`/`Heap` `JObj` with `Rc<JObj>` pool recycling, direct-mapped key/short-string caches, single-pass UTF-8/number parsing, streaming zero-alloc `{k: leaf}` projection, in-place `Rc::try_unwrap` chained single-field updates, and fused `map(f) | add` (`jq_upd_50k` **1.52×**, `jq_sel_50k` **1.30×**, `jq_map_add_50k` **1.26×**, `jq_parse_50k` **1.20×**).
+- **Zero new Cargo dependencies** (17 Windows crates / 18 external crates in `Cargo.lock`); Windows x64 Dist (`BUILD_STD=1`): **2,533,888 B** (2.42 MiB).
+
+### Verification
+- Added 7 integration regression suites (`v116_perf_and_compat_regressions` through `v116_r7_perf_and_compat_regressions`) in [tests/compat_regressions.rs](tests/compat_regressions.rs) plus 280 extra Bash/GNU differential compatibility probes across R6–R12.
+- **97/97** Rust unit & black-box tests (`cargo test --release --locked`, 48 unit + 49 integration, 0 Rust warnings), **181/181** `jq`, **30/30** Windows special (`wintest.py`), **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (`cli` **22/22 = 0 diffs**, `file` 2 Windows-only, `c`/`standby`/`--no-inproc` 3 Windows-only; 0 non-Windows behavior diffs), **463/490** local Windows Conformance (0 regressions), and **45/45** paired `v1.1.5` Dist vs `v1.1.6` Dist A/B workloads verified with **0 diffs** (40 targeted workloads `1.07×–87.59×`, 5 core guard workloads `0.95×–1.01×`).
+
 ## [1.1.5] - 2026-12-24
 
 ### Added & Fixed

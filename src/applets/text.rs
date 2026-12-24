@@ -711,6 +711,81 @@ fn parse_range_opts<'a>(args: &'a [String], io: &Io, is_tail: bool) -> Option<Ra
     Some(o)
 }
 
+/// Zero-pipe / zero-thread in-memory `head` for stdin-only pipelines (`head`, `head -n N`, `head -N`, `head -c N`).
+/// Returns `None` on file operands, negative counts (`-n -K`), `-z`, or invalid options (caller falls back).
+pub fn head_in_mem(args: &[String], input: &[u8]) -> Option<(Vec<u8>, i32)> {
+    let mut count: usize = 10;
+    let mut by_bytes = false;
+    let mut done = false;
+    let mut i = 0usize;
+    let mut seen_stdin = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "-q" || a == "--quiet" || a == "--silent" {
+                // no-op for single stdin
+            } else if a == "-n" || a == "--lines" {
+                i += 1;
+                let v = args.get(i)?.as_str();
+                if v.starts_with('-') { return None; }
+                let v = v.strip_prefix('+').unwrap_or(v);
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                count = v.parse::<usize>().ok()?;
+                by_bytes = false;
+            } else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-n")) {
+                if v.starts_with('-') { return None; }
+                let v = v.strip_prefix('+').unwrap_or(v);
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                count = v.parse::<usize>().ok()?;
+                by_bytes = false;
+            } else if a == "-c" || a == "--bytes" {
+                i += 1;
+                let v = args.get(i)?.as_str();
+                if v.starts_with('-') { return None; }
+                let v = v.strip_prefix('+').unwrap_or(v);
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                count = v.parse::<usize>().ok()?;
+                by_bytes = true;
+            } else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-c")) {
+                if v.starts_with('-') { return None; }
+                let v = v.strip_prefix('+').unwrap_or(v);
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                count = v.parse::<usize>().ok()?;
+                by_bytes = true;
+            } else if !a.starts_with("--") && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+                count = a[1..].parse::<usize>().ok()?;
+                by_bytes = false;
+            } else {
+                return None;
+            }
+        } else if a == "-" && !seen_stdin {
+            seen_stdin = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if count == 0 || input.is_empty() {
+        return Some((Vec::new(), 0));
+    }
+    if by_bytes {
+        let end = count.min(input.len());
+        return Some((input[..end].to_vec(), 0));
+    }
+    let mut lines = 0usize;
+    let mut end = input.len();
+    for pos in memchr::memchr_iter(b'\n', input) {
+        lines += 1;
+        if lines == count {
+            end = pos + 1;
+            break;
+        }
+    }
+    Some((input[..end].to_vec(), 0))
+}
+
 #[inline(never)]
 pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let Some(RangeOpts { by_bytes, count, special_sign: neg, quiet, verbose, zero, files }) = parse_range_opts(args, io, false) else { return 1 };
@@ -904,6 +979,103 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     }
     finish_w(out.flush(), st)
+}
+
+/// Zero-pipe / zero-thread in-memory `tail` for stdin-only pipelines (`tail`, `tail -n N`, `tail -n +N`, `tail -N`, `tail -c N`).
+/// Returns `None` on file operands, `-z`, or invalid options (caller falls back to `tail`).
+pub fn tail_in_mem(args: &[String], input: &[u8]) -> Option<(Vec<u8>, i32)> {
+    let mut count: usize = 10;
+    let mut from_start = false;
+    let mut by_bytes = false;
+    let mut done = false;
+    let mut i = 0usize;
+    let mut seen_stdin = false;
+    let parse_spec = |v: &str| -> Option<(usize, bool)> {
+        let (fs, digits) = if let Some(r) = v.strip_prefix('+') {
+            (true, r)
+        } else if let Some(r) = v.strip_prefix('-') {
+            (false, r)
+        } else {
+            (false, v)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((digits.parse::<usize>().ok()?, fs))
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "-q" || a == "--quiet" || a == "--silent" {
+                // no-op
+            } else if a == "-n" || a == "--lines" {
+                i += 1;
+                let (c, fs) = parse_spec(args.get(i)?.as_str())?;
+                count = c; from_start = fs; by_bytes = false;
+            } else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-n")) {
+                let (c, fs) = parse_spec(v)?;
+                count = c; from_start = fs; by_bytes = false;
+            } else if a == "-c" || a == "--bytes" {
+                i += 1;
+                let (c, fs) = parse_spec(args.get(i)?.as_str())?;
+                count = c; from_start = fs; by_bytes = true;
+            } else if let Some(v) = a.strip_prefix("--bytes=").or_else(|| a.strip_prefix("-c")) {
+                let (c, fs) = parse_spec(v)?;
+                count = c; from_start = fs; by_bytes = true;
+            } else if !a.starts_with("--") && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+                count = a[1..].parse::<usize>().ok()?;
+                from_start = false; by_bytes = false;
+            } else {
+                return None;
+            }
+        } else if a == "-" && !seen_stdin {
+            seen_stdin = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if input.is_empty() {
+        return Some((Vec::new(), 0));
+    }
+    if by_bytes {
+        let start = if from_start {
+            count.saturating_sub(1).min(input.len())
+        } else {
+            input.len().saturating_sub(count)
+        };
+        return Some((input[start..].to_vec(), 0));
+    }
+    if from_start {
+        if count <= 1 {
+            return Some((input.to_vec(), 0));
+        }
+        let skip = count - 1;
+        let mut seen = 0usize;
+        for pos in memchr::memchr_iter(b'\n', input) {
+            seen += 1;
+            if seen == skip {
+                return Some((input[pos + 1..].to_vec(), 0));
+            }
+        }
+        return Some((Vec::new(), 0));
+    }
+    if count == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let scan_end = if input.last() == Some(&b'\n') { input.len() - 1 } else { input.len() };
+    let mut lines = 0usize;
+    let mut start = 0usize;
+    for pos in memchr::memrchr_iter(b'\n', &input[..scan_end]) {
+        lines += 1;
+        if lines == count {
+            start = pos + 1;
+            break;
+        }
+    }
+    Some((input[start..].to_vec(), 0))
 }
 
 #[inline(never)]
@@ -1440,8 +1612,8 @@ fn wc_max_line_ascii_prefix(chunk: &[u8], cur_l: &mut u64, max_l: &mut u64) -> u
     }
 }
 
-fn wc_count_reader(
-    mut rd: &std::fs::File,
+fn wc_count_reader<R: std::io::Read>(
+    mut rd: R,
     fl: bool,
     fw: bool,
     fm: bool,
@@ -1908,6 +2080,76 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     }
     if !io.out(&out) { return SIGPIPE; }
     st
+}
+
+/// Zero-pipe / zero-thread in-memory `wc` for stdin-only `$(echo/printf ... | wc ...)`.
+/// Returns `None` if files, `--files0-from`, non-auto `--total`, or invalid options appear (caller falls back).
+pub fn wc_in_mem(args: &[String], input: &[u8], ctx: Option<&str>) -> Option<(Vec<u8>, i32)> {
+    let c_locale = ctx.is_some_and(|s| s.contains('C'));
+    let posix = ctx.is_some_and(|s| s.contains('P'));
+    let (mut fl, mut fw, mut fc, mut fm, mut f_l) = (false, false, false, false, false);
+    let mut done = false;
+    for a in args {
+        let a = a.as_str();
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "--lines" { fl = true; }
+            else if a == "--words" { fw = true; }
+            else if a == "--bytes" { fc = true; }
+            else if a == "--chars" { fm = true; }
+            else if a == "--max-line-length" { f_l = true; }
+            else if !a.starts_with("--") {
+                for c in a[1..].chars() {
+                    match c {
+                        'l' => fl = true,
+                        'w' => fw = true,
+                        'c' => fc = true,
+                        'm' => fm = true,
+                        'L' => f_l = true,
+                        _ => return None,
+                    }
+                }
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if !(fl || fw || fc || fm || f_l) {
+        fl = true; fw = true; fc = true;
+    }
+    let num_cols = fl as usize + fw as usize + fc as usize + fm as usize + f_l as usize;
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf = Vec::new();
+    let (l, w, c, m, max_l) = wc_count_reader(
+        input, fl, fw, fm, f_l, c_locale, posix, &mut stack_buf, &mut heap_buf,
+    ).ok()?;
+    let width = if num_cols == 1 {
+        1usize
+    } else {
+        let mut max_v = c;
+        if fl { max_v = max_v.max(l); }
+        if fw { max_v = max_v.max(w); }
+        if fm { max_v = max_v.max(m); }
+        if f_l { max_v = max_v.max(max_l); }
+        let mut wd = 1usize;
+        let mut x = max_v;
+        while x >= 10 { x /= 10; wd += 1; }
+        wd.max(7)
+    };
+    let mut out = String::with_capacity(32);
+    use std::fmt::Write as _;
+    let mut sep = "";
+    for (en, val) in [(fl, l), (fw, w), (fm, m), (fc, c), (f_l, max_l)] {
+        if en {
+            let _ = write!(out, "{}{:>w$}", sep, val, w = width);
+            sep = " ";
+        }
+    }
+    out.push('\n');
+    Some((out.into_bytes(), 0))
 }
 
 // ========================================================================= sort
@@ -3115,6 +3357,189 @@ fn par_sort_key2(lines: &[&[u8]], src: &mut [Key2Rec], tmp: &mut [Key2Rec], dept
     src.copy_from_slice(tmp);
 }
 
+/// Compact 16-byte `Copy` record for `sort -V`:
+/// - `prefix`: up to 4 bytes of non-digit prefix (big-endian, 0-padded) when `p_len <= 4`
+/// - `nums_meta`: `[n1: u16 << 48 | n2: u16 << 32 | n3: u16 << 16 | stem_end_9b << 7 | p_len_3b << 4 | flags_4b]`
+///   so comparing `(n1, n2, n3)` for matching prefixes resolves in 16-byte L1 cache lines with zero
+///   pointer chases into `lines[]`.
+#[derive(Clone, Copy)]
+struct VerRec {
+    nums_meta: u64,
+    prefix: u32,
+    idx: u32,
+}
+
+#[inline]
+fn make_ver_rec(slice: &[u8], idx: u32) -> VerRec {
+    let end = version_stem(slice);
+    let stem9: u64 = if end < 511 { end as u64 } else { 511 };
+    if slice.is_empty() || slice[0] == b'.' {
+        return VerRec { nums_meta: stem9 << 7, prefix: 0, idx };
+    }
+    let stem = &slice[..end];
+    let mut i = 0usize;
+    while i < stem.len() && !stem[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 4 {
+        return VerRec { nums_meta: stem9 << 7, prefix: 0, idx };
+    }
+    let p_len = i as u64;
+    let mut pb = [0u8; 4];
+    pb[..i].copy_from_slice(&stem[..i]);
+    let prefix = u32::from_be_bytes(pb);
+    let parse_u16 = |s: &[u8], pos: &mut usize| -> Option<u64> {
+        let mut p = *pos;
+        if p >= s.len() || !s[p].is_ascii_digit() {
+            return None;
+        }
+        let mut n = 0u64;
+        while p < s.len() && s[p].is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add((s[p] - b'0') as u64);
+            p += 1;
+        }
+        *pos = p;
+        if n < u16::MAX as u64 { Some(n) } else { None }
+    };
+    let mut flags = 1u64;
+    let (mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64);
+    if let Some(v1) = parse_u16(stem, &mut i) {
+        n1 = v1;
+        flags |= 2;
+        if i + 1 < stem.len() && stem[i] == b'.' && stem[i + 1].is_ascii_digit() {
+            i += 1;
+            if let Some(v2) = parse_u16(stem, &mut i) {
+                n2 = v2;
+                flags |= 4;
+                if i + 1 < stem.len() && stem[i] == b'.' && stem[i + 1].is_ascii_digit() {
+                    i += 1;
+                    if let Some(v3) = parse_u16(stem, &mut i) {
+                        n3 = v3;
+                        flags |= 8;
+                    }
+                }
+            }
+        }
+    }
+    let nums_meta = (n1 << 48) | (n2 << 32) | (n3 << 16) | (stem9 << 7) | (p_len << 4) | flags;
+    VerRec { nums_meta, prefix, idx }
+}
+
+#[inline(always)]
+fn cmp_ver_only(
+    lines: &[&[u8]],
+    a: VerRec,
+    b: VerRec,
+    ks: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    rev: bool,
+) -> Ordering {
+    let both = (a.nums_meta & b.nums_meta) & 15;
+    // Register-only fast path: zero memory indirection into `lines[]` when <=4B prefix matches.
+    if (both & 3) == 3 && a.prefix == b.prefix && ((a.nums_meta ^ b.nums_meta) & (7 << 4)) == 0 {
+        let shift = if (both & 8) != 0 {
+            16
+        } else if (both & 4) != 0 {
+            32
+        } else {
+            48
+        };
+        let ka = a.nums_meta >> shift;
+        let kb = b.nums_meta >> shift;
+        if ka != kb {
+            let o = ka.cmp(&kb);
+            return if rev { o.reverse() } else { o };
+        }
+    }
+    let mut sa = match ks {
+        Some(k) => extract_key(lines[a.idx as usize], k, delim, ignore_blanks),
+        None => lines[a.idx as usize],
+    };
+    let mut sb = match ks {
+        Some(k) => extract_key(lines[b.idx as usize], k, delim, ignore_blanks),
+        None => lines[b.idx as usize],
+    };
+    if ignore_blanks {
+        while sa.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sa = &sa[1..]; }
+        while sb.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sb = &sb[1..]; }
+    }
+    let as9 = ((a.nums_meta >> 7) & 511) as usize;
+    let bs9 = ((b.nums_meta >> 7) & 511) as usize;
+    let ai = if as9 < 511 { as9 } else { version_stem(sa) };
+    let bi = if bs9 < 511 { bs9 } else { version_stem(sb) };
+    let ord = version_order(sa, ai, sb, bi);
+    if rev { ord.reverse() } else { ord }
+}
+
+#[inline(always)]
+fn cmp_ver_rec(
+    lines: &[&[u8]],
+    a: VerRec,
+    b: VerRec,
+    ks: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    rev: bool,
+    stable: bool,
+    line_rev: bool,
+) -> Ordering {
+    let ord = cmp_ver_only(lines, a, b, ks, delim, ignore_blanks, rev);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if stable {
+        a.idx.cmp(&b.idx)
+    } else if line_rev {
+        lines[b.idx as usize].cmp(lines[a.idx as usize])
+    } else {
+        lines[a.idx as usize].cmp(lines[b.idx as usize])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn par_sort_ver(
+    lines: &[&[u8]],
+    src: &mut [VerRec],
+    tmp: &mut [VerRec],
+    depth: u8,
+    ks: Option<&KeySpec>,
+    delim: Option<u8>,
+    ignore_blanks: bool,
+    rev: bool,
+    stable: bool,
+    line_rev: bool,
+) {
+    if depth == 0 || src.len() < 32_768 {
+        src.sort_unstable_by(|&a, &b| cmp_ver_rec(lines, a, b, ks, delim, ignore_blanks, rev, stable, line_rev));
+        return;
+    }
+    let mid = src.len() / 2;
+    let (sa, sb) = src.split_at_mut(mid);
+    let (ta, tb) = tmp.split_at_mut(mid);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| par_sort_ver(lines, sb, tb, depth - 1, ks, delim, ignore_blanks, rev, stable, line_rev));
+        par_sort_ver(lines, sa, ta, depth - 1, ks, delim, ignore_blanks, rev, stable, line_rev);
+        let _ = h.join();
+    });
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        if cmp_ver_rec(lines, sa[i], sb[j], ks, delim, ignore_blanks, rev, stable, line_rev) != Ordering::Greater {
+            tmp[k] = sa[i];
+            i += 1;
+        } else {
+            tmp[k] = sb[j];
+            j += 1;
+        }
+        k += 1;
+    }
+    let ra = sa.len() - i;
+    if ra > 0 { tmp[k..k + ra].copy_from_slice(&sa[i..]); k += ra; }
+    let rb = sb.len() - j;
+    if rb > 0 { tmp[k..k + rb].copy_from_slice(&sb[j..]); }
+    src.copy_from_slice(tmp);
+}
+
 fn par_sort_idx(src: &mut [usize], tmp: &mut [usize], depth: u8, cmp: &(dyn Fn(usize, usize) -> Ordering + Sync)) {
     if depth == 0 || src.len() < 32_768 {
         src.sort_by(|&a, &b| cmp(a, b));
@@ -3569,6 +3994,59 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
             }
             if let Some(k) = eff_limit { recs.truncate(k); }
             lines = recs.into_iter().map(|r| lines[r.idx as usize]).collect();
+        } else if width == 1 && single.version && lines.len() <= u32::MAX as usize {
+            // Compact 16-byte VerRec parallel sort for `-V` (caches <=4B prefix + 3 packed u16 version ints).
+            let ks_ref = keys.first();
+            let depth = par_depth(lines.len());
+            let mut recs: Vec<VerRec> = if depth > 0 && lines.len() >= 131_072 {
+                let mut v = vec![VerRec { nums_meta: 0, prefix: 0, idx: 0 }; lines.len()];
+                let nt = (1usize << depth).min(avail);
+                let chunk = lines.len().div_ceil(nt);
+                std::thread::scope(|s| {
+                    for (ci, rec_chunk) in v.chunks_mut(chunk).enumerate() {
+                        let base = ci * chunk;
+                        let line_chunk = &lines[base..base + rec_chunk.len()];
+                        let ignore_blanks = single.ignore_blanks;
+                        s.spawn(move || {
+                            for (j, &line) in line_chunk.iter().enumerate() {
+                                let mut kslice = match ks_ref {
+                                    Some(k) => extract_key(line, k, delim, ignore_blanks),
+                                    None => line,
+                                };
+                                if ignore_blanks {
+                                    while kslice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kslice = &kslice[1..]; }
+                                }
+                                rec_chunk[j] = make_ver_rec(kslice, (base + j) as u32);
+                            }
+                        });
+                    }
+                });
+                v
+            } else {
+                let mut v = Vec::with_capacity(lines.len());
+                for (idx, &line) in lines.iter().enumerate() {
+                    let mut kslice = match ks_ref {
+                        Some(k) => extract_key(line, k, delim, single.ignore_blanks),
+                        None => line,
+                    };
+                    if single.ignore_blanks {
+                        while kslice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kslice = &kslice[1..]; }
+                    }
+                    v.push(make_ver_rec(kslice, idx as u32));
+                }
+                v
+            };
+            if depth == 0 {
+                par_sort_ver(&lines, &mut recs, &mut [], 0, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
+            } else {
+                let mut tmp = vec![VerRec { nums_meta: 0, prefix: 0, idx: 0 }; recs.len()];
+                par_sort_ver(&lines, &mut recs, &mut tmp, depth, ks_ref, delim, single.ignore_blanks, single.reverse, stable, gflags.reverse);
+            }
+            if unique {
+                recs.dedup_by(|a, b| cmp_ver_only(&lines, *a, *b, ks_ref, delim, single.ignore_blanks, single.reverse) == Ordering::Equal);
+            }
+            if let Some(k) = eff_limit { recs.truncate(k); }
+            lines = recs.into_iter().map(|r| lines[r.idx as usize]).collect();
         } else if keys.len() == 2 && lines.len() <= u32::MAX as usize && {
             let fl1 = if keys[0].has_own_flags { &keys[0].flags } else { &gflags };
             let fl2 = if keys[1].has_own_flags { &keys[1].flags } else { &gflags };
@@ -3589,10 +4067,9 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
             });
             let f1 = ks1.start_field.saturating_sub(1);
             let f2 = ks2.start_field.saturating_sub(1);
-            let mut recs: Vec<Key2Rec> = Vec::with_capacity(lines.len());
-            let mut exact1 = true;
-            let mut exact2 = true;
-            for (idx, &line) in lines.iter().enumerate() {
+            let mut recs = vec![Key2Rec { k1: 0, k2: 0, idx: 0, off1: 0, len1: 0, off2: 0, len2: 0 }; lines.len()];
+            let depth = par_depth(recs.len());
+            let build_key2_item = |line: &[u8], idx: u32, e1: &mut bool, e2: &mut bool| -> Key2Rec {
                 let (mut s1, mut s2) = if let Some(d) = simple_delim_pair {
                     extract_two_delim_fields(line, d, f1, f2)
                 } else {
@@ -3609,19 +4086,47 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                 }
                 let (k1, off1, len1) = if fl1.numeric {
                     let (v, ex) = leading_num_exact(s1, num_loc);
-                    exact1 &= ex;
+                    *e1 &= ex;
                     (f64_sort_key(v, fl1.reverse), 0, 0)
                 } else {
                     pack_text_key(line, s1, fl1.ignore_case)
                 };
                 let (k2, off2, len2) = if fl2.numeric {
                     let (v, ex) = leading_num_exact(s2, num_loc);
-                    exact2 &= ex;
+                    *e2 &= ex;
                     (f64_sort_key(v, fl2.reverse), 0, 0)
                 } else {
                     pack_text_key(line, s2, fl2.ignore_case)
                 };
-                recs.push(Key2Rec { k1, k2, idx: idx as u32, off1, len1, off2, len2 });
+                Key2Rec { k1, k2, idx, off1, len1, off2, len2 }
+            };
+            let (mut exact1, mut exact2) = (true, true);
+            if depth > 0 && lines.len() >= 65_536 {
+                let nt = (1usize << depth).min(avail);
+                let chunk = lines.len().div_ceil(nt);
+                let flags: Vec<(bool, bool)> = std::thread::scope(|s| {
+                    let mut hs = Vec::with_capacity(nt);
+                    for (ci, rec_chunk) in recs.chunks_mut(chunk).enumerate() {
+                        let base = ci * chunk;
+                        let line_chunk = &lines[base..base + rec_chunk.len()];
+                        hs.push(s.spawn(move || {
+                            let (mut e1, mut e2) = (true, true);
+                            for (j, &line) in line_chunk.iter().enumerate() {
+                                rec_chunk[j] = build_key2_item(line, (base + j) as u32, &mut e1, &mut e2);
+                            }
+                            (e1, e2)
+                        }));
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap_or((false, false))).collect()
+                });
+                for (e1, e2) in flags {
+                    exact1 &= e1;
+                    exact2 &= e2;
+                }
+            } else {
+                for (idx, &line) in lines.iter().enumerate() {
+                    recs[idx] = build_key2_item(line, idx as u32, &mut exact1, &mut exact2);
+                }
             }
             let cfg = Key2Cfg {
                 ks1,
@@ -3641,7 +4146,6 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                 line_rev: gflags.reverse,
                 num_loc,
             };
-            let depth = par_depth(recs.len());
             if depth == 0 {
                 par_sort_key2(&lines, &mut recs, &mut [], 0, &cfg);
             } else {
@@ -3695,9 +4199,17 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
     }
 
     write_sort_out(out_file, io, cwd, &mut |w| {
+        let mut batch = Vec::with_capacity(64 * 1024 + 256);
         for l in &lines {
-            w.write_all(l)?;
-            w.write_all(&[sep])?;
+            batch.extend_from_slice(l);
+            batch.push(sep);
+            if batch.len() >= 64 * 1024 {
+                w.write_all(&batch)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            w.write_all(&batch)?;
         }
         w.flush()
     })
@@ -4348,6 +4860,188 @@ fn push_field_ranges_vec(
     dst.push(sep);
 }
 
+fn cut_chunk_into(
+    chunk: &[u8],
+    mode: char,
+    delim: u8,
+    ranges: &[(usize, Option<usize>)],
+    max_field: Option<usize>,
+    odel: &[u8],
+    only_delim: bool,
+    zero: bool,
+    sep: u8,
+    c_locale: bool,
+    scratch: &mut Vec<u8>,
+) {
+    let chunk_ascii = mode == 'c' && !c_locale && chunk.is_ascii();
+    let chunk_utf8 = mode == 'c' && !c_locale && !chunk_ascii && std::str::from_utf8(chunk).is_ok();
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(sep, chunk) {
+        let line = &chunk[start..nl];
+        match mode {
+            'b' => {
+                push_byte_ranges_vec(line, ranges, odel, scratch);
+                scratch.push(sep);
+            }
+            'c' => {
+                if c_locale || chunk_ascii || line.is_ascii() {
+                    push_byte_ranges_vec(line, ranges, odel, scratch);
+                } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
+                    push_utf8_char_ranges_vec(line, ranges, odel, scratch);
+                } else {
+                    push_byte_ranges_vec(line, ranges, odel, scratch);
+                }
+                scratch.push(sep);
+            }
+            _ => push_field_ranges_vec(line, delim, ranges, max_field, odel, only_delim, zero, true, sep, scratch),
+        }
+        start = nl + 1;
+    }
+    if start < chunk.len() {
+        let line = &chunk[start..];
+        match mode {
+            'b' => {
+                push_byte_ranges_vec(line, ranges, odel, scratch);
+                scratch.push(sep);
+            }
+            'c' => {
+                if c_locale || chunk_ascii || line.is_ascii() {
+                    push_byte_ranges_vec(line, ranges, odel, scratch);
+                } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
+                    push_utf8_char_ranges_vec(line, ranges, odel, scratch);
+                } else {
+                    push_byte_ranges_vec(line, ranges, odel, scratch);
+                }
+                scratch.push(sep);
+            }
+            _ => push_field_ranges_vec(line, delim, ranges, max_field, odel, only_delim, zero, false, sep, scratch),
+        }
+    }
+}
+
+/// Zero-pipe / zero-thread in-memory `cut` for stdin-only `$(echo/printf ... | cut ...)`.
+/// Returns `None` on file operands, `delim == sep`, or option errors (caller falls back).
+pub fn cut_in_mem(args: &[String], input: &[u8], c_locale: bool) -> Option<(Vec<u8>, i32)> {
+    let mut mode: Option<char> = None;
+    let mut spec = String::new();
+    let mut delim_set = false;
+    let mut delim: u8 = b'\t';
+    let mut out_delim: Option<Vec<u8>> = None;
+    let mut only_delim = false;
+    let mut complement = false;
+    let mut zero = false;
+    let mut done = false;
+    let mut i = 0usize;
+    let parse_delim = |v: &str| -> Option<u8> {
+        let bs = v.as_bytes();
+        if bs.is_empty() { Some(0u8) } else if bs.len() == 1 { Some(bs[0]) } else { None }
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a != "-" {
+            if a == "--complement" { complement = true; }
+            else if a == "--only-delimited" { only_delim = true; }
+            else if a == "--zero-terminated" { zero = true; }
+            else if let Some(v) = a.strip_prefix("--output-delimiter=") {
+                out_delim = Some(if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() });
+            } else if a == "--output-delimiter" {
+                i += 1;
+                let v = args.get(i)?.as_str();
+                out_delim = Some(if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() });
+            } else if let Some(v) = a.strip_prefix("--delimiter=") {
+                delim = parse_delim(v)?; delim_set = true;
+            } else if a == "--delimiter" {
+                i += 1;
+                delim = parse_delim(args.get(i)?)?; delim_set = true;
+            } else if let Some(v) = a.strip_prefix("--fields=") {
+                if mode.is_some() { return None; }
+                mode = Some('f'); spec = v.to_string();
+            } else if a == "--fields" {
+                if mode.is_some() { return None; }
+                i += 1;
+                mode = Some('f'); spec = args.get(i)?.clone();
+            } else if let Some(v) = a.strip_prefix("--bytes=") {
+                if mode.is_some() { return None; }
+                mode = Some('b'); spec = v.to_string();
+            } else if a == "--bytes" {
+                if mode.is_some() { return None; }
+                i += 1;
+                mode = Some('b'); spec = args.get(i)?.clone();
+            } else if let Some(v) = a.strip_prefix("--characters=") {
+                if mode.is_some() { return None; }
+                mode = Some('c'); spec = v.to_string();
+            } else if a == "--characters" {
+                if mode.is_some() { return None; }
+                i += 1;
+                mode = Some('c'); spec = args.get(i)?.clone();
+            } else if !a.starts_with("--") {
+                let bs = a.as_bytes();
+                let mut k = 1usize;
+                while k < bs.len() {
+                    match bs[k] {
+                        b'f' | b'b' | b'c' => {
+                            if mode.is_some() { return None; }
+                            let val = if k + 1 < bs.len() {
+                                a[k + 1..].to_string()
+                            } else {
+                                i += 1;
+                                args.get(i)?.clone()
+                            };
+                            mode = Some(bs[k] as char);
+                            spec = val;
+                            break;
+                        }
+                        b'd' => {
+                            let val = if k + 1 < bs.len() {
+                                &a[k + 1..]
+                            } else {
+                                i += 1;
+                                args.get(i)?.as_str()
+                            };
+                            delim = parse_delim(val)?;
+                            delim_set = true;
+                            break;
+                        }
+                        b's' => only_delim = true,
+                        b'z' => zero = true,
+                        b'n' => {}
+                        _ => return None,
+                    }
+                    k += 1;
+                }
+            } else {
+                return None;
+            }
+        } else if a == "-" {
+            // explicit stdin
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let mode = mode?;
+    if mode != 'f' && (delim_set || only_delim) {
+        return None;
+    }
+    let sep = if zero { 0u8 } else { b'\n' };
+    if mode == 'f' && delim == sep {
+        return None;
+    }
+    let ranges = normalize_ranges(parse_ranges(&spec).ok()?, complement);
+    let default_f_odel = [delim];
+    let odel: &[u8] = match out_delim.as_deref() {
+        Some(v) => v,
+        None if mode == 'f' => &default_f_odel,
+        None => &[],
+    };
+    let max_field = ranges.last().and_then(|r| r.1);
+    let mut out = Vec::with_capacity(input.len());
+    cut_chunk_into(input, mode, delim, &ranges, max_field, odel, only_delim, zero, sep, c_locale, &mut out);
+    Some((out, 0))
+}
+
 #[inline(never)]
 pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
     let mut mode: Option<char> = None;
@@ -4599,50 +5293,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
             };
             let chunk = &chunk_buf[..cut_at];
             scratch.clear();
-            let chunk_ascii = mode == 'c' && !c_locale && chunk.is_ascii();
-            let chunk_utf8 = mode == 'c' && !c_locale && !chunk_ascii && std::str::from_utf8(chunk).is_ok();
-            let mut start = 0usize;
-            for nl in memchr::memchr_iter(sep, chunk) {
-                let line = &chunk[start..nl];
-                match mode {
-                    'b' => {
-                        push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        scratch.push(sep);
-                    }
-                    'c' => {
-                        if c_locale || chunk_ascii || line.is_ascii() {
-                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
-                            push_utf8_char_ranges_vec(line, &ranges, odel, &mut scratch);
-                        } else {
-                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        }
-                        scratch.push(sep);
-                    }
-                    _ => push_field_ranges_vec(line, delim, &ranges, max_field, odel, only_delim, zero, true, sep, &mut scratch),
-                }
-                start = nl + 1;
-            }
-            if start < chunk.len() {
-                let line = &chunk[start..];
-                match mode {
-                    'b' => {
-                        push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        scratch.push(sep);
-                    }
-                    'c' => {
-                        if c_locale || chunk_ascii || line.is_ascii() {
-                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        } else if chunk_utf8 || std::str::from_utf8(line).is_ok() {
-                            push_utf8_char_ranges_vec(line, &ranges, odel, &mut scratch);
-                        } else {
-                            push_byte_ranges_vec(line, &ranges, odel, &mut scratch);
-                        }
-                        scratch.push(sep);
-                    }
-                    _ => push_field_ranges_vec(line, delim, &ranges, max_field, odel, only_delim, zero, false, sep, &mut scratch),
-                }
-            }
+            cut_chunk_into(chunk, mode, delim, &ranges, max_field, odel, only_delim, zero, sep, c_locale, &mut scratch);
             if !scratch.is_empty() {
                 if let Err(e) = out.write_all(&scratch) {
                     return finish_w(Err(e), st);
@@ -4840,8 +5491,18 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
     Ok(TrSetInfo { bytes: out, has_any_class, ends_with_class, case_classes })
 }
 
-#[inline(never)]
-pub fn tr(args: &[String], io: &Io) -> i32 {
+struct TrPlan {
+    delete: bool,
+    squeeze: bool,
+    translating: bool,
+    del_tbl: [bool; 256],
+    sq_tbl: [bool; 256],
+    map: [u8; 256],
+    single_del: Option<u8>,
+    single_sq: Option<u8>,
+}
+
+fn tr_compile(args: &[String], io: &Io) -> Result<TrPlan, i32> {
     let (mut delete, mut squeeze, mut complement, mut truncate) = (false, false, false, false);
     let mut sets = Vec::new();
     let mut done = false;
@@ -4855,7 +5516,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                     Some(("--squeeze-repeats", None)) => squeeze = true,
                     Some(("--complement", None)) => complement = true,
                     Some(("--truncate-set1", None)) => truncate = true,
-                    _ => { crate::applets::err_unrec_opt(io, "tr", a); return 1; }
+                    _ => { crate::applets::err_unrec_opt(io, "tr", a); return Err(1); }
                 }
             } else {
                 for c in a[1..].chars() {
@@ -4864,7 +5525,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                         's' => squeeze = true,
                         'c' | 'C' => complement = true,
                         't' => truncate = true,
-                        _ => { crate::applets::err_invalid_opt(io, "tr", c); return 1; }
+                        _ => { crate::applets::err_invalid_opt(io, "tr", c); return Err(1); }
                     }
                 }
             }
@@ -4874,21 +5535,21 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
     }
     if sets.is_empty() {
         io.err("tr: missing operand\n");
-        return 1;
+        return Err(1);
     }
     let max_ops = if delete && !squeeze { 1 } else { 2 };
     if sets.len() > max_ops {
         crate::applets::err_extra(io, "tr", &(sets[max_ops]));
-        return 1;
+        return Err(1);
     }
     if ((delete && squeeze) || (!delete && !squeeze)) && sets.len() < 2 {
         crate::applets::err_val(io, "tr", "missing operand after", &(sets[0]));
-        return 1;
+        return Err(1);
     }
     let translating = !delete && sets.len() >= 2;
     let s1_info = match expand_tr_set(&sets[0], None, false, translating, io) {
         Ok(v) => v,
-        Err(e) => { crate::applets::err_msg(io, "tr", &(e)); return 1; }
+        Err(e) => { crate::applets::err_msg(io, "tr", &(e)); return Err(1); }
     };
     let s1: Vec<u8> = if complement {
         let mut present = [false; 256];
@@ -4900,7 +5561,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
     let s2_info = match sets.get(1) {
         Some(x) => match expand_tr_set(x, Some(s1.len()), true, translating, io) {
             Ok(v) => v,
-            Err(e) => { crate::applets::err_msg(io, "tr", &(e)); return 1; }
+            Err(e) => { crate::applets::err_msg(io, "tr", &(e)); return Err(1); }
         },
         None => TrSetInfo { bytes: Vec::new(), has_any_class: false, ends_with_class: false, case_classes: Vec::new() },
     };
@@ -4909,25 +5570,25 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
     if translating {
         if !s1.is_empty() && s2.is_empty() && !truncate {
             io.err("tr: when not truncating set1, string2 must be non-empty\n");
-            return 1;
+            return Err(1);
         }
         if !truncate && s1.len() > s2.len() && s2_info.ends_with_class {
             io.err("tr: when translating with string1 longer than string2,\nthe latter string must not end with a character class\n");
-            return 1;
+            return Err(1);
         }
         if complement && s1_info.has_any_class {
             let maps_to_one = s2_info.case_classes.is_empty()
                 && (s2.is_empty() || s2.iter().all(|&b| b == s2[0]));
             if !maps_to_one {
                 io.err("tr: when translating with complemented character classes,\nstring2 must map all characters in the domain to one\n");
-                return 1;
+                return Err(1);
             }
         }
         if !complement {
             for &(off2, _) in &s2_info.case_classes {
                 if !s1_info.case_classes.iter().any(|&(off1, _)| off1 == off2) {
                     io.err("tr: misaligned [:upper:] and/or [:lower:] construct\n");
-                    return 1;
+                    return Err(1);
                 }
             }
         }
@@ -4958,11 +5619,6 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
         for &b in &s1 { sq_tbl[b as usize] = true; }
     }
 
-    let mut inp = match io.fds[0].as_deref() { Some(f) => f, None => return 1 };
-    let Some(mut out) = out_writer(io) else { return 1 };
-    let mut rbuf = vec![0u8; 128 * 1024];
-    let mut wbuf = if !delete && !squeeze { Vec::new() } else { vec![0u8; 128 * 1024] };
-    let mut prev: u16 = 256;
     let single_del: Option<u8> = if delete && !squeeze {
         let mut found: Option<u8> = None;
         let mut count = 0usize;
@@ -4983,6 +5639,65 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
     } else {
         None
     };
+    Ok(TrPlan { delete, squeeze, translating, del_tbl, sq_tbl, map, single_del, single_sq })
+}
+
+/// In-memory `tr` execution used to fuse `$(echo/printf ... | tr ...)` and `echo/printf ... | tr ...`
+/// without creating OS pipes, spawning threads, or allocating 128 KiB streaming buffers.
+pub fn tr_in_mem(args: &[String], input: &[u8], io: &Io) -> Result<Vec<u8>, i32> {
+    let plan = tr_compile(args, io)?;
+    let mut out = Vec::with_capacity(input.len());
+    if !plan.delete && !plan.squeeze {
+        for &b in input {
+            out.push(plan.map[b as usize]);
+        }
+    } else if let Some(db) = plan.single_del {
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memchr(db, &input[pos..]) {
+            if rel > 0 {
+                out.extend_from_slice(&input[pos..pos + rel]);
+            }
+            pos += rel + 1;
+        }
+        if pos < input.len() {
+            out.extend_from_slice(&input[pos..]);
+        }
+    } else if plan.delete && !plan.squeeze {
+        for &b in input {
+            if !plan.del_tbl[b as usize] {
+                out.push(b);
+            }
+        }
+    } else {
+        let mut prev: u16 = 256;
+        for &b in input {
+            if plan.delete && plan.del_tbl[b as usize] {
+                continue;
+            }
+            let c = if plan.delete { b } else { plan.map[b as usize] };
+            if plan.squeeze && plan.sq_tbl[c as usize] && prev == c as u16 {
+                continue;
+            }
+            prev = c as u16;
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+pub fn tr(args: &[String], io: &Io) -> i32 {
+    let plan = match tr_compile(args, io) {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let TrPlan { delete, squeeze, translating, del_tbl, sq_tbl, map, single_del, single_sq } = plan;
+
+    let mut inp = match io.fds[0].as_deref() { Some(f) => f, None => return 1 };
+    let Some(mut out) = out_writer(io) else { return 1 };
+    let mut rbuf = vec![0u8; 128 * 1024];
+    let mut wbuf = if !delete && !squeeze { Vec::new() } else { vec![0u8; 128 * 1024] };
+    let mut prev: u16 = 256;
 
     loop {
         let n = match inp.read(&mut rbuf) {
@@ -5689,8 +6404,8 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
     if !s1 { p3.extend_from_slice(&odel); }
     if !s2 { p3.extend_from_slice(&odel); }
     let Some(mut out) = out_writer(io) else { return 1 };
-    let mut rd1 = BufReader::with_capacity(64 * 1024, in1.as_file());
-    let mut rd2 = BufReader::with_capacity(64 * 1024, in2.as_file());
+    let mut rd1 = BufReader::with_capacity(256 * 1024, in1.as_file());
+    let mut rd2 = BufReader::with_capacity(256 * 1024, in2.as_file());
     let mut cur1 = Vec::new();
     let mut prev1 = Vec::new();
     let mut cur2 = Vec::new();
@@ -6491,10 +7206,10 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         }
     };
 
-    let rec_sep_b = [rec_sep];
     let Some(mut out) = out_writer(io) else { return 1 };
-    let mut rd1 = BufReader::with_capacity(64 * 1024, in1.as_file());
-    let mut rd2 = BufReader::with_capacity(64 * 1024, in2.as_file());
+    let mut rd1 = BufReader::with_capacity(256 * 1024, in1.as_file());
+    let mut rd2 = BufReader::with_capacity(256 * 1024, in2.as_file());
+    let mut out_batch: Vec<u8> = Vec::with_capacity(64 * 1024 + 512);
     let mut cur1 = Vec::new();
     let mut cur2 = Vec::new();
     let mut has1 = match read_rec_err(&mut rd1, rec_sep, &mut cur1, io, "join", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
@@ -6527,12 +7242,12 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         JoinFmt::Default => None,
     };
 
-    let mut write_pair = |out: &mut BufWriter<&File>, r1: Option<&[u8]>, r2: Option<&[u8]>, key: &[u8]| -> std::io::Result<()> {
-        if let Some(l1) = r1 { join_split_ranges(l1, &delim, &mut rng1); } else { rng1.clear(); }
-        if let Some(l2) = r2 { join_split_ranges(l2, &delim, &mut rng2); } else { rng2.clear(); }
+    let mut write_pair = |out: &mut BufWriter<&File>, out_batch: &mut Vec<u8>, r1: Option<&[u8]>, r2: Option<&[u8]>, key: &[u8]| -> std::io::Result<()> {
         if let Some(sc) = spec_cols {
+            if let Some(l1) = r1 { join_split_ranges(l1, &delim, &mut rng1); } else { rng1.clear(); }
+            if let Some(l2) = r2 { join_split_ranges(l2, &delim, &mut rng2); } else { rng2.clear(); }
             for (ci_out, &(fno, ci)) in sc.iter().enumerate() {
-                if ci_out > 0 { out.write_all(osep_b)?; }
+                if ci_out > 0 { out_batch.extend_from_slice(osep_b); }
                 let val = match fno {
                     0 => if key.is_empty() { empty_b } else { key },
                     1 => match (r1, rng1.get(ci)) {
@@ -6545,33 +7260,64 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                     },
                     _ => b"",
                 };
-                out.write_all(val)?;
+                out_batch.extend_from_slice(val);
             }
-            return out.write_all(&rec_sep_b);
-        }
-        out.write_all(if key.is_empty() { empty_b } else { key })?;
-        if let Some(l1) = r1 {
-            for (idx, &(a, b)) in rng1.iter().enumerate() {
-                if idx + 1 != f1 {
-                    out.write_all(osep_b)?;
-                    out.write_all(if a < b { &l1[a..b] } else { empty_b })?;
+            out_batch.push(rec_sep);
+        } else {
+            out_batch.extend_from_slice(if key.is_empty() { empty_b } else { key });
+            let emit_fields = |buf: &mut Vec<u8>, line: &[u8], skip_f: usize, rng: &mut Vec<(usize, usize)>| {
+                match &delim {
+                    JoinDelim::Blank if skip_f == 1 => {
+                        let mut p = 0usize;
+                        let _ = next_ws_tok(line, &mut p);
+                        while let Some((a, b)) = next_ws_tok(line, &mut p) {
+                            buf.extend_from_slice(osep_b);
+                            buf.extend_from_slice(&line[a..b]);
+                        }
+                    }
+                    JoinDelim::Byte(d) if skip_f == 1 && empty_b.is_empty() => {
+                        if let Some(first) = memchr::memchr(*d, line) {
+                            let rest = &line[first + 1..];
+                            if osep_b == [*d] {
+                                buf.push(*d);
+                                buf.extend_from_slice(rest);
+                            } else {
+                                let mut s = 0usize;
+                                for pos in memchr::memchr_iter(*d, rest) {
+                                    buf.extend_from_slice(osep_b);
+                                    buf.extend_from_slice(&rest[s..pos]);
+                                    s = pos + 1;
+                                }
+                                buf.extend_from_slice(osep_b);
+                                buf.extend_from_slice(&rest[s..]);
+                            }
+                        }
+                    }
+                    _ => {
+                        join_split_ranges(line, &delim, rng);
+                        for (idx, &(a, b)) in rng.iter().enumerate() {
+                            if idx + 1 != skip_f {
+                                buf.extend_from_slice(osep_b);
+                                buf.extend_from_slice(if a < b { &line[a..b] } else { empty_b });
+                            }
+                        }
+                    }
                 }
-            }
+            };
+            if let Some(l1) = r1 { emit_fields(out_batch, l1, f1, &mut rng1); }
+            if let Some(l2) = r2 { emit_fields(out_batch, l2, f2, &mut rng2); }
+            out_batch.push(rec_sep);
         }
-        if let Some(l2) = r2 {
-            for (idx, &(a, b)) in rng2.iter().enumerate() {
-                if idx + 1 != f2 {
-                    out.write_all(osep_b)?;
-                    out.write_all(if a < b { &l2[a..b] } else { empty_b })?;
-                }
-            }
+        if out_batch.len() >= 64 * 1024 {
+            out.write_all(out_batch)?;
+            out_batch.clear();
         }
-        out.write_all(&rec_sep_b)
+        Ok(())
     };
 
     if header && (has1 || has2) {
         let k = if has1 { join_key_slice(&cur1, f1, &delim) } else { join_key_slice(&cur2, f2, &delim) };
-        if let Err(e) = write_pair(&mut out, has1.then_some(cur1.as_slice()), has2.then_some(cur2.as_slice()), k) {
+        if let Err(e) = write_pair(&mut out, &mut out_batch, has1.then_some(cur1.as_slice()), has2.then_some(cur2.as_slice()), k) {
             return finish_w(Err(e), 0);
         }
         if has1 {
@@ -6598,6 +7344,10 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                 && !$warned
                 && cmp_k($key, &$prev) == Ordering::Less
             {
+                if !out_batch.is_empty() {
+                    let _ = out.write_all(&out_batch);
+                    out_batch.clear();
+                }
                 let _ = out.flush();
                 io.errf(format_args!("join: {}:{}: is not sorted: {}\n", $file, $ln, String::from_utf8_lossy($line)));
                 $warned = true;
@@ -6614,7 +7364,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         match cmp_k(a, b) {
             Ordering::Less => {
                 if unpair1 {
-                    if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
+                    if let Err(e) = write_pair(&mut out, &mut out_batch, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
                 }
                 prev1.clear();
                 prev1.extend_from_slice(a);
@@ -6627,7 +7377,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
             }
             Ordering::Greater => {
                 if unpair2 {
-                    if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
+                    if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
                 }
                 prev2.clear();
                 prev2.extend_from_slice(b);
@@ -6675,9 +7425,9 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                 }
                 if !only_unpair {
                     for x in 0..g1 {
-                        let k1 = join_key_slice(&grp1[x], f1, &delim);
+                        let k1 = if x == 0 && !icase { key1_buf.as_slice() } else { join_key_slice(&grp1[x], f1, &delim) };
                         for y in 0..g2 {
-                            if let Err(e) = write_pair(&mut out, Some(&grp1[x]), Some(&grp2[y]), k1) {
+                            if let Err(e) = write_pair(&mut out, &mut out_batch, Some(&grp1[x]), Some(&grp2[y]), k1) {
                                 return finish_w(Err(e), 0);
                             }
                         }
@@ -6691,7 +7441,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     while has1 {
         let a = join_key_slice(&cur1, f1, &delim);
         if unpair1 {
-            if let Err(e) = write_pair(&mut out, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
+            if let Err(e) = write_pair(&mut out, &mut out_batch, Some(&cur1), None, a) { return finish_w(Err(e), 0); }
         }
         prev1.clear();
         prev1.extend_from_slice(a);
@@ -6704,7 +7454,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     while has2 {
         let b = join_key_slice(&cur2, f2, &delim);
         if unpair2 {
-            if let Err(e) = write_pair(&mut out, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
+            if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(&cur2), b) { return finish_w(Err(e), 0); }
         }
         prev2.clear();
         prev2.extend_from_slice(b);
@@ -6713,6 +7463,12 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
             let nb = join_key_slice(&cur2, f2, &delim);
             check_disorder!(files[1], ln2, &cur2, nb, prev2, warned2);
         }
+    }
+    if !out_batch.is_empty() {
+        if let Err(e) = out.write_all(&out_batch) {
+            return finish_w(Err(e), 0);
+        }
+        out_batch.clear();
     }
     let st = if warned1 || warned2 {
         let _ = out.flush();
@@ -7557,6 +8313,165 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
 }
 
 // ========================================================================= base64
+
+/// Zero-pipe / zero-thread in-memory `base64` for stdin-only `$(echo/printf ... | base64 ...)`.
+/// Returns `None` on file operands or option errors (caller falls back to `base64`).
+pub fn base64_in_mem(args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>, i32)> {
+    const ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut decode, mut ignore_garbage) = (false, false);
+    let mut wrap = 76usize;
+    let mut done = false;
+    let mut i = 0usize;
+    let parse_wrap = |v: &str| -> Option<usize> {
+        let t = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let (neg, digits) = if let Some(r) = t.strip_prefix('+') {
+            (false, r)
+        } else if let Some(r) = t.strip_prefix('-') {
+            (true, r)
+        } else {
+            (false, t)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = digits.parse::<usize>().ok()?;
+        if neg && n != 0 { return None; }
+        Some(n)
+    };
+    let mut seen_stdin = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !done && a == "--" { done = true; }
+        else if !done && a.starts_with('-') && a != "-" {
+            if a == "--decode" { decode = true; }
+            else if a == "--ignore-garbage" { ignore_garbage = true; }
+            else if a == "--wrap" {
+                i += 1;
+                wrap = parse_wrap(args.get(i)?)?;
+            } else if let Some(v) = a.strip_prefix("--wrap=") {
+                wrap = parse_wrap(v)?;
+            } else if !a.starts_with("--") {
+                let mut chars = a[1..].chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'd' | 'D' => decode = true,
+                        'i' => ignore_garbage = true,
+                        'w' => {
+                            let v = if !chars.as_str().is_empty() {
+                                chars.as_str()
+                            } else {
+                                i += 1;
+                                args.get(i)?.as_str()
+                            };
+                            wrap = parse_wrap(v)?;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            } else {
+                return None;
+            }
+        } else if a == "-" && !seen_stdin {
+            seen_stdin = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !decode {
+        let est = ((input.len() + 2) / 3) * 4 + if wrap > 0 { ((input.len() + 2) / 3) * 4 / wrap + 2 } else { 0 };
+        let mut out = Vec::with_capacity(est);
+        let mut col = 0usize;
+        let push_ch = |b: u8, out: &mut Vec<u8>, col: &mut usize| {
+            out.push(b);
+            if wrap > 0 {
+                *col += 1;
+                if *col == wrap {
+                    out.push(b'\n');
+                    *col = 0;
+                }
+            }
+        };
+        let it = input.chunks_exact(3);
+        let rem = it.remainder();
+        for ch in it {
+            let n = ((ch[0] as usize) << 16) | ((ch[1] as usize) << 8) | (ch[2] as usize);
+            push_ch(ENC[(n >> 18) & 63], &mut out, &mut col);
+            push_ch(ENC[(n >> 12) & 63], &mut out, &mut col);
+            push_ch(ENC[(n >> 6) & 63], &mut out, &mut col);
+            push_ch(ENC[n & 63], &mut out, &mut col);
+        }
+        if !rem.is_empty() {
+            let b0 = rem[0] as usize;
+            let b1 = if rem.len() > 1 { rem[1] as usize } else { 0 };
+            let n = (b0 << 16) | (b1 << 8);
+            push_ch(ENC[(n >> 18) & 63], &mut out, &mut col);
+            push_ch(ENC[(n >> 12) & 63], &mut out, &mut col);
+            push_ch(if rem.len() > 1 { ENC[(n >> 6) & 63] } else { b'=' }, &mut out, &mut col);
+            push_ch(b'=', &mut out, &mut col);
+        }
+        if wrap > 0 && col > 0 {
+            out.push(b'\n');
+        }
+        return Some((out, 0));
+    }
+    let mut dec_tbl = [255u8; 256];
+    for (idx, &c) in ENC.iter().enumerate() { dec_tbl[c as usize] = idx as u8; }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3 + 4);
+    let mut q = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad_need = 0u8;
+    let mut invalid = false;
+    for &b in input {
+        if b == b'\n' { continue; }
+        if pad_need > 0 {
+            if b == b'=' {
+                pad_need -= 1;
+                if pad_need == 0 { qlen = 0; }
+                continue;
+            }
+            if ignore_garbage && dec_tbl[b as usize] >= 64 { continue; }
+            invalid = true;
+            break;
+        }
+        if b == b'=' {
+            if qlen == 2 {
+                if (q[1] & 0x0f) != 0 { invalid = true; break; }
+                pad_need = 1;
+            } else if qlen == 3 {
+                if (q[2] & 0x03) != 0 { invalid = true; break; }
+                qlen = 0;
+            } else {
+                invalid = true;
+                break;
+            }
+            continue;
+        }
+        let v = dec_tbl[b as usize];
+        if v < 64 {
+            q[qlen] = v;
+            qlen += 1;
+            match qlen {
+                2 => out.push((q[0] << 2) | (q[1] >> 4)),
+                3 => out.push((q[1] << 4) | (q[2] >> 2)),
+                4 => { out.push((q[2] << 6) | q[3]); qlen = 0; }
+                _ => {}
+            }
+        } else if !ignore_garbage {
+            invalid = true;
+            break;
+        }
+    }
+    if !invalid && (qlen != 0 || pad_need != 0) {
+        invalid = true;
+    }
+    if invalid {
+        io.err("base64: invalid input\n");
+        return Some((out, 1));
+    }
+    Some((out, 0))
+}
 
 #[inline(never)]
 pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {

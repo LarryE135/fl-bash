@@ -1728,8 +1728,13 @@ impl Parser {
                 push_lit(&mut parts, c);
                 continue;
             }
-            let mut sub = self.parse_parts(Mode::Arith, &|p: &Parser| matches!(p.peek(), Some('(') | Some(')')))?;
-            parts.append(&mut sub);
+            let sub = self.parse_parts(Mode::Arith, &|p: &Parser| matches!(p.peek(), Some('(') | Some(')')))?;
+            for part in sub {
+                match (parts.last_mut(), part) {
+                    (Some(WordPart::Lit(a)), WordPart::Lit(b)) => a.push_str(&b),
+                    (_, p) => parts.push(p),
+                }
+            }
         }
     }
 

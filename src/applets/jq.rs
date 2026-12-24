@@ -19,25 +19,128 @@ use std::rc::Rc;
 
 // ------------------------------------------------------------------ values
 
-#[derive(Clone, Debug, Default)]
+const SMALL_OBJ_CAP: usize = 4;
+
+enum JObjRepr {
+    Small {
+        len: u8,
+        entries: [std::mem::MaybeUninit<(Rc<str>, J)>; SMALL_OBJ_CAP],
+    },
+    Heap {
+        pairs: Vec<(Rc<str>, J)>,
+        index: Option<Box<crate::shell::HashMap<Rc<str>, usize>>>,
+    },
+}
+
+impl Drop for JObjRepr {
+    fn drop(&mut self) {
+        if let JObjRepr::Small { len, entries } = self {
+            let n = *len as usize;
+            *len = 0;
+            for entry in &mut entries[..n] {
+                unsafe { entry.assume_init_drop() };
+            }
+        }
+    }
+}
+
+impl Clone for JObjRepr {
+    fn clone(&self) -> Self {
+        match self {
+            JObjRepr::Small { len, entries } => {
+                let mut out = JObjRepr::Small {
+                    len: 0,
+                    entries: [const { std::mem::MaybeUninit::uninit() }; SMALL_OBJ_CAP],
+                };
+                if let JObjRepr::Small { len: out_len, entries: out_entries } = &mut out {
+                    for i in 0..(*len as usize) {
+                        let cloned = unsafe { entries[i].assume_init_ref() }.clone();
+                        out_entries[i].write(cloned);
+                        *out_len = (i + 1) as u8;
+                    }
+                }
+                out
+            }
+            JObjRepr::Heap { pairs, index } => JObjRepr::Heap {
+                pairs: pairs.clone(),
+                index: index.clone(),
+            },
+        }
+    }
+}
+
 pub struct JObj {
-    pairs: Vec<(Rc<str>, J)>,
-    index: Option<Box<crate::shell::HashMap<Rc<str>, usize>>>,
+    repr: JObjRepr,
+}
+
+impl Default for JObj {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            repr: JObjRepr::Small {
+                len: 0,
+                entries: [const { std::mem::MaybeUninit::uninit() }; SMALL_OBJ_CAP],
+            },
+        }
+    }
+}
+
+impl Clone for JObj {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { repr: self.repr.clone() }
+    }
+}
+
+impl std::fmt::Debug for JObj {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice().iter()).finish()
+    }
 }
 
 impl std::ops::Deref for JObj {
     type Target = [(Rc<str>, J)];
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.pairs
+        self.as_slice()
     }
 }
 
 impl JObj {
     const HASH_THRESHOLD: usize = 32;
 
+    #[inline]
+    fn as_slice(&self) -> &[(Rc<str>, J)] {
+        match &self.repr {
+            JObjRepr::Small { len, entries } => unsafe {
+                std::slice::from_raw_parts(entries.as_ptr() as *const (Rc<str>, J), *len as usize)
+            },
+            JObjRepr::Heap { pairs, .. } => pairs.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(Rc<str>, J)] {
+        match &mut self.repr {
+            JObjRepr::Small { len, entries } => unsafe {
+                std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut (Rc<str>, J), *len as usize)
+            },
+            JObjRepr::Heap { pairs, .. } => pairs.as_mut_slice(),
+        }
+    }
+
+    #[inline]
     fn with_capacity(cap: usize) -> Self {
-        Self { pairs: Vec::with_capacity(cap), index: None }
+        if cap <= SMALL_OBJ_CAP {
+            Self::default()
+        } else {
+            Self {
+                repr: JObjRepr::Heap {
+                    pairs: Vec::with_capacity(cap),
+                    index: None,
+                },
+            }
+        }
     }
 
     fn from_vec(pairs: Vec<(Rc<str>, J)>) -> Self {
@@ -51,62 +154,120 @@ impl JObj {
         } else {
             None
         };
-        Self { pairs, index }
+        Self { repr: JObjRepr::Heap { pairs, index } }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match &mut self.repr {
+            JObjRepr::Small { len, entries } => {
+                let n = *len as usize;
+                *len = 0;
+                for entry in &mut entries[..n] {
+                    unsafe { entry.assume_init_drop() };
+                }
+            }
+            JObjRepr::Heap { pairs, index } => {
+                pairs.clear();
+                *index = None;
+            }
+        }
     }
 
     #[inline]
     fn get(&self, k: &str) -> Option<&J> {
-        if let Some(ref idx) = self.index {
-            idx.get(k).map(|&i| &self.pairs[i].1)
-        } else {
-            self.pairs.iter().find(|(x, _)| &**x == k).map(|(_, v)| v)
+        match &self.repr {
+            JObjRepr::Heap { pairs, index: Some(idx) } => idx.get(k).map(|&i| &pairs[i].1),
+            _ => self.as_slice().iter().find(|(x, _)| &**x == k).map(|(_, v)| v),
         }
     }
 
     #[inline]
     fn pos(&self, k: &str) -> Option<usize> {
-        if let Some(ref idx) = self.index {
-            idx.get(k).copied()
-        } else {
-            self.pairs.iter().position(|(x, _)| &**x == k)
+        match &self.repr {
+            JObjRepr::Heap { index: Some(idx), .. } => idx.get(k).copied(),
+            _ => self.as_slice().iter().position(|(x, _)| &**x == k),
         }
     }
 
     #[inline]
     fn insert(&mut self, k: Rc<str>, v: J) {
-        if let Some(ref mut idx) = self.index {
-            if let Some(&pos) = idx.get(&k) {
-                self.pairs[pos].1 = v;
-            } else {
-                let pos = self.pairs.len();
-                idx.insert(k.clone(), pos);
-                self.pairs.push((k, v));
+        match &mut self.repr {
+            JObjRepr::Small { len, entries } => {
+                let n = *len as usize;
+                let sl = unsafe {
+                    std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut (Rc<str>, J), n)
+                };
+                for e in sl.iter_mut() {
+                    if Rc::ptr_eq(&e.0, &k) || e.0 == k {
+                        e.1 = v;
+                        return;
+                    }
+                }
+                if n < SMALL_OBJ_CAP {
+                    entries[n].write((k, v));
+                    *len = (n + 1) as u8;
+                    return;
+                }
+                let mut pairs = Vec::with_capacity(SMALL_OBJ_CAP * 2);
+                *len = 0;
+                for entry in &mut entries[..SMALL_OBJ_CAP] {
+                    pairs.push(unsafe { entry.assume_init_read() });
+                }
+                pairs.push((k, v));
+                self.repr = JObjRepr::Heap { pairs, index: None };
             }
-            return;
-        }
-        if let Some(e) = self.pairs.iter_mut().find(|(x, _)| Rc::ptr_eq(x, &k) || *x == k) {
-            e.1 = v;
-            return;
-        }
-        self.pairs.push((k, v));
-        if self.pairs.len() == Self::HASH_THRESHOLD {
-            let mut m: crate::shell::HashMap<Rc<str>, usize> =
-                crate::shell::HashMap::with_capacity_and_hasher(Self::HASH_THRESHOLD * 2, Default::default());
-            for (i, (ek, _)) in self.pairs.iter().enumerate() {
-                m.insert(ek.clone(), i);
+            JObjRepr::Heap { pairs, index } => {
+                if let Some(ref mut idx) = index {
+                    if let Some(&pos) = idx.get(&k) {
+                        pairs[pos].1 = v;
+                    } else {
+                        let pos = pairs.len();
+                        idx.insert(k.clone(), pos);
+                        pairs.push((k, v));
+                    }
+                    return;
+                }
+                if let Some(e) = pairs.iter_mut().find(|(x, _)| Rc::ptr_eq(x, &k) || *x == k) {
+                    e.1 = v;
+                    return;
+                }
+                pairs.push((k, v));
+                if pairs.len() == Self::HASH_THRESHOLD {
+                    let mut m: crate::shell::HashMap<Rc<str>, usize> =
+                        crate::shell::HashMap::with_capacity_and_hasher(Self::HASH_THRESHOLD * 2, Default::default());
+                    for (i, (ek, _)) in pairs.iter().enumerate() {
+                        m.insert(ek.clone(), i);
+                    }
+                    *index = Some(Box::new(m));
+                }
             }
-            self.index = Some(Box::new(m));
         }
     }
 
     fn remove_at(&mut self, i: usize) {
-        self.pairs.remove(i);
-        if self.pairs.len() < Self::HASH_THRESHOLD {
-            self.index = None;
-        } else if let Some(ref mut idx) = self.index {
-            idx.clear();
-            for (j, (ek, _)) in self.pairs.iter().enumerate() {
-                idx.insert(ek.clone(), j);
+        match &mut self.repr {
+            JObjRepr::Small { len, entries } => {
+                let n = *len as usize;
+                assert!(i < n);
+                *len = (n - 1) as u8;
+                unsafe {
+                    entries[i].assume_init_drop();
+                    for j in (i + 1)..n {
+                        entries[j - 1].write(entries[j].assume_init_read());
+                    }
+                }
+            }
+            JObjRepr::Heap { pairs, index } => {
+                pairs.remove(i);
+                if pairs.len() < Self::HASH_THRESHOLD {
+                    *index = None;
+                } else if let Some(ref mut idx) = index {
+                    idx.clear();
+                    for (j, (ek, _)) in pairs.iter().enumerate() {
+                        idx.insert(ek.clone(), j);
+                    }
+                }
             }
         }
     }
@@ -289,32 +450,68 @@ thread_local! {
     static EVAL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[inline]
+fn str_cache_slot(b: &[u8], mask: usize) -> usize {
+    let len = b.len();
+    if len == 0 {
+        return 0;
+    }
+    let h = (b[0] as usize)
+        .wrapping_mul(31)
+        .wrapping_add(b[len - 1] as usize)
+        .wrapping_mul(31)
+        .wrapping_add(b[len >> 1] as usize)
+        .wrapping_mul(31)
+        .wrapping_add(len);
+    (h ^ (h >> 8)) & mask
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    valid_utf8: bool,
     keys: crate::shell::HashMap<Rc<str>, ()>,
-    free_objs: Vec<JObj>,
+    key_cache: Box<[Option<Rc<str>>; 64]>,
+    val_cache: Box<[Option<Rc<str>>; 256]>,
+    free_objs: Vec<Rc<JObj>>,
 }
 
 impl<'a> Parser<'a> {
     fn new(s: &'a [u8]) -> Self {
-        Self { s, i: 0, keys: crate::shell::HashMap::default(), free_objs: Vec::new() }
-    }
-    #[inline]
-    fn alloc_obj(&mut self) -> JObj {
-        self.free_objs.pop().unwrap_or_else(|| JObj::with_capacity(8))
-    }
-    #[inline]
-    fn recycle_obj(&mut self, mut jo: JObj) {
-        if jo.index.is_none() && self.free_objs.len() < 16 {
-            jo.pairs.clear();
-            self.free_objs.push(jo);
+        Self {
+            s,
+            i: 0,
+            valid_utf8: std::str::from_utf8(s).is_ok(),
+            keys: crate::shell::HashMap::default(),
+            key_cache: Box::new(std::array::from_fn(|_| None)),
+            val_cache: Box::new(std::array::from_fn(|_| None)),
+            free_objs: Vec::new(),
         }
     }
+    #[inline]
+    fn alloc_obj(&mut self) -> Rc<JObj> {
+        self.free_objs.pop().unwrap_or_else(|| Rc::new(JObj::default()))
+    }
+    #[inline]
+    fn recycle_obj(&mut self, mut rc: Rc<JObj>) {
+        if self.free_objs.len() < 16 {
+            if let Some(jo) = Rc::get_mut(&mut rc) {
+                jo.clear();
+                self.free_objs.push(rc);
+            }
+        }
+    }
+    #[inline(always)]
     fn ws(&mut self) {
-        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
-            self.i += 1;
+        let s = self.s;
+        let mut i = self.i;
+        if i < s.len() && s[i] > b' ' {
+            return;
         }
+        while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        self.i = i;
     }
     fn line(&self) -> usize {
         1 + self.s[..self.i.min(self.s.len())].iter().filter(|&&b| b == b'\n').count()
@@ -338,9 +535,10 @@ impl<'a> Parser<'a> {
                 self.ws();
                 if self.s.get(self.i) == Some(&b'}') {
                     self.i += 1;
-                    return Ok(J::Obj(Rc::new(JObj::default())));
+                    return Ok(J::Obj(self.alloc_obj()));
                 }
-                let mut v = self.alloc_obj();
+                let mut rc = self.alloc_obj();
+                let v = Rc::get_mut(&mut rc).unwrap();
                 loop {
                     self.ws();
                     if self.s.get(self.i) != Some(&b'"') {
@@ -361,7 +559,7 @@ impl<'a> Parser<'a> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
-                            return Ok(J::Obj(Rc::new(v)));
+                            return Ok(J::Obj(rc));
                         }
                         None => return self.err("Unfinished JSON term at EOF"),
                         _ => return self.err("Expected separator between values"),
@@ -422,7 +620,15 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         let d0 = i;
-        while i < s.len() && s[i].is_ascii_digit() {
+        let mut acc: i64 = 0;
+        while i < s.len() {
+            let d = s[i].wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            if i - d0 < 15 {
+                acc = acc * 10 + d as i64;
+            }
             i += 1;
         }
         if i == d0 {
@@ -437,12 +643,8 @@ impl<'a> Parser<'a> {
             // Short canonical JSON integer (|n| < 10^15 < 2^53, no leading zero):
             // exact in f64, prints and compares identically with `lit = None` (zero heap alloc).
             if ndig <= 15 && (ndig == 1 || s[d0] != b'0') {
-                let mut n: i64 = 0;
-                for &b in &s[d0..i] {
-                    n = n * 10 + (b - b'0') as i64;
-                }
                 self.i = i;
-                let v = if neg { -(n as f64) } else { n as f64 };
+                let v = if neg { -(acc as f64) } else { acc as f64 };
                 return Ok(J::Num(v, None));
             }
             self.i = i;
@@ -495,15 +697,33 @@ impl<'a> Parser<'a> {
         while j < s.len() {
             let b = s[j];
             if b == b'"' {
-                if let Ok(kstr) = std::str::from_utf8(&s[start..j]) {
+                let raw = &s[start..j];
+                let slot = str_cache_slot(raw, 63);
+                if let Some(ref cached) = self.key_cache[slot] {
+                    if cached.as_bytes() == raw {
+                        self.i = j + 1;
+                        return Ok(Rc::clone(cached));
+                    }
+                }
+                let kstr_opt = if self.valid_utf8 {
+                    // Sound: `self.s` passed `from_utf8` in `Parser::new`, and both `start - 1`
+                    // and `j` are ASCII `b'"'` (guaranteed UTF-8 char boundaries).
+                    Some(unsafe { std::str::from_utf8_unchecked(raw) })
+                } else {
+                    std::str::from_utf8(raw).ok()
+                };
+                if let Some(kstr) = kstr_opt {
                     self.i = j + 1;
-                    if let Some((existing, _)) = self.keys.get_key_value(kstr) {
-                        return Ok(Rc::clone(existing));
-                    }
-                    let rc: Rc<str> = Rc::from(kstr);
-                    if self.keys.len() < 2048 {
-                        self.keys.insert(Rc::clone(&rc), ());
-                    }
+                    let rc = if let Some((existing, _)) = self.keys.get_key_value(kstr) {
+                        Rc::clone(existing)
+                    } else {
+                        let rc: Rc<str> = Rc::from(kstr);
+                        if self.keys.len() < 2048 {
+                            self.keys.insert(Rc::clone(&rc), ());
+                        }
+                        rc
+                    };
+                    self.key_cache[slot] = Some(Rc::clone(&rc));
                     return Ok(rc);
                 }
                 break;
@@ -530,9 +750,31 @@ impl<'a> Parser<'a> {
             let b = s[j];
             if b == b'"' {
                 self.i = j + 1;
-                return Ok(match std::str::from_utf8(&s[start..j]) {
+                let raw = &s[start..j];
+                if raw.len() <= 24 {
+                    let slot = str_cache_slot(raw, 255);
+                    if let Some(ref cached) = self.val_cache[slot] {
+                        if cached.as_bytes() == raw {
+                            return Ok(Rc::clone(cached));
+                        }
+                    }
+                    let t_opt = if self.valid_utf8 {
+                        Some(unsafe { std::str::from_utf8_unchecked(raw) })
+                    } else {
+                        std::str::from_utf8(raw).ok()
+                    };
+                    if let Some(t) = t_opt {
+                        let rc: Rc<str> = Rc::from(t);
+                        self.val_cache[slot] = Some(Rc::clone(&rc));
+                        return Ok(rc);
+                    }
+                }
+                if self.valid_utf8 {
+                    return Ok(Rc::from(unsafe { std::str::from_utf8_unchecked(raw) }));
+                }
+                return Ok(match std::str::from_utf8(raw) {
                     Ok(t) => Rc::from(t),
-                    Err(_) => String::from_utf8_lossy(&s[start..j]).into(),
+                    Err(_) => String::from_utf8_lossy(raw).into(),
                 });
             }
             if b == b'\\' || b < 0x20 {
@@ -807,46 +1049,49 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize, sort_keys:
             newline(out, indent, level);
             out.push(']');
         }
-        J::Obj(o) => {
-            if o.is_empty() {
-                out.push_str("{}");
-                return;
+        J::Obj(o) => dump_obj(out, o, indent, level, sort_keys),
+    }
+}
+
+fn dump_obj(out: &mut String, o: &JObj, indent: Option<usize>, level: usize, sort_keys: bool) {
+    if o.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push('{');
+    if sort_keys && o.len() > 1 {
+        let sl = o.as_slice();
+        let mut order: Vec<usize> = (0..sl.len()).collect();
+        order.sort_by(|&a, &b| sl[a].0.as_bytes().cmp(sl[b].0.as_bytes()));
+        for (i, idx) in order.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            out.push('{');
-            if sort_keys && o.len() > 1 {
-                let mut order: Vec<usize> = (0..o.len()).collect();
-                order.sort_by(|&a, &b| o.pairs[a].0.as_bytes().cmp(o.pairs[b].0.as_bytes()));
-                for (i, idx) in order.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    newline(out, indent, level + 1);
-                    let (k, x) = &o.pairs[idx];
-                    put_str(out, k);
-                    out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
-                    }
-                    dump(out, x, indent, level + 1, sort_keys);
-                }
-            } else {
-                for (i, (k, x)) in o.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    newline(out, indent, level + 1);
-                    put_str(out, k);
-                    out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
-                    }
-                    dump(out, x, indent, level + 1, sort_keys);
-                }
+            newline(out, indent, level + 1);
+            let (k, x) = &sl[idx];
+            put_str(out, k);
+            out.push(':');
+            if indent.is_some() {
+                out.push(' ');
             }
-            newline(out, indent, level);
-            out.push('}');
+            dump(out, x, indent, level + 1, sort_keys);
+        }
+    } else {
+        for (i, (k, x)) in o.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            newline(out, indent, level + 1);
+            put_str(out, k);
+            out.push(':');
+            if indent.is_some() {
+                out.push(' ');
+            }
+            dump(out, x, indent, level + 1, sort_keys);
         }
     }
+    newline(out, indent, level);
+    out.push('}');
 }
 
 fn newline(out: &mut String, indent: Option<usize>, level: usize) {
@@ -1811,6 +2056,30 @@ fn eval_bin_fast(o: &'static str, a: &F, b: &F, v: &J) -> Option<Result<J, JE>> 
     })
 }
 
+#[inline]
+fn eval_pred_fast(f: &F, v: &J) -> Option<Result<bool, JE>> {
+    match f {
+        F::And(a, b) => match eval_pred_fast(a, v)? {
+            Ok(false) => Some(Ok(false)),
+            Ok(true) => eval_pred_fast(b, v),
+            Err(e) => Some(Err(e)),
+        },
+        F::Or(a, b) => match eval_pred_fast(a, v)? {
+            Ok(true) => Some(Ok(true)),
+            Ok(false) => eval_pred_fast(b, v),
+            Err(e) => Some(Err(e)),
+        },
+        F::Pipe(a, b) if matches!(&**b, F::Call("not", args) if args.is_empty()) => {
+            match eval_pred_fast(a, v)? {
+                Ok(r) => Some(Ok(!r)),
+                Err(e) => Some(Err(e)),
+            }
+        }
+        F::Bin(o, a, b) => Some(eval_bin_fast(o, a, b, v)?.map(|j| j.truthy())),
+        _ => eval_leaf_ref(f, v).map(|j| Ok(j.truthy())),
+    }
+}
+
 fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
     // Leaf and simple single-output filters cannot recurse: short-circuit before TLS depth tracking and Vec allocation.
     match f {
@@ -1831,24 +2100,70 @@ fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             }
         }
         F::Call("select", args) if args.len() == 1 => {
-            if let Some(c) = eval_leaf_ref(&args[0], v) {
-                return if c.truthy() { out(v.clone()) } else { Ok(()) };
-            }
-            if let F::Bin(o, a, b) = &args[0] {
-                if let Some(res) = eval_bin_fast(o, a, b, v) {
-                    return if res?.truthy() { out(v.clone()) } else { Ok(()) };
-                }
+            if let Some(res) = eval_pred_fast(&args[0], v) {
+                return if res? { out(v.clone()) } else { Ok(()) };
             }
         }
         F::Pipe(a, b) => {
             if let F::Call("select", args) = &**a {
                 if args.len() == 1 {
-                    if let Some(c) = eval_leaf_ref(&args[0], v) {
-                        return if c.truthy() { eval(b, v, env, out) } else { Ok(()) };
+                    if let Some(res) = eval_pred_fast(&args[0], v) {
+                        return if res? { eval(b, v, env, out) } else { Ok(()) };
                     }
-                    if let F::Bin(o, ba, bb) = &args[0] {
-                        if let Some(res) = eval_bin_fast(o, ba, bb, v) {
-                            return if res?.truthy() { eval(b, v, env, out) } else { Ok(()) };
+                }
+            }
+            // Fused `map(f) | add` on arrays: accumulates numbers directly without allocating a
+            // temporary `Vec<J>` / `Rc<Vec<J>>` or invoking per-element `eval` closures.
+            if let (F::Call("map", margs), F::Call("add", aargs)) = (&**a, &**b) {
+                if margs.len() == 1 && aargs.is_empty() {
+                    if let J::Arr(arr) = v {
+                        let (pred_opt, proj): (Option<&F>, &F) = match &margs[0] {
+                            F::Pipe(pa, pb) => match &**pa {
+                                F::Call("select", sargs) if sargs.len() == 1 => (Some(&sargs[0]), &**pb),
+                                _ => (None, &margs[0]),
+                            },
+                            other => (None, other),
+                        };
+                        let mut sum = 0.0f64;
+                        let mut any_num = false;
+                        let mut acc: Option<J> = None;
+                        let mut fast_ok = true;
+                        for x in arr.iter() {
+                            if let Some(pred) = pred_opt {
+                                match eval_pred_fast(pred, x) {
+                                    Some(Ok(true)) => {}
+                                    Some(Ok(false)) => continue,
+                                    Some(Err(e)) => return Err(e),
+                                    None => {
+                                        fast_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some(val) = eval_leaf_ref(proj, x) else {
+                                fast_ok = false;
+                                break;
+                            };
+                            match val {
+                                J::Null => {}
+                                J::Num(n, _) if acc.is_none() => {
+                                    sum += *n;
+                                    any_num = true;
+                                }
+                                other => {
+                                    let base = acc.take().unwrap_or_else(|| if any_num { J::num(sum) } else { J::Null });
+                                    acc = Some(arith("+", &base, other)?);
+                                    any_num = false;
+                                }
+                            }
+                        }
+                        if fast_ok {
+                            let res = match acc {
+                                Some(j) => j,
+                                None if any_num => J::num(sum),
+                                None => J::Null,
+                            };
+                            return out(res);
                         }
                     }
                 }
@@ -2240,8 +2555,36 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             }
             "map" => match v {
                 J::Arr(a) => {
-                    let mut res = Vec::with_capacity(a.len());
-                    for x in a.iter() {
+                    let (pred_opt, proj): (Option<&F>, &F) = match &args[0] {
+                        F::Pipe(pa, pb) => match &**pa {
+                            F::Call("select", sargs) if sargs.len() == 1 => (Some(&sargs[0]), &**pb),
+                            _ => (None, &args[0]),
+                        },
+                        other => (None, other),
+                    };
+                    let mut res = Vec::with_capacity(if pred_opt.is_some() { a.len() / 2 } else { a.len() });
+                    let mut idx = 0usize;
+                    while idx < a.len() {
+                        let x = &a[idx];
+                        if let Some(pred) = pred_opt {
+                            match eval_pred_fast(pred, x) {
+                                Some(Ok(true)) => {}
+                                Some(Ok(false)) => {
+                                    idx += 1;
+                                    continue;
+                                }
+                                Some(Err(e)) => return Err(e),
+                                None => break,
+                            }
+                        }
+                        if let Some(val) = eval_leaf_ref(proj, x) {
+                            res.push(val.clone());
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for x in &a[idx..] {
                         eval(&args[0], x, env, &mut |y| {
                             res.push(y);
                             Ok(())
@@ -2799,6 +3142,58 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
 }
 
 pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Option<Vec<(String, String)>>) -> i32 {
+    run_core(&args, io, cwd, env_override, None, None)
+}
+
+/// Zero-pipe / zero-thread in-memory `jq` for stdin-only `$(echo/printf ... | jq ...)` pipelines.
+/// Returns `None` if files, `--rawfile`, `--slurpfile`, or `ENV` appear (caller falls back to `run`).
+pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
+    // Reject file arguments, --rawfile/--slurpfile, or ENV references up front so side-effects stay intact.
+    let mut filter_seen = false;
+    let mut opts_done = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if opts_done || !a.starts_with('-') || a == "-" {
+            if !filter_seen {
+                if a.contains("ENV") {
+                    return None;
+                }
+                filter_seen = true;
+            } else if a != "-" {
+                return None;
+            }
+            continue;
+        }
+        match a {
+            "--" => opts_done = true,
+            "--rawfile" | "--slurpfile" => return None,
+            "--arg" | "--argjson" => {
+                if i + 1 >= args.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            _ => {}
+        }
+    }
+    if !filter_seen {
+        return None;
+    }
+    let mut out_bytes = Vec::new();
+    let st = run_core(args, io, cwd, None, Some(input), Some(&mut out_bytes));
+    Some((out_bytes, st))
+}
+
+fn run_core(
+    args: &[String],
+    io: &Io,
+    cwd: PathBuf,
+    env_override: Option<Vec<(String, String)>>,
+    mem_in: Option<&[u8]>,
+    mut mem_out: Option<&mut Vec<u8>>,
+) -> i32 {
     let errw = |s: &str| io.write(2, s.as_bytes());
     let mut o = Opts { raw: false, join: false, compact: false, exit_status: false, null_input: false, slurp: false, raw_input: false, sort_keys: false };
     let mut vars: Vec<(String, J)> = vec![];
@@ -2943,37 +3338,351 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
         }
     };
     let env = Env { vars, env_vars: env_override.map(Rc::new) };
-    let mut out = String::with_capacity(64 * 1024);
+    let mut out = if let Some(mi) = mem_in {
+        String::with_capacity(mi.len().clamp(64, 64 * 1024))
+    } else {
+        String::with_capacity(64 * 1024)
+    };
+    let is_mem_out = mem_out.is_some();
     // jq 1.7: the exit status is that of the last input (5 if it hit an error); with -e, an input
     // without errors leaves it to the last value printed so far (none: 4, false/null: 1).
     let mut last_err = false;
     let mut open_err = false;
     let mut last: Option<bool> = None; // truthiness of the last output
     let mut broken = false;
-    let mut run_one = |v: &J, loc_fn: &dyn Fn() -> String, out: &mut String| -> bool {
-        if matches!(prog, F::Identity) {
-            last = Some(v.truthy());
-            match (v, o.raw) {
-                (J::Str(s), true) => out.push_str(s),
-                _ => dump(out, v, if o.compact { None } else { Some(2) }, 0, o.sort_keys),
-            }
-            if !o.join {
-                out.push('\n');
-            }
-            if out.len() > 64 * 1024 {
-                if !io.write(1, out.as_bytes()) {
+    // Pre-analyze simple streaming filter shapes for zero-allocation NDJSON execution:
+    // 1. Single field `.field` (direct-by-ref lookup + dump)
+    // 2. `[select(pred) |] {k1: leaf1, ...}` with distinct static keys (direct-to-out dump)
+    // 3. Chain of simple single-field updates (`.val += 1 | .cat = "x"`) mutated in-place on owned JObj
+    enum FastObjVal<'a> {
+        Identity,
+        Lit(&'a J),
+        Field(&'a str),
+    }
+    enum FastUpdateRhs<'a> {
+        Lit(&'a J),
+        Field(&'a str),
+    }
+    struct FastUpdateStep<'a> {
+        op: &'static str,
+        key: &'a Rc<str>,
+        rhs: FastUpdateRhs<'a>,
+    }
+    enum FastProg<'a> {
+        None,
+        Identity,
+        Field(&'a str, bool),
+        ObjProj(Option<&'a F>, Vec<(&'a str, FastObjVal<'a>)>),
+        UpdateChain(Vec<FastUpdateStep<'a>>),
+    }
+    fn collect_fast_updates<'a>(f: &'a F, out: &mut Vec<FastUpdateStep<'a>>) -> bool {
+        match f {
+            F::Pipe(a, b) => collect_fast_updates(a, out) && collect_fast_updates(b, out),
+            F::Update(op, lhs, rhs) if *op != "|=" => {
+                let F::Index(t, k, false) = &**lhs else { return false };
+                if !matches!(**t, F::Identity) {
                     return false;
                 }
-                out.clear();
+                let F::Lit(J::Str(key)) = &**k else { return false };
+                let r = match &**rhs {
+                    F::Lit(j) => FastUpdateRhs::Lit(j),
+                    F::Index(rt, rk, false) if matches!(**rt, F::Identity) => {
+                        if let F::Lit(J::Str(rk_s)) = &**rk {
+                            FastUpdateRhs::Field(rk_s)
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                };
+                out.push(FastUpdateStep { op: *op, key, rhs: r });
+                true
             }
-            last_err = false;
-            return true;
+            _ => false,
         }
-        let r = eval(&prog, v, &env, &mut |r| {
+    }
+    fn try_simple_obj_proj<'a>(f: &'a F) -> Option<Vec<(&'a str, FastObjVal<'a>)>> {
+        let F::Object(items) = f else { return None };
+        let mut fields: Vec<(&'a str, FastObjVal<'a>)> = Vec::with_capacity(items.len());
+        for (kf, vf) in items {
+            let F::Lit(J::Str(ks)) = kf else { return None };
+            if fields.iter().any(|(prev, _)| *prev == &**ks) {
+                return None;
+            }
+            let val = match vf {
+                F::Identity => FastObjVal::Identity,
+                F::Lit(j) => FastObjVal::Lit(j),
+                F::Index(t, k, false) if matches!(**t, F::Identity) => {
+                    let F::Lit(J::Str(fk)) = &**k else { return None };
+                    FastObjVal::Field(fk)
+                }
+                _ => return None,
+            };
+            fields.push((ks, val));
+        }
+        Some(fields)
+    }
+    let fast_prog: FastProg<'_> = if matches!(prog, F::Identity) {
+        FastProg::Identity
+    } else if let F::Index(ref t, ref k, opt) = prog {
+        if matches!(**t, F::Identity) {
+            if let F::Lit(J::Str(ref ks)) = **k {
+                FastProg::Field(ks, opt)
+            } else {
+                FastProg::None
+            }
+        } else {
+            FastProg::None
+        }
+    } else if !o.sort_keys {
+        let mut upds = Vec::new();
+        if collect_fast_updates(&prog, &mut upds) && !upds.is_empty() {
+            FastProg::UpdateChain(upds)
+        } else if let Some(fields) = try_simple_obj_proj(&prog) {
+            FastProg::ObjProj(None, fields)
+        } else if let F::Pipe(ref a, ref b) = prog {
+            if let F::Call("select", ref args) = **a {
+                if args.len() == 1 {
+                    if let Some(fields) = try_simple_obj_proj(b) {
+                        FastProg::ObjProj(Some(&args[0]), fields)
+                    } else {
+                        FastProg::None
+                    }
+                } else {
+                    FastProg::None
+                }
+            } else {
+                FastProg::None
+            }
+        } else {
+            FastProg::None
+        }
+    } else {
+        let mut upds = Vec::new();
+        if collect_fast_updates(&prog, &mut upds) && !upds.is_empty() {
+            FastProg::UpdateChain(upds)
+        } else {
+            FastProg::None
+        }
+    };
+    let indent = if o.compact { None } else { Some(2) };
+    let mut run_one = |v: J, loc_fn: &dyn Fn() -> String, out: &mut String| -> (bool, Option<Rc<JObj>>) {
+        const J_NULL: &J = &J::Null;
+        let unwrap_obj = |val: J| -> Option<Rc<JObj>> {
+            match val {
+                J::Obj(rc) if Rc::strong_count(&rc) == 1 => Some(rc),
+                _ => None,
+            }
+        };
+        if let FastProg::UpdateChain(ref steps) = fast_prog {
+            if let J::Obj(mut rc) = v {
+                let jo = Rc::make_mut(&mut rc);
+                let mut err_msg: Option<String> = None;
+                for step in steps {
+                    let rhs_val = match step.rhs {
+                        FastUpdateRhs::Lit(j) => j.clone(),
+                        FastUpdateRhs::Field(rk) => jo.get(rk).cloned().unwrap_or(J::Null),
+                    };
+                    match jo.pos(step.key) {
+                        Some(idx) => {
+                            let cur = &jo.as_slice()[idx].1;
+                            let new_res = match step.op {
+                                "=" => Ok(rhs_val),
+                                "//=" => Ok(if cur.truthy() {
+                                    cur.clone()
+                                } else {
+                                    rhs_val
+                                }),
+                                _ => arith(&step.op[..step.op.len() - 1], cur, &rhs_val),
+                            };
+                            match new_res {
+                                Ok(nv) => jo.as_mut_slice()[idx].1 = nv,
+                                Err(e) => {
+                                    err_msg = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            let new_res = match step.op {
+                                "=" | "//=" => Ok(rhs_val),
+                                _ => arith(&step.op[..step.op.len() - 1], &J::Null, &rhs_val),
+                            };
+                            match new_res {
+                                Ok(nv) => jo.insert(step.key.clone(), nv),
+                                Err(e) => {
+                                    err_msg = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = err_msg {
+                    errw_flush(io, out);
+                    let loc = loc_fn();
+                    io.errf(format_args!("jq: error (at {}): {}\n", loc, msg));
+                    last_err = true;
+                    return (true, Some(rc));
+                }
+                last = Some(true);
+                dump_obj(out, &rc, indent, 0, o.sort_keys);
+                if !o.join {
+                    out.push('\n');
+                }
+                last_err = false;
+                if !is_mem_out && out.len() > 64 * 1024 {
+                    if !io.write(1, out.as_bytes()) {
+                        return (false, Some(rc));
+                    }
+                    out.clear();
+                }
+                return (true, Some(rc));
+            }
+            // Non-object input (e.g. null, array, number): fall through to normal eval.
+            let r = eval(&prog, &v, &env, &mut |r| {
+                last = Some(r.truthy());
+                match (&r, o.raw) {
+                    (J::Str(s), true) => out.push_str(s),
+                    _ => dump(out, &r, indent, 0, o.sort_keys),
+                }
+                if !o.join {
+                    out.push('\n');
+                }
+                if !is_mem_out && out.len() > 64 * 1024 {
+                    if !io.write(1, out.as_bytes()) {
+                        return Err(JE { msg: String::new(), pass: u32::MAX });
+                    }
+                    out.clear();
+                }
+                Ok(())
+            });
+            return match r {
+                Ok(()) => {
+                    last_err = false;
+                    (true, None)
+                }
+                Err(e) if e.pass == u32::MAX => (false, None),
+                Err(e) => {
+                    errw_flush(io, out);
+                    let loc = loc_fn();
+                    io.errf(format_args!("jq: error (at {}): {}\n", loc, e.msg));
+                    last_err = true;
+                    (true, None)
+                }
+            };
+        }
+        match &fast_prog {
+            FastProg::Identity => {
+                last = Some(v.truthy());
+                match (&v, o.raw) {
+                    (J::Str(s), true) => out.push_str(s),
+                    _ => dump(out, &v, indent, 0, o.sort_keys),
+                }
+                if !o.join {
+                    out.push('\n');
+                }
+                if !is_mem_out && out.len() > 64 * 1024 {
+                    if !io.write(1, out.as_bytes()) {
+                        return (false, unwrap_obj(v));
+                    }
+                    out.clear();
+                }
+                last_err = false;
+                return (true, unwrap_obj(v));
+            }
+            FastProg::Field(ks, _opt) if matches!(v, J::Obj(_) | J::Null) => {
+                let r = match &v {
+                    J::Obj(obj) => obj.get(ks).unwrap_or(J_NULL),
+                    J::Null => J_NULL,
+                    _ => unreachable!(),
+                };
+                last = Some(r.truthy());
+                match (r, o.raw) {
+                    (J::Str(s), true) => out.push_str(s),
+                    _ => dump(out, r, indent, 0, o.sort_keys),
+                }
+                if !o.join {
+                    out.push('\n');
+                }
+                if !is_mem_out && out.len() > 64 * 1024 {
+                    if !io.write(1, out.as_bytes()) {
+                        return (false, unwrap_obj(v));
+                    }
+                    out.clear();
+                }
+                last_err = false;
+                return (true, unwrap_obj(v));
+            }
+            FastProg::ObjProj(pred_opt, fields) if matches!(v, J::Obj(_) | J::Null) => {
+                let mut ok_pred = true;
+                if let Some(pred) = pred_opt {
+                    match eval_pred_fast(pred, &v) {
+                        Some(Ok(true)) => {}
+                        Some(Ok(false)) => {
+                            last_err = false;
+                            return (true, unwrap_obj(v));
+                        }
+                        Some(Err(e)) => {
+                            errw_flush(io, out);
+                            let loc = loc_fn();
+                            io.errf(format_args!("jq: error (at {}): {}\n", loc, e.msg));
+                            last_err = true;
+                            return (true, unwrap_obj(v));
+                        }
+                        None => ok_pred = false,
+                    }
+                }
+                if ok_pred {
+                    last = Some(true);
+                    if fields.is_empty() {
+                        out.push_str("{}");
+                    } else {
+                        out.push('{');
+                        for (idx, (k, vf)) in fields.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            newline(out, indent, 1);
+                            put_str(out, k);
+                            out.push(':');
+                            if indent.is_some() {
+                                out.push(' ');
+                            }
+                            let val_ref: &J = match vf {
+                                FastObjVal::Identity => &v,
+                                FastObjVal::Lit(j) => j,
+                                FastObjVal::Field(fk) => match &v {
+                                    J::Obj(obj) => obj.get(fk).unwrap_or(J_NULL),
+                                    J::Null => J_NULL,
+                                    _ => unreachable!(),
+                                },
+                            };
+                            dump(out, val_ref, indent, 1, false);
+                        }
+                        newline(out, indent, 0);
+                        out.push('}');
+                    }
+                    if !o.join {
+                        out.push('\n');
+                    }
+                    if out.len() > 64 * 1024 {
+                        if !io.write(1, out.as_bytes()) {
+                            return (false, unwrap_obj(v));
+                        }
+                        out.clear();
+                    }
+                    last_err = false;
+                    return (true, unwrap_obj(v));
+                }
+            }
+            _ => {}
+        }
+        let r = eval(&prog, &v, &env, &mut |r| {
             last = Some(r.truthy());
             match (&r, o.raw) {
                 (J::Str(s), true) => out.push_str(s),
-                _ => dump(out, &r, if o.compact { None } else { Some(2) }, 0, o.sort_keys),
+                _ => dump(out, &r, indent, 0, o.sort_keys),
             }
             if !o.join {
                 out.push('\n');
@@ -2989,21 +3698,21 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
         match r {
             Ok(()) => {
                 last_err = false;
-                true
+                (true, unwrap_obj(v))
             }
-            Err(e) if e.pass == u32::MAX => false,
+            Err(e) if e.pass == u32::MAX => (false, unwrap_obj(v)),
             Err(e) => {
                 errw_flush(io, out);
                 let loc = loc_fn();
                 io.errf(format_args!("jq: error (at {}): {}\n", loc, e.msg));
                 last_err = true;
-                true
+                (true, unwrap_obj(v))
             }
         }
     };
     let mut parse_failed = false;
     if o.null_input {
-        broken = !run_one(&J::Null, &|| "<unknown>".to_string(), &mut out);
+        broken = !run_one(J::Null, &|| "<unknown>".to_string(), &mut out).0;
     } else {
         let stdin_only = files.is_empty();
         if stdin_only {
@@ -3011,27 +3720,36 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
         }
         let mut all = vec![];
         'files: for f in &files {
-            let (name, data) = if f == "-" {
-                let mut data = vec![];
-                if let Some(mut h) = io.fds[0].as_deref() {
-                    let _ = h.read_to_end(&mut data);
+            let owned_data: Vec<u8>;
+            let (name, data): (&str, &[u8]) = if f == "-" {
+                if let Some(mi) = mem_in {
+                    ("<stdin>", mi)
+                } else {
+                    let mut d = vec![];
+                    if let Some(mut h) = io.fds[0].as_deref() {
+                        let _ = h.read_to_end(&mut d);
+                    }
+                    owned_data = d;
+                    ("<stdin>", &owned_data)
                 }
-                ("<stdin>", data)
             } else {
                 let p = crate::path::resolve(&cwd, f);
                 match std::fs::read(&p) {
-                    Ok(d) => (f.as_str(), d),
+                    Ok(d) => {
+                        owned_data = d;
+                        (f.as_str(), &owned_data)
+                    }
                     Err(e) => {
-                        errw_flush(io, &mut out);
+                        if !is_mem_out { errw_flush(io, &mut out); }
                         io.errf(format_args!("jq: error: Could not open file {}: {}\n", f, crate::shell::io_err_text(&e)));
                         open_err = true;
                         continue;
                     }
                 }
             };
-            let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', &data).count());
+            let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', data).count());
             if o.raw_input {
-                let text = String::from_utf8_lossy(&data);
+                let text = String::from_utf8_lossy(data);
                 if o.slurp {
                     all.push(J::Str(text.as_ref().into()));
                 } else {
@@ -3042,7 +3760,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
                         let line_end = if end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
                         let v = J::Str(s[pos..line_end].into());
-                        if !run_one(&v, &loc_fn, &mut out) {
+                        if !run_one(v, &loc_fn, &mut out).0 {
                             broken = true;
                             break 'files;
                         }
@@ -3051,7 +3769,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                 }
                 continue;
             }
-            let mut p = Parser::new(&data);
+            let mut p = Parser::new(data);
             // a UTF-8 byte order mark is skipped
             if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 p.i = 3;
@@ -3066,11 +3784,9 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
                         if o.slurp {
                             all.push(v);
                         } else {
-                            let ok = run_one(&v, &loc_fn, &mut out);
-                            if let J::Obj(rc) = v {
-                                if let Ok(jo) = Rc::try_unwrap(rc) {
-                                    p.recycle_obj(jo);
-                                }
+                            let (ok, rec) = run_one(v, &loc_fn, &mut out);
+                            if let Some(jo) = rec {
+                                p.recycle_obj(jo);
                             }
                             if !ok {
                                 broken = true;
@@ -3101,13 +3817,15 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
             } else {
                 J::Arr(Rc::new(all))
             };
-            broken = !run_one(&v, &|| "<unknown>".to_string(), &mut out);
+            broken = !run_one(v, &|| "<unknown>".to_string(), &mut out).0;
         }
     }
     if broken {
         return 141;
     }
-    if !out.is_empty() && !io.write(1, out.as_bytes()) {
+    if let Some(dst) = mem_out.as_deref_mut() {
+        *dst = out.into_bytes();
+    } else if !out.is_empty() && !io.write(1, out.as_bytes()) {
         return 141;
     }
     if parse_failed || last_err {
@@ -3380,8 +4098,8 @@ fn delpath(v: &J, p: &[J]) -> Result<J, JE> {
                 if rest.is_empty() {
                     m.remove_at(i);
                 } else {
-                    let x = delpath(&m.pairs[i].1, rest)?;
-                    m.pairs[i].1 = x;
+                    let x = delpath(&m.as_slice()[i].1, rest)?;
+                    m.as_mut_slice()[i].1 = x;
                 }
             }
             Ok(J::Obj(Rc::new(m)))
@@ -3422,9 +4140,9 @@ fn setpath_owned(v: J, p: &[J], new: J) -> Result<J, JE> {
             let m = Rc::make_mut(&mut o);
             match m.pos(s) {
                 Some(i) => {
-                    let prev = std::mem::replace(&mut m.pairs[i].1, J::Null);
+                    let prev = std::mem::replace(&mut m.as_mut_slice()[i].1, J::Null);
                     match setpath_owned(prev, rest, new) {
-                        Ok(x) => m.pairs[i].1 = x,
+                        Ok(x) => m.as_mut_slice()[i].1 = x,
                         Err(e) => return Err(e),
                     }
                 }
@@ -3505,12 +4223,13 @@ fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) ->
                             let mut m = (**obj_rc).clone();
                             match m.pos(key) {
                                 Some(i) => {
+                                    let cur = &m.as_slice()[i].1;
                                     let new = match o {
                                         "=" => rhs_val,
-                                        "//=" => if m.pairs[i].1.truthy() { m.pairs[i].1.clone() } else { rhs_val },
-                                        _ => arith(&o[..o.len() - 1], &m.pairs[i].1, &rhs_val)?,
+                                        "//=" => if cur.truthy() { cur.clone() } else { rhs_val },
+                                        _ => arith(&o[..o.len() - 1], cur, &rhs_val)?,
                                     };
-                                    m.pairs[i].1 = new;
+                                    m.as_mut_slice()[i].1 = new;
                                 }
                                 None => {
                                     let new = match o {

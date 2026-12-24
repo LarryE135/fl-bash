@@ -3157,6 +3157,22 @@ struct LineSource<'a> {
 }
 
 impl<'a> LineSource<'a> {
+    fn from_bytes(input: Vec<u8>, sep: u8, io: &'a Io) -> Result<Self, String> {
+        let mut s = LineSource {
+            files: Vec::new(),
+            idx: 0,
+            cur: Some(Box::new(std::io::Cursor::new(input))),
+            cur_name: "-".to_string(),
+            sep,
+            peeked: None,
+            io,
+            abort_on_read_err: false,
+            had_read_err: false,
+        };
+        s.fill_peek(None)?;
+        Ok(s)
+    }
+
     fn new(files: Vec<(String, Option<PathBuf>)>, sep: u8, stdin: Option<File>, io: &'a Io, abort_on_read_err: bool) -> Result<Self, String> {
         let mut s = LineSource {
             files,
@@ -3685,6 +3701,19 @@ fn run_stream(
     unterminated_out: &mut bool,
 ) -> Result<i32, String> {
     let mut src = LineSource::new(files, sep, stdin, io, abort_on_read_err)?;
+    run_stream_src(cmds, quiet, sep, &mut src, out, cwd, io, unterminated_out)
+}
+
+fn run_stream_src<'a>(
+    cmds: &mut [Cmd],
+    quiet: bool,
+    sep: u8,
+    src: &'a mut LineSource<'a>,
+    out: &'a mut dyn Write,
+    cwd: PathBuf,
+    io: &'a Io,
+    unterminated_out: &mut bool,
+) -> Result<i32, String> {
     let mut st = ExecState {
         pat: Vec::new(),
         had_sep: true,
@@ -3702,7 +3731,7 @@ fn run_stream(
         wfiles: Vec::new(),
         rfiles: Vec::new(),
         out,
-        src: &mut src,
+        src,
         io,
         cwd,
     };
@@ -3944,6 +3973,126 @@ fn single_fixed_capture_offsets(fast: &FastRegex, repl: &[SubstRepl]) -> Option<
         return None;
     }
     Some((open, suffix.len()))
+}
+
+/// If `fast` is case-sensitive and has the shape `PREFIX(CLASS)SUFFIX` where `PREFIX` is a
+/// non-empty plain literal, `CLASS` is an ASCII `[...]+` / `[^...]+` class accepted by
+/// `parse_sed_ascii_class_plus`, and `SUFFIX` is a plain literal not starting with a byte in
+/// `CLASS` (guaranteeing zero backtracking), returns `(prefix, lut, suffix)` so matching runs
+/// via SIMD `memmem` + 256-byte LUT completely bypassing the regex engine.
+fn parse_sed_prefix_class_cap<'a>(fast: &'a FastRegex, repl: &[SubstRepl]) -> Option<(&'a [u8], Box<[bool; 256]>, &'a [u8])> {
+    if fast.icase || repl.iter().any(|p| matches!(p, SubstRepl::Group(g) if *g > 1)) {
+        return None;
+    }
+    let bs = fast.raw_pat.as_bytes();
+    let open = bs.iter().position(|&b| b == b'(')?;
+    if open == 0 {
+        return None;
+    }
+    let prefix = &bs[..open];
+    if prefix.iter().any(|&b| b == b'\n' || b"^$.[]|)*+?{}\\".contains(&b)) {
+        return None;
+    }
+    if bs.get(open + 1) == Some(&b'?') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut in_class = false;
+    let mut close = None;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => {
+                    in_class = true;
+                    if bs.get(i + 1) == Some(&b'^') { i += 1; }
+                    if bs.get(i + 1) == Some(&b']') { i += 1; }
+                }
+                b'(' => return None,
+                b')' => {
+                    close = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close = close?;
+    let inner = std::str::from_utf8(&bs[open + 1..close]).ok()?;
+    let mut lut = parse_sed_ascii_class_plus(inner, false)?;
+    lut[b'\n' as usize] = false;
+    let suffix = &bs[close + 1..];
+    if suffix.iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b)) {
+        return None;
+    }
+    if !suffix.is_empty() && lut[suffix[0] as usize] {
+        return None;
+    }
+    Some((prefix, lut, suffix))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn subst_prefix_class_cap_chunk(
+    src: &[u8],
+    finder: &memchr::memmem::Finder<'_>,
+    pre_len: usize,
+    lut: &[bool; 256],
+    suf: &[u8],
+    repl: &[SubstRepl],
+    global: bool,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let mut changed = false;
+    let mut write_pos = 0usize;
+    let mut search_pos = 0usize;
+    let suf_len = suf.len();
+    while search_pos < src.len() {
+        let Some(rel) = finder.find(&src[search_pos..]) else { break };
+        let ms = search_pos + rel;
+        let g_start = ms + pre_len;
+        if g_start >= src.len() || !lut[src[g_start] as usize] {
+            search_pos = ms + 1;
+            continue;
+        }
+        let mut g_end = g_start + 1;
+        while g_end < src.len() && lut[src[g_end] as usize] {
+            g_end += 1;
+        }
+        let me = g_end + suf_len;
+        if suf_len > 0 && (me > src.len() || &src[g_end..me] != suf) {
+            search_pos = ms + 1;
+            continue;
+        }
+        if !changed {
+            dst.clear();
+            changed = true;
+        }
+        dst.extend_from_slice(&src[write_pos..ms]);
+        push_repl_fixed_cap(repl, src, ms, me, pre_len, suf_len, dst);
+        write_pos = me;
+        search_pos = if global {
+            me
+        } else {
+            match memchr::memchr(b'\n', &src[me..]) {
+                Some(r) => me + r + 1,
+                None => break,
+            }
+        };
+    }
+    if changed {
+        dst.extend_from_slice(&src[write_pos..]);
+    }
+    changed
 }
 
 /// If `fast` is case-sensitive and has the shape `PRE(G1)MID(G2)SUF` with plain-literal
@@ -4452,6 +4601,78 @@ fn try_fast_trans(
     })
 }
 
+/// Parse a simple ASCII `[...]+` / `[^...]+` ERE/BRE class (e.g. `[0-9]+`, `[a-zA-Z0-9_]+`, `[^,]+`)
+/// into a 256-byte LUT for regex-free chunked `sed` substitution.
+fn parse_sed_ascii_class_plus(pat: &str, icase: bool) -> Option<Box<[bool; 256]>> {
+    let bs = pat.as_bytes();
+    if bs.len() < 4 || bs[0] != b'[' || bs[bs.len() - 2] != b']' || bs[bs.len() - 1] != b'+' {
+        return None;
+    }
+    let mut body = &bs[1..bs.len() - 2];
+    let neg = if body.first() == Some(&b'^') {
+        body = &body[1..];
+        true
+    } else {
+        false
+    };
+    if body.is_empty() || body.windows(2).any(|w| w == b"[:") || body.iter().any(|&b| b >= 0x80) {
+        return None;
+    }
+    let mut atoms: Vec<(u8, bool)> = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == b']' {
+            return None;
+        }
+        if b == b'\\' {
+            i += 1;
+            let &esc = body.get(i)?;
+            let mapped = match esc {
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b'\\' | b'-' | b']' | b'[' | b'^' | b'/' => esc,
+                _ => return None,
+            };
+            atoms.push((mapped, true));
+            i += 1;
+        } else {
+            atoms.push((b, false));
+            i += 1;
+        }
+    }
+    let mut lut = Box::new([neg; 256]);
+    let fill = !neg;
+    let mut k = 0usize;
+    while k < atoms.len() {
+        if k + 2 < atoms.len() && atoms[k + 1] == (b'-', false) {
+            let lo = atoms[k].0;
+            let hi = atoms[k + 2].0;
+            if lo > hi {
+                return None;
+            }
+            for b in lo..=hi {
+                lut[b as usize] = fill;
+                if icase && b.is_ascii_alphabetic() {
+                    lut[b.to_ascii_lowercase() as usize] = fill;
+                    lut[b.to_ascii_uppercase() as usize] = fill;
+                }
+            }
+            k += 3;
+        } else {
+            let b = atoms[k].0;
+            lut[b as usize] = fill;
+            if icase && b.is_ascii_alphabetic() {
+                lut[b.to_ascii_lowercase() as usize] = fill;
+                lut[b.to_ascii_uppercase() as usize] = fill;
+            }
+            k += 1;
+        }
+    }
+    Some(lut)
+}
+
 /// Fast byte-safe streaming path for simple `sed [-E] [-n] 's/.../.../[g][N][p]'` scripts
 /// and single regex-addressed `/addr/s/pat/rep/[g]`.
 #[allow(clippy::too_many_arguments)]
@@ -4691,7 +4912,9 @@ fn try_fast_subst(
                     AnchorPrefix(&'a [u8]),
                     AnchorSuffix(&'a [u8]),
                     LitFirst(memchr::memmem::Finder<'a>, &'a [u8], &'a [u8]),
+                    ChunkAsciiClassPlus(Box<[bool; 256]>, &'a [u8]),
                     ChunkSimpleRegex(&'a [u8]),
+                    ChunkPrefixClassCap(memchr::memmem::Finder<'a>, usize, Box<[bool; 256]>, &'a [u8]),
                     ChunkFixedCapRegex(usize, usize),
                     ChunkTwoDelimCapRegex(usize, u8, usize),
                     ChunkCaptureRegex,
@@ -4711,12 +4934,25 @@ fn try_fast_subst(
                                 rep,
                             ))
                         } else if is_re_chunk_safe(fast) {
-                            Some(DirectMode::ChunkSimpleRegex(rep))
+                            if let Some(mut lut) = parse_sed_ascii_class_plus(&fast.raw_pat, fast.icase) {
+                                // `sed` matches line-by-line (newline never inside pattern space).
+                                lut[b'\n' as usize] = false;
+                                Some(DirectMode::ChunkAsciiClassPlus(lut, rep))
+                            } else {
+                                Some(DirectMode::ChunkSimpleRegex(rep))
+                            }
                         } else {
                             Some(DirectMode::LineSimpleRegex(rep))
                         }
                     } else if is_re_chunk_safe(fast) {
-                        if let Some((pre, suf)) = single_fixed_capture_offsets(fast, &sc.repl) {
+                        if let Some((pre, lut, suf)) = parse_sed_prefix_class_cap(fast, &sc.repl) {
+                            Some(DirectMode::ChunkPrefixClassCap(
+                                memchr::memmem::Finder::new(pre),
+                                pre.len(),
+                                lut,
+                                suf,
+                            ))
+                        } else if let Some((pre, suf)) = single_fixed_capture_offsets(fast, &sc.repl) {
                             Some(DirectMode::ChunkFixedCapRegex(pre, suf))
                         } else if let Some((pre, mid, suf)) = two_fixed_delim_captures(fast, &sc.repl) {
                             Some(DirectMode::ChunkTwoDelimCapRegex(pre, mid, suf))
@@ -4923,6 +5159,67 @@ fn try_fast_subst(
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
                                     }
                                 }
+                                DirectMode::ChunkAsciiClassPlus(ref lut, rep)
+                                    if chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
+                                {
+                                    if unterminated_out {
+                                        if let Err(e) = out.write_all(b"\n") {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                        unterminated_out = false;
+                                    }
+                                    scratch.clear();
+                                    let mut write_pos = 0usize;
+                                    let mut i = 0usize;
+                                    let len = chunk.len();
+                                    if sc.global {
+                                        while i < len {
+                                            if lut[chunk[i] as usize] {
+                                                let ms = i;
+                                                i += 1;
+                                                while i < len && lut[chunk[i] as usize] {
+                                                    i += 1;
+                                                }
+                                                scratch.extend_from_slice(&chunk[write_pos..ms]);
+                                                scratch.extend_from_slice(rep);
+                                                write_pos = i;
+                                            } else {
+                                                i += 1;
+                                            }
+                                        }
+                                    } else {
+                                        while i < len {
+                                            if lut[chunk[i] as usize] {
+                                                let ms = i;
+                                                i += 1;
+                                                while i < len && lut[chunk[i] as usize] {
+                                                    i += 1;
+                                                }
+                                                scratch.extend_from_slice(&chunk[write_pos..ms]);
+                                                scratch.extend_from_slice(rep);
+                                                write_pos = i;
+                                                i = match memchr::memchr(b'\n', &chunk[i..]) {
+                                                    Some(r) => i + r + 1,
+                                                    None => break,
+                                                };
+                                            } else {
+                                                i += 1;
+                                            }
+                                        }
+                                    }
+                                    let wr = if write_pos == 0 {
+                                        out.write_all(chunk)
+                                    } else {
+                                        scratch.extend_from_slice(&chunk[write_pos..]);
+                                        out.write_all(&scratch)
+                                    };
+                                    if let Err(e) = wr {
+                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    }
+                                    if eof && cut == valid {
+                                        unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
+                                    }
+                                }
                                 DirectMode::ChunkSimpleRegex(rep)
                                     if chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
                                 {
@@ -4959,6 +5256,26 @@ fn try_fast_subst(
                                         scratch.extend_from_slice(&chunk[write_pos..]);
                                         out.write_all(&scratch)
                                     };
+                                    if let Err(e) = wr {
+                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    }
+                                    if eof && cut == valid {
+                                        unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
+                                    }
+                                }
+                                DirectMode::ChunkPrefixClassCap(finder, pre_len, lut, suf)
+                                    if !lut[0x80] || chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
+                                {
+                                    if unterminated_out {
+                                        if let Err(e) = out.write_all(b"\n") {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                        unterminated_out = false;
+                                    }
+                                    let changed = subst_prefix_class_cap_chunk(
+                                        chunk, finder, *pre_len, lut, suf, &sc.repl, sc.global, &mut scratch,
+                                    );
+                                    let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
                                         return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                                     }
@@ -5146,7 +5463,9 @@ fn try_fast_subst(
                                         }
                                     }
                                 }
-                                DirectMode::LineSimpleRegex(rep) | DirectMode::ChunkSimpleRegex(rep) => {
+                                DirectMode::LineSimpleRegex(rep)
+                                | DirectMode::ChunkSimpleRegex(rep)
+                                | DirectMode::ChunkAsciiClassPlus(_, rep) => {
                                     scratch.clear();
                                     if unterminated_out {
                                         scratch.push(b'\n');
@@ -5170,6 +5489,7 @@ fn try_fast_subst(
                                 }
                                 DirectMode::LineCaptureRegex
                                 | DirectMode::ChunkCaptureRegex
+                                | DirectMode::ChunkPrefixClassCap(_, _, _, _)
                                 | DirectMode::ChunkFixedCapRegex(_, _)
                                 | DirectMode::ChunkTwoDelimCapRegex(_, _, _) => {
                                     scratch.clear();
@@ -5443,11 +5763,22 @@ fn try_fast_subst(
         }
     }
 
-    // Whole-chunk SIMD `memmem` fast path for chained unconditional literal `s/pat/rep/g`
-    // (e.g. `sed -e 's/INFO/OK/g' -e 's/world/earth/g'`). Cuts strictly on `\n` (or EOF)
-    // and requires `!rep.contains(&b'\n')` so line boundaries stay invariant across steps.
-    let multi_lit: Option<Vec<(memchr::memmem::Finder<'_>, &[u8], &[u8])>> = if !quiet {
+    // Whole-chunk 256 KiB ping-pong pipeline for chained unconditional `s/.../.../` commands
+    // (literal `/g` or first, ASCII `[...]+`, chunk-safe simple regex, and single fixed-capture
+    // regex such as `sed -E -e 's/cat_([0-9]+)/C\1/' -e 's/TAG_([0-9]+)/T\1/'`).
+    // Cuts strictly on `\n` (or EOF) and requires replacements to contain no `\n` so line
+    // boundaries stay invariant across all steps.
+    enum MultiChunkStep<'a> {
+        LitGlobal(memchr::memmem::Finder<'a>, &'a [u8], &'a [u8]),
+        LitFirst(memchr::memmem::Finder<'a>, &'a [u8], &'a [u8]),
+        AsciiClassPlus(Box<[bool; 256]>, &'a [u8], bool),
+        PrefixClassCap(memchr::memmem::Finder<'a>, usize, Box<[bool; 256]>, &'a [u8], &'a [SubstRepl], bool),
+        SimpleRe(&'a FastRegex, &'a [u8], bool),
+        FixedCap(&'a FastRegex, &'a [SubstRepl], usize, usize, bool),
+    }
+    let multi_steps: Option<(Vec<MultiChunkStep<'_>>, bool)> = if !quiet {
         let mut steps = Vec::with_capacity(cmds.len());
+        let mut has_re = false;
         let mut ok = true;
         for c in cmds {
             if let Action::Subst(sc) = &c.action {
@@ -5455,32 +5786,61 @@ fn try_fast_subst(
                     SedRegex::Fast(f) => f,
                     _ => unreachable!(),
                 };
-                if !sc.print
-                    && sc.nth <= 1
-                    && sc.global
-                    && !fast.icase
-                    && !fast.raw_pat.is_empty()
-                    && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
-                {
+                if !sc.print && sc.nth <= 1 {
                     if let Some(rep) = sc.simple_repl.as_deref().filter(|r| !r.contains(&b'\n')) {
-                        steps.push((
-                            memchr::memmem::Finder::new(fast.raw_pat.as_bytes()),
-                            fast.raw_pat.as_bytes(),
-                            rep,
-                        ));
-                        continue;
+                        if is_plain_lit_pat(fast) {
+                            let f = memchr::memmem::Finder::new(fast.raw_pat.as_bytes());
+                            if sc.global {
+                                steps.push(MultiChunkStep::LitGlobal(f, fast.raw_pat.as_bytes(), rep));
+                            } else {
+                                steps.push(MultiChunkStep::LitFirst(f, fast.raw_pat.as_bytes(), rep));
+                            }
+                            continue;
+                        }
+                        if is_re_chunk_safe(fast) {
+                            if let Some(mut lut) = parse_sed_ascii_class_plus(&fast.raw_pat, fast.icase) {
+                                lut[b'\n' as usize] = false;
+                                steps.push(MultiChunkStep::AsciiClassPlus(lut, rep, sc.global));
+                            } else {
+                                has_re = true;
+                                steps.push(MultiChunkStep::SimpleRe(fast, rep, sc.global));
+                            }
+                            continue;
+                        }
+                    } else if is_re_chunk_safe(fast)
+                        && !sc.repl.iter().any(|p| matches!(p, SubstRepl::Lit(b) if b.contains(&b'\n')))
+                    {
+                        if let Some((pre, lut, suf)) = parse_sed_prefix_class_cap(fast, &sc.repl) {
+                            if lut[0x80] {
+                                has_re = true;
+                            }
+                            steps.push(MultiChunkStep::PrefixClassCap(
+                                memchr::memmem::Finder::new(pre),
+                                pre.len(),
+                                lut,
+                                suf,
+                                &sc.repl,
+                                sc.global,
+                            ));
+                            continue;
+                        }
+                        if let Some((pre, suf)) = single_fixed_capture_offsets(fast, &sc.repl) {
+                            has_re = true;
+                            steps.push(MultiChunkStep::FixedCap(fast, &sc.repl, pre, suf, sc.global));
+                            continue;
+                        }
                     }
                 }
             }
             ok = false;
             break;
         }
-        if ok { Some(steps) } else { None }
+        if ok { Some((steps, has_re)) } else { None }
     } else {
         None
     };
 
-    if let Some(ref steps) = multi_lit {
+    if let Some((ref steps, has_re)) = multi_steps {
         if line_buf.len() < 256 * 1024 {
             line_buf.resize(256 * 1024, 0);
         }
@@ -5544,26 +5904,213 @@ fn try_fast_subst(
                     unterminated_out = false;
                 }
                 let mut cur_buf = ChunkBuf::In;
-                for &(ref finder, pat_b, rep) in steps {
+                let mut cur_utf8 = !has_re || line_buf[..cut].is_ascii() || std::str::from_utf8(&line_buf[..cut]).is_ok();
+                for step in steps {
                     let (src, dst, next_buf): (&[u8], &mut Vec<u8>, ChunkBuf) = match cur_buf {
                         ChunkBuf::In => (&line_buf[..cut], &mut buf_a, ChunkBuf::A),
                         ChunkBuf::A => (&buf_a, &mut buf_b, ChunkBuf::B),
                         ChunkBuf::B => (&buf_b, &mut buf_a, ChunkBuf::A),
                     };
-                    if let Some(first) = finder.find(src) {
-                        dst.clear();
-                        dst.extend_from_slice(&src[..first]);
-                        dst.extend_from_slice(rep);
-                        let base = first + pat_b.len();
-                        let mut last = base;
-                        for rel in finder.find_iter(&src[base..]) {
-                            let pos = base + rel;
-                            dst.extend_from_slice(&src[last..pos]);
-                            dst.extend_from_slice(rep);
-                            last = pos + pat_b.len();
+                    let mut changed = false;
+                    match step {
+                        MultiChunkStep::LitGlobal(finder, pat_b, rep) => {
+                            if let Some(first) = finder.find(src) {
+                                dst.clear();
+                                dst.extend_from_slice(&src[..first]);
+                                dst.extend_from_slice(rep);
+                                let base = first + pat_b.len();
+                                let mut last = base;
+                                for rel in finder.find_iter(&src[base..]) {
+                                    let pos = base + rel;
+                                    dst.extend_from_slice(&src[last..pos]);
+                                    dst.extend_from_slice(rep);
+                                    last = pos + pat_b.len();
+                                }
+                                dst.extend_from_slice(&src[last..]);
+                                changed = true;
+                            }
                         }
-                        dst.extend_from_slice(&src[last..]);
+                        MultiChunkStep::LitFirst(finder, pat_b, rep) => {
+                            let mut write_pos = 0usize;
+                            let mut search_pos = 0usize;
+                            while search_pos < src.len() {
+                                let Some(rel) = finder.find(&src[search_pos..]) else { break };
+                                let pos = search_pos + rel;
+                                if !changed {
+                                    dst.clear();
+                                    changed = true;
+                                }
+                                dst.extend_from_slice(&src[write_pos..pos]);
+                                dst.extend_from_slice(rep);
+                                write_pos = pos + pat_b.len();
+                                search_pos = match memchr::memchr(b'\n', &src[write_pos..]) {
+                                    Some(r) => write_pos + r + 1,
+                                    None => break,
+                                };
+                            }
+                            if changed {
+                                dst.extend_from_slice(&src[write_pos..]);
+                            }
+                        }
+                        MultiChunkStep::AsciiClassPlus(lut, rep, global) => {
+                            let mut write_pos = 0usize;
+                            let mut i = 0usize;
+                            while i < src.len() {
+                                while i < src.len() && !lut[src[i] as usize] {
+                                    i += 1;
+                                }
+                                if i >= src.len() {
+                                    break;
+                                }
+                                let ms = i;
+                                i += 1;
+                                while i < src.len() && lut[src[i] as usize] {
+                                    i += 1;
+                                }
+                                if !changed {
+                                    dst.clear();
+                                    changed = true;
+                                }
+                                dst.extend_from_slice(&src[write_pos..ms]);
+                                dst.extend_from_slice(rep);
+                                write_pos = i;
+                                if !*global {
+                                    match memchr::memchr(b'\n', &src[i..]) {
+                                        Some(r) => i += r + 1,
+                                        None => break,
+                                    }
+                                }
+                            }
+                            if changed {
+                                dst.extend_from_slice(&src[write_pos..]);
+                            }
+                        }
+                        MultiChunkStep::PrefixClassCap(finder, pre_len, lut, suf, repl, global) => {
+                            changed = subst_prefix_class_cap_chunk(
+                                src, finder, *pre_len, lut, suf, repl, *global, dst,
+                            );
+                        }
+                        MultiChunkStep::SimpleRe(fast, rep, global) => {
+                            if cur_utf8 {
+                                let mut write_pos = 0usize;
+                                let mut search_pos = 0usize;
+                                while search_pos < src.len() {
+                                    let Some(m) = fast.utf8.find_at(src, search_pos) else { break };
+                                    if !changed {
+                                        dst.clear();
+                                        changed = true;
+                                    }
+                                    dst.extend_from_slice(&src[write_pos..m.start()]);
+                                    dst.extend_from_slice(rep);
+                                    write_pos = m.end();
+                                    search_pos = if *global {
+                                        m.end()
+                                    } else {
+                                        match memchr::memchr(b'\n', &src[m.end()..]) {
+                                            Some(r) => m.end() + r + 1,
+                                            None => break,
+                                        }
+                                    };
+                                }
+                                if changed {
+                                    dst.extend_from_slice(&src[write_pos..]);
+                                }
+                            } else {
+                                dst.clear();
+                                let mut start = 0usize;
+                                while start < src.len() {
+                                    let (line, has_nl, next_start) = match memchr::memchr(b'\n', &src[start..]) {
+                                        Some(r) => (&src[start..start + r], true, start + r + 1),
+                                        None => (&src[start..], false, src.len()),
+                                    };
+                                    let re = fast.pick(line);
+                                    let mut lp = 0usize;
+                                    let mut sp = 0usize;
+                                    while sp <= line.len() {
+                                        let Some(m) = re.find_at(line, sp) else { break };
+                                        dst.extend_from_slice(&line[lp..m.start()]);
+                                        dst.extend_from_slice(rep);
+                                        lp = m.end();
+                                        if !*global {
+                                            break;
+                                        }
+                                        sp = m.end();
+                                    }
+                                    dst.extend_from_slice(&line[lp..]);
+                                    if has_nl {
+                                        dst.push(b'\n');
+                                    }
+                                    start = next_start;
+                                }
+                                changed = true;
+                            }
+                        }
+                        MultiChunkStep::FixedCap(fast, repl, pre, suf, global) => {
+                            if cur_utf8 {
+                                let mut write_pos = 0usize;
+                                let mut search_pos = 0usize;
+                                while search_pos < src.len() {
+                                    let Some(m) = fast.utf8.find_at(src, search_pos) else { break };
+                                    if !changed {
+                                        dst.clear();
+                                        changed = true;
+                                    }
+                                    dst.extend_from_slice(&src[write_pos..m.start()]);
+                                    push_repl_fixed_cap(repl, src, m.start(), m.end(), *pre, *suf, dst);
+                                    write_pos = m.end();
+                                    search_pos = if *global {
+                                        m.end()
+                                    } else {
+                                        match memchr::memchr(b'\n', &src[m.end()..]) {
+                                            Some(r) => m.end() + r + 1,
+                                            None => break,
+                                        }
+                                    };
+                                }
+                                if changed {
+                                    dst.extend_from_slice(&src[write_pos..]);
+                                }
+                            } else {
+                                dst.clear();
+                                let mut start = 0usize;
+                                while start < src.len() {
+                                    let (line, has_nl, next_start) = match memchr::memchr(b'\n', &src[start..]) {
+                                        Some(r) => (&src[start..start + r], true, start + r + 1),
+                                        None => (&src[start..], false, src.len()),
+                                    };
+                                    let re = fast.pick(line);
+                                    let mut lp = 0usize;
+                                    let mut sp = 0usize;
+                                    while sp <= line.len() {
+                                        let Some(m) = re.find_at(line, sp) else { break };
+                                        dst.extend_from_slice(&line[lp..m.start()]);
+                                        push_repl_fixed_cap(repl, line, m.start(), m.end(), *pre, *suf, dst);
+                                        lp = m.end();
+                                        if !*global {
+                                            break;
+                                        }
+                                        sp = m.end();
+                                    }
+                                    dst.extend_from_slice(&line[lp..]);
+                                    if has_nl {
+                                        dst.push(b'\n');
+                                    }
+                                    start = next_start;
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
                         cur_buf = next_buf;
+                        if has_re && cur_utf8 {
+                            let check_slice = match cur_buf {
+                                ChunkBuf::In => &line_buf[..cut],
+                                ChunkBuf::A => &buf_a,
+                                ChunkBuf::B => &buf_b,
+                            };
+                            cur_utf8 = check_slice.is_ascii() || std::str::from_utf8(check_slice).is_ok();
+                        }
                     }
                 }
                 let final_chunk: &[u8] = match cur_buf {
@@ -6387,6 +6934,161 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     run_with_locale(args, io, cwd, false)
 }
 
+thread_local! {
+    static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, bool, bool), Vec<Cmd>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool) -> Result<Vec<Cmd>, String> {
+    let hit = SED_CMD_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(pos) = v.iter().position(|((s, e, cl), _)| *e == ere && *cl == c_locale && s == full_script) {
+            Some(v.swap_remove(pos).1)
+        } else {
+            None
+        }
+    });
+    if let Some(mut cmds) = hit {
+        reset_cmds(&mut cmds);
+        return Ok(cmds);
+    }
+    let chars: Vec<char> = full_script.chars().collect();
+    let mut pos = 0;
+    parse_cmds(&chars, &mut pos, ere, c_locale, false, 0)
+}
+
+fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, mut cmds: Vec<Cmd>) {
+    if full_script.len() > 4096 {
+        return;
+    }
+    reset_cmds(&mut cmds);
+    SED_CMD_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() >= 16 {
+            v.remove(0);
+        }
+        v.push(((full_script, ere, c_locale), cmds));
+    });
+}
+
+fn cmds_has_side_io(cmds: &[Cmd]) -> bool {
+    for c in cmds {
+        match &c.action {
+            Action::WriteFile(_)
+            | Action::WriteFirst(_)
+            | Action::ReadFile(_)
+            | Action::ReadLine(_)
+            | Action::Exec(_) => return true,
+            Action::Subst(sc) if sc.exec || sc.wfile.is_some() => return true,
+            Action::Block(inner) if cmds_has_side_io(inner) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Zero-pipe / zero-thread in-memory `sed` for stdin-only `$(echo/printf ... | sed ...)`,
+/// reusing compiled regexes/AST via `SED_CMD_CACHE` and avoiding 256 KiB streaming buffers.
+/// Returns `None` on `-i`, `-f`, file operands, script file-I/O (`r`/`w`/`e`), or parse/option errors.
+pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
+    let mut quiet = false;
+    let mut ere = false;
+    let mut sep = b'\n';
+    let mut scripts: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut opts_done = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if opts_done || !a.starts_with('-') || a == "-" {
+            files.push(a.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            opts_done = true;
+            i += 1;
+            continue;
+        }
+        if a == "--quiet" || a == "--silent" {
+            quiet = true;
+        } else if a == "--regexp-extended" {
+            ere = true;
+        } else if a == "--null-data" {
+            sep = 0;
+        } else if a == "--unbuffered" || a == "-u" || a == "--separate" || a == "-s" {
+            // single stdin stream: -s is a no-op
+        } else if a == "--expression" {
+            i += 1;
+            scripts.push(args.get(i)?.clone());
+        } else if let Some(s) = a.strip_prefix("--expression=") {
+            scripts.push(s.to_string());
+        } else if !a.starts_with("--") {
+            let bytes = a.as_bytes();
+            let mut k = 1;
+            while k < bytes.len() {
+                match bytes[k] {
+                    b'n' => quiet = true,
+                    b'E' | b'r' => ere = true,
+                    b'z' => sep = 0,
+                    b's' | b'u' => {}
+                    b'e' => {
+                        if k + 1 < bytes.len() {
+                            scripts.push(a[k + 1..].to_string());
+                        } else {
+                            i += 1;
+                            scripts.push(args.get(i)?.clone());
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+                k += 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if scripts.is_empty() {
+        if files.is_empty() {
+            return None;
+        }
+        scripts.push(files.remove(0));
+    }
+    if !(files.is_empty() || (files.len() == 1 && files[0] == "-")) {
+        return None;
+    }
+    let full_script = if scripts.len() == 1 {
+        scripts.pop().unwrap()
+    } else {
+        scripts.join("\n")
+    };
+    let mut cmds = take_cached_sed_cmds(&full_script, ere, c_locale).ok()?;
+    if cmds_has_side_io(&cmds) {
+        return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+        return None;
+    }
+    let mut out_buf = Vec::with_capacity(input.len() + 16);
+    let mut unterminated = false;
+    let mut src = match LineSource::from_bytes(input.to_vec(), sep, io) {
+        Ok(s) => s,
+        Err(_) => {
+            return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+            return None;
+        }
+    };
+    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated);
+    return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+    match res {
+        Ok(code) => Some((out_buf, code)),
+        Err(e) => {
+            io.errf(format_args!("sed: {}\n", e));
+            Some((out_buf, sed_err_code(&e)))
+        }
+    }
+}
+
 #[inline(never)]
 pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut quiet = false;
@@ -6537,10 +7239,8 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
         scripts.push(files.remove(0));
     }
 
-    let full_script = scripts.join("\n");
-    let chars: Vec<char> = full_script.chars().collect();
-    let mut pos = 0;
-    let mut cmds = match parse_cmds(&chars, &mut pos, ere, c_locale, false, 0) {
+    let full_script = if scripts.len() == 1 { scripts.pop().unwrap() } else { scripts.join("\n") };
+    let mut cmds = match take_cached_sed_cmds(&full_script, ere, c_locale) {
         Ok(c) => c,
         Err(e) => {
             io.errf(format_args!("sed: -e expression #1: {}\n", e));
@@ -6685,14 +7385,16 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
         Some(res) => res,
         None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out),
     };
-    match r {
+    let rc = match r {
         Ok(code) => code,
         Err(e) => {
             let _ = out.flush();
             io.errf(format_args!("sed: {}\n", e));
             sed_err_code(&e)
         }
-    }
+    };
+    return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+    rc
 }
 
 #[inline]
