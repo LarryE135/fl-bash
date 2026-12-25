@@ -1664,11 +1664,13 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         cmd.env("FLASH_SH_APPLET", "1");
         cmd.env_remove("FLASH_SH_ENCODED");
     } else if is_self_shell {
+        cmd.env_remove("FLASH_SH_APPLET");
         cmd.env("FLASH_SH_ENCODED", "1");
         if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
             cmd.env("FLASH_SH_NO_HOME", "1");
         }
     } else {
+        cmd.env_remove("FLASH_SH_APPLET");
         cmd.env_remove("FLASH_SH_ENCODED");
     }
     match crate::proc::status(&mut cmd) {
@@ -1688,6 +1690,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
             for (k, v) in &env_list {
                 fb.env(k, v);
             }
+            fb.env_remove("FLASH_SH_APPLET");
             fb.env("FLASH_SH_ENCODED", "1");
             if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
                 fb.env("FLASH_SH_NO_HOME", "1");
