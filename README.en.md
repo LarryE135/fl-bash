@@ -14,16 +14,17 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Highlights
 
-- **Single static binary (~2.43 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
-  - Standard stable release build (`cargo build --release`): ~2.9 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **2.43 MiB** (`2,546,176 B` in `v1.1.7`)
+- **Single static binary (~2.69 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
+  - Standard stable release build (`cargo build --release`): ~3.3 MB
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **2.69 MiB** (`2,818,560 B` in `v1.1.8`)
 - **Bash-compatible subset**: incremental line-by-line parsing, pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `alias` / `unalias` / `BASH_ALIASES`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`, and streaming `-s` stdin.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines, including in-process fast paths for `xargs` / `find -exec`):
-  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, `\u`/`\U`/`\l`/`\L`/`\E`, `\xHH`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind, `\K`/`\Q..\E`/`\xHH` & SIMD prefiltering), `jq` (1.7 subset with `-R`/`-S`/`--slurpfile`/`--rawfile`, `sort_by`/`group_by`/`unique_by`/`flatten`/`split`/`join`/`contains` and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, parallel `-rq`, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail`, `tac`, `paste`, `comm`, `nl`, `fold`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
+  - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, `\u`/`\U`/`\l`/`\L`/`\E`, `\xHH`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind, `\K`/`\Q..\E`/`\xHH` & SIMD prefiltering), `jq` (1.7 subset with `-R`/`-S`/`--slurpfile`/`--rawfile`, `sort_by`/`group_by`/`unique_by`/`flatten`/`split`/`join`/`contains` and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, parallel `-rq`, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail` (including `-f`/`-F`), `tac`, `paste`, `comm`, `nl`, `fold`, `expand`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
   - Filesystem & system: `ls`, `find`, `xargs` (Windows UTF-16 command-line length budget batching + `-P` parallel worker pool), `cp` (with `--parents`), `mv` (with `--backup`), `rm`, `mkdir`, `rmdir`, `touch`, `ln`, `realpath`, `basename`, `dirname`, `cygpath`, `mktemp`, `du`, `cmp`, `base64`, `md5sum`, `sha256sum`, `date` (GNU `-d` & IANA `TZ`), `sleep`, `env` (with `-C`), `printenv`, `uname`, `whoami`, `nproc`, `timeout`.
 - **Windows-first ergonomics & process isolation**:
-  - Automatic POSIX/Windows path bridging (`/c/x` ↔ `C:\x`, `~`, `/tmp`, `/dev/null`, `/dev/zero`, `/dev/urandom`).
-  - Windows Job Object process-tree cleanup on `--timeout`, Ctrl+C, or parent death (zero orphan grandchildren).
+  - Automatic POSIX/Windows path bridging (`/c/x` ↔ `C:\x`, colon-separated path lists `/c/a:/d/b` → `C:\a;D:\b`, `~`, `/tmp`, `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/stdin`/`/dev/stdout`/`/dev/stderr`), with `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL` opt-out and `/bin/*` / `/usr/bin/*` fallback mapping.
+  - Windows Job Object process-tree cleanup on foreground command exit, `--timeout`, Ctrl+C, or parent death to prevent orphaned grandchildren from hanging `$(...)` or pipelines. To keep detached descendants started by a foreground script (e.g. `start /b` inside a `.cmd` wrapper), set `FLASH_SH_KEEP_DESCENDANTS=1` (via parent env, `export`, or per-command `FLASH_SH_KEEP_DESCENDANTS=1 ./start.cmd`), or launch directly with Bash background syntax `cmd &`.
+  - **CRLF line endings**: `sed` and `awk` intentionally follow Linux/GNU byte-exact semantics (`\r` is kept as part of the line so `sed -i` never silently rewrites CRLF source files to LF and cross-platform behavior stays identical); for CRLF input, strip explicitly with `tr -d '\r'`, `sed 's/\r$//'`, or `awk -v RS='\r?\n'`.
   - Pre-warmed one-shot worker mode (`--standby`, with `FSHR` readiness handshake + `FSH1` frame protocol and stdin redirected to `NUL` / `/dev/null`) to cut repeated Windows cold-start latency while preserving full per-command OS process isolation.
 
 ---
@@ -74,9 +75,9 @@ Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` e
 
 ### Download Prebuilt Binary (Windows x64)
 
-For MCP clients, download `fl-bash-mcp-1.1.7-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
+For MCP clients, download `fl-bash-mcp-1.1.8-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
 
-Download `flash-sh.exe` or `flash-sh-1.1.7-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.1.8-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -102,7 +103,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### Size-Optimized Release Build (Nightly + `rust-src`, ~2.43 MiB)
+### Size-Optimized Release Build (Nightly + `rust-src`, ~2.69 MiB)
 
 ```bash
 # Requires: rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src
@@ -115,7 +116,7 @@ See [build-dist.sh](./build-dist.sh) and [env.sh.example](./env.sh.example) for 
 
 ## Testing
 
-See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.1.7` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
+See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.1.8` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
 
 ```bash
 # Rust unit & regression tests

@@ -2,6 +2,43 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.8] - 2026-12-26
+
+### Added & Fixed
+- **Issues #20, #21, and #22 — Traps on `kill`/`timeout`, pipe stderr ordering, raw-byte `xargs`, builtin `expand`, DST `date`, Windows path lists, and Git Bash ergonomics**:
+  - **Cross-process soft signals & traps on `kill`/`timeout` (`src/{proc,proc/win_spawn,jobs,shell,builtins}.rs`, #20)**: Added a zero-background-thread Windows soft-signal IPC channel (`Local\flash-sh-sig-<pid>` + `Local\flash-sh-evt-<pid>`) and Unix trap-aware signal delivery so `timeout` and `kill` run `TERM`/`EXIT` traps cleanly (while respecting `trap '' SIG` and keeping `SIGKILL` / non-`flash-sh` hard job termination intact).
+  - **Pipe `stderr` flush ordering (`src/shell.rs`, #20)**: Flushed buffered stdout before direct raw fd-2 writes so errors never trail stdout in pipelines (`cat missing f 2>&1 | head -1`).
+  - **Non-UTF-8 `xargs`, space-containing associative array keys, `sed` `a`/`i`/`c` escapes, `awk` `\xHH` & custom `PROCINFO["sorted_in"]`, builtin `expand`, and per-timestamp DST `date` (`src/{parser,applets/{xargs,sed,awk,text,sys_ops,mod},fast}.rs`, #20)**:
+    - Preserved non-UTF-8 raw bytes end-to-end in `xargs` via reversible `encode_raw_bytes`.
+    - Fixed compound associative array assignment with unquoted spaces in keys (`declare -A m=([a b]=1)`).
+    - Decoded GNU escapes (`\xHH`/`\oNNN`/`\dNNN`/`\cX`) in `sed` `a`/`i`/`c` text and verified `\L\u&`/`\U\l&`.
+    - Merged consecutive `\xHH`/`\OOO` escapes in `awk` into UTF-8/raw-byte sequences (`length("\xc3\xa9") == 1`) and added user-defined 4-argument comparator support for `PROCINFO["sorted_in"]` and `asort`/`asorti`.
+    - Added streaming built-in `expand` (`-i`, `-t LIST`, `/N`, `+N`, obsolete `-N`) so `expand` does not fall through to Windows `expand.exe`.
+    - Fixed local `date` UTC offsets to query per-timestamp DST rules (`GetTimeZoneInformationForYear` + `SystemTimeToTzSpecificLocalTime` on Windows, `localtime_r` on Unix).
+  - **Descendant cleanup opt-out (`src/{proc,proc/win_spawn,shell}.rs`, `README*.md`, #21)**: Kept default foreground descendant-tree cleanup for safe `$(...)`/pipeline/MCP isolation, extended `FLASH_SH_KEEP_DESCENDANTS=1` to shell `export` and per-command prefix assignments (`FLASH_SH_KEEP_DESCENDANTS=1 ./start.cmd`), and documented it in `README.md` / `README.en.md`.
+  - **Windows path lists, `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL`, and 7 Git Bash features (`src/{path,shell,applets/{text,fs_ops,sys_ops,find,sed,awk,grep,diff,jq,sums,xargs}}.rs`, #22)**:
+    - Converted colon-separated POSIX drive/tmp path lists in external Windows command args and strict env values (`/c/a:/d/b` → `C:\a;D:\b`, preserving non-path-list strings like `/c/src:/app`), with per-command/env `MSYS_NO_PATHCONV=1` and `MSYS2_ARG_CONV_EXCL` opt-out.
+    - Added `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N` file-path operand support across built-in applets (`sort`, `cp`, `cat`, `head`, `tail`, `grep`, `sed`, `awk`, `diff`, `jq`, `sha256sum`/`md5sum`, `xargs -a`, `tee`, etc.).
+    - Added `tail -f` / `-F` / `--follow` / `--retry` / `-s`, `find -newermt` / `-newerXY` / `-perm` / `-readable` / `-writable` / `-executable`, Windows `/bin/*` & `/usr/bin/*` command fallback (`/bin/echo`, `/usr/bin/env`, `/bin/sh`), English month names & RFC 2822 in `date -d`, and `ls --full-time` / `--time-style` (with shell `TZ` forwarding).
+    - Documented `sed`/`awk` Linux/GNU byte-exact CRLF policy in `README.md` / `README.en.md`.
+- **PR #23 & PR #24 (`env`, `sed`, `awk`, `find`, `xargs` security & raw-byte audit fixes)**:
+  - Stripped `FLASH_SH_APPLET` before spawning non-applet / self-shell commands in `env`, and resolved `FLASH_SH_NO_APPLETS`, `FLASH_SH_SELF_SH`, and `FLASH_SH_JQ` against the effective `env` child environment list (PR #23, PR #24).
+  - Parsed `sed y///` transliteration sets as plain delimited strings rather than regex bracket expressions, forwarded exported shell env into `sed e` / `s///e` subcommands, and propagated `FLASH_SH_ENCODED=1` raw-byte/PUA encoding across `awk`/`find`/`xargs`/`sed` child spawns (PR #24).
+- **13 rounds of deep Bash 5.3 & GNU coreutils/awk/sed/grep/jq differential bug fixes**:
+  - **Shell / Parser / Builtins**: Fixed `[[ ... ]]` mid-word `]]` (`[[:digit:]]`, `[!]]`), `posix_alts` capture-group numbering across `[[ =~ ]]`/`sed -E`/`awk`, `LC_ALL=C` byte-mode param ops & `glob`, `shopt -u extglob`/`globskipdots`/`globstar`+`GLOBIGNORE`+`nocaseglob`, `[:ascii:]` and `nocase` preserving `[:upper:]`/`[:lower:]`, `+(|a)` empty alt, `\<newline>` inside keywords/param names, `+010`/`+08` octal & 64-bit `**` pow & brace `i64::MIN` overflow, `for ((;;))` trailing `;` & `break` exit status, empty `time`, `a[]=1` empty subscript, `break`/`continue`/`shift`/`eval`/`caller`/`trap -p`/`trap -- -p`/`DEBUG` trap on compounds, `declare -c`/strict option checks on `declare`/`readonly`/`export`/`shopt -s -u`/`cd` extra args, `declare -n` self/circular nameref checks, `read` option checks, and `declare +r`/`cd ''`/`builtin --`.
+  - **Applets**: Fixed `jq` string interpolation `"\(...)"`, `del(.[a:b])`, slice assignment/update `.[a:b] =`/`|=`, and 1.7 edge cases; `awk` compile-time `return`/`break`/`continue` checks, array-in-scalar fatal errors, `%a`/`%A`/`%#.0o`, zero-width regex `FS`/`RS`/`split`, empty redirect targets, and `-F'\\'`; `sed` undefined `b`/`t`/`T` labels, `l N` wrapping, duplicate `!`, invalid `s`/`y` delimiters, GNU `v [ver]`, and EOF `a\`/`i\`/`c\`; `grep` conflicting matchers & `-d ACTION`; `diff` `--normal`/conflicting styles/excess `-L`; `xargs` `-n`/`-L`/`-I` precedence & `-d` validation; `find -printf` octal/`\c`/C escapes; `split -n` small files/`-e`/`--additional-suffix`; `join` multiple `-o`/clustered opts; `sort --output`/`-c`/`--check=`/`--files0-from`; `od` clustered opts; `fold -WIDTH`; `sha256sum -c` leading whitespace; `mv` trailing slash; `cp -T`/`-b`; `ln -t`; `du -S`; `rm -rfv`; `touch --time=`; `date` option clustering/validation; `env -C`/`-u` exit `125`; `timeout` POSIX signal names & clustered short opts.
+
+### Performance
+- **13 rounds of common-workload optimizations across `jq`, `awk`, `grep`, `xargs`, `diff`, and process substitution (zero guard regressions, 100% SHA-256 parity)**:
+  - **`jq`**: Streaming top-level field pruning (`extract_top_field`/`extract_top_fields`/`extract_top_field_str_or_val`), `FastProg::{FieldPath, ArrProj, DelFields, RowFmt, StrInterp, TopKeys, TopLen}`, `SlurpFast::{MapFieldAdd, SelectEqFieldAdd, MapFieldUnique, GroupByCount}`, fused `to_entries|map(select)|from_entries` / `with_entries` and `split|join` (up to **3.42×** faster on 40k NDJSON workloads).
+  - **`awk`**: 256 KiB chunk prefiltering, zero-split streaming `print`/`printf`/`substr`/`tolower`/`toupper`/`length`, `AwkPrefixClassCap` fast match/regex, `span_fs` cached fields, and zero-`Rc`-clone `add_num_array_field` (up to **2.66×** faster vs `v1.1.7`, **2.3×–7.8×** faster than gawk).
+  - **`grep` / `diff` / `xargs` / Shell**: `MultiLit` SIMD (`memchr`/`memchr2`/`memchr3`) fast path for `-E "A|B"` / `-F -e A -e B` (up to **1.48×** faster), `-rl` literal fast hit, `walk` & `diff -rq` dir-entry size passthrough, in-process stateless `xargs` execution (**1.53×–1.57×** faster, **10×–11×** vs GNU), and `< <(cmd)` zero-clone pipe handoff.
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **2,818,560 B** (2.69 MiB).
+
+### Verification
+- Added 12 black-box regression suites (`v118_goal_r1`..`r13`, `issues_20_21_22_regressions`, `issues_21_22_windows_regressions`) plus PR #23/#24 regression suites in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **136/136** Rust unit & black-box tests (`cargo test --release --locked`, 60 unit + 76 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (0 regressions), and **38/38** unpacked `fl-bash-mcp-1.1.8` self-tests.
+
 ## [1.1.7] - 2026-12-25
 
 ### Fixed

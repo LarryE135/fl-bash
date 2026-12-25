@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.1.7`**（提交 [`3d8effc`](../../CHANGELOG.md)，Windows x64 正式版 `flash-sh.exe` SHA-256：`3a09b8e5d4ba5abfb54dd05866954dcd121318be8e698f1eeba4d8d2eb4e3ce3`，`2,546,176 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
+> 当前最新版本：**`v1.1.8`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`2138b9998c295cb410e05a85666e6178ab24a948f75e6b1e63f2a2bb1231e65a`，`2,818,560 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -51,6 +51,10 @@
     - **可逆原始字节隧道与 CP936 路径解码（#15、#16、dsh-flash-presets #165/#166）**：引入 `U+10FF7F` 前缀转义实现双射原始字节编解码，彻底消除合法 `U+10FF80`（`f4 8f be 80`）与原始 `0x80` 碰撞；在 Windows 文件系统边界按活动非 UTF-8 码页（`MultiByteToWideChar` + `MB_ERR_INVALID_CHARS`）严格解码 CP936 原始路径字节，保留变量/管道原始字节且不改写合法 UTF-8（`engine-regress.mjs` **21/21**、`fl-bash-extra.mjs` **9/9**）。
     - **正则与工具修复（#17、PR #19）**：全链路正则移除 `[!a]`/`[!]` 误取反、修复 `grep -F` 多模式最长匹配与 `-wF` 同起点短词回退、补齐 `awk` 与 `sed` `[...]` 内外 GNU 转义及 `[a\]` 解析、支持 `-lc`/`-ilc` 组合选项与 `x86_64` AVX2 `base64` 编码加速。
     - **全套验证**：零新增外部 crate，Rust 回归增至 **112/112**（59 单元 + 53 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，`engine-regress.mjs` **21/21**，`fl-bash-extra.mjs` **9/9**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项 0 回归，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`2,546,176 B`（2.43 MiB）**。
+16. **`v1.1.8`**（正式版）完成 13 轮深度语法/语义挖掘与高频场景性能优化，并集中闭环 Issue #20（全部 9 项 Bug）、#21（`FLASH_SH_KEEP_DESCENDANTS=1` 脚本/单命令级支持与文档）与 #22（路径列表与严格环境变量路径转换 + `MSYS_NO_PATHCONV=1`/`MSYS2_ARG_CONV_EXCL` + 7 项高频特性 + CRLF 文档说明）：
+    - **Issue #20/#21/#22 闭环**：Windows 零后台线程跨进程软信号通道使 `kill`/`timeout` 正常触发 `TERM`/`EXIT` trap；管道 `stderr` 写前立即 flush；`xargs` 保留非 UTF-8 原始字节；修复 `declare -A m=([a b]=1)`、`sed` `a`/`i`/`c` `\xHH`、`awk` `\xHH` UTF-8 序列合并与自定义 `PROCINFO["sorted_in"]` 函数、内置 `expand` 及按目标时间戳计算本地 DST 偏移；新增 `/dev/stdin`/`/dev/stdout`/`/dev/stderr`/`/dev/fd/N` 文件参数、`tail -f`/`-F`、`find -newermt`/`-newerXY`/`-perm`/`-readable`/`-writable`/`-executable`、Windows `/bin/*` & `/usr/bin/*` 回退映射、`date -d` 英文月名/RFC 2822、`ls --full-time`/`--time-style` 及冒号路径列表转换与 `MSYS_NO_PATHCONV=1`。
+    - **13 轮深度兼容修复与热点加速**：修复涵盖 `[[ ... ]]` 词内 `]]`、`posix_alts` 捕获组编号、`LC_ALL=C` 字节模式、`glob`/`extglob`/`globskipdots`/`globstar`、`declare -c`、nameref、复合 `DEBUG` trap、`jq` 字符串插值与切片赋值/更新、以及 20 余个内置 Applet 边界缺陷；同步落地 `jq` 流式聚合与剪枝（最高 **3.42×**）、`awk` 256 KiB 分块预筛与零分列直出（最高 **2.66×**）、`grep` `MultiLit` SIMD（最高 **1.48×**）、`xargs` 进程内直调与 `< <(cmd)` 零拷贝管道。
+    - **全套验证**：合并 PR #23/#24 审计修复（`env` 清除 `FLASH_SH_APPLET` 与有效环境表标志、`sed y///` 纯字面分隔、`sed e` 继承导出环境变量及 `awk`/`find`/`xargs` 原始字节透传），零新增外部 crate，Rust 回归增至 **136/136**（60 单元 + 76 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项 0 回归，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`2,818,560 B`（2.69 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 
@@ -102,7 +106,8 @@
 | `v1.1.4` | 1（仅 Windows `io/read-raw-crlf`，非 Windows 0） | 0（908 项 `cli` 22/22 零差异、非 Windows 行为差异清零；逐行增量解析/`alias`/`-s` 流式/`cmp` locale EOF/`grep -P` 后顾/`awk PROCINFO`&精确 `FPAT`/`diff -x -E -Z -p -e -y -W` + 11 项热点负载 1.57×–30.60× 提速） | —（Windows CI Conformance 465/490 · Linux 490/490 100% · MCP 38/38） | 89 / 89 | `2,321,408 B` |
 | `v1.1.5` | 1（仅 Windows `io/read-raw-crlf`，非 Windows 0） | 0（908 项 `cli` 22/22 零差异、非 Windows 行为差异 0；数组花括号展开/`type` 别名/`awk switch`&`@fn()`&`typeof`/`grep -P \K`/`jq -R -S`/`diff -F`/`cp --parents`/`env -C` + 5 轮 32 项热点负载 1.11×–95.50× 提速，5 项护栏 0.97×–1.01×） | —（Windows CI Conformance 465/490 · Linux 490/490 100% · MCP 38/38） | 90 / 90 | `2,429,952 B` |
 | `v1.1.6` | 1（仅 Windows `io/read-raw-crlf`，非 Windows 0） | 0（908 项 `cli` 22/22 零差异、非 Windows 行为差异 0；负数零填充花括号展开/`path_first` 负缓存 + 7 轮 40 项热点负载 1.07×–87.59× 提速：2–8 段内存流水线/`jq` 87.59×/8 寄存器算术 VM 5.55×/标量原地 `+=` 4.55×/`sed` LUT 4.18×/`[ ]` 3.16×/`sort -V` 2.14×/`awk`&`grep`&`jq` 1.20×–1.97×，5 项护栏 0.95×–1.01×） | —（Windows CI Conformance 465/490 · Linux 490/490 100% · MCP 38/38） | 97 / 97 | `2,533,888 B` |
-| **`v1.1.7`** | **1（仅 Windows `io/read-raw-crlf`，非 Windows 0）** | **0（Windows `CreateProcessW` 句柄白名单/Job 树回收 `job_control.py` 35/35 + 无黑框去窗/`SW_HIDE` 保护；可逆 `U+10FF7F` 原始字节隧道 + Windows CP936 路径严格解码 `engine-regress` 21/21 & `fl-bash-extra` 9/9；正则 `[!a]`/`grep -F` 最长匹配/`awk`&`sed` `[...]` 转义 + `-lc` 组合选项 & AVX2 `base64` 编码）** | **—（`wintest` 30/30 · `job_control` 35/35 · `engine-regress` 21/21 · `fl-bash-extra` 9/9 · MCP 38/38）** | **112 / 112** | **`2,546,176 B`** |
+| `v1.1.7` | 1（仅 Windows `io/read-raw-crlf`，非 Windows 0） | 0（Windows `CreateProcessW` 句柄白名单/Job 树回收 `job_control.py` 35/35 + 无黑框去窗/`SW_HIDE` 保护；可逆 `U+10FF7F` 原始字节隧道 + Windows CP936 路径严格解码 `engine-regress` 21/21 & `fl-bash-extra` 9/9；正则 `[!a]`/`grep -F` 最长匹配/`awk`&`sed` `[...]` 转义 + `-lc` 组合选项 & AVX2 `base64` 编码） | —（`wintest` 30/30 · `job_control` 35/35 · `engine-regress` 21/21 · `fl-bash-extra` 9/9 · MCP 38/38） | 112 / 112 | `2,546,176 B` |
+| **`v1.1.8`** | **1（仅 Windows `io/read-raw-crlf`，非 Windows 0）** | **0（PR #23/#24 + 13 轮深度语法与性能优化 + Issue #20 全部 9 项/#21 脚本级 `FLASH_SH_KEEP_DESCENDANTS=1`/#22 路径列表与 `MSYS_NO_PATHCONV=1` & 7 项 Git Bash 高频特性：`expand`/`tail -f`/`find -newermt -perm -readable`/`ls --full-time`/`/dev/std*`/`/bin/*`/`date` 英文月名）** | **—（`wintest` 30/30 · `job_control` 35/35 · `jq` 181/181 · `module-awk-sed` 16/16 · standby 5/5 · MCP 38/38）** | **136 / 136** | **`2,818,560 B`** |
 
 详细历轮排查过程见 [history.md](history.md)；v1.0.5 所有剩余差异的脚本、两端原始输出与根因分析见 [remaining-diffs.md](remaining-diffs.md)。
 
