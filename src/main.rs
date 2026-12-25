@@ -39,6 +39,7 @@ options:
 ";
 
 fn main() {
+    proc::hide_own_console_if_noninteractive();
     let mut args = std::env::args();
     let argv0 = args.next().unwrap_or_default();
     let base = argv0.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe");
