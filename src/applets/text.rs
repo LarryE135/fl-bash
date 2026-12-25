@@ -8474,6 +8474,84 @@ pub fn base64_in_mem(args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>,
     Some((out, 0))
 }
 
+/// AVX2 base64 encoder. Encodes 24 input bytes into 32 output bytes per
+/// iteration, then finishes with scalar 3-byte groups.
+///
+/// With `raw_line == 0` the output is contiguous (no newlines) and the number
+/// of input bytes consumed is a multiple of 3 (caller handles the <3 remainder).
+/// With `raw_line > 0` (a multiple of 3), each complete line of `raw_line` bytes
+/// is encoded to `raw_line / 3 * 4` characters followed by '\n'; the number of
+/// bytes consumed is a multiple of `raw_line`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn base64_encode_avx2(src: &[u8], dst: &mut [u8], raw_line: usize) -> usize {
+    use std::arch::x86_64::*;
+    const ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Per 128-bit lane: reverse each 3-byte group into a big-endian 24-bit value in a dword.
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1,
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1,
+    );
+    let mask6 = _mm256_set1_epi32(0x3f);
+    let c25 = _mm256_set1_epi8(25);
+    let c51 = _mm256_set1_epi8(51);
+    let c61 = _mm256_set1_epi8(61);
+    let off_upper = _mm256_set1_epi8(65);
+    let off_lower = _mm256_set1_epi8(71);
+    let off_digit = _mm256_set1_epi8(-4);
+    let off_special = _mm256_set1_epi8(51);
+    let mut i = 0usize;
+    let mut o = 0usize;
+    loop {
+        let end = if raw_line == 0 { src.len() } else { i + raw_line };
+        if raw_line != 0 && end > src.len() {
+            break;
+        }
+        while i + 32 <= end {
+            let lo = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            let hi = _mm_loadu_si128(src.as_ptr().add(i + 12) as *const __m128i);
+            let v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            let n = _mm256_shuffle_epi8(v, shuf);
+            let d0 = _mm256_and_si256(_mm256_srli_epi32(n, 18), mask6);
+            let d1 = _mm256_and_si256(_mm256_srli_epi32(n, 12), mask6);
+            let d2 = _mm256_and_si256(_mm256_srli_epi32(n, 6), mask6);
+            let d3 = _mm256_and_si256(n, mask6);
+            let idx = _mm256_or_si256(
+                _mm256_or_si256(d0, _mm256_slli_epi32(d1, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(d2, 16), _mm256_slli_epi32(d3, 24)),
+            );
+            // 0..25 -> 'A'+i, 26..51 -> 'a'+(i-26), 52..61 -> '0'+(i-52), 62 -> '+', 63 -> '/'
+            let mut out = _mm256_add_epi8(idx, off_upper);
+            let lower = _mm256_add_epi8(idx, off_lower);
+            out = _mm256_blendv_epi8(out, lower, _mm256_cmpgt_epi8(idx, c25));
+            let digit = _mm256_add_epi8(idx, off_digit);
+            out = _mm256_blendv_epi8(out, digit, _mm256_cmpgt_epi8(idx, c51));
+            // For 62/63: 4*i + 51 (mod 256) yields 43 ('+') and 47 ('/').
+            let special = _mm256_add_epi8(_mm256_slli_epi16(idx, 2), off_special);
+            out = _mm256_blendv_epi8(out, special, _mm256_cmpgt_epi8(idx, c61));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(o) as *mut __m256i, out);
+            i += 24;
+            o += 32;
+        }
+        while i + 3 <= end {
+            let n = ((src[i] as usize) << 16) | ((src[i + 1] as usize) << 8) | (src[i + 2] as usize);
+            dst[o] = ENC[(n >> 18) & 63];
+            dst[o + 1] = ENC[(n >> 12) & 63];
+            dst[o + 2] = ENC[(n >> 6) & 63];
+            dst[o + 3] = ENC[n & 63];
+            i += 3;
+            o += 4;
+        }
+        if raw_line == 0 {
+            break;
+        }
+        debug_assert_eq!(i, end);
+        dst[o] = b'\n';
+        o += 1;
+    }
+    i
+}
+
 #[inline(never)]
 pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
     const ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -8578,9 +8656,16 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
         } else {
             Vec::with_capacity((chunk_cap / 3) * 4 + (chunk_cap * 4) / (3 * wrap) + 4)
         };
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::is_x86_feature_detected!("avx2");
         let enc_block = |src: &[u8], dst: &mut [u8]| -> usize {
-            let mut pos = 0usize;
-            let it = src.chunks_exact(3);
+            let mut consumed = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && src.len() >= 32 {
+                consumed = unsafe { base64_encode_avx2(src, dst, 0) };
+            }
+            let mut pos = (consumed / 3) * 4;
+            let it = src[consumed..].chunks_exact(3);
             let rem = it.remainder();
             for ch in it {
                 let n = ((ch[0] as usize) << 16) | ((ch[1] as usize) << 8) | (ch[2] as usize);
@@ -8618,17 +8703,35 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             if filled == 0 { break; }
             let src = &in_buf[..filled];
-            let written = if aligned_wrap || wrap == 0 {
-                let step = if aligned_wrap { raw_line } else { src.len() };
-                let mut pos = 0usize;
-                for chunk in src.chunks(step) {
-                    pos += enc_block(chunk, &mut out_buf[pos..]);
-                    if aligned_wrap {
+            let written = if aligned_wrap {
+                #[cfg(target_arch = "x86_64")]
+                let consumed = if has_avx2 && src.len() >= raw_line {
+                    unsafe { base64_encode_avx2(src, &mut out_buf, raw_line) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let consumed = 0usize;
+                if consumed > 0 {
+                    let mut pos = (consumed / raw_line) * (wrap + 1);
+                    let rest = &src[consumed..];
+                    if !rest.is_empty() {
+                        pos += enc_block(rest, &mut out_buf[pos..]);
                         out_buf[pos] = b'\n';
                         pos += 1;
                     }
+                    pos
+                } else {
+                    let mut pos = 0usize;
+                    for chunk in src.chunks(raw_line) {
+                        pos += enc_block(chunk, &mut out_buf[pos..]);
+                        out_buf[pos] = b'\n';
+                        pos += 1;
+                    }
+                    pos
                 }
-                pos
+            } else if wrap == 0 {
+                enc_block(src, &mut out_buf)
             } else {
                 out_buf.clear();
                 let mut tmp = [0u8; 4];
