@@ -4048,7 +4048,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                     io.errf(format_args!("du: {}:{}: invalid zero-length file name\n", f0, idx + 1));
                     st = 1;
                 } else {
-                    paths.push(String::from_utf8_lossy(part).into_owned());
+                    paths.push(crate::shell::encode_raw_bytes(part));
                 }
             }
         }

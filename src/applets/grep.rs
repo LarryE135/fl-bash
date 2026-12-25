@@ -165,20 +165,23 @@ impl<V: Clone> BoundedReCache<V> {
     }
 }
 
-/// Fast check for PUA raw-byte tunnel sentinels (`U+10FF80..=U+10FFFF`).
+/// Fast check for PUA raw-byte tunnel sentinels (`RAW_BYTE_ESC` or `U+10FF80..=U+10FFFF`).
 #[inline]
 fn has_raw_tunnel(s: &str) -> bool {
-    s.as_bytes().contains(&0xF4)
-        && s.chars().any(|c| (0x10FF80..=0x10FFFF).contains(&(c as u32)))
+    crate::shell::has_raw_tunnel(s)
 }
 
 /// Escape a `-F` literal pattern for `regex::bytes::Regex`, restoring any tunneled raw bytes
-/// (`U+10FF80..=U+10FFFF`) to exact single-byte `\xHH` escapes inside `(?-u:...)`.
+/// (`U+10FF80..=U+10FFFF`) to exact single-byte `\xHH` escapes inside `(?-u:...)` while keeping
+/// escaped literal Unicode scalars (`RAW_BYTE_ESC + c`) as valid UTF-8 characters.
 fn escape_fixed_raw(p: &str) -> String {
     if !has_raw_tunnel(p) {
         return regex::escape(p);
     }
     let raw = crate::shell::decode_raw_bytes(p);
+    if let Ok(s) = std::str::from_utf8(raw.as_ref()) {
+        return regex::escape(s);
+    }
     let mut out = String::with_capacity(raw.len() * 4 + 8);
     out.push_str("(?-u:");
     for &b in raw.as_ref() {
@@ -200,8 +203,10 @@ fn escape_fixed_raw(p: &str) -> String {
     out
 }
 
-/// Rewrite any PUA raw-byte tunnel sentinels (`U+10FF80..=U+10FFFF`) inside a Rust regex string
-/// into `regex::bytes` single-byte escapes `(?-u:\xHH)` (and byte-mode character classes).
+/// Rewrite any PUA raw-byte tunnel sentinels inside a Rust regex string:
+/// - Escaped `RAW_BYTE_ESC + c` (`c in U+10FF7F..=U+10FFFF`) emits the literal Unicode char `c`.
+/// - Unescaped `U+10FF80..=U+10FFFF` emits `regex::bytes` single-byte escapes `(?-u:\xHH)`
+///   (and byte-mode character classes).
 pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
     if !has_raw_tunnel(s) {
         return s.to_owned();
@@ -212,10 +217,28 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
     let mut i = 0usize;
     while i < cs.len() {
         let ch = cs[i];
+        if ch == crate::shell::RAW_BYTE_ESC {
+            if i + 1 < cs.len() && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 1] as u32)) {
+                out.push(cs[i + 1]);
+                i += 2;
+            } else {
+                out.push(ch);
+                i += 1;
+            }
+            continue;
+        }
         if ch == '\\' && i + 1 < cs.len() {
+            if cs[i + 1] == crate::shell::RAW_BYTE_ESC
+                && i + 2 < cs.len()
+                && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 2] as u32))
+            {
+                out.push(cs[i + 2]);
+                i += 3;
+                continue;
+            }
             let nx = cs[i + 1] as u32;
             if (0x10FF80..=0x10FFFF).contains(&nx) {
-                let _ = write!(out, "(?-u:\\x{:02x})", (nx - 0x10FF00) as u8);
+                let _ = write!(out, "(?-u:\\x{:02x})", (nx - crate::shell::RAW_BYTE_BASE) as u8);
             } else {
                 out.push('\\');
                 out.push(cs[i + 1]);
@@ -233,9 +256,27 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
                 j += 1;
             }
             let mut has_raw = false;
+            let mut has_esc = false;
             let mut closed = false;
             while j < cs.len() {
+                if cs[j] == crate::shell::RAW_BYTE_ESC {
+                    if j + 1 < cs.len() && (0x10FF7F..=0x10FFFF).contains(&(cs[j + 1] as u32)) {
+                        has_esc = true;
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    continue;
+                }
                 if cs[j] == '\\' && j + 1 < cs.len() {
+                    if cs[j + 1] == crate::shell::RAW_BYTE_ESC
+                        && j + 2 < cs.len()
+                        && (0x10FF7F..=0x10FFFF).contains(&(cs[j + 2] as u32))
+                    {
+                        has_esc = true;
+                        j += 3;
+                        continue;
+                    }
                     if (0x10FF80..=0x10FFFF).contains(&(cs[j + 1] as u32)) {
                         has_raw = true;
                     }
@@ -260,18 +301,84 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
                 }
                 j += 1;
             }
-            if closed && has_raw {
+            if closed && (has_raw || has_esc) {
                 let inner_start = start + 1 + usize::from(neg);
                 let inner_end = j - 1;
+                if !has_raw {
+                    out.push('[');
+                    if neg {
+                        out.push('^');
+                    }
+                    let mut k = inner_start;
+                    while k < inner_end {
+                        let c = cs[k];
+                        if c == crate::shell::RAW_BYTE_ESC
+                            && k + 1 < inner_end
+                            && (0x10FF7F..=0x10FFFF).contains(&(cs[k + 1] as u32))
+                        {
+                            out.push(cs[k + 1]);
+                            k += 2;
+                        } else if c == '\\'
+                            && k + 2 < inner_end
+                            && cs[k + 1] == crate::shell::RAW_BYTE_ESC
+                            && (0x10FF7F..=0x10FFFF).contains(&(cs[k + 2] as u32))
+                        {
+                            out.push(cs[k + 2]);
+                            k += 3;
+                        } else if c == '\\' && k + 1 < inner_end {
+                            out.push('\\');
+                            out.push(cs[k + 1]);
+                            k += 2;
+                        } else {
+                            out.push(c);
+                            k += 1;
+                        }
+                    }
+                    out.push(']');
+                    i = j;
+                    continue;
+                }
                 let mut byte_items = String::new();
                 let mut utf8_items = String::new();
                 let mut k = inner_start;
                 while k < inner_end {
                     let c = cs[k];
+                    if c == crate::shell::RAW_BYTE_ESC
+                        && k + 1 < inner_end
+                        && (0x10FF7F..=0x10FFFF).contains(&(cs[k + 1] as u32))
+                    {
+                        let lit = cs[k + 1];
+                        if neg {
+                            let mut tmp = [0u8; 4];
+                            for &b in lit.encode_utf8(&mut tmp).as_bytes() {
+                                let _ = write!(byte_items, "\\x{:02x}", b);
+                            }
+                        } else {
+                            utf8_items.push(lit);
+                        }
+                        k += 2;
+                        continue;
+                    }
                     if c == '\\' && k + 1 < inner_end {
+                        if cs[k + 1] == crate::shell::RAW_BYTE_ESC
+                            && k + 2 < inner_end
+                            && (0x10FF7F..=0x10FFFF).contains(&(cs[k + 2] as u32))
+                        {
+                            let lit = cs[k + 2];
+                            if neg {
+                                let mut tmp = [0u8; 4];
+                                for &b in lit.encode_utf8(&mut tmp).as_bytes() {
+                                    let _ = write!(byte_items, "\\x{:02x}", b);
+                                }
+                            } else {
+                                utf8_items.push(lit);
+                            }
+                            k += 3;
+                            continue;
+                        }
                         let nx = cs[k + 1] as u32;
                         if (0x10FF80..=0x10FFFF).contains(&nx) {
-                            let _ = write!(byte_items, "\\x{:02x}", (nx - 0x10FF00) as u8);
+                            let _ = write!(byte_items, "\\x{:02x}", (nx - crate::shell::RAW_BYTE_BASE) as u8);
                         } else {
                             byte_items.push('\\');
                             byte_items.push(cs[k + 1]);
@@ -291,7 +398,7 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
                     }
                     let u = c as u32;
                     if (0x10FF80..=0x10FFFF).contains(&u) {
-                        let _ = write!(byte_items, "\\x{:02x}", (u - 0x10FF00) as u8);
+                        let _ = write!(byte_items, "\\x{:02x}", (u - crate::shell::RAW_BYTE_BASE) as u8);
                     } else if c.is_ascii() {
                         byte_items.push(c);
                     } else if neg {
@@ -317,7 +424,7 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
         }
         let u = ch as u32;
         if (0x10FF80..=0x10FFFF).contains(&u) {
-            let _ = write!(out, "(?-u:\\x{:02x})", (u - 0x10FF00) as u8);
+            let _ = write!(out, "(?-u:\\x{:02x})", (u - crate::shell::RAW_BYTE_BASE) as u8);
         } else {
             out.push(ch);
         }
@@ -636,7 +743,12 @@ impl FixedWordFallback {
                     set.insert(v);
                 } else {
                     min_len = 0;
-                    unicode_icase.push(p.to_lowercase());
+                    let raw = crate::shell::decode_raw_bytes(p);
+                    if let Ok(s) = std::str::from_utf8(raw.as_ref()) {
+                        unicode_icase.push(s.to_lowercase());
+                    } else {
+                        set.insert(raw.into_owned());
+                    }
                 }
             } else {
                 let raw = crate::shell::decode_raw_bytes(p).into_owned();

@@ -541,7 +541,7 @@ impl Shell {
             buf.pop();
             if path::IS_WIN && buf.last() == Some(&b'\r') { buf.pop(); }
         }
-        String::from_utf8(buf).unwrap_or_else(|e| crate::shell::encode_raw_bytes(e.as_bytes()))
+        crate::shell::encode_raw_vec(buf)
     }
 
     fn try_fast_cmdsub(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<String>> {
@@ -682,7 +682,7 @@ impl Shell {
             "basename" => {
                 if (args.len() == 1 || args.len() == 2) && !(args[0].starts_with('-') && args[0].len() > 1) {
                     let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
-                    let mut b = if norm.is_empty() {
+                    let b = if norm.is_empty() {
                         String::new()
                     } else {
                         let t = norm.trim_end_matches('/');
@@ -692,13 +692,15 @@ impl Shell {
                             t.rsplit('/').next().unwrap_or(t).to_string()
                         }
                     };
+                    let mut raw_b = crate::shell::decode_raw_bytes(&b).into_owned();
                     if let Some(suf) = args.get(1) {
-                        if !suf.is_empty() && b.len() > suf.len() && b.ends_with(suf.as_str()) {
-                            b.truncate(b.len() - suf.len());
+                        let raw_suf = crate::shell::decode_raw_bytes(suf);
+                        if !raw_suf.is_empty() && raw_b.len() > raw_suf.len() && raw_b.ends_with(raw_suf.as_ref()) {
+                            raw_b.truncate(raw_b.len() - raw_suf.len());
                         }
                     }
-                    b.push('\n');
-                    Ok(Some(self.finish_subst(b.into_bytes(), 0, io)))
+                    raw_b.push(b'\n');
+                    Ok(Some(self.finish_subst(raw_b, 0, io)))
                 } else {
                     Ok(None)
                 }
@@ -706,9 +708,10 @@ impl Shell {
             "dirname" => {
                 if args.len() == 1 && !(args[0].starts_with('-') && args[0].len() > 1) {
                     let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
-                    let mut out = crate::fast::dirname_of(&norm);
-                    out.push('\n');
-                    Ok(Some(self.finish_subst(out.into_bytes(), 0, io)))
+                    let out = crate::fast::dirname_of(&norm);
+                    let mut raw_out = crate::shell::decode_raw_bytes(&out).into_owned();
+                    raw_out.push(b'\n');
+                    Ok(Some(self.finish_subst(raw_out, 0, io)))
                 } else {
                     Ok(None)
                 }
@@ -1018,14 +1021,14 @@ impl Shell {
                     }
                 } else if matches!(pe.sub, Subscript::None) && !self.has_nref && is_plain_scalar_name(name) {
                     match self.lookup_raw(name).filter(|v| !v.unset).map(|v| &v.val) {
-                        Some(Value::Str(s)) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                        Some(Value::Str(s)) => crate::shell::logical_char_count(s),
                         Some(Value::Int(n)) => n.to_string().len(),
                         Some(Value::Arr(m)) => match m.get(&0) {
-                            Some(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                            Some(s) => crate::shell::logical_char_count(s),
                             None => { self.check_unset(pe, io)?; 0 }
                         },
                         Some(Value::Assoc(m)) => match m.get("0") {
-                            Some(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                            Some(s) => crate::shell::logical_char_count(s),
                             None => { self.check_unset(pe, io)?; 0 }
                         },
                         None => { self.check_unset(pe, io)?; 0 }
@@ -1033,7 +1036,7 @@ impl Shell {
                 } else {
                     match self.param_value(pe, io)? {
                         PVal::Unset => { self.check_unset(pe, io)?; 0 }
-                        PVal::Str(s) => if s.is_ascii() { s.len() } else { s.chars().count() },
+                        PVal::Str(s) => crate::shell::logical_char_count(&s),
                         PVal::List(l, _) => l.len(),
                     }
                 };
@@ -1250,7 +1253,7 @@ impl Shell {
                     let (ascii, n) = match self.lookup_raw(&pe.name).map(|v| &v.val) {
                         Some(Value::Str(s)) => {
                             let a = s.is_ascii();
-                            (a, if a { s.len() as i64 } else { s.chars().count() as i64 })
+                            (a, crate::shell::logical_char_count(s) as i64)
                         }
                         _ => (true, 0),
                     };
@@ -1279,7 +1282,7 @@ impl Shell {
                             if ascii {
                                 s[start as usize..end as usize].to_string()
                             } else {
-                                s.chars().skip(start as usize).take((end - start) as usize).collect()
+                                crate::shell::logical_char_slice(s, start as usize, (end - start) as usize)
                             }
                         }
                         _ => String::new(),
@@ -1978,7 +1981,7 @@ impl Shell {
             ParamOp::Substr(off, len) => {
                 let ascii = s.is_ascii();
                 let o = self.arith_word(off, io)?;
-                let n = if ascii { s.len() as i64 } else { s.chars().count() as i64 };
+                let n = crate::shell::logical_char_count(&s) as i64;
                 if (o < 0 && n + o < 0) || o > n {
                     return Ok(String::new());
                 }
@@ -2001,7 +2004,7 @@ impl Shell {
                 if ascii {
                     s[start as usize..end as usize].to_string()
                 } else {
-                    s.chars().skip(start as usize).take((end - start) as usize).collect()
+                    crate::shell::logical_char_slice(&s, start as usize, (end - start) as usize)
                 }
             }
             ParamOp::Case(all, mode, pw) => {
@@ -3256,11 +3259,37 @@ pub(crate) fn quote_key(k: &str) -> String {
 /// `${x@P}`: the prompt escapes that make sense outside an interactive shell.
 fn prompt_expand(s: &str, sh: &Shell) -> String {
     let mut o = String::new();
+    let mut oct: Vec<u8> = Vec::new();
+    let flush_oct = |o: &mut String, oct: &mut Vec<u8>| {
+        if !oct.is_empty() {
+            o.push_str(&crate::shell::encode_raw_bytes(oct));
+            oct.clear();
+        }
+    };
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c != '\\' {
+            flush_oct(&mut o, &mut oct);
             o.push(c);
             continue;
+        }
+        match it.peek().copied() {
+            Some('0'..='7') => {
+                let d = it.next().unwrap();
+                let mut v = (d as u32) - ('0' as u32);
+                for _ in 0..2 {
+                    match it.peek() {
+                        Some(&n @ '0'..='7') => {
+                            v = v * 8 + (n as u32) - ('0' as u32);
+                            it.next();
+                        }
+                        _ => break,
+                    }
+                }
+                oct.push((v & 0xff) as u8);
+                continue;
+            }
+            _ => flush_oct(&mut o, &mut oct),
         }
         match it.next() {
             Some('$') => o.push('$'),
@@ -3274,24 +3303,6 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
             Some('W') => o.push_str(sh.get_str("PWD").unwrap_or_default().rsplit('/').next().unwrap_or("")),
             Some('h') | Some('H') => o.push_str(&sh.get_str("HOSTNAME").or_else(|| sh.get_str("COMPUTERNAME")).unwrap_or_default()),
             Some('[') | Some(']') => {}
-            Some(d @ '0'..='7') => {
-                let mut v = (d as u32) - ('0' as u32);
-                for _ in 0..2 {
-                    match it.peek() {
-                        Some(&n @ '0'..='7') => {
-                            v = v * 8 + (n as u32) - ('0' as u32);
-                            it.next();
-                        }
-                        _ => break,
-                    }
-                }
-                let b = (v & 0xff) as u8;
-                if b < 0x80 {
-                    o.push(b as char);
-                } else {
-                    o.push(char::from_u32(0x10FF00 + b as u32).unwrap());
-                }
-            }
             Some(x) => {
                 o.push('\\');
                 o.push(x);
@@ -3299,6 +3310,7 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
             None => o.push('\\'),
         }
     }
+    flush_oct(&mut o, &mut oct);
     o
 }
 

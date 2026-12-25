@@ -40,13 +40,16 @@ options:
 
 fn main() {
     proc::hide_own_console_if_noninteractive();
-    let mut args = std::env::args();
+    let applet = std::env::var_os("FLASH_SH_APPLET").is_some();
+    let inherited_encoded = applet || std::env::var_os("FLASH_SH_ENCODED").is_some();
+    std::env::remove_var("FLASH_SH_ENCODED");
+    let mut args = std::env::args_os().map(|os| shell::encode_os_str(&os, inherited_encoded));
     let argv0 = args.next().unwrap_or_default();
     let base = argv0.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe");
     // Multi-call mode: FLASH_SH_APPLET passes the name as the first argument.
-    let applet = std::env::var_os("FLASH_SH_APPLET").is_some();
     if applet || (base != "flash-sh" && applets::has(base)) {
         std::env::remove_var("FLASH_SH_APPLET");
+        shell::INHERITED_ENCODED.store(inherited_encoded, std::sync::atomic::Ordering::Relaxed);
         proc::applet_init();
         let mut argv: Vec<_> = args.collect();
         if !applet {
@@ -64,6 +67,7 @@ fn main() {
     if arg.as_deref() == Some("--standby") && args.len() == 0 {
         run_standby();
     }
+    shell::INHERITED_ENCODED.store(inherited_encoded, std::sync::atomic::Ordering::Relaxed);
     proc::init();
     let io = Io::from_std();
     let mut sh = Shell::new("flash-sh", vec![]);
@@ -157,7 +161,7 @@ fn main() {
             call_line: 0,
         });
         match std::fs::read(path::resolve(&sh.cwd, &sh.arg0)) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(b) => shell::encode_raw_vec(b),
             Err(e) => {
                 eprintln!("flash-sh: {}: {}", sh.arg0, shell::io_err_text(&e));
                 std::process::exit(127);
@@ -173,7 +177,7 @@ fn run_bash_env(sh: &mut Shell, io: &Io) {
         if let Some(env_path) = sh.get_str("BASH_ENV").filter(|s| !s.is_empty()) {
             let p = path::resolve(&sh.cwd, &env_path);
             if let Ok(b) = std::fs::read(&p) {
-                let env_src = String::from_utf8_lossy(&b);
+                let env_src = shell::encode_raw_vec(b);
                 let env_src = env_src.strip_prefix('\u{feff}').unwrap_or(&env_src);
                 if let Err(Flow::Exit(s)) = sh.run_source_mode(env_src, io, true) {
                     finish_execute(sh, io, s);
@@ -281,7 +285,7 @@ fn run_standby() -> ! {
         r.read_exact(&mut b).ok()?;
         Some(u64::from_le_bytes(b))
     };
-    let read_str = |r: &mut std::io::StdinLock, max_len: usize, budget: &mut usize, extra_budget: Option<&mut usize>| -> Option<String> {
+    let read_bytes = |r: &mut std::io::StdinLock, max_len: usize, budget: &mut usize, extra_budget: Option<&mut usize>| -> Option<Vec<u8>> {
         let n = read_u32(r)? as usize;
         if n > max_len || n > *budget {
             return None;
@@ -300,12 +304,17 @@ fn run_standby() -> ! {
         if buf.len() != n {
             return None;
         }
+        Some(buf)
+    };
+    let read_str = |r: &mut std::io::StdinLock, max_len: usize, budget: &mut usize, extra_budget: Option<&mut usize>| -> Option<String> {
+        let buf = read_bytes(r, max_len, budget, extra_budget)?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
 
     let Some(timeout_ms) = read_u64(&mut stdin) else { std::process::exit(2); };
     let Some(cwd) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, None) else { std::process::exit(2); };
-    let Some(cmd) = read_str(&mut stdin, 64 * 1024 * 1024, &mut frame_rem, None) else { std::process::exit(2); };
+    let Some(cmd_buf) = read_bytes(&mut stdin, 64 * 1024 * 1024, &mut frame_rem, None) else { std::process::exit(2); };
+    let cmd = shell::encode_raw_vec(cmd_buf);
     let Some(env_count) = read_u32(&mut stdin) else { std::process::exit(2); };
     if env_count > 65536 {
         std::process::exit(2);
@@ -314,12 +323,12 @@ fn run_standby() -> ! {
     for _ in 0..env_count {
         let Some(k) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
         let Some(v) = read_str(&mut stdin, 1024 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
-        let is_applet_var = if path::IS_WIN {
-            k.eq_ignore_ascii_case("FLASH_SH_APPLET")
+        let is_internal_var = if path::IS_WIN {
+            k.eq_ignore_ascii_case("FLASH_SH_APPLET") || k.eq_ignore_ascii_case("FLASH_SH_ENCODED")
         } else {
-            k == "FLASH_SH_APPLET"
+            k == "FLASH_SH_APPLET" || k == "FLASH_SH_ENCODED"
         };
-        if !is_applet_var {
+        if !is_internal_var {
             env_pairs.push((k, v));
         }
     }
@@ -350,6 +359,8 @@ fn run_standby() -> ! {
         }
     }
     std::env::remove_var("FLASH_SH_APPLET");
+    std::env::remove_var("FLASH_SH_ENCODED");
+    shell::INHERITED_ENCODED.store(false, std::sync::atomic::Ordering::Relaxed);
 
     if !cwd.is_empty() {
         let native_cwd = path::to_native(&cwd);

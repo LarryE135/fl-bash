@@ -1759,6 +1759,20 @@ impl Parser {
             let mut tmp = [0u8; 4];
             buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
         };
+        let push_src_ch = |p: &mut Parser, buf: &mut Vec<u8>, ch: char| {
+            if ch == crate::shell::RAW_BYTE_ESC {
+                if let Some(nx) = p.peek().filter(|&n| (0x10FF7F..=0x10FFFF).contains(&(n as u32))) {
+                    p.pos += 1;
+                    push_ch(buf, nx);
+                } else {
+                    push_ch(buf, ch);
+                }
+            } else if (0x10FF80..=0x10FFFF).contains(&(ch as u32)) {
+                buf.push((ch as u32 - crate::shell::RAW_BYTE_BASE) as u8);
+            } else {
+                push_ch(buf, ch);
+            }
+        };
         loop {
             let c = match self.peek() {
                 None => return self.err("unexpected EOF while looking for matching `''"),
@@ -1769,7 +1783,7 @@ impl Parser {
                 return Ok(crate::shell::encode_raw_bytes(&out));
             }
             if c != '\\' {
-                push_ch(&mut out, c);
+                push_src_ch(self, &mut out, c);
                 continue;
             }
             let e = match self.peek() {
@@ -1857,7 +1871,7 @@ impl Parser {
                 }
                 other => {
                     out.push(b'\\');
-                    push_ch(&mut out, other);
+                    push_src_ch(self, &mut out, other);
                 }
             }
         }

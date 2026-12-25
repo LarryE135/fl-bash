@@ -34,6 +34,11 @@ pub type Fd = Arc<File>;
 /// after a fatal expansion error (`${x:?}`, set -u).
 pub static SCRIPT_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set when this process was launched by a parent `flash-sh` (via `Resolved::SelfShell`,
+/// `Resolved::Applet`, or `env`), meaning inherited CLI args and OS env vars are already
+/// encoded in flash-sh's raw-byte tunnel format and must not be double-escaped.
+pub static INHERITED_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub static RNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn fatal_expansion_status() -> i32 {
@@ -51,29 +56,94 @@ pub struct Io {
     pub extra: Option<Box<Vec<(usize, Fd)>>>,
 }
 
-/// Encode arbitrary raw bytes into a Rust String without losing non-UTF-8 bytes:
-/// valid UTF-8 chunks pass through untouched; lone/invalid bytes 0x80..=0xFF are mapped
-/// to Supplementary Private Use Area code points U+10FF80..=U+10FFFF (zero `unsafe`).
-pub fn encode_raw_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
+/// Escape prefix for literal Unicode scalars in `U+10FF7F..=U+10FFFF` inside shell strings so
+/// they never collide with the `U+10FF80..=U+10FFFF` raw-byte sentinels (`0x80..=0xFF`).
+pub const RAW_BYTE_ESC: char = '\u{10FF7F}';
+
+/// Base code point for raw non-UTF-8 byte sentinels (`RAW_BYTE_BASE + b` for `b in 0x80..=0xFF`).
+pub const RAW_BYTE_BASE: u32 = 0x10FF00;
+
+/// Returns `true` iff `s` contains `RAW_BYTE_ESC` (`U+10FF7F`) or any raw-byte sentinel
+/// (`U+10FF80..=U+10FFFF`). Fast-paths strings without the UTF-8 lead byte `0xF4`.
+#[inline]
+pub fn has_raw_tunnel(s: &str) -> bool {
+    memchr::memchr(0xF4, s.as_bytes()).is_some()
+        && s.chars().any(|c| (0x10FF7F..=0x10FFFF).contains(&(c as u32)))
+}
+
+/// Returns `true` iff `s` contains at least one **unescaped** `U+10FF80..=U+10FFFF` sentinel
+/// (i.e. at least one genuine non-UTF-8 raw byte). Returns `false` if every `U+10FF7F..=U+10FFFF`
+/// character is preceded by `RAW_BYTE_ESC`.
+pub fn has_raw_bytes(s: &str) -> bool {
+    if memchr::memchr(0xF4, s.as_bytes()).is_none() {
+        return false;
     }
-    let mut out = String::with_capacity(bytes.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == RAW_BYTE_ESC {
+            if let Some(nx) = it.next() {
+                if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) {
+                    continue;
+                }
+            }
+        } else if (0x10FF80..=0x10FFFF).contains(&(c as u32)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn push_escaped_utf8(out: &mut String, s: &str) {
+    if !has_raw_tunnel(s) {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        if (0x10FF7F..=0x10FFFF).contains(&(c as u32)) {
+            out.push(RAW_BYTE_ESC);
+        }
+        out.push(c);
+    }
+}
+
+/// Encode arbitrary raw bytes into a Rust String losslessly and reversibly (zero `unsafe`):
+/// - Valid UTF-8 chunks pass through untouched, except literal scalars in `U+10FF7F..=U+10FFFF`
+///   are escaped with a leading `RAW_BYTE_ESC` (`U+10FF7F`).
+/// - Invalid UTF-8 bytes `b` (`0x80..=0xFF`) are mapped to unescaped `U+10FF80..=U+10FFFF`.
+pub fn encode_raw_bytes(bytes: &[u8]) -> String {
+    if memchr::memchr(0xF4, bytes).is_none() {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+    } else if let Ok(s) = std::str::from_utf8(bytes) {
+        if !has_raw_tunnel(s) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(bytes.len() + 8);
+        push_escaped_utf8(&mut out, s);
+        return out;
+    }
+    let mut out = String::with_capacity(bytes.len() + 8);
     let mut rest = bytes;
     while !rest.is_empty() {
         match std::str::from_utf8(rest) {
             Ok(s) => {
-                out.push_str(s);
+                push_escaped_utf8(&mut out, s);
                 break;
             }
             Err(e) => {
                 let valid = e.valid_up_to();
                 if valid > 0 {
-                    out.push_str(std::str::from_utf8(&rest[..valid]).unwrap());
+                    push_escaped_utf8(&mut out, std::str::from_utf8(&rest[..valid]).unwrap());
                 }
                 let bad_len = e.error_len().unwrap_or(rest.len() - valid);
                 for &b in &rest[valid..valid + bad_len] {
-                    out.push(char::from_u32(0x10FF00 + b as u32).unwrap_or('\u{FFFD}'));
+                    if b >= 0x80 {
+                        out.push(char::from_u32(RAW_BYTE_BASE + b as u32).unwrap_or('\u{FFFD}'));
+                    } else {
+                        out.push(b as char);
+                    }
                 }
                 rest = &rest[valid + bad_len..];
             }
@@ -82,23 +152,159 @@ pub fn encode_raw_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Restore any U+10FF80..=U+10FFFF raw-byte sentinels back to their original 0x80..=0xFF bytes.
-/// Zero-copy fast path when no 0xF4 lead byte is present.
+/// Zero-copy `Vec<u8> -> String` variant of `encode_raw_bytes` when `buf` is valid UTF-8 with no `0xF4`.
+#[inline]
+pub fn encode_raw_vec(buf: Vec<u8>) -> String {
+    if memchr::memchr(0xF4, &buf).is_none() {
+        String::from_utf8(buf).unwrap_or_else(|e| encode_raw_bytes(e.as_bytes()))
+    } else {
+        encode_raw_bytes(&buf)
+    }
+}
+
+/// Zero-copy `&[u8] -> Cow<'_, str>` variant of `encode_raw_bytes` for valid UTF-8 with no raw tunnel.
+#[inline]
+pub fn encode_raw_cow(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) if !has_raw_tunnel(s) => std::borrow::Cow::Borrowed(s),
+        _ => std::borrow::Cow::Owned(encode_raw_bytes(bytes)),
+    }
+}
+
+/// Restore any unescaped `U+10FF80..=U+10FFFF` raw-byte sentinels back to `0x80..=0xFF`, and
+/// unescape `RAW_BYTE_ESC + c` (`c in U+10FF7F..=U+10FFFF`) back to literal UTF-8 bytes of `c`.
+/// Zero-copy fast path when no raw-tunnel code points are present.
 pub fn decode_raw_bytes(s: &str) -> std::borrow::Cow<'_, [u8]> {
-    if !s.as_bytes().contains(&0xF4) {
+    if !has_raw_tunnel(s) {
         return std::borrow::Cow::Borrowed(s.as_bytes());
     }
     let mut out = Vec::with_capacity(s.len());
     let mut tmp = [0u8; 4];
-    for c in s.chars() {
-        let u = c as u32;
-        if (0x10FF80..=0x10FFFF).contains(&u) {
-            out.push((u - 0x10FF00) as u8);
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == RAW_BYTE_ESC {
+            if let Some(nx) = it.next() {
+                if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) {
+                    out.extend_from_slice(nx.encode_utf8(&mut tmp).as_bytes());
+                } else {
+                    out.extend_from_slice(RAW_BYTE_ESC.encode_utf8(&mut tmp).as_bytes());
+                    out.extend_from_slice(nx.encode_utf8(&mut tmp).as_bytes());
+                }
+            } else {
+                out.extend_from_slice(RAW_BYTE_ESC.encode_utf8(&mut tmp).as_bytes());
+            }
         } else {
-            out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            let u = c as u32;
+            if (0x10FF80..=0x10FFFF).contains(&u) {
+                out.push((u - RAW_BYTE_BASE) as u8);
+            } else {
+                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            }
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Count logical characters in an encoded shell string, treating each escaped `RAW_BYTE_ESC + c`
+/// (`c in U+10FF7F..=U+10FFFF`) as a single character.
+#[inline]
+pub fn logical_char_count(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
+    if !has_raw_tunnel(s) {
+        return s.chars().count();
+    }
+    let mut n = 0usize;
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == RAW_BYTE_ESC {
+            if let Some(nx) = it.next() {
+                if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) {
+                    n += 1;
+                    continue;
+                }
+                n += 2;
+                continue;
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Slice `[start .. start + take)` logical characters from an encoded shell string without ever
+/// splitting an escaped `RAW_BYTE_ESC + c` pair.
+pub fn logical_char_slice(s: &str, start: usize, take: usize) -> String {
+    if take == 0 {
+        return String::new();
+    }
+    if !has_raw_tunnel(s) {
+        return s.chars().skip(start).take(take).collect();
+    }
+    let mut out = String::new();
+    let mut idx = 0usize;
+    let mut taken = 0usize;
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if taken >= take {
+            break;
+        }
+        if c == RAW_BYTE_ESC {
+            if let Some(nx) = it.next() {
+                if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) {
+                    if idx >= start {
+                        out.push(RAW_BYTE_ESC);
+                        out.push(nx);
+                        taken += 1;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if idx >= start {
+                    out.push(RAW_BYTE_ESC);
+                    taken += 1;
+                }
+                idx += 1;
+                if taken < take {
+                    if idx >= start {
+                        out.push(nx);
+                        taken += 1;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+        }
+        if idx >= start {
+            out.push(c);
+            taken += 1;
+        }
+        idx += 1;
+    }
+    out
+}
+
+/// Encode an `OsStr` from the OS boundary (CLI args / OS env) into shell representation when
+/// `already_encoded` is `false`; preserve it verbatim when inherited from a parent `flash-sh`.
+pub fn encode_os_str(os: &std::ffi::OsStr, already_encoded: bool) -> String {
+    if already_encoded {
+        return os.to_string_lossy().into_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        encode_raw_bytes(os.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let s = os.to_string_lossy();
+        if has_raw_tunnel(&s) {
+            encode_raw_bytes(s.as_bytes())
+        } else {
+            s.into_owned()
+        }
+    }
 }
 
 impl Io {
@@ -792,9 +998,10 @@ impl Shell {
             pipestatus_zero: false,
             rare: None,
         };
+        let inherited_encoded = INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed);
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_string();
-            let v = v.to_string_lossy().to_string();
+            let v = encode_os_str(&v, inherited_encoded);
             if let Some(rest) = k.strip_prefix("BASH_FUNC_").and_then(|s| s.strip_suffix("%%")) {
                 if !rest.is_empty() && (v.starts_with("() ") || v.starts_with("(){")) {
                     let body_src = v[2..].trim();
@@ -1903,7 +2110,7 @@ impl Shell {
                 let line_opt = read_one_stdin_line(io_now);
                 let eof = match line_opt {
                     Some(raw) => {
-                        let mut s = String::from_utf8_lossy(&raw).into_owned();
+                        let mut s = encode_raw_vec(raw);
                         if first_line {
                             first_line = false;
                             if let Some(rest) = s.strip_prefix('\u{feff}') {
@@ -4923,6 +5130,7 @@ impl Shell {
     ) -> Result<std::process::Command, (i32, String)> {
         let name = &argv[0];
         let is_applet = matches!(resolved, Resolved::Applet);
+        let is_self_shell = matches!(resolved, Resolved::SelfShell);
         let mut cmd = match resolved {
             Resolved::NotFound => {
                 let has_sep = name.contains('/') || (path::IS_WIN && name.contains('\\'));
@@ -4975,7 +5183,26 @@ impl Shell {
                 }
                 let mut c = c.unwrap_or_else(|| std::process::Command::new(&p));
                 for x in &argv[1..] {
-                    c.arg(path::convert_arg(x));
+                    let conv = path::convert_arg(x);
+                    if !has_raw_tunnel(&conv) {
+                        c.arg(conv);
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::ffi::OsStrExt;
+                            let dec = decode_raw_bytes(&conv);
+                            c.arg(std::ffi::OsStr::from_bytes(&dec));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let dec = decode_raw_bytes(&conv);
+                            if let Ok(s) = std::str::from_utf8(&dec) {
+                                c.arg(s);
+                            } else {
+                                c.arg(conv);
+                            }
+                        }
+                    }
                 }
                 c
             }
@@ -4992,18 +5219,45 @@ impl Shell {
         cmd.current_dir(&self.cwd);
         crate::umask::apply_to_command(&mut cmd);
         cmd.env_clear();
+        let pass_encoded_env = is_applet || is_self_shell;
+        let apply_env = |cmd: &mut std::process::Command, k: &str, v: &str| {
+            if pass_encoded_env || !has_raw_tunnel(v) {
+                cmd.env(k, v);
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let dec = decode_raw_bytes(v);
+                cmd.env(k, std::ffi::OsStr::from_bytes(&dec));
+            }
+            #[cfg(not(unix))]
+            {
+                let dec = decode_raw_bytes(v);
+                if let Ok(s) = std::str::from_utf8(&dec) {
+                    cmd.env(k, s);
+                } else {
+                    cmd.env(k, v);
+                }
+            }
+        };
         if !clear_env {
             for (k, v) in self.export_env() {
-                cmd.env(k, v);
+                apply_env(&mut cmd, &k, &v);
             }
         }
         for (k, v) in temps {
-            cmd.env(k, v);
+            apply_env(&mut cmd, k, v);
         }
         if is_applet {
             cmd.env("FLASH_SH_APPLET", "1");
+            cmd.env_remove("FLASH_SH_ENCODED");
+        } else if is_self_shell {
+            cmd.env_remove("FLASH_SH_APPLET");
+            cmd.env("FLASH_SH_ENCODED", "1");
         } else {
             cmd.env_remove("FLASH_SH_APPLET");
+            cmd.env_remove("FLASH_SH_ENCODED");
         }
         Ok(cmd)
     }
@@ -7183,5 +7437,150 @@ fn read_one_stdin_line(io: &Io) -> Option<Vec<u8>> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return if buf.is_empty() { None } else { Some(buf) },
         }
+    }
+}
+
+#[cfg(test)]
+mod raw_byte_codec_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn roundtrip_pua_boundary_and_raw_bytes() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"hello world",
+            b"\xe5\x90\x88",                                     // valid UTF-8 "合"
+            b"\xba\xcf\xb2\xa2",                                 // GBK "合并"
+            b"\xf4\x80\x80\x80",                                 // U+100000 (0xF4 lead, outside tunnel)
+            b"\xf4\x8f\xbd\xbe",                                 // U+10FF7E (one below RAW_BYTE_ESC)
+            b"\xf4\x8f\xbd\xbf",                                 // U+10FF7F (RAW_BYTE_ESC)
+            b"\xf4\x8f\xbe\x80",                                 // U+10FF80 (collides in old codec)
+            b"\xf4\x8f\xbf\xbf",                                 // U+10FFFF (max Unicode scalar)
+            b"\x80",                                             // lone raw 0x80
+            b"\xff",                                             // lone raw 0xFF
+            b"\xf4",                                             // lone raw 0xF4
+            b"\xf4\x8f\xbe\x80\x80",                             // U+10FF80 + raw 0x80
+            b"\x80\xf4\x8f\xbe\x80",                             // raw 0x80 + U+10FF80
+            b"\xf4\x8f\xbd\xbf\x80",                             // U+10FF7F + raw 0x80
+            b"\xf4\x8f\xbd\xbf\xf4\x8f\xbe\x80",                 // U+10FF7F + U+10FF80
+            b"\xf4\x8f\xbf\xbf\xff\xf4\x8f\xbd\xbf\x80",         // U+10FFFF + 0xFF + U+10FF7F + 0x80
+            b"\xf4\x8f\xbe",                                     // truncated 3-byte prefix of U+10FF80
+        ];
+        for &raw in cases {
+            let enc = encode_raw_bytes(raw);
+            let dec = decode_raw_bytes(&enc);
+            assert_eq!(dec.as_ref(), raw, "roundtrip failed for {:02x?}", raw);
+            // Idempotence across repeated encode/decode cycles
+            let enc2 = encode_raw_bytes(&dec);
+            assert_eq!(enc2, enc, "re-encode mismatch for {:02x?}", raw);
+            assert_eq!(decode_raw_bytes(&enc2).as_ref(), raw);
+            // encode_raw_vec and encode_raw_cow match encode_raw_bytes
+            assert_eq!(encode_raw_vec(raw.to_vec()), enc);
+            assert_eq!(encode_raw_cow(raw).as_ref(), enc.as_str());
+        }
+        // Exhaustive single raw bytes 0x80..=0xFF
+        for b in 0x80u8..=0xFF {
+            let enc = encode_raw_bytes(&[b]);
+            assert!(has_raw_bytes(&enc));
+            assert!(has_raw_tunnel(&enc));
+            assert_eq!(decode_raw_bytes(&enc).as_ref(), &[b]);
+        }
+    }
+
+    #[test]
+    fn concatenation_composability() {
+        let pieces: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"\x80",
+            b"\xff",
+            b"\xf4",
+            b"\xf4\x8f\xbe",
+            b"\xf4\x8f\xbd\xbf", // U+10FF7F
+            b"\xf4\x8f\xbe\x80", // U+10FF80
+            b"\xf4\x8f\xbf\xbf", // U+10FFFF
+            b"\xba\xcf",
+            b"\xe5\x90\x88",
+        ];
+        for &a in pieces {
+            let ea = encode_raw_bytes(a);
+            for &b in pieces {
+                let eb = encode_raw_bytes(b);
+                let mut combined_enc = String::with_capacity(ea.len() + eb.len());
+                combined_enc.push_str(&ea);
+                combined_enc.push_str(&eb);
+                let mut expected = Vec::with_capacity(a.len() + b.len());
+                expected.extend_from_slice(a);
+                expected.extend_from_slice(b);
+                assert_eq!(
+                    decode_raw_bytes(&combined_enc).as_ref(),
+                    expected.as_slice(),
+                    "concat mismatch for {:02x?} + {:02x?}",
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn has_raw_bytes_vs_has_raw_tunnel_and_fast_paths() {
+        // Plain UTF-8 / non-tunnel 0xF4 -> both false, zero-copy Cow::Borrowed
+        for s in ["", "ascii", "合", "\u{100000}", "\u{10FF7E}"] {
+            assert!(!has_raw_bytes(s));
+            assert!(!has_raw_tunnel(s));
+            assert!(matches!(decode_raw_bytes(s), Cow::Borrowed(_)));
+            assert!(matches!(encode_raw_cow(s.as_bytes()), Cow::Borrowed(_)));
+        }
+        // Escaped literal U+10FF7F / U+10FF80 / U+10FFFF -> tunnel=true, raw_bytes=false
+        for raw in [
+            &b"\xf4\x8f\xbd\xbf"[..],
+            &b"\xf4\x8f\xbe\x80"[..],
+            &b"\xf4\x8f\xbf\xbf"[..],
+            &b"\xf4\x8f\xbd\xbf\xf4\x8f\xbe\x80"[..],
+        ] {
+            let enc = encode_raw_bytes(raw);
+            assert!(has_raw_tunnel(&enc), "expected tunnel for {:02x?}", raw);
+            assert!(!has_raw_bytes(&enc), "expected no raw bytes for valid UTF-8 {:02x?}", raw);
+        }
+        // Mixtures containing at least one real invalid byte -> both true
+        for raw in [
+            &b"\x80"[..],
+            &b"\xff"[..],
+            &b"\xba\xcf\xb2\xa2"[..],
+            &b"\xf4\x8f\xbe\x80\x80"[..],
+            &b"\x80\xf4\x8f\xbe\x80"[..],
+            &b"\xf4\x8f\xbd\xbf\x80"[..],
+        ] {
+            let enc = encode_raw_bytes(raw);
+            assert!(has_raw_tunnel(&enc), "expected tunnel for {:02x?}", raw);
+            assert!(has_raw_bytes(&enc), "expected raw bytes for {:02x?}", raw);
+        }
+        // Dangling/unpaired RAW_BYTE_ESC must never swallow a following normal char
+        assert_eq!(decode_raw_bytes("\u{10FF7F}").as_ref(), "\u{10FF7F}".as_bytes());
+        assert_eq!(decode_raw_bytes("\u{10FF7F}a").as_ref(), "\u{10FF7F}a".as_bytes());
+        assert!(!has_raw_bytes("\u{10FF7F}"));
+        assert!(!has_raw_bytes("\u{10FF7F}a"));
+        assert!(has_raw_bytes("\u{10FF7F}a\u{10FF80}"));
+        assert_eq!(
+            decode_raw_bytes("\u{10FF7F}a\u{10FF80}").as_ref(),
+            &[0xf4, 0x8f, 0xbd, 0xbf, b'a', 0x80]
+        );
+    }
+
+    #[test]
+    fn logical_char_count_and_slice() {
+        let u80 = encode_raw_bytes(b"\xf4\x8f\xbe\x80");
+        assert_eq!(logical_char_count(&u80), 1);
+        assert_eq!(logical_char_slice(&u80, 0, 1), u80);
+        assert_eq!(logical_char_slice(&u80, 1, 1), "");
+
+        let mix = encode_raw_bytes(b"\xf4\x8f\xbe\x80\x80a");
+        assert_eq!(logical_char_count(&mix), 3);
+        assert_eq!(decode_raw_bytes(&logical_char_slice(&mix, 0, 1)).as_ref(), b"\xf4\x8f\xbe\x80");
+        assert_eq!(decode_raw_bytes(&logical_char_slice(&mix, 1, 1)).as_ref(), b"\x80");
+        assert_eq!(decode_raw_bytes(&logical_char_slice(&mix, 2, 1)).as_ref(), b"a");
+        assert_eq!(decode_raw_bytes(&logical_char_slice(&mix, 0, 2)).as_ref(), b"\xf4\x8f\xbe\x80\x80");
     }
 }

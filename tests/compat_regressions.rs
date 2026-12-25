@@ -5215,3 +5215,147 @@ echo "g_brt=$(printf 'a\tb\natb\n' | grep '[\t]'):$(printf 'a\\b\n' | grep -E '[
         ),
     );
 }
+
+#[test]
+fn handoff_cp936_path_and_reversible_raw_bytes_regressions() {
+    let w = Work::new();
+
+    // P2: Reversible raw-byte codec (U+10FF7F / U+10FF80 / U+10FFFF never collide with raw 0x80..0xFF)
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. Exact round-trips for literal U+10FF80, lone 0x80, U+10FF80+0x80, U+10FF7F, U+10FFFF, GBK, UTF-8
+v_pua=$(printf '\364\217\276\200')
+v_raw=$(printf '\200')
+v_mix=$(printf '\364\217\276\200\200')
+v_esc=$(printf '\364\217\275\277')
+v_max=$(printf '\364\217\277\277')
+v_escmix=$(printf '\364\217\275\277\200')
+v_gbk=$(printf '\272\317')
+v_u8=$(printf '\345\220\210')
+
+echo "b64_pua=$(printf '%s' "$v_pua" | base64 -w0)"
+echo "b64_raw=$(printf '%s' "$v_raw" | base64 -w0)"
+echo "b64_mix=$(printf '%s' "$v_mix" | base64 -w0)"
+echo "b64_esc=$(printf '%s' "$v_esc" | base64 -w0)"
+echo "b64_max=$(printf '%s' "$v_max" | base64 -w0)"
+echo "b64_escmix=$(printf '%s' "$v_escmix" | base64 -w0)"
+echo "b64_gbk=$(printf '%s' "$v_gbk" | base64 -w0)"
+echo "b64_u8=$(printf '%s' "$v_u8" | base64 -w0)"
+
+# 2. Concatenation composability, ${#v}, ${v:off:len}, read, mapfile, printf -v, $'\U0010FF80'
+cat1="$v_pua$v_raw"
+cat2="$v_raw$v_pua"
+cat3="$v_esc$v_raw"
+echo "cat=$(printf '%s' "$cat1" | base64 -w0):$(printf '%s' "$cat2" | base64 -w0):$(printf '%s' "$cat3" | base64 -w0)"
+echo "len=${#v_pua}:${#v_raw}:${#cat1}:${#v_esc}"
+echo "sub=$(printf '%s' "${cat1:0:1}" | base64 -w0):$(printf '%s' "${cat1:1:1}" | base64 -w0)"
+
+IFS= read -r rv <<< "$v_mix"
+mapfile -t ma <<< "$v_mix"
+printf -v pv '%s' "$v_mix"
+u_lit=$'\U0010FF80'
+u_pf=$(printf '\U0010FF80')
+echo "io=$(printf '%s' "$rv" | base64 -w0):$(printf '%s' "${ma[0]}" | base64 -w0):$(printf '%s' "$pv" | base64 -w0):$(printf '%s' "$u_lit" | base64 -w0):$(printf '%s' "$u_pf" | base64 -w0)"
+
+# 3. Applet non-collision: awk, grep (-F / -E / [...] / backref), sed, basename, expr
+echo "awk=$(printf '%s\n' "$v_pua" | awk '{print length($0)}' ):$(printf '%s\n' "$v_mix" | awk '{print}' | base64 -w0)"
+echo "grep_pua=$(printf '%s\n' "$v_pua" | grep -Fc "$v_pua"):$(printf '%s\n' "$v_raw" | grep -Fc "$v_pua"):$(printf '%s\n' "$v_pua" | grep -Ec "[$v_pua]"):$(printf '%s\n' "$v_raw" | grep -Ec "[$v_pua]")"
+echo "grep_raw=$(printf '%s\n' "$v_raw" | grep -Fxc "$v_raw"):$(printf '%s\n' "$v_pua" | grep -Fxc "$v_raw"):$(printf '%s\n' "$v_raw" | grep -Ec "^[$v_raw]$"):$(printf '%s\n' "$v_pua" | grep -Ec "^[$v_raw]$")"
+echo "grep_bkr=$(printf '%s%s\n' "$v_pua" "$v_pua" | grep -Ec "($v_pua)\1"):$(printf '%s%s\n' "$v_raw" "$v_raw" | grep -Ec "($v_pua)\1"):$(printf '%s%s\n' "$v_raw" "$v_raw" | grep -Ec "($v_raw)\1")"
+echo "sed=$(printf 'a\n' | sed "s/a/$v_pua/" | base64 -w0):$(printf '%s\n' "$v_pua" | sed "s/$v_pua/OK/"):$(printf '%s\n' "$v_raw" | sed "s/$v_pua/BAD/" | base64 -w0)"
+echo "bn=$(basename "dir/$v_pua" | base64 -w0):$(printf '%s' "$(basename "dir/$v_pua")" | base64 -w0):$(expr length "$v_pua")"
+
+# 4. Child flash-sh env inheritance (no double-escaping)
+export v_pua v_raw v_mix
+echo "sub_env=$(bash -c 'printf "%s" "$v_pua" | base64 -w0; printf ":"; printf "%s" "$v_raw" | base64 -w0; printf ":"; printf "%s" "$v_mix" | base64 -w0')"
+"#,
+        ],
+        0,
+        concat!(
+            "b64_pua=9I++gA==\n",
+            "b64_raw=gA==\n",
+            "b64_mix=9I++gIA=\n",
+            "b64_esc=9I+9vw==\n",
+            "b64_max=9I+/vw==\n",
+            "b64_escmix=9I+9v4A=\n",
+            "b64_gbk=us8=\n",
+            "b64_u8=5ZCI\n",
+            "cat=9I++gIA=:gPSPvoA=:9I+9v4A=\n",
+            "len=1:1:2:1\n",
+            "sub=9I++gA==:gA==\n",
+            "io=9I++gIA=:9I++gIA=:9I++gIA=:9I++gA==:9I++gA==\n",
+            "awk=1:9I++gIAK\n",
+            "grep_pua=1:0:1:0\n",
+            "grep_raw=1:0:1:0\n",
+            "grep_bkr=1:0:1\n",
+            "sed=9I++gAo=:OK:gAo=\n",
+            "bn=9I++gAo=:9I++gA==:1\n",
+            "sub_env=9I++gA==:gA==:9I++gIA=\n",
+        ),
+    );
+
+    // P1 (Windows CP936 host): raw CP936 filename bytes resolve at the Windows filesystem boundary
+    // while keeping variable/pipe bytes exact, never rewriting valid UTF-8, and rejecting invalid bytes.
+    #[cfg(windows)]
+    {
+        let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        let oem = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        if acp == 936 || oem == 936 {
+            let w_cp = Work::new();
+            w_cp.write("合并.txt", "OK\n");
+            w_cp.write("合并 空格.txt", "SPACE_OK\n");
+            w_cp.check(
+                &[
+                    "-c",
+                    r#"
+# Fixed CP936 bytes (ba cf b2 a2 = 合并; cf b2 is valid UTF-8 U+03F2)
+f=$(printf '\272\317\262\242.txt')
+echo "raw=$(printf '%s' "$f" | base64 -w0)"
+test -f "$f"; echo "tf_cp936=$?"
+echo "cat_cp936=$(cat "$f")"
+
+# CP936 filename with space
+fs=$(printf '\272\317\262\242 \277\325\270\361.txt')
+test -f "$fs"; echo "tf_space=$?"
+echo "cat_space=$(cat "$fs")"
+
+# Built-in ls (valid UTF-8) still works and is never mis-decoded as GBK
+fu=$(ls -1 | grep '^合并\.txt$')
+test -f "$fu"; echo "tf_utf8=$?"
+echo "cat_utf8=$(cat "$fu")"
+
+# External cmd.exe dir /b
+fc=$(cmd.exe /d /c dir /b | grep -F "$(printf '\272\317\262\242.txt')" || cmd.exe /d /c dir /b | grep '^合并\.txt$')
+test -f "$fc"; echo "tf_cmd=$?"
+echo "cat_cmd=$(cat "$fc")"
+
+# Missing CP936 path & undecodable invalid bytes both fail cleanly with rc=1
+fm=$(printf '\272\317\262\242_missing.txt')
+test -f "$fm"; echo "tf_miss=$?"
+fb=$(printf '\377\376.txt')
+test -f "$fb"; echo "tf_bad=$?"
+ft=$(printf '\272')
+test -f "$ft"; echo "tf_trunc=$?"
+"#,
+                ],
+                0,
+                concat!(
+                    "raw=us+yoi50eHQ=\n",
+                    "tf_cp936=0\n",
+                    "cat_cp936=OK\n",
+                    "tf_space=0\n",
+                    "cat_space=SPACE_OK\n",
+                    "tf_utf8=0\n",
+                    "cat_utf8=OK\n",
+                    "tf_cmd=0\n",
+                    "cat_cmd=OK\n",
+                    "tf_miss=1\n",
+                    "tf_bad=1\n",
+                    "tf_trunc=1\n",
+                ),
+            );
+        }
+    }
+}

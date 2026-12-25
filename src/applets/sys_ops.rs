@@ -1616,12 +1616,14 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     };
 
     // Apply env changes to a Command; resolve flash-sh applets and sh/bash self-shell too!
-    let mut cmd = if crate::applets::has(prog) && !crate::applets::path_first(prog) {
+    let is_applet = crate::applets::has(prog) && !crate::applets::path_first(prog);
+    let is_self_shell = !is_applet && crate::shell::self_shell(prog);
+    let mut cmd = if is_applet {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
         c.arg(prog).args(rest).env("FLASH_SH_APPLET", "1");
         c
-    } else if crate::shell::self_shell(prog) {
+    } else if is_self_shell {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
         c.args(rest);
@@ -1636,16 +1638,38 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     cmd.current_dir(&cwd);
     crate::umask::apply_to_command(&mut cmd);
     cmd.env_clear();
+    let pass_encoded_env = is_applet || is_self_shell;
     for (k, v) in &env_list {
-        cmd.env(k, v);
+        if pass_encoded_env || !crate::shell::has_raw_tunnel(v) {
+            cmd.env(k, v);
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let dec = crate::shell::decode_raw_bytes(v);
+                cmd.env(k, std::ffi::OsStr::from_bytes(&dec));
+            }
+            #[cfg(not(unix))]
+            {
+                let dec = crate::shell::decode_raw_bytes(v);
+                if let Ok(s) = std::str::from_utf8(&dec) {
+                    cmd.env(k, s);
+                } else {
+                    cmd.env(k, v);
+                }
+            }
+        }
     }
-    if crate::applets::has(prog) && !crate::applets::path_first(prog) {
+    if is_applet {
         cmd.env("FLASH_SH_APPLET", "1");
-    } else if path::IS_WIN
-        && crate::shell::self_shell(prog)
-        && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME"))
-    {
-        cmd.env("FLASH_SH_NO_HOME", "1");
+        cmd.env_remove("FLASH_SH_ENCODED");
+    } else if is_self_shell {
+        cmd.env("FLASH_SH_ENCODED", "1");
+        if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
+            cmd.env("FLASH_SH_NO_HOME", "1");
+        }
+    } else {
+        cmd.env_remove("FLASH_SH_ENCODED");
     }
     match crate::proc::status(&mut cmd) {
         Ok(s) => s.code().unwrap_or(1),
@@ -1664,6 +1688,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
             for (k, v) in &env_list {
                 fb.env(k, v);
             }
+            fb.env("FLASH_SH_ENCODED", "1");
             if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
                 fb.env("FLASH_SH_NO_HOME", "1");
             }

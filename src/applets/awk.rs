@@ -6487,7 +6487,7 @@ impl<'a> Interp<'a> {
 
     fn builtin(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
         if name == "length" {
-            let char_len = |s: &str| if s.is_ascii() { s.len() } else { s.chars().count() };
+            let char_len = |s: &str| crate::shell::logical_char_count(s);
             if args.is_empty() {
                 self.ensure_record();
                 return Ok(Val::Num(char_len(&self.fields[0]) as f64));
@@ -6519,9 +6519,9 @@ impl<'a> Interp<'a> {
                             if st.is_ascii() {
                                 st.len()
                             } else if is_lower {
-                                st.to_lowercase().chars().count()
+                                crate::shell::logical_char_count(&st.to_lowercase())
                             } else {
-                                st.to_uppercase().chars().count()
+                                crate::shell::logical_char_count(&st.to_uppercase())
                             }
                         })?;
                         return Ok(Val::Num(n as f64));
@@ -6596,13 +6596,13 @@ impl<'a> Interp<'a> {
                         let end = if len >= n as f64 { n } else { skip.saturating_add(len as usize).min(n) };
                         return val_str(st[skip..end].to_string());
                     }
-                    let nchars = st.chars().count() as f64;
+                    let nchars = crate::shell::logical_char_count(st) as f64;
                     if start > nchars {
                         val_str_ref("")
                     } else {
                         let skip = start as usize - 1;
                         let take = if len >= nchars { usize::MAX } else { len as usize };
-                        val_str(st.chars().skip(skip).take(take).collect::<String>())
+                        val_str(crate::shell::logical_char_slice(st, skip, take))
                     }
                 };
                 return match e0_owned {
@@ -8217,14 +8217,8 @@ impl<'a> Interp<'a> {
                             }
                         }
                         let assign_res: EResult<()> = (|| {
-                            let non_utf8;
-                            let text: &str = match std::str::from_utf8(&rec_buf) {
-                                Ok(s) => s,
-                                Err(_) => {
-                                    non_utf8 = bytes_to_awk_str(&rec_buf);
-                                    &non_utf8
-                                }
-                            };
+                            let text_cow = crate::shell::encode_raw_cow(&rec_buf);
+                            let text: &str = &text_cow;
                             match var {
                                 Some(Expr::Var(vn, vslot)) if !special_scalar(vn) => {
                                     let raw = self.resolve_slot(vn, vslot);
@@ -9130,13 +9124,11 @@ impl<'a> Interp<'a> {
                                     out.push_str(&st[skip..end]);
                                 }
                             } else {
-                                let nchars = st.chars().count() as f64;
+                                let nchars = crate::shell::logical_char_count(st) as f64;
                                 if start <= nchars {
                                     let skip = start as usize - 1;
                                     let take = if len >= nchars { usize::MAX } else { len as usize };
-                                    for ch in st.chars().skip(skip).take(take) {
-                                        out.push(ch);
-                                    }
+                                    out.push_str(&crate::shell::logical_char_slice(st, skip, take));
                                 }
                             }
                         };
@@ -9410,8 +9402,8 @@ impl<'a> Interp<'a> {
             let dst = &mut fields[0];
             dst.clear();
             match std::str::from_utf8(slice) {
-                Ok(s) => dst.push_str(s),
-                Err(_) => *dst = bytes_to_awk_str(slice),
+                Ok(s) if !crate::shell::has_raw_tunnel(s) => dst.push_str(s),
+                _ => *dst = bytes_to_awk_str(slice),
             }
         }
         loop {
@@ -9881,69 +9873,26 @@ fn is_assign_operand(f: &str) -> bool {
     }
 }
 
-/// Supplementary Private Use Area-B range (U+10FF80..=U+10FFFF) used to losslessly tunnel
-/// invalid UTF-8 bytes (e.g. GBK/Shift-JIS/arbitrary binary bytes) through awk String values
-/// and restore the exact raw bytes on output (`print`, `printf`, `>`, `>>`, `|`).
-const RAW_BYTE_BASE: u32 = 0x10FF00;
-
-fn bytes_to_awk_str(mut bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    loop {
-        match std::str::from_utf8(bytes) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(e) => {
-                let n = e.valid_up_to();
-                if n > 0 {
-                    out.push_str(std::str::from_utf8(&bytes[..n]).unwrap());
-                }
-                let bad_len = e.error_len().unwrap_or(bytes.len() - n);
-                for &b in &bytes[n..n + bad_len] {
-                    if b >= 0x80 {
-                        out.push(char::from_u32(RAW_BYTE_BASE + b as u32).unwrap());
-                    } else {
-                        out.push(b as char);
-                    }
-                }
-                bytes = &bytes[n + bad_len..];
-                if bytes.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    out
+/// Losslessly encode arbitrary bytes into an awk String using the shell's reversible
+/// raw-byte tunnel codec (escaping literal `U+10FF7F..=U+10FFFF` so they never collide
+/// with `0x80..=0xFF` raw-byte sentinels).
+#[inline]
+fn bytes_to_awk_str(bytes: &[u8]) -> String {
+    crate::shell::encode_raw_bytes(bytes)
 }
 
-/// Write an awk String back to raw bytes, restoring any tunneled invalid UTF-8 bytes verbatim.
-/// Fast path: strings without 0xF4 (all ASCII and normal BMP/CJK UTF-8) bypass decoding completely.
+/// Write an awk String back to raw bytes, restoring any tunneled invalid UTF-8 bytes verbatim
+/// and unescaping literal `U+10FF7F..=U+10FFFF` scalars.
+#[inline]
 fn write_awk_str<W: Write + ?Sized>(w: &mut W, s: &str) -> std::io::Result<()> {
-    let b = s.as_bytes();
-    if memchr::memchr(0xF4, b).is_none() {
-        return w.write_all(b);
-    }
-    let mut buf = Vec::with_capacity(b.len());
-    let mut cbuf = [0u8; 4];
-    for c in s.chars() {
-        let u = c as u32;
-        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&u) {
-            buf.push((u - RAW_BYTE_BASE) as u8);
-        } else {
-            buf.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
-        }
-    }
-    w.write_all(&buf)
+    w.write_all(&crate::shell::decode_raw_bytes(s))
 }
 
-/// Valid UTF-8 (the usual case) becomes the String without a second copy; invalid UTF-8 bytes
-/// (such as GBK) are losslessly tunneled via U+10FF80..=U+10FFFF instead of U+FFFD replacement.
+/// Valid UTF-8 without raw-tunnel code points becomes the String without a second copy;
+/// invalid UTF-8 bytes and literal `U+10FF7F..=U+10FFFF` are encoded reversibly.
+#[inline]
 fn bytes_to_string(buf: Vec<u8>) -> String {
-    match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(e) => bytes_to_awk_str(e.as_bytes()),
-    }
+    crate::shell::encode_raw_vec(buf)
 }
 
 fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Option<(String, String)> {

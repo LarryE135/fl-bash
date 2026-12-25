@@ -625,14 +625,35 @@ fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i3
     }
 }
 
-fn push_char_raw(out: &mut Vec<u8>, c: char) {
+#[inline]
+fn push_unicode_char(out: &mut Vec<u8>, c: char) {
+    let mut tmp = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+}
+
+/// Decode one encoded shell character at `cs[*i]` into raw bytes, advancing `*i` past
+/// a `RAW_BYTE_ESC + c` pair (emitting literal UTF-8 of `c`), an unescaped raw-byte sentinel
+/// (`U+10FF80..=U+10FFFF` -> `0x80..=0xFF`), or any normal Unicode scalar.
+#[inline]
+fn push_encoded_char_at(cs: &[char], i: &mut usize, out: &mut Vec<u8>) {
+    let c = cs[*i];
+    if c == crate::shell::RAW_BYTE_ESC {
+        if *i + 1 < cs.len() && (0x10FF7F..=0x10FFFF).contains(&(cs[*i + 1] as u32)) {
+            push_unicode_char(out, cs[*i + 1]);
+            *i += 2;
+        } else {
+            push_unicode_char(out, c);
+            *i += 1;
+        }
+        return;
+    }
     let u = c as u32;
     if (0x10FF80..=0x10FFFF).contains(&u) {
-        out.push((u - 0x10FF00) as u8);
+        out.push((u - crate::shell::RAW_BYTE_BASE) as u8);
     } else {
-        let mut tmp = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        push_unicode_char(out, c);
     }
+    *i += 1;
 }
 
 /// Byte-accurate backslash escapes for `echo -e`, `printf %b`, and `${v@E}`.
@@ -649,8 +670,7 @@ pub fn interpret_escapes_bytes_locale(s: &str, oct_mode: u8, allow_stop_c: bool,
     while i < cs.len() {
         let c = cs[i];
         if c != '\\' || i + 1 >= cs.len() {
-            push_char_raw(&mut out, c);
-            i += 1;
+            push_encoded_char_at(&cs, &mut i, &mut out);
             continue;
         }
         let e = cs[i + 1];
@@ -711,7 +731,7 @@ pub fn interpret_escapes_bytes_locale(s: &str, oct_mode: u8, allow_stop_c: bool,
                 }
                 if k == 0 {
                     out.push(b'\\');
-                    push_char_raw(&mut out, e);
+                    push_unicode_char(&mut out, e);
                 } else if c_locale && v >= 0x80 {
                     use std::fmt::Write as _;
                     let mut tmp = String::new();
@@ -722,12 +742,13 @@ pub fn interpret_escapes_bytes_locale(s: &str, oct_mode: u8, allow_stop_c: bool,
                     }
                     out.extend_from_slice(tmp.as_bytes());
                 } else {
-                    push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
+                    push_unicode_char(&mut out, char::from_u32(v).unwrap_or('?'));
                 }
             }
-            other => {
+            _ => {
                 out.push(b'\\');
-                push_char_raw(&mut out, other);
+                i -= 1;
+                push_encoded_char_at(&cs, &mut i, &mut out);
             }
         }
     }
@@ -1301,7 +1322,19 @@ fn char_const_val(a: &str, sh: &Shell, c_locale: &mut Option<bool>) -> Option<u6
         let raw = crate::shell::decode_raw_bytes(rest);
         Some(raw.first().copied().unwrap_or(0) as u64)
     } else {
-        Some(rest.chars().next().map_or(0, |c| c as u32 as u64))
+        let mut it = rest.chars();
+        let val = match it.next() {
+            None => 0u64,
+            Some(c) if c == crate::shell::RAW_BYTE_ESC => match it.next() {
+                Some(nx) if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) => nx as u32 as u64,
+                _ => c as u32 as u64,
+            },
+            Some(c) if (0x10FF80..=0x10FFFF).contains(&(c as u32)) => {
+                (c as u32 - crate::shell::RAW_BYTE_BASE) as u64
+            }
+            Some(c) => c as u32 as u64,
+        };
+        Some(val)
     }
 }
 
@@ -2203,29 +2236,36 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                                 }
                                 out.extend_from_slice(tmp.as_bytes());
                             } else {
-                                push_char_raw(&mut out, char::from_u32(v).unwrap_or('?'));
+                                push_unicode_char(&mut out, char::from_u32(v).unwrap_or('?'));
                             }
                             i = p;
                         } else {
                             errs.push(format!("missing unicode digit for \\{}", f[j]));
                             out.push(b'\\');
-                            push_char_raw(&mut out, f[j]);
+                            push_unicode_char(&mut out, f[j]);
                             i += 2;
                         }
                         continue;
                     }
+                    'n' => { out.push(b'\n'); i += 2; continue; }
+                    't' => { out.push(b'\t'); i += 2; continue; }
+                    'r' => { out.push(b'\r'); i += 2; continue; }
+                    'a' => { out.push(0x07); i += 2; continue; }
+                    'b' => { out.push(0x08); i += 2; continue; }
+                    'f' => { out.push(0x0c); i += 2; continue; }
+                    'v' => { out.push(0x0b); i += 2; continue; }
+                    'e' | 'E' => { out.push(0x1b); i += 2; continue; }
+                    '\\' => { out.push(b'\\'); i += 2; continue; }
                     _ => {
-                        let seg: String = f[i..(i + 2).min(f.len())].iter().collect();
-                        let (bs, _) = interpret_escapes_bytes(&seg, 0, false);
-                        out.extend_from_slice(&bs);
-                        i += 2;
+                        out.push(b'\\');
+                        i = j;
+                        push_encoded_char_at(&f, &mut i, &mut out);
                         continue;
                     }
                 }
             }
             if c != '%' {
-                push_char_raw(&mut out, c);
-                i += 1;
+                push_encoded_char_at(&f, &mut i, &mut out);
                 continue;
             }
             if f.get(i + 1) == Some(&'%') {
@@ -2329,7 +2369,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             let pad = " ".repeat(w - body.len());
                             body = if flags.contains('-') { body + &pad } else { pad + &body };
                         }
-                        out.extend_from_slice(body.as_bytes());
+                        out.extend_from_slice(&crate::shell::decode_raw_bytes(&body));
                         i = close + 2;
                         continue;
                     }
@@ -2389,7 +2429,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 'q' => {
                     let a = arg.unwrap_or_default();
                     let is_c = *c_locale.get_or_insert_with(|| printf_is_c_locale(sh));
-                    let mut bs = shell_quote_locale(a, is_c).into_bytes();
+                    let mut bs = crate::shell::decode_raw_bytes(&shell_quote_locale(a, is_c)).into_owned();
                     if let Some(p) = prec {
                         bs.truncate(p);
                     }
@@ -2404,7 +2444,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     } else {
                         shell_quote_locale(a, is_c)
                     };
-                    quoted.into_bytes()
+                    crate::shell::decode_raw_bytes(&quoted).into_owned()
                 }
                 'c' => {
                     let a = arg.unwrap_or_default();
@@ -3587,7 +3627,7 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         }
     }
     let src = match std::fs::read(&p) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => crate::shell::encode_raw_vec(b),
         Err(e) => {
             sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
             return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
@@ -5019,7 +5059,8 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
                     }
                     b'd' => {
                         let d = take(&mut i, k).unwrap_or_default();
-                        delim = if d.is_empty() { Some(0) } else { Some(d.as_bytes()[0]) };
+                        let raw_d = crate::shell::decode_raw_bytes(d);
+                        delim = if raw_d.is_empty() { Some(0) } else { Some(raw_d[0]) };
                         break;
                     }
                     b'n' | b'N' => {
@@ -5344,36 +5385,32 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
         if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
             slice_end -= 1;
         }
-        let raw_owned;
-        let line_s: &str = match std::str::from_utf8(&buf[..slice_end]) {
-            Ok(s) => s,
-            Err(_) => {
-                raw_owned = crate::shell::encode_raw_bytes(&buf[..slice_end]);
-                raw_owned.as_str()
-            }
-        };
-        let target = first_name.unwrap_or("REPLY");
-        let val_s = if first_name.is_none() || exact {
-            line_s
-        } else {
-            let ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
-            if ifs.is_empty() {
+        let r = {
+            let line_cow = crate::shell::encode_raw_cow(&buf[..slice_end]);
+            let line_s: &str = &line_cow;
+            let target = first_name.unwrap_or("REPLY");
+            let val_s = if first_name.is_none() || exact {
                 line_s
             } else {
-                let sp = ifs.contains(' ');
-                let tb = ifs.contains('\t');
-                let nl = ifs.contains('\n');
-                if sp || tb || nl {
-                    line_s.trim_matches(|c: char| (c == ' ' && sp) || (c == '\t' && tb) || (c == '\n' && nl))
-                } else {
+                let ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
+                if ifs.is_empty() {
                     line_s
+                } else {
+                    let sp = ifs.contains(' ');
+                    let tb = ifs.contains('\t');
+                    let nl = ifs.contains('\n');
+                    if sp || tb || nl {
+                        line_s.trim_matches(|c: char| (c == ' ' && sp) || (c == '\t' && tb) || (c == '\n' && nl))
+                    } else {
+                        line_s
+                    }
                 }
+            };
+            if target.contains('[') {
+                read_assign_elem(sh, target, val_s.to_string(), io)
+            } else {
+                sh.set_var_str(target, val_s)
             }
-        };
-        let r = if target.contains('[') {
-            read_assign_elem(sh, target, val_s.to_string(), io)
-        } else {
-            sh.set_var_str(target, val_s)
         };
         if buf.capacity() <= 64 * 1024 {
             READ_LINE_BUF.with(|b| *b.borrow_mut() = buf);
@@ -5416,10 +5453,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
             let total = 1 + total_extra;
             let mut err_ret: Option<R<i32>> = None;
             {
-                let line_cow: std::borrow::Cow<'_, str> = match std::str::from_utf8(&buf) {
-                    Ok(s) => std::borrow::Cow::Borrowed(s),
-                    Err(_) => std::borrow::Cow::Owned(crate::shell::encode_raw_bytes(&buf)),
-                };
+                let line_cow = crate::shell::encode_raw_cow(&buf);
                 let line_s: &str = &line_cow;
                 let bytes = line_s.as_bytes();
                 let mut pos = 0usize;
@@ -5517,55 +5551,112 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
     if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
         buf.pop();
     }
-    let (line, esc) = match String::from_utf8(buf) {
-        Ok(s) => {
-            let esc = if escaped_positions.is_empty() {
-                Vec::new()
-            } else {
-                s.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect()
-            };
-            (s, esc)
-        }
-        Err(e) => {
-            let raw = e.into_bytes();
-            if escaped_positions.is_empty() {
-                (crate::shell::encode_raw_bytes(&raw), Vec::new())
-            } else {
-                let mut out = String::with_capacity(raw.len());
-                let mut esc = Vec::with_capacity(raw.len());
-                let mut off = 0usize;
-                while off < raw.len() {
-                    match std::str::from_utf8(&raw[off..]) {
-                        Ok(s) => {
-                            for (rel, ch) in s.char_indices() {
-                                out.push(ch);
-                                esc.push(escaped_positions.binary_search(&(off + rel)).is_ok());
-                            }
-                            break;
-                        }
-                        Err(err) => {
-                            let valid = err.valid_up_to();
-                            if valid > 0 {
-                                let s = std::str::from_utf8(&raw[off..off + valid]).unwrap();
+    let (line, esc) = if memchr::memchr(0xF4, &buf).is_none() {
+        match String::from_utf8(buf) {
+            Ok(s) => {
+                let esc = if escaped_positions.is_empty() {
+                    Vec::new()
+                } else {
+                    s.char_indices().map(|(b, _)| escaped_positions.binary_search(&b).is_ok()).collect()
+                };
+                (s, esc)
+            }
+            Err(e) => {
+                let raw = e.into_bytes();
+                if escaped_positions.is_empty() {
+                    (crate::shell::encode_raw_bytes(&raw), Vec::new())
+                } else {
+                    let mut out = String::with_capacity(raw.len());
+                    let mut esc = Vec::with_capacity(raw.len());
+                    let mut off = 0usize;
+                    while off < raw.len() {
+                        match std::str::from_utf8(&raw[off..]) {
+                            Ok(s) => {
                                 for (rel, ch) in s.char_indices() {
                                     out.push(ch);
                                     esc.push(escaped_positions.binary_search(&(off + rel)).is_ok());
                                 }
-                                off += valid;
+                                break;
                             }
-                            let bad_len = err.error_len().unwrap_or(raw.len() - off);
-                            for k in 0..bad_len {
-                                let b = raw[off + k];
-                                out.push(char::from_u32(0x10FF00 + b as u32).unwrap_or('\u{FFFD}'));
-                                esc.push(escaped_positions.binary_search(&(off + k)).is_ok());
+                            Err(err) => {
+                                let valid = err.valid_up_to();
+                                if valid > 0 {
+                                    let s = std::str::from_utf8(&raw[off..off + valid]).unwrap();
+                                    for (rel, ch) in s.char_indices() {
+                                        out.push(ch);
+                                        esc.push(escaped_positions.binary_search(&(off + rel)).is_ok());
+                                    }
+                                    off += valid;
+                                }
+                                let bad_len = err.error_len().unwrap_or(raw.len() - off);
+                                for k in 0..bad_len {
+                                    let b = raw[off + k];
+                                    if b >= 0x80 {
+                                        out.push(char::from_u32(crate::shell::RAW_BYTE_BASE + b as u32).unwrap_or('\u{FFFD}'));
+                                    } else {
+                                        out.push(b as char);
+                                    }
+                                    esc.push(escaped_positions.binary_search(&(off + k)).is_ok());
+                                }
+                                off += bad_len;
                             }
-                            off += bad_len;
                         }
                     }
+                    (out, esc)
                 }
-                (out, esc)
             }
         }
+    } else if escaped_positions.is_empty() {
+        (crate::shell::encode_raw_bytes(&buf), Vec::new())
+    } else {
+        let raw = buf;
+        let mut out = String::with_capacity(raw.len() + 8);
+        let mut esc = Vec::with_capacity(raw.len() + 8);
+        let mut off = 0usize;
+        while off < raw.len() {
+            match std::str::from_utf8(&raw[off..]) {
+                Ok(s) => {
+                    for (rel, ch) in s.char_indices() {
+                        let is_esc = escaped_positions.binary_search(&(off + rel)).is_ok();
+                        if (0x10FF7F..=0x10FFFF).contains(&(ch as u32)) {
+                            out.push(crate::shell::RAW_BYTE_ESC);
+                            esc.push(is_esc);
+                        }
+                        out.push(ch);
+                        esc.push(is_esc);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let s = std::str::from_utf8(&raw[off..off + valid]).unwrap();
+                        for (rel, ch) in s.char_indices() {
+                            let is_esc = escaped_positions.binary_search(&(off + rel)).is_ok();
+                            if (0x10FF7F..=0x10FFFF).contains(&(ch as u32)) {
+                                out.push(crate::shell::RAW_BYTE_ESC);
+                                esc.push(is_esc);
+                            }
+                            out.push(ch);
+                            esc.push(is_esc);
+                        }
+                        off += valid;
+                    }
+                    let bad_len = err.error_len().unwrap_or(raw.len() - off);
+                    for k in 0..bad_len {
+                        let b = raw[off + k];
+                        if b >= 0x80 {
+                            out.push(char::from_u32(crate::shell::RAW_BYTE_BASE + b as u32).unwrap_or('\u{FFFD}'));
+                        } else {
+                            out.push(b as char);
+                        }
+                        esc.push(escaped_positions.binary_search(&(off + k)).is_ok());
+                    }
+                    off += bad_len;
+                }
+            }
+        }
+        (out, esc)
     };
     let ifs = match ifs_override {
         Some(s) => s.to_string(),
@@ -5892,7 +5983,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 else if let Some(v) = args.next() { v }
                 else { return Ok(usage(sh, io, &format!("mapfile: -{}: option requires an argument", c))); };
             match c {
-                'd' => delim = v.bytes().next().unwrap_or(0),
+                'd' => delim = crate::shell::decode_raw_bytes(v).first().copied().unwrap_or(0),
                 'C' => callback = Some(v),
                 _ => match v.trim_matches(|ch: char| ch.is_ascii_whitespace()).parse::<u32>().ok().map(|n| n as usize) {
                     Some(n) if c == 'n' => count = n,
@@ -5934,9 +6025,9 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             let mut data = take_pushback(f);
             let _ = (&**f).read_to_end(&mut data);
             if !data.is_empty() {
-                // Fast SIMD path: valid UTF-8 with no NUL bytes (the common text-file case).
+                // Fast SIMD path: valid UTF-8 with no NUL bytes and no 0xF4 (the common text-file case).
                 // Avoids byte-by-byte split_inclusive + per-line NUL scan + per-line UTF-8 validation.
-                if delim < 0x80 && memchr::memchr(0, &data).is_none() {
+                if delim < 0x80 && memchr::memchr(0, &data).is_none() && memchr::memchr(0xF4, &data).is_none() {
                     if let Ok(text) = std::str::from_utf8(&data) {
                         let bytes = text.as_bytes();
                         items.reserve(bytes.len() / 64 + 16);

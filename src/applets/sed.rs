@@ -384,8 +384,9 @@ enum BrNode {
     Seq(Vec<BrNode>),
     Alt(Vec<BrNode>),
     Lit(char),
+    RawByte(u8),
     Any,
-    Class { neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls> },
+    Class { neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, raw_bytes: Vec<u8> },
     AnchorStart,
     AnchorEnd,
     WordBound(bool), // true = \b, false = \B
@@ -405,10 +406,13 @@ struct BrClass {
     /// Precomputed 128-bit ASCII match mask (already accounts for `neg` and `icase`).
     ascii_lo: u64,
     ascii_hi: u64,
+    /// Precomputed 128-bit raw non-ASCII byte (`0x80..=0xFF`) membership bitmap (before `neg`).
+    raw_lo: u64,
+    raw_hi: u64,
 }
 
 impl BrClass {
-    fn new(neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, icase: bool) -> Self {
+    fn new(neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, raw_bytes: Vec<u8>, icase: bool) -> Self {
         let mut ascii_lo = 0u64;
         let mut ascii_hi = 0u64;
         for b in 0u8..128 {
@@ -434,7 +438,18 @@ impl BrClass {
                 }
             }
         }
-        Self { neg, ranges, classes, ascii_lo, ascii_hi }
+        let mut raw_lo = 0u64;
+        let mut raw_hi = 0u64;
+        for b in raw_bytes {
+            if b >= 128 {
+                if b < 192 {
+                    raw_lo |= 1u64 << (b - 128);
+                } else {
+                    raw_hi |= 1u64 << (b - 192);
+                }
+            }
+        }
+        Self { neg, ranges, classes, ascii_lo, ascii_hi, raw_lo, raw_hi }
     }
 
     #[inline]
@@ -445,11 +460,26 @@ impl BrClass {
             ((self.ascii_hi >> (b - 64)) & 1) != 0
         }
     }
+
+    #[inline]
+    fn has_raw(&self) -> bool {
+        (self.raw_lo | self.raw_hi) != 0
+    }
+
+    #[inline]
+    fn matches_raw_byte(&self, b: u8) -> bool {
+        if b < 192 {
+            ((self.raw_lo >> (b - 128)) & 1) != 0
+        } else {
+            ((self.raw_hi >> (b - 192)) & 1) != 0
+        }
+    }
 }
 
 #[derive(Clone)]
 enum BrInst {
     Lit(char),
+    RawByte(u8),
     Any,
     Class(usize),
     AnchorStart,
@@ -496,15 +526,13 @@ pub(crate) struct BackrefRegex {
 fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
     match node {
         BrNode::Lit(c) => {
-            let u = *c as u32;
-            if (0x10FF80..=0x10FFFF).contains(&u) {
-                Some(1)
-            } else if !icase || c.is_ascii() {
+            if !icase || c.is_ascii() {
                 Some(c.len_utf8())
             } else {
                 None
             }
         }
+        BrNode::RawByte(_) => Some(1),
         BrNode::Seq(items) => items.iter().try_fold(0usize, |acc, it| {
             acc.checked_add(br_fixed_byte_len(it, icase)?)
         }),
@@ -521,8 +549,8 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
         BrNode::Rep { node, min, max: Some(m), .. } if *min == *m => {
             br_fixed_byte_len(node, icase)?.checked_mul(*min)
         }
-        BrNode::Class { neg: false, ranges, classes }
-            if (!ranges.is_empty() || !classes.is_empty())
+        BrNode::Class { neg: false, ranges, classes, raw_bytes }
+            if (!ranges.is_empty() || !classes.is_empty() || !raw_bytes.is_empty())
                 && ranges.iter().all(|&(_, hi)| hi <= '\x7f')
                 && classes.iter().all(|c| {
                     matches!(c, PosixCls::Blank | PosixCls::Digit | PosixCls::Punct | PosixCls::Xdigit)
@@ -543,17 +571,16 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
 fn br_collect_prefix_bytes(node: &BrNode, out: &mut Vec<u8>) -> bool {
     match node {
         BrNode::Lit(c) => {
-            let u = *c as u32;
-            if (0x10FF80..=0x10FFFF).contains(&u) {
-                out.push((u - 0x10FF00) as u8);
-                return true;
-            }
             let mut tmp = [0u8; 4];
             let s = c.encode_utf8(&mut tmp);
             if s == "\n" || s == "\r" {
                 return false;
             }
             out.extend_from_slice(s.as_bytes());
+            true
+        }
+        BrNode::RawByte(b) => {
+            out.push(*b);
             true
         }
         BrNode::AnchorStart => out.is_empty(),
@@ -606,18 +633,16 @@ fn br_collect_req_lits(node: &BrNode, in_lb: bool, cur: &mut Vec<u8>, out: &mut 
     };
     match node {
         BrNode::Lit(c) => {
-            let u = *c as u32;
-            if (0x10FF80..=0x10FFFF).contains(&u) {
-                cur.push((u - 0x10FF00) as u8);
+            let mut tmp = [0u8; 4];
+            let s = c.encode_utf8(&mut tmp);
+            if s == "\n" || s == "\r" {
+                flush(cur, in_lb, out);
             } else {
-                let mut tmp = [0u8; 4];
-                let s = c.encode_utf8(&mut tmp);
-                if s == "\n" || s == "\r" {
-                    flush(cur, in_lb, out);
-                } else {
-                    cur.extend_from_slice(s.as_bytes());
-                }
+                cur.extend_from_slice(s.as_bytes());
             }
+        }
+        BrNode::RawByte(b) => {
+            cur.push(*b);
         }
         BrNode::Group(_, inner) => br_collect_req_lits(inner, in_lb, cur, out),
         BrNode::Seq(items) => {
@@ -708,10 +733,11 @@ impl BrCompiler {
     fn emit(&mut self, node: BrNode) {
         match node {
             BrNode::Lit(ch) => self.prog.push(BrInst::Lit(ch)),
+            BrNode::RawByte(b) => self.prog.push(BrInst::RawByte(b)),
             BrNode::Any => self.prog.push(BrInst::Any),
-            BrNode::Class { neg, ranges, classes } => {
+            BrNode::Class { neg, ranges, classes, raw_bytes } => {
                 let id = self.classes.len();
-                self.classes.push(BrClass::new(neg, ranges, classes, self.icase));
+                self.classes.push(BrClass::new(neg, ranges, classes, raw_bytes, self.icase));
                 self.prog.push(BrInst::Class(id));
             }
             BrNode::AnchorStart => self.prog.push(BrInst::AnchorStart),
@@ -1012,45 +1038,115 @@ impl BrParser {
                     'b' | '<' | '>' => Ok(BrNode::WordBound(true)),
                     'B' => Ok(BrNode::WordBound(false)),
                     'd' => if self.pcre {
-                        Ok(BrNode::Class { neg: false, ranges: vec![('0', '9')], classes: vec![] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Digit] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Digit], raw_bytes: vec![] })
                     },
                     'D' => if self.pcre {
-                        Ok(BrNode::Class { neg: true, ranges: vec![('0', '9')], classes: vec![] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Digit] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Digit], raw_bytes: vec![] })
                     },
                     'w' => if self.pcre {
-                        Ok(BrNode::Class { neg: false, ranges: vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], classes: vec![] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Word] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Word], raw_bytes: vec![] })
                     },
                     'W' => if self.pcre {
-                        Ok(BrNode::Class { neg: true, ranges: vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], classes: vec![] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Word] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Word], raw_bytes: vec![] })
                     },
                     's' => if self.pcre {
-                        Ok(BrNode::Class { neg: false, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Space] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Space], raw_bytes: vec![] })
                     },
                     'S' => if self.pcre {
-                        Ok(BrNode::Class { neg: true, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![], raw_bytes: vec![] })
                     } else {
-                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Space] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Space], raw_bytes: vec![] })
                     },
                     't' if self.pcre => Ok(BrNode::Lit('\t')),
                     'n' if self.pcre => Ok(BrNode::Lit('\n')),
                     'r' if self.pcre => Ok(BrNode::Lit('\r')),
                     'x' if self.pcre => Ok(BrNode::Lit(self.parse_hex_escape()?)),
                     'K' if self.pcre => Ok(BrNode::ResetStart),
+                    other if other == crate::shell::RAW_BYTE_ESC => {
+                        if self.pos < self.cs.len() && (0x10FF7F..=0x10FFFF).contains(&(self.cs[self.pos] as u32)) {
+                            let nx = self.cs[self.pos];
+                            self.pos += 1;
+                            Ok(BrNode::Lit(nx))
+                        } else {
+                            Ok(BrNode::Lit(other))
+                        }
+                    }
+                    other if (0x10FF80..=0x10FFFF).contains(&(other as u32)) => {
+                        Ok(BrNode::RawByte((other as u32 - crate::shell::RAW_BYTE_BASE) as u8))
+                    }
                     other => Ok(BrNode::Lit(other)),
                 }
             }
+            other if other == crate::shell::RAW_BYTE_ESC => {
+                if self.pos < self.cs.len() && (0x10FF7F..=0x10FFFF).contains(&(self.cs[self.pos] as u32)) {
+                    let nx = self.cs[self.pos];
+                    self.pos += 1;
+                    Ok(BrNode::Lit(nx))
+                } else {
+                    Ok(BrNode::Lit(other))
+                }
+            }
+            other if (0x10FF80..=0x10FFFF).contains(&(other as u32)) => {
+                Ok(BrNode::RawByte((other as u32 - crate::shell::RAW_BYTE_BASE) as u8))
+            }
             other => Ok(BrNode::Lit(other)),
         }
+    }
+
+    fn read_bracket_atom(&mut self) -> Result<Result<char, u8>, String> {
+        let c = self.cs[self.pos];
+        if c == crate::shell::RAW_BYTE_ESC {
+            if self.pos + 1 < self.cs.len() && (0x10FF7F..=0x10FFFF).contains(&(self.cs[self.pos + 1] as u32)) {
+                let nx = self.cs[self.pos + 1];
+                self.pos += 2;
+                return Ok(Ok(nx));
+            }
+            self.pos += 1;
+            return Ok(Ok(c));
+        }
+        if (0x10FF80..=0x10FFFF).contains(&(c as u32)) {
+            self.pos += 1;
+            return Ok(Err((c as u32 - crate::shell::RAW_BYTE_BASE) as u8));
+        }
+        if c == '\\' && self.pos + 1 < self.cs.len() {
+            let esc = self.cs[self.pos + 1];
+            if esc == crate::shell::RAW_BYTE_ESC
+                && self.pos + 2 < self.cs.len()
+                && (0x10FF7F..=0x10FFFF).contains(&(self.cs[self.pos + 2] as u32))
+            {
+                let nx = self.cs[self.pos + 2];
+                self.pos += 3;
+                return Ok(Ok(nx));
+            }
+            if (0x10FF80..=0x10FFFF).contains(&(esc as u32)) {
+                self.pos += 2;
+                return Ok(Err((esc as u32 - crate::shell::RAW_BYTE_BASE) as u8));
+            }
+            self.pos += 2;
+            if self.pcre {
+                let ch = match esc {
+                    't' => '\t',
+                    'n' => '\n',
+                    'r' => '\r',
+                    'x' => self.parse_hex_escape()?,
+                    other => other,
+                };
+                return Ok(Ok(ch));
+            }
+            return Ok(Ok(esc));
+        }
+        self.pos += 1;
+        Ok(Ok(c))
     }
 
     fn parse_bracket(&mut self) -> Result<BrNode, String> {
@@ -1061,12 +1157,13 @@ impl BrParser {
         }
         let mut ranges = Vec::new();
         let mut classes = Vec::new();
+        let mut raw_bytes = Vec::new();
         let mut first = true;
         while self.pos < self.cs.len() {
             let c = self.cs[self.pos];
             if c == ']' && !first {
                 self.pos += 1;
-                return Ok(BrNode::Class { neg, ranges, classes });
+                return Ok(BrNode::Class { neg, ranges, classes, raw_bytes });
             }
             first = false;
             if c == '[' && self.pos + 1 < self.cs.len() && self.cs[self.pos + 1] == ':' {
@@ -1083,48 +1180,33 @@ impl BrParser {
                     continue;
                 }
             }
-            let ch = if c == '\\' && self.pos + 1 < self.cs.len() {
-                self.pos += 2;
-                let esc = self.cs[self.pos - 1];
-                if self.pcre {
-                    match esc {
-                        't' => '\t',
-                        'n' => '\n',
-                        'r' => '\r',
-                        'x' => self.parse_hex_escape()?,
-                        other => other,
-                    }
-                } else {
-                    esc
-                }
-            } else {
-                self.pos += 1;
-                c
-            };
+            let start_atom = self.read_bracket_atom()?;
             if self.pos + 1 < self.cs.len() && self.cs[self.pos] == '-' && self.cs[self.pos + 1] != ']' {
                 self.pos += 1;
-                let end_ch = if self.cs[self.pos] == '\\' && self.pos + 1 < self.cs.len() {
-                    self.pos += 2;
-                    let esc = self.cs[self.pos - 1];
-                    if self.pcre {
-                        match esc {
-                            't' => '\t',
-                            'n' => '\n',
-                            'r' => '\r',
-                            'x' => self.parse_hex_escape()?,
-                            other => other,
+                let end_atom = self.read_bracket_atom()?;
+                match (start_atom, end_atom) {
+                    (Ok(lo), Ok(hi)) => ranges.push((lo, hi)),
+                    (Err(lo), Err(hi)) => {
+                        for b in lo..=hi {
+                            raw_bytes.push(b);
                         }
-                    } else {
-                        esc
                     }
-                } else {
-                    let e = self.cs[self.pos];
-                    self.pos += 1;
-                    e
-                };
-                ranges.push((ch, end_ch));
+                    (a, b) => {
+                        match a {
+                            Ok(ch) => ranges.push((ch, ch)),
+                            Err(rb) => raw_bytes.push(rb),
+                        }
+                        match b {
+                            Ok(ch) => ranges.push((ch, ch)),
+                            Err(rb) => raw_bytes.push(rb),
+                        }
+                    }
+                }
             } else {
-                ranges.push((ch, ch));
+                match start_atom {
+                    Ok(ch) => ranges.push((ch, ch)),
+                    Err(rb) => raw_bytes.push(rb),
+                }
             }
         }
         Err("unmatched '['".into())
@@ -1880,19 +1962,19 @@ impl BackrefRegex {
                         }
                     }
                     BrInst::Lit(target) => {
-                        let tu = target as u32;
-                        if (0x10FF80..=0x10FFFF).contains(&tu) {
-                            if pos < hay.len() && hay[pos] == (tu - 0x10FF00) as u8 {
-                                pos += 1;
-                                pc += 1;
-                                continue;
-                            }
-                        } else if let Some((ch, adv)) = next_unit(hay, pos) {
+                        if let Some((ch, adv)) = next_unit(hay, pos) {
                             if chars_eq(ch, target, self.icase) {
                                 pos += adv;
                                 pc += 1;
                                 continue;
                             }
+                        }
+                    }
+                    BrInst::RawByte(b) => {
+                        if pos < hay.len() && hay[pos] == b {
+                            pos += 1;
+                            pc += 1;
+                            continue;
                         }
                     }
                     BrInst::Class(cid) => {
@@ -1905,24 +1987,34 @@ impl BackrefRegex {
                                     pc += 1;
                                     continue;
                                 }
-                            } else if let Some((ch, adv)) = next_unit(hay, pos) {
-                                let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
-                                    if self.icase {
-                                        let cl = ch.to_ascii_lowercase();
-                                        let lol = lo.to_ascii_lowercase();
-                                        let hil = hi.to_ascii_lowercase();
-                                        (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
-                                    } else {
-                                        ch >= lo && ch <= hi
-                                    }
-                                });
-                                if !hit {
-                                    hit = cls.classes.iter().any(|c| c.matches(ch));
-                                }
-                                if hit != cls.neg {
-                                    pos += adv;
+                            } else {
+                                let raw_hit = cls.has_raw() && cls.matches_raw_byte(b0);
+                                if raw_hit && !cls.neg {
+                                    pos += 1;
                                     pc += 1;
                                     continue;
+                                }
+                                if !(raw_hit && cls.neg) {
+                                    if let Some((ch, adv)) = next_unit(hay, pos) {
+                                        let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
+                                            if self.icase {
+                                                let cl = ch.to_ascii_lowercase();
+                                                let lol = lo.to_ascii_lowercase();
+                                                let hil = hi.to_ascii_lowercase();
+                                                (cl >= lol && cl <= hil) || (ch >= lo && ch <= hi)
+                                            } else {
+                                                ch >= lo && ch <= hi
+                                            }
+                                        });
+                                        if !hit {
+                                            hit = cls.classes.iter().any(|c| c.matches(ch));
+                                        }
+                                        if hit != cls.neg {
+                                            pos += adv;
+                                            pc += 1;
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2210,7 +2302,7 @@ fn unescape_sed_regex(s: &str) -> String {
                 } else if b >= 0x80 {
                     // Tunnel raw non-ASCII bytes through PUA so `rewrite_raw_tunnel_in_regex`
                     // turns them into exact `(?-u:\xHH)` byte matches.
-                    out.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+                    out.push(char::from_u32(crate::shell::RAW_BYTE_BASE + b as u32).unwrap());
                 } else {
                     out.push(b as char);
                 }
@@ -2361,6 +2453,15 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
                     if let Some(b) = decode_sed_char_escape(chars, &mut j) {
                         cur.push(b);
                         *pos = j;
+                    } else if n == crate::shell::RAW_BYTE_ESC
+                        && *pos + 2 < chars.len()
+                        && (0x10FF7F..=0x10FFFF).contains(&(chars[*pos + 2] as u32))
+                    {
+                        cur.extend_from_slice(chars[*pos + 2].encode_utf8(&mut cbuf).as_bytes());
+                        *pos += 3;
+                    } else if (0x10FF80..=0x10FFFF).contains(&(n as u32)) {
+                        cur.push((n as u32 - crate::shell::RAW_BYTE_BASE) as u8);
+                        *pos += 2;
                     } else {
                         *pos += 2;
                         cur.extend_from_slice(n.encode_utf8(&mut cbuf).as_bytes());
@@ -2369,8 +2470,19 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
             }
             continue;
         }
-        cur.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
-        *pos += 1;
+        if c == crate::shell::RAW_BYTE_ESC
+            && *pos + 1 < chars.len()
+            && (0x10FF7F..=0x10FFFF).contains(&(chars[*pos + 1] as u32))
+        {
+            cur.extend_from_slice(chars[*pos + 1].encode_utf8(&mut cbuf).as_bytes());
+            *pos += 2;
+        } else if (0x10FF80..=0x10FFFF).contains(&(c as u32)) {
+            cur.push((c as u32 - crate::shell::RAW_BYTE_BASE) as u8);
+            *pos += 1;
+        } else {
+            cur.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
+            *pos += 1;
+        }
     }
     Err("unterminated `s' command".into())
 }
@@ -2491,7 +2603,7 @@ fn read_text_arg(chars: &[char], pos: &mut usize) -> Vec<u8> {
         out.push(c);
         *pos += 1;
     }
-    out.into_bytes()
+    crate::shell::decode_raw_bytes(&out).into_owned()
 }
 
 fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
@@ -2778,10 +2890,22 @@ fn unescape_y(s: &str) -> Vec<char> {
             if let Some(b) = decode_sed_char_escape(&cs, &mut j) {
                 out.push(b as char);
                 i = j;
+            } else if cs[i + 1] == crate::shell::RAW_BYTE_ESC
+                && i + 2 < cs.len()
+                && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 2] as u32))
+            {
+                out.push(cs[i + 2]);
+                i += 3;
             } else {
                 out.push(cs[i + 1]);
                 i += 2;
             }
+        } else if cs[i] == crate::shell::RAW_BYTE_ESC
+            && i + 1 < cs.len()
+            && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 1] as u32))
+        {
+            out.push(cs[i + 1]);
+            i += 2;
         } else {
             out.push(cs[i]);
             i += 1;
@@ -7522,5 +7646,7 @@ fn sed_cant_read(p: &std::path::Path, e: &std::io::Error) -> String {
 
 fn read_script_file(cwd: &PathBuf, f: &str) -> Result<String, String> {
     let p = path::resolve(cwd, f);
-    std::fs::read_to_string(&p).map_err(|e| format!("couldn't open file {}: {}", f, crate::shell::io_err_text(&e)))
+    std::fs::read(&p)
+        .map(crate::shell::encode_raw_vec)
+        .map_err(|e| format!("couldn't open file {}: {}", f, crate::shell::io_err_text(&e)))
 }

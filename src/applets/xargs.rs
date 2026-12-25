@@ -281,7 +281,7 @@ pub fn main(args: Vec<String>) -> i32 {
         cmd.push("echo".into());
     }
     let raw = if let Some(ref path_s) = arg_file {
-        match std::fs::read(path_s) {
+        match std::fs::read(crate::path::to_native(path_s)) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("xargs: {}: {}", path_s, crate::shell::io_err_text(&e));

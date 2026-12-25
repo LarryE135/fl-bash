@@ -1873,7 +1873,7 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                     io.err("wc: when reading file names from stdin, no file name of '-' allowed\n");
                     st = 1;
                 } else {
-                    list.push(String::from_utf8_lossy(part).into_owned());
+                    list.push(crate::shell::encode_raw_bytes(part));
                 }
             }
         }
@@ -5065,7 +5065,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         Ok(())
     };
     let parse_delim = |v: &str| -> Result<u8, &'static str> {
-        let bs = v.as_bytes();
+        let bs = crate::shell::decode_raw_bytes(v);
         if bs.is_empty() {
             Ok(0u8)
         } else if bs.len() == 1 {
@@ -5075,7 +5075,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         }
     };
     let parse_out_delim = |v: &str| -> Vec<u8> {
-        if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() }
+        if v.is_empty() { vec![0u8] } else { crate::shell::decode_raw_bytes(v).into_owned() }
     };
 
     while i < args.len() {
@@ -5319,7 +5319,8 @@ struct TrSetInfo {
 }
 
 fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating: bool, io: &Io) -> Result<TrSetInfo, String> {
-    let b = s.as_bytes();
+    let decoded = crate::shell::decode_raw_bytes(s);
+    let b: &[u8] = decoded.as_ref();
     let mut out: Vec<u8> = Vec::new();
     let mut has_any_class = false;
     let mut ends_with_class = false;
@@ -5374,8 +5375,8 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
     while i < b.len() {
         // [:class:]
         if b[i] == b'[' && i + 2 < b.len() && b[i + 1] == b':' {
-            if let Some(rel) = s[i + 2..].find(":]") {
-                let cls = &s[i + 2..i + 2 + rel];
+            if let Some(rel) = memchr::memmem::find(&b[i + 2..], b":]") {
+                let cls = std::str::from_utf8(&b[i + 2..i + 2 + rel]).unwrap_or("");
                 if is_set2 && translating && !matches!(cls, "upper" | "lower") {
                     return Err("when translating, the only character classes that may appear in string2 are 'upper' and 'lower'".into());
                 }
@@ -5407,15 +5408,15 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
         }
         // [=c=] equivalence class
         if b[i] == b'[' && i + 2 < b.len() && b[i + 1] == b'=' {
-            if let Some(rel) = s[i + 2..].find("=]") {
-                let inner = &s[i + 2..i + 2 + rel];
-                if inner.is_empty() {
+            if let Some(rel) = memchr::memmem::find(&b[i + 2..], b"=]") {
+                let inner_b = &b[i + 2..i + 2 + rel];
+                if inner_b.is_empty() {
                     return Err("missing equivalence class character '[==]'".into());
                 }
                 let mut j = i + 2;
                 let ch = parse_atom(b, &mut j);
                 if j != i + 2 + rel {
-                    return Err(format!("{}: equivalence class operand must be a single character", inner));
+                    return Err(format!("{}: equivalence class operand must be a single character", String::from_utf8_lossy(inner_b)));
                 }
                 if is_set2 && translating {
                     return Err("[=c=] expressions may not appear in string2 when translating".into());
@@ -10470,8 +10471,57 @@ enum BreNode {
     Bracket(bool, Vec<BreClassItem>),
 }
 
+/// Decode an encoded shell string into logical `u32` units for `expr`:
+/// - Literal Unicode scalar `c` (including escaped `U+10FF7F..=U+10FFFF`) -> `c as u32`
+/// - Unescaped raw byte `b` (`0x80..=0xFF`) -> `0x200000 + b as u32`
+fn expr_decode_units(s: &str) -> Vec<u32> {
+    if !crate::shell::has_raw_tunnel(s) {
+        return s.chars().map(|c| c as u32).collect();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == crate::shell::RAW_BYTE_ESC {
+            if let Some(nx) = it.next() {
+                if (0x10FF7F..=0x10FFFF).contains(&(nx as u32)) {
+                    out.push(nx as u32);
+                    continue;
+                }
+                out.push(c as u32);
+                out.push(nx as u32);
+                continue;
+            }
+        }
+        let u = c as u32;
+        if (0x10FF80..=0x10FFFF).contains(&u) {
+            out.push(0x200000 + (u - crate::shell::RAW_BYTE_BASE));
+        } else {
+            out.push(u);
+        }
+    }
+    out
+}
+
+fn expr_encode_units(units: &[u32]) -> String {
+    let mut out = String::with_capacity(units.len());
+    for &u in units {
+        if u >= 0x200000 {
+            let b = u - 0x200000;
+            if let Some(ch) = char::from_u32(crate::shell::RAW_BYTE_BASE + b) {
+                out.push(ch);
+            }
+        } else if let Some(ch) = char::from_u32(u) {
+            if (0x10FF7F..=0x10FFFF).contains(&u) {
+                out.push(crate::shell::RAW_BYTE_ESC);
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 struct BreParser<'a> {
-    cs: Vec<char>,
+    cs: Vec<u32>,
     pos: usize,
     groups: usize,
     _m: std::marker::PhantomData<&'a ()>,
@@ -10480,14 +10530,16 @@ struct BreParser<'a> {
 impl<'a> BreParser<'a> {
     fn new(pat: &'a str, c_locale: bool) -> Self {
         let cs = if c_locale {
-            crate::shell::decode_raw_bytes(pat).iter().map(|&b| b as char).collect()
+            crate::shell::decode_raw_bytes(pat).iter().map(|&b| b as u32).collect()
         } else {
-            pat.chars().collect()
+            expr_decode_units(pat)
         };
         Self { cs, pos: 0, groups: 0, _m: std::marker::PhantomData }
     }
-    fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
-    fn peek2(&self) -> Option<char> { self.cs.get(self.pos + 1).copied() }
+    fn peek_u(&self) -> Option<u32> { self.cs.get(self.pos).copied() }
+    fn peek2_u(&self) -> Option<u32> { self.cs.get(self.pos + 1).copied() }
+    fn peek(&self) -> Option<char> { self.peek_u().and_then(char::from_u32) }
+    fn peek2(&self) -> Option<char> { self.peek2_u().and_then(char::from_u32) }
 
     fn parse_alt(&mut self, in_group: bool) -> Result<BreNode, String> {
         let mut branches = vec![self.parse_seq(in_group)?];
@@ -10501,15 +10553,15 @@ impl<'a> BreParser<'a> {
     fn parse_seq(&mut self, in_group: bool) -> Result<BreNode, String> {
         let mut items: Vec<BreNode> = Vec::new();
         while self.pos < self.cs.len() {
-            let c = self.cs[self.pos];
-            if c == '\\' {
-                match self.peek2() {
-                    Some('|') => break,
-                    Some(')') => {
+            let cu = self.cs[self.pos];
+            if cu == '\\' as u32 {
+                match self.peek2_u() {
+                    Some(x) if x == '|' as u32 => break,
+                    Some(x) if x == ')' as u32 => {
                         if in_group { break; }
                         return Err("Unmatched ) or \\)".into());
                     }
-                    Some('(') => {
+                    Some(x) if x == '(' as u32 => {
                         self.pos += 2;
                         self.groups += 1;
                         let gid = self.groups;
@@ -10523,8 +10575,8 @@ impl<'a> BreParser<'a> {
                         items.push(node);
                         continue;
                     }
-                    Some(d @ '1'..='9') => {
-                        let idx = (d as u8 - b'0') as usize;
+                    Some(d) if (b'1' as u32..=b'9' as u32).contains(&d) => {
+                        let idx = (d - b'0' as u32) as usize;
                         if idx > self.groups {
                             return Err("Invalid back reference".into());
                         }
@@ -10536,7 +10588,7 @@ impl<'a> BreParser<'a> {
                     }
                     Some(esc) => {
                         self.pos += 2;
-                        let mut node = BreNode::Lit(esc as u32);
+                        let mut node = BreNode::Lit(esc);
                         node = self.parse_quant(node)?;
                         items.push(node);
                         continue;
@@ -10546,30 +10598,30 @@ impl<'a> BreParser<'a> {
                     }
                 }
             }
-            let node = match c {
-                '^' if items.is_empty() => {
+            let node = match char::from_u32(cu) {
+                Some('^') if items.is_empty() => {
                     self.pos += 1;
                     BreNode::AnchorStart
                 }
-                '$' if self.at_end_of_branch(in_group) => {
+                Some('$') if self.at_end_of_branch(in_group) => {
                     self.pos += 1;
                     BreNode::AnchorEnd
                 }
-                '.' => {
+                Some('.') => {
                     self.pos += 1;
                     self.parse_quant(BreNode::Dot)?
                 }
-                '*' if items.is_empty() => {
+                Some('*') if items.is_empty() => {
                     self.pos += 1;
                     self.parse_quant(BreNode::Lit('*' as u32))?
                 }
-                '[' => {
+                Some('[') => {
                     let b = self.parse_bracket()?;
                     self.parse_quant(b)?
                 }
                 _ => {
                     self.pos += 1;
-                    self.parse_quant(BreNode::Lit(c as u32))?
+                    self.parse_quant(BreNode::Lit(cu))?
                 }
             };
             items.push(node);
@@ -10581,9 +10633,9 @@ impl<'a> BreParser<'a> {
         let next = self.cs.get(self.pos + 1).copied();
         match next {
             None => true,
-            Some('\\') => {
+            Some(x) if x == '\\' as u32 => {
                 let n2 = self.cs.get(self.pos + 2).copied();
-                n2 == Some('|') || (in_group && n2 == Some(')'))
+                n2 == Some('|' as u32) || (in_group && n2 == Some(')' as u32))
             }
             _ => false,
         }
@@ -10607,20 +10659,20 @@ impl<'a> BreParser<'a> {
                 Some('\\') if self.peek2() == Some('{') => {
                     self.pos += 2;
                     let start = self.pos;
-                    while self.pos < self.cs.len() && self.cs[self.pos].is_ascii_digit() {
+                    while self.pos < self.cs.len() && (b'0' as u32..=b'9' as u32).contains(&self.cs[self.pos]) {
                         self.pos += 1;
                     }
-                    let min: usize = self.cs[start..self.pos].iter().collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
+                    let min: usize = self.cs[start..self.pos].iter().filter_map(|&u| char::from_u32(u)).collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
                     let max = if self.peek() == Some(',') {
                         self.pos += 1;
                         let ms = self.pos;
-                        while self.pos < self.cs.len() && self.cs[self.pos].is_ascii_digit() {
+                        while self.pos < self.cs.len() && (b'0' as u32..=b'9' as u32).contains(&self.cs[self.pos]) {
                             self.pos += 1;
                         }
                         if self.pos == ms {
                             None
                         } else {
-                            let m: usize = self.cs[ms..self.pos].iter().collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
+                            let m: usize = self.cs[ms..self.pos].iter().filter_map(|&u| char::from_u32(u)).collect::<String>().parse().map_err(|_| "Invalid content of \\{\\}".to_string())?;
                             if m < min { return Err("Invalid content of \\{\\}".into()); }
                             Some(m)
                         }
@@ -10645,28 +10697,28 @@ impl<'a> BreParser<'a> {
         let mut items = Vec::new();
         let mut first = true;
         while self.pos < self.cs.len() {
-            let c = self.cs[self.pos];
-            if c == ']' && !first {
+            let cu = self.cs[self.pos];
+            if cu == ']' as u32 && !first {
                 self.pos += 1;
                 return Ok(BreNode::Bracket(neg, items));
             }
             first = false;
-            if c == '[' && self.peek2() == Some(':') {
-                if let Some(end) = (self.pos + 2..self.cs.len().saturating_sub(1)).find(|&k| self.cs[k] == ':' && self.cs[k + 1] == ']') {
-                    let cls: String = self.cs[self.pos + 2..end].iter().collect();
+            if cu == '[' as u32 && self.peek2() == Some(':') {
+                if let Some(end) = (self.pos + 2..self.cs.len().saturating_sub(1)).find(|&k| self.cs[k] == ':' as u32 && self.cs[k + 1] == ']' as u32) {
+                    let cls: String = self.cs[self.pos + 2..end].iter().filter_map(|&u| char::from_u32(u)).collect();
                     items.push(BreClassItem::Posix(cls));
                     self.pos = end + 2;
                     continue;
                 }
             }
             self.pos += 1;
-            if self.peek() == Some('-') && self.peek2().is_some() && self.peek2() != Some(']') {
+            if self.peek() == Some('-') && self.peek2_u().is_some() && self.peek2_u() != Some(']' as u32) {
                 self.pos += 1;
                 let hi = self.cs[self.pos];
                 self.pos += 1;
-                items.push(BreClassItem::Range(c as u32, hi as u32));
+                items.push(BreClassItem::Range(cu, hi));
             } else {
-                items.push(BreClassItem::Ch(c as u32));
+                items.push(BreClassItem::Ch(cu));
             }
         }
         Err("Unmatched [ or [^".into())
@@ -10841,7 +10893,7 @@ fn expr_match(s: &str, pat: &str, c_locale: bool) -> Result<String, String> {
     let hay: Vec<u32> = if let Some(ref b) = raw_bytes {
         b.iter().map(|&x| x as u32).collect()
     } else {
-        s.chars().map(|c| c as u32).collect()
+        expr_decode_units(s)
     };
     let init = BreState { pos: 0, caps: [None; 10] };
     let mut results = Vec::new();
@@ -10858,7 +10910,7 @@ fn expr_match(s: &str, pat: &str, c_locale: bool) -> Result<String, String> {
                 if let Some(ref rb) = raw_bytes {
                     Ok(crate::shell::encode_raw_bytes(&rb[a..b]))
                 } else {
-                    Ok(hay[a..b].iter().filter_map(|&u| char::from_u32(u)).collect())
+                    Ok(expr_encode_units(&hay[a..b]))
                 }
             } else {
                 Ok(String::new())
@@ -10997,7 +11049,11 @@ impl<'a> ExprParser<'a> {
             "length" => {
                 let s = self.parse_prim(eval)?;
                 if !eval { return Ok(String::new()); }
-                let n = if self.c_locale { crate::shell::decode_raw_bytes(&s).len() } else { s.chars().count() };
+                let n = if self.c_locale {
+                    crate::shell::decode_raw_bytes(&s).len()
+                } else {
+                    crate::shell::logical_char_count(&s)
+                };
                 Ok(n.to_string())
             }
             "match" => {
@@ -11023,7 +11079,7 @@ impl<'a> ExprParser<'a> {
                     let end = start.saturating_add(l).min(raw.len());
                     Ok(crate::shell::encode_raw_bytes(&raw[start..end]))
                 } else {
-                    Ok(s.chars().skip(p - 1).take(l).collect())
+                    Ok(crate::shell::logical_char_slice(&s, p - 1, l))
                 }
             }
             "index" => {
@@ -11035,6 +11091,13 @@ impl<'a> ExprParser<'a> {
                     let cb = crate::shell::decode_raw_bytes(&chars);
                     for (idx, b) in sb.iter().enumerate() {
                         if cb.contains(b) { return Ok((idx + 1).to_string()); }
+                    }
+                    Ok("0".into())
+                } else if crate::shell::has_raw_tunnel(&s) || crate::shell::has_raw_tunnel(&chars) {
+                    let su = expr_decode_units(&s);
+                    let cu = expr_decode_units(&chars);
+                    for (idx, u) in su.iter().enumerate() {
+                        if cu.contains(u) { return Ok((idx + 1).to_string()); }
                     }
                     Ok("0".into())
                 } else {
@@ -11151,25 +11214,27 @@ pub fn basename_with_posix(args: &[String], io: &Io, _posixly_correct: bool) -> 
     if !multi && ops.len() == 2 {
         suffix = Some(ops.pop().unwrap());
     }
-    let sep = if zero { '\0' } else { '\n' };
-    let mut out = String::new();
+    let sep = if zero { b'\0' } else { b'\n' };
+    let mut out = Vec::new();
+    let raw_suf = suffix.as_deref().map(crate::shell::decode_raw_bytes);
     for s in ops {
         let norm = if path::IS_WIN { s.replace('\\', "/") } else { s };
-        let mut b = if norm.is_empty() {
+        let b = if norm.is_empty() {
             String::new()
         } else {
             let t = norm.trim_end_matches('/');
             if t.is_empty() { "/".to_string() } else { t.rsplit('/').next().unwrap_or(t).to_string() }
         };
-        if let Some(ref suf) = suffix {
-            if !suf.is_empty() && b.len() > suf.len() && b.ends_with(suf.as_str()) {
-                b.truncate(b.len() - suf.len());
+        let mut raw_b = crate::shell::decode_raw_bytes(&b).into_owned();
+        if let Some(ref suf) = raw_suf {
+            if !suf.is_empty() && raw_b.len() > suf.len() && raw_b.ends_with(suf.as_ref()) {
+                raw_b.truncate(raw_b.len() - suf.len());
             }
         }
-        out.push_str(&b);
+        out.extend_from_slice(&raw_b);
         out.push(sep);
     }
-    if io.out(&out) { 0 } else { SIGPIPE }
+    if io.write(1, &out) { 0 } else { SIGPIPE }
 }
 
 pub fn dirname_with_posix(args: &[String], io: &Io, posixly_correct: bool) -> i32 {
@@ -11222,9 +11287,10 @@ pub fn yes(args: &[String], io: &Io) -> i32 {
     }
     let rest = &args[start..];
     let line = if rest.is_empty() { "y".to_string() } else { rest.join(" ") };
+    let line_bytes = crate::shell::decode_raw_bytes(&line);
     let mut chunk = Vec::with_capacity(16 * 1024);
     while chunk.len() < 8 * 1024 {
-        chunk.extend_from_slice(line.as_bytes());
+        chunk.extend_from_slice(&line_bytes);
         chunk.push(b'\n');
     }
     let mut f = match io.fds[1].as_deref() { Some(f) => f, None => return 1 };
