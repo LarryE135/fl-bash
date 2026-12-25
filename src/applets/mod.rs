@@ -14,7 +14,7 @@ pub mod sys_ops;
 pub mod text;
 pub mod xargs;
 
-const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
+const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expand expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
 
 /// Applets that only stand in when the real program is not on PATH (a minimal jq must never
 /// shadow a real one). `FLASH_SH_JQ=builtin` forces flash-sh's own.
@@ -26,7 +26,7 @@ pub fn has(name: &str) -> bool {
     matches!(
         name,
         "awk" | "base64" | "basename" | "cat" | "cmp" | "comm" | "cp" | "cut" | "cygpath" | "date"
-            | "diff" | "dirname" | "du" | "egrep" | "env" | "expr" | "fgrep" | "find" | "fold"
+            | "diff" | "dirname" | "du" | "egrep" | "env" | "expand" | "expr" | "fgrep" | "find" | "fold"
             | "gawk" | "grep" | "head" | "join" | "jq" | "ln" | "ls" | "md5sum" | "mkdir"
             | "mktemp" | "mv" | "nl" | "nproc" | "od" | "paste" | "printenv" | "realpath" | "rm"
             | "rmdir" | "sed" | "seq" | "sha256sum" | "shuf" | "sleep" | "sort" | "split" | "tac"
@@ -180,7 +180,14 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
         }
     } else if matches!(name, "sed" | "expr" | "cut" | "nl" | "join" | "cmp") && text::is_c_locale_env() {
         Some("C".to_string())
-    } else if matches!(name, "ls" | "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
+    } else if name == "ls" {
+        let p = std::env::var_os("POSIXLY_CORRECT").is_some();
+        let tz = std::env::var("TZ").ok();
+        match (p, tz) {
+            (false, None) => None,
+            (p, tz) => Some(format!("{}\0{}", if p { "P" } else { "" }, tz.unwrap_or_default())),
+        }
+    } else if matches!(name, "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())
     } else if name == "nproc" {
         let num = std::env::var("OMP_NUM_THREADS").unwrap_or_default();

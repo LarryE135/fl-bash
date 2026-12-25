@@ -34,7 +34,7 @@ fn probe() -> io::Result<command::Launch> {
 
 #[test]
 fn suspended_fallback_assigns_before_resume() -> io::Result<()> {
-    let tree = CommandTree::prepare(CommandKind::Timeout)?.unwrap();
+    let tree = CommandTree::prepare(CommandKind::Timeout, None)?.unwrap();
     let job = tree.job.try_clone()?;
     let mut child = create(&probe()?, &Stdio::new(&Io::default())?, Some(tree), true)?;
     assert!(child.wait_for(5000)?.unwrap().success());
@@ -54,7 +54,7 @@ fn suspended_fallback_assigns_before_resume() -> io::Result<()> {
 
 #[test]
 fn suspended_fallback_rejects_a_sealed_job() -> io::Result<()> {
-    let tree = CommandTree::prepare(CommandKind::External)?.unwrap();
+    let tree = CommandTree::prepare(CommandKind::External, None)?.unwrap();
     assert!(CommandTree::set_limits(&tree.job, true));
     let job = tree.job.try_clone()?;
     assert!(create(&probe()?, &Stdio::new(&Io::default())?, Some(tree), true).is_err());

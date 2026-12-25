@@ -151,6 +151,7 @@ fn main() {
         src
     } else if from_stdin || arg.is_none() {
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
+        sh.rare.get_or_insert_with(Default::default).from_stdin = true;
         sh.pos.extend(arg);
         sh.pos.extend(args);
         execute_stdin(sh, &io);

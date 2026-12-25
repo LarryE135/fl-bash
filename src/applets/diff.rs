@@ -6,6 +6,10 @@ use crate::shell::Io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+fn is_dev_stdin(p: &str) -> bool {
+    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
+}
+
 #[inline(never)]
 fn join_slash(a: &str, b: &str) -> String {
     let t = a.trim_end_matches('/');
@@ -40,6 +44,7 @@ struct Opts {
     width: usize,
     labels: Vec<String>,
     excludes: Vec<crate::pattern::Pattern>,
+    starting_file: Option<String>,
     raw_opts: Vec<String>,
     ignore_tab_expansion: bool,
     ignore_trailing_space: bool,
@@ -67,6 +72,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         width: 130,
         labels: vec![],
         excludes: vec![],
+        starting_file: None,
         raw_opts: vec![],
         ignore_tab_expansion: false,
         ignore_trailing_space: false,
@@ -78,6 +84,22 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     };
     let mut ignore_re_pats: Vec<String> = vec![];
     let mut show_func_pat: Option<String> = None;
+    let mut max_ctx: Option<usize> = None;
+    let mut set_ctx = |v: usize| -> usize {
+        let m = max_ctx.map_or(v, |c| c.max(v));
+        max_ctx = Some(m);
+        m
+    };
+    let mut style_kind: Option<u8> = None; // 0=normal, 1=unified, 2=context, 3=ed, 4=side-by-side
+    let mut set_style = |kind: u8| -> bool {
+        if let Some(prev) = style_kind {
+            if prev != kind {
+                return false;
+            }
+        }
+        style_kind = Some(kind);
+        true
+    };
     let mut files = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -98,22 +120,43 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             o.labels.push(v.clone());
             o.raw_opts.push(a.clone());
             o.raw_opts.push(v.clone());
+        } else if a == "--normal" {
+            if !set_style(0) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
+            o.style = DiffStyle::Normal;
+            o.raw_opts.push(a.clone());
         } else if a == "-u" || a == "--unified" {
-            o.style = DiffStyle::Unified(3);
+            if !set_style(1) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
+            let v = set_ctx(3);
+            o.style = DiffStyle::Unified(v);
             o.raw_opts.push(a.clone());
         } else if let Some(n) = a.strip_prefix("--unified=") {
+            if !set_style(1) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             match n.parse::<usize>() {
-                Ok(v) => { o.style = DiffStyle::Unified(v); o.raw_opts.push(a.clone()); }
+                Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Unified(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
                 }
             }
         } else if a == "-U" {
+            if !set_style(1) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             i += 1;
             match args.get(i).map(|s| s.as_str()) {
                 Some(n) => match n.parse::<usize>() {
                     Ok(v) => {
+                        let v = set_ctx(v);
                         o.style = DiffStyle::Unified(v);
                         o.raw_opts.push(a.clone());
                         o.raw_opts.push(n.to_string());
@@ -129,30 +172,48 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 }
             }
         } else if a.starts_with("-U") && a.len() > 2 {
+            if !set_style(1) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             let n = &a[2..];
             match n.parse::<usize>() {
-                Ok(v) => { o.style = DiffStyle::Unified(v); o.raw_opts.push(a.clone()); }
+                Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Unified(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
                 }
             }
         } else if a == "-c" || a == "--context" {
-            o.style = DiffStyle::Context(3);
+            if !set_style(2) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
+            let v = set_ctx(3);
+            o.style = DiffStyle::Context(v);
             o.raw_opts.push(a.clone());
         } else if let Some(n) = a.strip_prefix("--context=") {
+            if !set_style(2) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             match n.parse::<usize>() {
-                Ok(v) => { o.style = DiffStyle::Context(v); o.raw_opts.push(a.clone()); }
+                Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Context(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
                 }
             }
         } else if a == "-C" {
+            if !set_style(2) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             i += 1;
             match args.get(i).map(|s| s.as_str()) {
                 Some(n) => match n.parse::<usize>() {
                     Ok(v) => {
+                        let v = set_ctx(v);
                         o.style = DiffStyle::Context(v);
                         o.raw_opts.push(a.clone());
                         o.raw_opts.push(n.to_string());
@@ -168,9 +229,13 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 }
             }
         } else if a.starts_with("-C") && a.len() > 2 {
+            if !set_style(2) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             let n = &a[2..];
             match n.parse::<usize>() {
-                Ok(v) => { o.style = DiffStyle::Context(v); o.raw_opts.push(a.clone()); }
+                Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Context(v); o.raw_opts.push(a.clone()); }
                 Err(_) => {
                     io.errf(format_args!("diff: invalid context length '{}'\n", n));
                     return 2;
@@ -256,9 +321,17 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             o.left_column = true;
             o.raw_opts.push(a.clone());
         } else if a == "-e" || a == "--ed" {
+            if !set_style(3) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             o.style = DiffStyle::Ed;
             o.raw_opts.push(a.clone());
         } else if a == "-y" || a == "--side-by-side" {
+            if !set_style(4) {
+                io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                return 2;
+            }
             o.style = DiffStyle::SideBySide;
             o.raw_opts.push(a.clone());
         } else if let Some(n) = a.strip_prefix("--width=") {
@@ -312,14 +385,58 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         } else if a.starts_with("-x") && a.len() > 2 {
             o.excludes.push(crate::pattern::compile_str(&a[2..]));
             o.raw_opts.push(a.clone());
-        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") && a.chars().skip(1).all(|c| "ucqrNsawbiBEZpey".contains(c)) {
+        } else if let Some(sf) = a.strip_prefix("--starting-file=") {
+            o.starting_file = Some(sf.to_string());
             o.raw_opts.push(a.clone());
-            for c in a.chars().skip(1) {
+        } else if a == "-S" || a == "--starting-file" {
+            i += 1;
+            let Some(v) = args.get(i) else {
+                crate::applets::err_opt_arg(io, "diff", a);
+                return 2;
+            };
+            o.starting_file = Some(v.clone());
+            o.raw_opts.push(a.clone());
+            o.raw_opts.push(v.clone());
+        } else if a.starts_with("-S") && a.len() > 2 {
+            o.starting_file = Some(a[2..].to_string());
+            o.raw_opts.push(a.clone());
+        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            let bs = a.as_bytes();
+            let mut k = 1;
+            let mut pushed_raw = false;
+            while k < bs.len() {
+                let c = bs[k] as char;
                 match c {
-                    'u' => o.style = DiffStyle::Unified(3),
-                    'c' => o.style = DiffStyle::Context(3),
-                    'e' => o.style = DiffStyle::Ed,
-                    'y' => o.style = DiffStyle::SideBySide,
+                    'u' => {
+                        if !set_style(1) {
+                            io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                            return 2;
+                        }
+                        let v = set_ctx(3);
+                        o.style = DiffStyle::Unified(v);
+                    }
+                    'c' => {
+                        if !set_style(2) {
+                            io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                            return 2;
+                        }
+                        let v = set_ctx(3);
+                        o.style = DiffStyle::Context(v);
+                    }
+                    'e' => {
+                        if !set_style(3) {
+                            io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                            return 2;
+                        }
+                        o.style = DiffStyle::Ed;
+                    }
+                    'y' => {
+                        if !set_style(4) {
+                            io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                            return 2;
+                        }
+                        o.style = DiffStyle::SideBySide;
+                    }
                     'q' => o.brief = true,
                     's' => o.report_identical = true,
                     'r' => o.recursive = true,
@@ -331,9 +448,64 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     'B' => o.ignore_blank = true,
                     'E' => o.ignore_tab_expansion = true,
                     'Z' => o.ignore_trailing_space = true,
-                    'p' => o.show_c_func = true,
-                    _ => {}
+                    'p' => { o.show_c_func = true; show_func_pat = None; }
+                    'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'S' => {
+                        o.raw_opts.push(a.clone());
+                        pushed_raw = true;
+                        let val: String = if k + 1 < bs.len() {
+                            a[k + 1..].to_string()
+                        } else {
+                            i += 1;
+                            let Some(v) = args.get(i) else {
+                                io.errf(format_args!("diff: option requires an argument -- '{}'\n", c));
+                                return 2;
+                            };
+                            o.raw_opts.push(v.clone());
+                            v.clone()
+                        };
+                        match c {
+                            'U' => {
+                                if !set_style(1) {
+                                    io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                                    return 2;
+                                }
+                                match val.parse::<usize>() {
+                                    Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Unified(v); }
+                                    Err(_) => { io.errf(format_args!("diff: invalid context length '{}'\n", val)); return 2; }
+                                }
+                            }
+                            'C' => {
+                                if !set_style(2) {
+                                    io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
+                                    return 2;
+                                }
+                                match val.parse::<usize>() {
+                                    Ok(v) => { let v = set_ctx(v); o.style = DiffStyle::Context(v); }
+                                    Err(_) => { io.errf(format_args!("diff: invalid context length '{}'\n", val)); return 2; }
+                                }
+                            }
+                            'W' => match val.parse::<usize>() {
+                                Ok(v) if v > 0 => o.width = v,
+                                _ => { io.errf(format_args!("diff: invalid width '{}'\n", val)); return 2; }
+                            },
+                            'L' => o.labels.push(val),
+                            'I' => ignore_re_pats.push(val),
+                            'F' => { o.show_c_func = false; show_func_pat = Some(val); }
+                            'x' => o.excludes.push(crate::pattern::compile_str(&val)),
+                            'S' => o.starting_file = Some(val),
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => {
+                        crate::applets::err_unrec_opt(io, "diff", a);
+                        return 2;
+                    }
                 }
+                k += 1;
+            }
+            if !pushed_raw {
+                o.raw_opts.push(a.clone());
             }
         } else if a.starts_with('-') && a != "-" {
             crate::applets::err_unrec_opt(io, "diff", a);
@@ -363,6 +535,10 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             }
         }
     }
+    if o.labels.len() > 2 {
+        io.err("diff: too many file label options\n");
+        return 2;
+    }
     if files.len() != 2 {
         io.err(if files.len() < 2 { "diff: missing operand\n" } else { "diff: extra operand\n" });
         return 2;
@@ -381,20 +557,32 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
 fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>, top: bool) -> i32 {
     let pa = crate::path::resolve(cwd, a);
     let pb = crate::path::resolve(cwd, b);
-    let (da, db) = (a != "-" && pa.is_dir(), b != "-" && pb.is_dir());
+    let (da, db) = (!is_dev_stdin(a) && pa.is_dir(), !is_dev_stdin(b) && pb.is_dir());
     if da && db {
         return diff_dirs(a, b, &pa, &pb, o, io, cwd, out);
     }
     // `diff file dir` compares with dir/file
     let (a, b) = if da && !db {
-        let base = Path::new(b).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let base = pb
+            .file_name()
+            .map(|s| crate::shell::encode_raw_bytes(s.to_string_lossy().as_bytes()))
+            .unwrap_or_default();
         (join_slash(a, &base), b.to_string())
     } else if db && !da {
-        let base = Path::new(a).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let base = pa
+            .file_name()
+            .map(|s| crate::shell::encode_raw_bytes(s.to_string_lossy().as_bytes()))
+            .unwrap_or_default();
         (a.to_string(), join_slash(b, &base))
     } else {
         (a.to_string(), b.to_string())
     };
+    if is_dev_stdin(&a) && is_dev_stdin(&b) {
+        if o.report_identical {
+            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+        }
+        return 0;
+    }
     // Streaming constant-memory fastpath for `diff -q` (files or one stdin `-`, with or without normalization).
     let has_norm = o.strip_trailing_cr
         || o.ignore_tab_expansion
@@ -405,12 +593,6 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         || o.ignore_blank
         || !o.ignore_re.is_empty();
     if o.brief && o.ignore_re.is_empty() {
-        if a == "-" && b == "-" {
-            if o.report_identical {
-                let _ = writeln!(out, "Files {} and {} are identical", a, b);
-            }
-            return 0;
-        }
         if !has_norm {
             if let Some(rc) = brief_files_fast(&a, &b, o, io, cwd, out) {
                 if rc == 0 && o.report_identical {
@@ -520,7 +702,10 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
             context_diff(&script, &ignored, &la, &lb, ctx, o.show_c_func, o.show_func_re.as_ref(), out);
         }
         DiffStyle::Ed => {
-            ed_diff(&script, &ignored, &la, &lb, out);
+            if ed_diff(&script, &ignored, &la, &lb, out) {
+                io.errf(format_args!("diff: {}: No newline at end of file\n", b));
+                return 2;
+            }
         }
         DiffStyle::SideBySide => {
             side_by_side(&script, &ignored, &la, &lb, o.width, o.suppress_common, o.left_column, out);
@@ -539,21 +724,28 @@ enum DirTask {
         sb: String,
         pa: PathBuf,
         pb: PathBuf,
+        size_a: Option<u64>,
+        size_b: Option<u64>,
     },
 }
 
-fn read_dir_typed(p: &Path) -> Vec<(String, bool)> {
-    let mut v: Vec<(String, bool)> = std::fs::read_dir(p)
+fn read_dir_typed(p: &Path) -> Vec<(String, bool, Option<u64>)> {
+    let mut v: Vec<(String, bool, Option<u64>)> = std::fs::read_dir(p)
         .map(|r| {
             r.filter_map(|e| e.ok())
                 .map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    let is_dir = match e.file_type() {
-                        Ok(ft) if ft.is_dir() => true,
-                        Ok(ft) if ft.is_file() => false,
-                        _ => e.path().is_dir(),
+                    let (is_dir, len) = match e.file_type() {
+                        Ok(ft) if ft.is_dir() => (true, None),
+                        Ok(ft) if ft.is_file() => (false, e.metadata().ok().map(|m| m.len())),
+                        _ => {
+                            let md = e.path().metadata().ok();
+                            let d = md.as_ref().is_some_and(|m| m.is_dir());
+                            let l = md.filter(|m| m.is_file()).map(|m| m.len());
+                            (d, l)
+                        }
                     };
-                    (name, is_dir)
+                    (name, is_dir, len)
                 })
                 .collect()
         })
@@ -565,7 +757,7 @@ fn read_dir_typed(p: &Path) -> Vec<(String, bool)> {
 #[inline(never)]
 fn collect_dir_one_side(a: &str, b: &str, dir_path: &Path, a_exists: bool, o: &Opts, tasks: &mut Vec<DirTask>) {
     let entries = read_dir_typed(dir_path);
-    for (n, is_dir) in entries {
+    for (n, is_dir, len) in entries {
         if o.excludes.iter().any(|p| p.matches(&n)) {
             continue;
         }
@@ -577,21 +769,24 @@ fn collect_dir_one_side(a: &str, b: &str, dir_path: &Path, a_exists: bool, o: &O
                 collect_dir_one_side(&sa, &sb, &sub, a_exists, o, tasks);
             }
         } else {
-            let (pa, pb) = if a_exists {
-                (sub, PathBuf::new())
+            let (pa, pb, size_a, size_b) = if a_exists {
+                (sub, PathBuf::new(), len, Some(0))
             } else {
-                (PathBuf::new(), sub)
+                (PathBuf::new(), sub, Some(0), len)
             };
-            tasks.push(DirTask::CompareFiles { sa, sb, pa, pb });
+            tasks.push(DirTask::CompareFiles { sa, sb, pa, pb, size_a, size_b });
         }
     }
 }
 
 #[inline(never)]
-fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, tasks: &mut Vec<DirTask>) {
+fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level: bool, tasks: &mut Vec<DirTask>) {
     let ea = read_dir_typed(pa);
     let eb = read_dir_typed(pb);
     let (mut ia, mut ib) = (0usize, 0usize);
+    let skip_start = |n: &str| -> bool {
+        top_level && o.starting_file.as_deref().is_some_and(|sf| n < sf)
+    };
     while ia < ea.len() || ib < eb.len() {
         let ord = match (ea.get(ia), eb.get(ib)) {
             (Some(xa), Some(xb)) => xa.0.cmp(&xb.0),
@@ -601,9 +796,9 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, tasks: &m
         };
         match ord {
             std::cmp::Ordering::Less => {
-                let (ref n, is_dir) = ea[ia];
+                let (ref n, is_dir, len) = ea[ia];
                 ia += 1;
-                if o.excludes.iter().any(|p| p.matches(n)) {
+                if skip_start(n) || o.excludes.iter().any(|p| p.matches(n)) {
                     continue;
                 }
                 if o.new_file {
@@ -617,16 +812,16 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, tasks: &m
                             tasks.push(DirTask::Emit(1, format!("Only in {}: {}", a.trim_end_matches('/'), n)));
                         }
                     } else {
-                        tasks.push(DirTask::CompareFiles { sa, sb, pa: sub, pb: pb.join(n) });
+                        tasks.push(DirTask::CompareFiles { sa, sb, pa: sub, pb: pb.join(n), size_a: len, size_b: Some(0) });
                     }
                 } else {
                     tasks.push(DirTask::Emit(1, format!("Only in {}: {}", a.trim_end_matches('/'), n)));
                 }
             }
             std::cmp::Ordering::Greater => {
-                let (ref n, is_dir) = eb[ib];
+                let (ref n, is_dir, len) = eb[ib];
                 ib += 1;
-                if o.excludes.iter().any(|p| p.matches(n)) {
+                if skip_start(n) || o.excludes.iter().any(|p| p.matches(n)) {
                     continue;
                 }
                 if o.new_file {
@@ -640,25 +835,25 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, tasks: &m
                             tasks.push(DirTask::Emit(1, format!("Only in {}: {}", b.trim_end_matches('/'), n)));
                         }
                     } else {
-                        tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: sub });
+                        tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: sub, size_a: Some(0), size_b: len });
                     }
                 } else {
                     tasks.push(DirTask::Emit(1, format!("Only in {}: {}", b.trim_end_matches('/'), n)));
                 }
             }
             std::cmp::Ordering::Equal => {
-                let (ref n, xa) = ea[ia];
-                let xb = eb[ib].1;
+                let (ref n, xa, la) = ea[ia];
+                let (_, xb, lb) = (&eb[ib].0, eb[ib].1, eb[ib].2);
                 ia += 1;
                 ib += 1;
-                if o.excludes.iter().any(|p| p.matches(n)) {
+                if skip_start(n) || o.excludes.iter().any(|p| p.matches(n)) {
                     continue;
                 }
                 let sa = join_slash(a, n);
                 let sb = join_slash(b, n);
                 if xa && xb {
                     if o.recursive {
-                        collect_dir_tasks(&sa, &sb, &pa.join(n), &pb.join(n), o, tasks);
+                        collect_dir_tasks(&sa, &sb, &pa.join(n), &pb.join(n), o, false, tasks);
                     } else {
                         tasks.push(DirTask::Emit(0, format!("Common subdirectories: {} and {}", sa, sb)));
                     }
@@ -674,7 +869,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, tasks: &m
                         ),
                     ));
                 } else {
-                    tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: pb.join(n) });
+                    tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: pb.join(n), size_a: la, size_b: lb });
                 }
             }
         }
@@ -702,6 +897,8 @@ fn diff_file_pair_disk(
     b: &str,
     pa: &Path,
     pb: &Path,
+    size_a: Option<u64>,
+    size_b: Option<u64>,
     o: &Opts,
     cwd: &Path,
     out: &mut Vec<u8>,
@@ -718,6 +915,18 @@ fn diff_file_pair_disk(
         || o.ignore_blank
         || !o.ignore_re.is_empty();
     if o.brief && !has_norm {
+        if let (Some(la), Some(lb)) = (size_a, size_b) {
+            if la != lb {
+                let _ = writeln!(out, "Files {} and {} differ", a, b);
+                return 1;
+            }
+            if la == 0 {
+                if o.report_identical {
+                    let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                }
+                return 0;
+            }
+        }
         let (mut fa, a_miss) = match open_disk_brief(pa, o.new_file) {
             Ok(f) => (f, false),
             Err((_, e)) => {
@@ -736,18 +945,20 @@ fn diff_file_pair_disk(
                 return 2;
             }
         };
-        if let (Some(ref f1), Some(ref f2)) = (&fa, &fb) {
-            if let (Ok(m1), Ok(m2)) = (f1.metadata(), f2.metadata()) {
-                if m1.is_file() && m2.is_file() {
-                    if m1.len() != m2.len() {
-                        let _ = writeln!(out, "Files {} and {} differ", a, b);
-                        return 1;
-                    }
-                    if m1.len() == 0 {
-                        if o.report_identical {
-                            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+        if size_a.is_none() || size_b.is_none() {
+            if let (Some(ref f1), Some(ref f2)) = (&fa, &fb) {
+                if let (Ok(m1), Ok(m2)) = (f1.metadata(), f2.metadata()) {
+                    if m1.is_file() && m2.is_file() {
+                        if m1.len() != m2.len() {
+                            let _ = writeln!(out, "Files {} and {} differ", a, b);
+                            return 1;
                         }
-                        return 0;
+                        if m1.len() == 0 {
+                            if o.report_identical {
+                                let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                            }
+                            return 0;
+                        }
                     }
                 }
             }
@@ -891,7 +1102,10 @@ fn diff_file_pair_disk(
             context_diff(&script, &ignored, &la, &lb, ctx, o.show_c_func, o.show_func_re.as_ref(), out);
         }
         DiffStyle::Ed => {
-            ed_diff(&script, &ignored, &la, &lb, out);
+            if ed_diff(&script, &ignored, &la, &lb, out) {
+                let _ = writeln!(err, "diff: {}: No newline at end of file", b);
+                return 2;
+            }
         }
         DiffStyle::SideBySide => {
             side_by_side(&script, &ignored, &la, &lb, o.width, o.suppress_common, o.left_column, out);
@@ -906,7 +1120,7 @@ fn diff_file_pair_disk(
 #[inline(never)]
 fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> i32 {
     let mut tasks = Vec::new();
-    collect_dir_tasks(a, b, pa, pb, o, &mut tasks);
+    collect_dir_tasks(a, b, pa, pb, o, true, &mut tasks);
     let cmp_indices: Vec<usize> = tasks
         .iter()
         .enumerate()
@@ -924,9 +1138,9 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                     out.extend_from_slice(line.as_bytes());
                     out.push(b'\n');
                 }
-                DirTask::CompareFiles { sa, sb, pa, pb } => {
+                DirTask::CompareFiles { sa, sb, pa, pb, size_a, size_b } => {
                     err.clear();
-                    let rc = diff_file_pair_disk(&sa, &sb, &pa, &pb, o, cwd, out, &mut err, &mut ba, &mut bb);
+                    let rc = diff_file_pair_disk(&sa, &sb, &pa, &pb, size_a, size_b, o, cwd, out, &mut err, &mut ba, &mut bb);
                     st = st.max(rc);
                     if !err.is_empty() {
                         io.err(&String::from_utf8_lossy(&err));
@@ -958,10 +1172,10 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                         break;
                     }
                     let tidx = cmp_ref[wi];
-                    if let DirTask::CompareFiles { ref sa, ref sb, ref pa, ref pb } = tasks_ref[tidx] {
+                    if let DirTask::CompareFiles { ref sa, ref sb, ref pa, ref pb, size_a, size_b } = tasks_ref[tidx] {
                         let mut lo = Vec::new();
                         let mut le = Vec::new();
-                        let rc = diff_file_pair_disk(sa, sb, pa, pb, o, cwd, &mut lo, &mut le, &mut ba, &mut bb);
+                        let rc = diff_file_pair_disk(sa, sb, pa, pb, size_a, size_b, o, cwd, &mut lo, &mut le, &mut ba, &mut bb);
                         local.push((tidx, rc, lo, le));
                     }
                 }
@@ -1010,7 +1224,7 @@ fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, m
         let _ = writeln!(out, "{}\t1970-01-01 00:00:00.000000000 +0000", p);
         return;
     }
-    let t = if p == "-" {
+    let t = if is_dev_stdin(p) {
         std::time::SystemTime::now()
     } else {
         std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now())
@@ -1024,7 +1238,7 @@ fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, m
 
 #[inline(never)]
 fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Option<std::fs::File>, (bool, String)> {
-    if p == "-" {
+    if is_dev_stdin(p) {
         return match io.fds[0].as_deref() {
             Some(f) => f.try_clone().map(Some).map_err(|e| (false, crate::shell::io_err_text(&e))),
             None => Ok(None),
@@ -1040,14 +1254,14 @@ fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Optio
 #[inline(never)]
 fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
     let (mut fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && a != "-"; (f, miss) }
+        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(a); (f, miss) }
         Err((_, e)) => {
             io.errf(format_args!("diff: {}: {}\n", a, e));
             return Some(2);
         }
     };
     let (mut fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && b != "-"; (f, miss) }
+        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(b); (f, miss) }
         Err((_, e)) => {
             if a_miss {
                 io.errf(format_args!("diff: {}: No such file or directory\n", a));
@@ -1101,14 +1315,14 @@ fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut V
 fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
     use std::io::BufRead;
     let (fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && a != "-"; (f, miss) }
+        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(a); (f, miss) }
         Err((_, e)) => {
             io.errf(format_args!("diff: {}: {}\n", a, e));
             return Some(2);
         }
     };
     let (fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && b != "-"; (f, miss) }
+        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(b); (f, miss) }
         Err((_, e)) => {
             if a_miss {
                 io.errf(format_args!("diff: {}: No such file or directory\n", a));
@@ -1208,7 +1422,7 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut 
 }
 
 fn read_input(p: &str, io: &Io, cwd: &Path) -> Result<Vec<u8>, (bool, String)> {
-    if p == "-" {
+    if is_dev_stdin(p) {
         let mut v = vec![];
         if let Some(f) = io.fds[0].as_deref() {
             let mut f = f;
@@ -2194,9 +2408,10 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out
 }
 
 #[inline(never)]
-fn ed_diff(script: &[Edit], ignored: &[bool], _a: &[Line<'_>], b: &[Line<'_>], out: &mut Vec<u8>) {
+fn ed_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out: &mut Vec<u8>) -> bool {
     // Collect non-ignored hunks with 1-based a-side positions, then emit in reverse order.
     let mut hunks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut incomplete = false;
     let mut i = 0;
     let mut na = 0usize;
     while i < script.len() {
@@ -2209,18 +2424,28 @@ fn ed_diff(script: &[Edit], ignored: &[bool], _a: &[Line<'_>], b: &[Line<'_>], o
                 let mut del_cnt = 0usize;
                 let mut ins = Vec::new();
                 let mut all_ignored = true;
+                let mut hunk_no_nl = false;
                 while i < script.len() && !matches!(script[i], Edit::Eq(..)) {
                     if !ignored[i] {
                         all_ignored = false;
                     }
                     match script[i] {
-                        Edit::Del(_) => del_cnt += 1,
-                        Edit::Ins(y) => ins.push(y),
+                        Edit::Del(x) => {
+                            if a[x].no_nl { hunk_no_nl = true; }
+                            del_cnt += 1;
+                        }
+                        Edit::Ins(y) => {
+                            if b[y].no_nl { hunk_no_nl = true; }
+                            ins.push(y);
+                        }
                         Edit::Eq(..) => {}
                     }
                     i += 1;
                 }
                 if !all_ignored {
+                    if hunk_no_nl {
+                        incomplete = true;
+                    }
                     hunks.push((na, del_cnt, ins));
                 }
                 na += del_cnt;
@@ -2264,6 +2489,7 @@ fn ed_diff(script: &[Edit], ignored: &[bool], _a: &[Line<'_>], b: &[Line<'_>], o
             idx += 1;
         }
     }
+    incomplete
 }
 
 #[inline(never)]

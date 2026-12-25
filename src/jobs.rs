@@ -122,7 +122,11 @@ impl Entry {
                 }
             }
             Kind::Child(c) => {
-                let st = c.wait().map(crate::proc::status_code).unwrap_or(1);
+                #[cfg(windows)]
+                let r = c.wait_bg();
+                #[cfg(not(windows))]
+                let r = c.wait();
+                let st = r.map(crate::proc::status_code).unwrap_or(1);
                 crate::proc::unregister(c.id());
                 st
             }
@@ -179,8 +183,7 @@ impl Table {
         self.done.retain(|e| e.0 != pid);
     }
 
-    pub fn wait_all(&mut self) {
-        for mut job in self.list.drain(..) { job.finish(); }
+    pub fn clear_done(&mut self) {
         self.done.clear();
     }
 
@@ -240,7 +243,13 @@ pub fn signal_pid(pid: u32, sig: i32) -> bool {
         }
         let mut code: u32 = 0;
         let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
-        let ok = if sig == 0 { alive } else { alive && TerminateProcess(h, 128 + sig as u32) != 0 };
+        let ok = if sig == 0 {
+            alive
+        } else if alive && sig != 9 && crate::proc::try_soft_signal(pid, sig) {
+            true
+        } else {
+            alive && TerminateProcess(h, 128 + sig as u32) != 0
+        };
         CloseHandle(h);
         ok
     }
@@ -327,6 +336,7 @@ fn part_src(p: &WordPart, out: &mut String) {
             out.push_str(t);
             out.push('\'');
         }
+        WordPart::ExtQuote(raw, _) => out.push_str(raw),
         WordPart::DQ(v) => {
             out.push('"');
             for x in v {

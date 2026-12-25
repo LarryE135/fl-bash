@@ -8,6 +8,7 @@
 //!   remember it; on timeout / SIGINT / SIGTERM we SIGKILL each group.
 use std::io;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[cfg(not(windows))]
@@ -22,6 +23,297 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::System::JobObjects as job;
 
 static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Bitmask of signals currently ignored by `trap '' SIG` (bit `sig`).
+static IGNORED_SIGS: AtomicU64 = AtomicU64::new(0);
+/// True once the shell has installed an `EXIT` or catchable signal trap.
+static HAS_TRAP: AtomicBool = AtomicBool::new(false);
+/// PID of the active foreground child process (used on Unix to interrupt a waited child on trapped signals).
+static FG_CHILD_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(unix)]
+static UNIX_PENDING_SIGS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_has_trap(has: bool) {
+    HAS_TRAP.store(has, Ordering::Release);
+}
+
+pub(crate) fn set_sig_ignored(sig: i32, ignored: bool) {
+    if (1..=63).contains(&sig) {
+        let bit = 1u64 << (sig as u32);
+        if ignored {
+            IGNORED_SIGS.fetch_or(bit, Ordering::SeqCst);
+        } else {
+            IGNORED_SIGS.fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) fn set_fg_child(pid: u32) {
+    FG_CHILD_PID.store(pid, Ordering::Release);
+}
+
+#[cfg(windows)]
+mod win_sig {
+    use std::ffi::c_void;
+    use std::ptr::null;
+    use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcessId, OpenEventW, ResetEvent, SetEvent,
+    };
+
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const FILE_MAP_RW: u32 = 0x0006; // FILE_MAP_WRITE | FILE_MAP_READ
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+
+    extern "system" {
+        fn CreateFileMappingW(
+            hfile: HANDLE,
+            attrs: *const c_void,
+            protect: u32,
+            max_high: u32,
+            max_low: u32,
+            name: *const u16,
+        ) -> HANDLE;
+        fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
+        fn MapViewOfFile(
+            mapping: HANDLE,
+            access: u32,
+            off_high: u32,
+            off_low: u32,
+            bytes: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(addr: *const c_void) -> i32;
+    }
+
+    static SIG_EVT: AtomicIsize = AtomicIsize::new(0);
+    static SIG_MAP: AtomicIsize = AtomicIsize::new(0);
+    static SIG_VIEW: AtomicUsize = AtomicUsize::new(0);
+
+    fn wide_name(prefix: &str, pid: u32) -> Vec<u16> {
+        let mut s = String::with_capacity(prefix.len() + 12);
+        s.push_str(prefix);
+        use std::fmt::Write as _;
+        let _ = write!(s, "{}", pid);
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    pub(crate) fn init() {
+        if SIG_EVT.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let mname = wide_name("Local\\flash-sh-sig-", pid);
+            let map = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                null(),
+                PAGE_READWRITE,
+                0,
+                8,
+                mname.as_ptr(),
+            );
+            if map.is_null() {
+                return;
+            }
+            let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 8);
+            if view.is_null() {
+                CloseHandle(map);
+                return;
+            }
+            *(view as *mut u64) = 0;
+            let ename = wide_name("Local\\flash-sh-evt-", pid);
+            let evt = CreateEventW(null(), 1, 0, ename.as_ptr());
+            if evt.is_null() {
+                UnmapViewOfFile(view);
+                CloseHandle(map);
+                return;
+            }
+            SIG_MAP.store(map as isize, Ordering::Release);
+            SIG_VIEW.store(view as usize, Ordering::Release);
+            SIG_EVT.store(evt as isize, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn send(pid: u32, sig: i32) -> bool {
+        if !(1..=63).contains(&sig) || sig == 9 {
+            return false;
+        }
+        unsafe {
+            let ename = wide_name("Local\\flash-sh-evt-", pid);
+            let evt = OpenEventW(EVENT_MODIFY_STATE, 0, ename.as_ptr());
+            if evt.is_null() {
+                return false;
+            }
+            let mname = wide_name("Local\\flash-sh-sig-", pid);
+            let map = OpenFileMappingW(FILE_MAP_RW, 0, mname.as_ptr());
+            if map.is_null() {
+                CloseHandle(evt);
+                return false;
+            }
+            let view = MapViewOfFile(map, FILE_MAP_RW, 0, 0, 8);
+            if view.is_null() {
+                CloseHandle(map);
+                CloseHandle(evt);
+                return false;
+            }
+            (*(view as *const AtomicU64)).fetch_or(1u64 << (sig as u32), Ordering::SeqCst);
+            UnmapViewOfFile(view);
+            CloseHandle(map);
+            SetEvent(evt);
+            CloseHandle(evt);
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) fn event_handle() -> HANDLE {
+        SIG_EVT.load(Ordering::Acquire) as HANDLE
+    }
+
+    #[inline]
+    fn mask() -> Option<&'static AtomicU64> {
+        let p = SIG_VIEW.load(Ordering::Acquire);
+        if p == 0 { None } else { Some(unsafe { &*(p as *const AtomicU64) }) }
+    }
+
+    #[inline]
+    pub(crate) fn has_pending() -> bool {
+        mask().is_some_and(|m| m.load(Ordering::Acquire) != 0)
+    }
+
+    pub(crate) fn peek_unignored(ignored: u64) -> Option<i32> {
+        let m = mask()?;
+        loop {
+            let cur = m.load(Ordering::Acquire);
+            if cur == 0 {
+                let evt = event_handle();
+                if !evt.is_null() {
+                    unsafe { ResetEvent(evt) };
+                    if m.load(Ordering::SeqCst) != 0 {
+                        unsafe { SetEvent(evt) };
+                        continue;
+                    }
+                }
+                return None;
+            }
+            let active = cur & !ignored;
+            if active != 0 {
+                return Some(active.trailing_zeros() as i32);
+            }
+            // Only ignored signals are set: clear them and reset event if empty.
+            let prev = m.fetch_and(!cur, Ordering::SeqCst);
+            if (prev & !cur) == 0 {
+                let evt = event_handle();
+                if !evt.is_null() {
+                    unsafe { ResetEvent(evt) };
+                    if m.load(Ordering::SeqCst) != 0 {
+                        unsafe { SetEvent(evt) };
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_pending() -> Option<i32> {
+        let m = mask()?;
+        loop {
+            let cur = m.load(Ordering::Acquire);
+            if cur == 0 {
+                let evt = event_handle();
+                if !evt.is_null() {
+                    unsafe { ResetEvent(evt) };
+                    if m.load(Ordering::SeqCst) != 0 {
+                        unsafe { SetEvent(evt) };
+                        continue;
+                    }
+                }
+                return None;
+            }
+            let sig = cur.trailing_zeros() as i32;
+            let bit = 1u64 << (sig as u32);
+            let prev = m.fetch_and(!bit, Ordering::SeqCst);
+            if (prev & bit) != 0 {
+                if (prev & !bit) == 0 {
+                    let evt = event_handle();
+                    if !evt.is_null() {
+                        unsafe { ResetEvent(evt) };
+                        if m.load(Ordering::SeqCst) != 0 {
+                            unsafe { SetEvent(evt) };
+                        }
+                    }
+                }
+                return Some(sig);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn try_soft_signal(pid: u32, sig: i32) -> bool {
+    win_sig::send(pid, sig)
+}
+
+#[cfg(windows)]
+pub(crate) fn sig_event_handle() -> windows_sys::Win32::Foundation::HANDLE {
+    win_sig::event_handle()
+}
+
+#[inline]
+pub(crate) fn has_pending_signal() -> bool {
+    #[cfg(windows)]
+    {
+        win_sig::has_pending()
+    }
+    #[cfg(unix)]
+    {
+        UNIX_PENDING_SIGS.load(Ordering::Acquire) != 0
+    }
+}
+
+pub(crate) fn peek_unignored_signal() -> Option<i32> {
+    let ign = IGNORED_SIGS.load(Ordering::Acquire);
+    #[cfg(windows)]
+    {
+        win_sig::peek_unignored(ign)
+    }
+    #[cfg(unix)]
+    {
+        let cur = UNIX_PENDING_SIGS.load(Ordering::Acquire);
+        let active = cur & !ign;
+        if active != 0 {
+            Some(active.trailing_zeros() as i32)
+        } else {
+            if cur != 0 {
+                UNIX_PENDING_SIGS.fetch_and(!cur, Ordering::SeqCst);
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn take_pending_signal() -> Option<i32> {
+    #[cfg(windows)]
+    {
+        win_sig::take_pending()
+    }
+    #[cfg(unix)]
+    {
+        loop {
+            let cur = UNIX_PENDING_SIGS.load(Ordering::Acquire);
+            if cur == 0 {
+                return None;
+            }
+            let sig = cur.trailing_zeros() as i32;
+            let bit = 1u64 << (sig as u32);
+            if (UNIX_PENDING_SIGS.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
+                return Some(sig);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 static JOB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -129,6 +421,23 @@ unsafe fn errno_ptr() -> Option<*mut libc::c_int> {
 
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
+    if (1..=63).contains(&sig) && HAS_TRAP.load(Ordering::Acquire) {
+        let bit = 1u64 << (sig as u32);
+        if (IGNORED_SIGS.load(Ordering::Acquire) & bit) != 0 {
+            return;
+        }
+        UNIX_PENDING_SIGS.fetch_or(bit, Ordering::SeqCst);
+        let fg = FG_CHILD_PID.load(Ordering::Acquire);
+        if fg > 1 && fg <= i32::MAX as u32 {
+            unsafe {
+                if OWN_GROUPS.load(Ordering::Acquire) {
+                    libc::kill(-(fg as i32), sig);
+                }
+                libc::kill(fg as i32, sig);
+            }
+        }
+        return;
+    }
     if !SIG_THREAD_UP.load(std::sync::atomic::Ordering::SeqCst) {
         // no child process was ever started, so there is nothing to kill: leave right here
         // (async-signal-safe), with the same status the helper thread would use
@@ -203,6 +512,7 @@ pub fn init() {
     }
     #[cfg(windows)]
     unsafe {
+        win_sig::init();
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
         // The Job Object is created lazily, just before the first child process (ensure_job):
         // a script that never starts one does not pay for three kernel calls at startup.
@@ -323,6 +633,9 @@ pub(crate) fn signal(child: &Child, sig: i32) {
     }
     #[cfg(windows)]
     unsafe {
+        if sig != 9 && try_soft_signal(child.id(), sig) {
+            return;
+        }
         let code = 128 + sig as u32;
         if let Some(tree) = &child.tree {
             if job::TerminateJobObject(tree.job.as_raw_handle(), code) != 0 {
@@ -348,15 +661,17 @@ pub(crate) fn signal(child: &Child, sig: i32) {
 
 #[cfg(windows)]
 impl CommandTree {
-    fn prepare(kind: CommandKind) -> io::Result<Option<Self>> {
+    fn prepare(kind: CommandKind, keep_desc_override: Option<bool>) -> io::Result<Option<Self>> {
         // Thread-backed `cmd &` also waits synchronously. Only a background
         // `timeout` needs its own job, and only for explicit expiry.
         // Setting `FLASH_SH_KEEP_DESCENDANTS=1` opts out of reaping surviving
         // grandchildren when a foreground external command exits.
-        let keep_desc = matches!(
-            std::env::var_os("FLASH_SH_KEEP_DESCENDANTS").as_deref(),
-            Some(v) if v == "1"
-        );
+        let keep_desc = keep_desc_override.unwrap_or_else(|| {
+            matches!(
+                std::env::var_os("FLASH_SH_KEEP_DESCENDANTS").as_deref(),
+                Some(v) if v == "1"
+            )
+        });
         let reap_on_exit = crate::jobs::current().is_none() && !keep_desc;
         if matches!(kind, CommandKind::Background)
             || (!reap_on_exit && !matches!(kind, CommandKind::Timeout))
@@ -373,6 +688,11 @@ impl CommandTree {
             return Err(io::Error::last_os_error());
         }
         Ok(Some(Self { job, reap_on_exit }))
+    }
+
+    fn terminate_now(self, code: u32) {
+        let _ = Self::set_limits(&self.job, true);
+        let _ = unsafe { job::TerminateJobObject(self.job.as_raw_handle(), code) };
     }
 
     /// After saving the root status, before any pipeline / substitution join.

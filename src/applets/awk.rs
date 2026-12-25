@@ -98,24 +98,16 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         }
         if ch == '"' {
             let mut s = String::new();
+            let mut raw_bytes: Vec<u8> = Vec::new();
             i += 1;
             while i < c.len() && c[i] != '"' {
+                if c[i] == '\n' {
+                    return Err("unterminated string".into());
+                }
                 if c[i] == '\\' && i + 1 < c.len() {
                     i += 1;
                     let e = c[i];
                     match e {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'r' => s.push('\r'),
-                        '\\' => s.push('\\'),
-                        '"' => s.push('"'),
-                        '/' => s.push('/'),
-                        'a' => s.push('\x07'),
-                        'b' => s.push('\x08'),
-                        'f' => s.push('\x0c'),
-                        'v' => s.push('\x0b'),
-                        '&' => s.push('&'),
-                        '\n' => {}
                         'x' => {
                             let mut v = 0u32;
                             let mut k = 0;
@@ -129,8 +121,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                                 }
                             }
                             if k > 0 {
-                                s.push(char::from_u32(v & 0xff).unwrap_or('?'));
+                                raw_bytes.push((v & 0xff) as u8);
                             } else {
+                                if !raw_bytes.is_empty() {
+                                    s.push_str(&bytes_to_awk_str(&raw_bytes));
+                                    raw_bytes.clear();
+                                }
                                 s.push('\\');
                                 s.push('x');
                             }
@@ -144,22 +140,49 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                                 k += 1;
                             }
                             i -= 1;
-                            s.push(char::from_u32(v & 0xff).unwrap_or('?'));
+                            raw_bytes.push((v & 0xff) as u8);
                         }
+                        '\n' => {}
                         other => {
-                            // gawk keeps the backslash for unknown escapes in strings used as regexps
-                            s.push('\\');
-                            s.push(other);
+                            if !raw_bytes.is_empty() {
+                                s.push_str(&bytes_to_awk_str(&raw_bytes));
+                                raw_bytes.clear();
+                            }
+                            match other {
+                                'n' => s.push('\n'),
+                                't' => s.push('\t'),
+                                'r' => s.push('\r'),
+                                '\\' => s.push('\\'),
+                                '"' => s.push('"'),
+                                '/' => s.push('/'),
+                                'a' => s.push('\x07'),
+                                'b' => s.push('\x08'),
+                                'f' => s.push('\x0c'),
+                                'v' => s.push('\x0b'),
+                                '&' => s.push('&'),
+                                _ => {
+                                    // gawk keeps the backslash for unknown escapes in strings used as regexps
+                                    s.push('\\');
+                                    s.push(other);
+                                }
+                            }
                         }
                     }
                     i += 1;
                     continue;
+                }
+                if !raw_bytes.is_empty() {
+                    s.push_str(&bytes_to_awk_str(&raw_bytes));
+                    raw_bytes.clear();
                 }
                 s.push(c[i]);
                 i += 1;
             }
             if i >= c.len() {
                 return Err("unterminated string".into());
+            }
+            if !raw_bytes.is_empty() {
+                s.push_str(&bytes_to_awk_str(&raw_bytes));
             }
             i += 1;
             out.push(Tok::Str(s));
@@ -414,6 +437,10 @@ struct Parser {
     regexes: Vec<String>,
     no_gt: usize,
     no_in: usize,
+    block_ctx: u8, // 0 = rule/func, 1 = BEGIN/END/ENDFILE, 2 = BEGINFILE
+    in_func: bool,
+    loop_depth: usize,
+    switch_depth: usize,
 }
 
 type PResult<T> = Result<T, String>;
@@ -474,19 +501,31 @@ impl Parser {
             if self.is_kw("BEGIN") {
                 self.next();
                 self.skip_nl();
-                prog.begin.push(self.block()?);
+                self.block_ctx = 1;
+                let b = self.block()?;
+                self.block_ctx = 0;
+                prog.begin.push(b);
             } else if self.is_kw("BEGINFILE") {
                 self.next();
                 self.skip_nl();
-                prog.beginfile.push(self.block()?);
+                self.block_ctx = 2;
+                let b = self.block()?;
+                self.block_ctx = 0;
+                prog.beginfile.push(b);
             } else if self.is_kw("ENDFILE") {
                 self.next();
                 self.skip_nl();
-                prog.endfile.push(self.block()?);
+                self.block_ctx = 1;
+                let b = self.block()?;
+                self.block_ctx = 0;
+                prog.endfile.push(b);
             } else if self.is_kw("END") {
                 self.next();
                 self.skip_nl();
-                prog.end.push(self.block()?);
+                self.block_ctx = 1;
+                let b = self.block()?;
+                self.block_ctx = 0;
+                prog.end.push(b);
             } else if self.is_kw("function") || self.is_kw("func") {
                 self.next();
                 let name = match self.next() {
@@ -507,7 +546,11 @@ impl Parser {
                 }
                 self.next();
                 self.skip_nl();
-                let body = self.block()?;
+                let prev_in_func = self.in_func;
+                self.in_func = true;
+                let body_res = self.block();
+                self.in_func = prev_in_func;
+                let body = body_res?;
                 let f = Rc::new(Func::new(params, body));
                 if let Some(&idx) = prog.func_idx.get(&name) {
                     prog.funcs[idx].1 = f;
@@ -598,53 +641,58 @@ impl Parser {
                         self.skip_nl();
                         if self.is_op("{") {
                             self.next();
-                            let mut arms: Vec<(Option<SwitchCase>, Vec<Stmt>)> = Vec::new();
-                            self.skip_terms();
-                            while !self.is_op("}") && !matches!(self.peek(), Tok::Eof) {
-                                let label = if matches!(self.peek(), Tok::Name(n) if n == "case") {
-                                    self.next();
-                                    self.skip_nl();
-                                    let pat = match self.next() {
-                                        Tok::Num(n) => SwitchCase::Num(n),
-                                        Tok::Op("-") => match self.next() {
-                                            Tok::Num(n) => SwitchCase::Num(-n),
-                                            t => return Err(format!("syntax error: expected constant after 'case -' near {}", t)),
-                                        },
-                                        Tok::Op("+") => match self.next() {
-                                            Tok::Num(n) => SwitchCase::Num(n),
-                                            t => return Err(format!("syntax error: expected constant after 'case +' near {}", t)),
-                                        },
-                                        Tok::Str(s) => SwitchCase::Str(s),
-                                        Tok::Ere(r) => {
-                                            self.regexes.push(r);
-                                            SwitchCase::Ere(self.regexes.len() - 1)
-                                        }
-                                        t => return Err(format!("syntax error: invalid case value near {}", t)),
-                                    };
-                                    self.skip_nl();
-                                    self.expect_op(":")?;
-                                    Some(pat)
-                                } else if matches!(self.peek(), Tok::Name(n) if n == "default") && matches!(self.peek2(), Tok::Op(":")) {
-                                    self.next();
-                                    self.next();
-                                    None
-                                } else {
-                                    return Err(format!("syntax error in switch near {}", self.peek()));
-                                };
+                            self.switch_depth += 1;
+                            let sw_res: PResult<Vec<(Option<SwitchCase>, Vec<Stmt>)>> = (|| {
+                                let mut arms: Vec<(Option<SwitchCase>, Vec<Stmt>)> = Vec::new();
                                 self.skip_terms();
-                                let mut body = Vec::new();
-                                while !self.is_op("}")
-                                    && !matches!(self.peek(), Tok::Eof)
-                                    && !matches!(self.peek(), Tok::Name(n) if n == "case")
-                                    && !(matches!(self.peek(), Tok::Name(n) if n == "default") && matches!(self.peek2(), Tok::Op(":")))
-                                {
-                                    body.push(self.stmt()?);
+                                while !self.is_op("}") && !matches!(self.peek(), Tok::Eof) {
+                                    let label = if matches!(self.peek(), Tok::Name(n) if n == "case") {
+                                        self.next();
+                                        self.skip_nl();
+                                        let pat = match self.next() {
+                                            Tok::Num(n) => SwitchCase::Num(n),
+                                            Tok::Op("-") => match self.next() {
+                                                Tok::Num(n) => SwitchCase::Num(-n),
+                                                t => return Err(format!("syntax error: expected constant after 'case -' near {}", t)),
+                                            },
+                                            Tok::Op("+") => match self.next() {
+                                                Tok::Num(n) => SwitchCase::Num(n),
+                                                t => return Err(format!("syntax error: expected constant after 'case +' near {}", t)),
+                                            },
+                                            Tok::Str(s) => SwitchCase::Str(s),
+                                            Tok::Ere(r) => {
+                                                self.regexes.push(r);
+                                                SwitchCase::Ere(self.regexes.len() - 1)
+                                            }
+                                            t => return Err(format!("syntax error: invalid case value near {}", t)),
+                                        };
+                                        self.skip_nl();
+                                        self.expect_op(":")?;
+                                        Some(pat)
+                                    } else if matches!(self.peek(), Tok::Name(n) if n == "default") && matches!(self.peek2(), Tok::Op(":")) {
+                                        self.next();
+                                        self.next();
+                                        None
+                                    } else {
+                                        return Err(format!("syntax error in switch near {}", self.peek()));
+                                    };
                                     self.skip_terms();
+                                    let mut body = Vec::new();
+                                    while !self.is_op("}")
+                                        && !matches!(self.peek(), Tok::Eof)
+                                        && !matches!(self.peek(), Tok::Name(n) if n == "case")
+                                        && !(matches!(self.peek(), Tok::Name(n) if n == "default") && matches!(self.peek2(), Tok::Op(":")))
+                                    {
+                                        body.push(self.stmt()?);
+                                        self.skip_terms();
+                                    }
+                                    arms.push((label, body));
                                 }
-                                arms.push((label, body));
-                            }
-                            self.expect_op("}")?;
-                            return Ok(Stmt::Switch(scrut, arms));
+                                self.expect_op("}")?;
+                                Ok(arms)
+                            })();
+                            self.switch_depth -= 1;
+                            return Ok(Stmt::Switch(scrut, sw_res?));
                         }
                     }
                 }
@@ -680,12 +728,17 @@ impl Parser {
                         self.next();
                         return Ok(Stmt::While(c, Box::new(Stmt::Block(vec![]))));
                     }
-                    let b = self.stmt_body()?;
-                    return Ok(Stmt::While(c, Box::new(b)));
+                    self.loop_depth += 1;
+                    let b = self.stmt_body();
+                    self.loop_depth -= 1;
+                    return Ok(Stmt::While(c, Box::new(b?)));
                 }
                 "do" => {
                     self.next();
-                    let b = self.stmt_body()?;
+                    self.loop_depth += 1;
+                    let b = self.stmt_body();
+                    self.loop_depth -= 1;
+                    let b = b?;
                     self.skip_terms();
                     if !self.is_kw("while") {
                         return Err("syntax error: do without while".into());
@@ -709,8 +762,10 @@ impl Parser {
                             self.next();
                             if self.is_op(")") {
                                 self.next();
-                                let b = self.stmt_body()?;
-                                return Ok(Stmt::ForIn(v, a, Box::new(b)));
+                                self.loop_depth += 1;
+                                let b = self.stmt_body();
+                                self.loop_depth -= 1;
+                                return Ok(Stmt::ForIn(v, a, Box::new(b?)));
                             }
                         }
                         self.p = save;
@@ -727,25 +782,39 @@ impl Parser {
                         self.next();
                         return Ok(Stmt::For(init, cond, step, Box::new(Stmt::Block(vec![]))));
                     }
-                    let b = self.stmt_body()?;
-                    return Ok(Stmt::For(init, cond, step, Box::new(b)));
+                    self.loop_depth += 1;
+                    let b = self.stmt_body();
+                    self.loop_depth -= 1;
+                    return Ok(Stmt::For(init, cond, step, Box::new(b?)));
                 }
                 "break" => {
+                    if self.loop_depth == 0 && self.switch_depth == 0 {
+                        return Err("`break' is not allowed outside a loop or switch".into());
+                    }
                     self.next();
                     self.simple_end()?;
                     return Ok(Stmt::Break);
                 }
                 "continue" => {
+                    if self.loop_depth == 0 {
+                        return Err("`continue' is not allowed outside a loop".into());
+                    }
                     self.next();
                     self.simple_end()?;
                     return Ok(Stmt::Continue);
                 }
                 "next" => {
+                    if self.block_ctx != 0 {
+                        return Err("`next' used in BEGIN/END/BEGINFILE/ENDFILE action".into());
+                    }
                     self.next();
                     self.simple_end()?;
                     return Ok(Stmt::Next);
                 }
                 "nextfile" => {
+                    if self.block_ctx == 1 {
+                        return Err("`nextfile' used in BEGIN/END/ENDFILE action".into());
+                    }
                     self.next();
                     self.simple_end()?;
                     return Ok(Stmt::NextFile);
@@ -757,6 +826,9 @@ impl Parser {
                     return Ok(Stmt::Exit(e));
                 }
                 "return" => {
+                    if !self.in_func {
+                        return Err("`return' used outside function context".into());
+                    }
                     self.next();
                     let e = if self.at_stmt_end() { None } else { Some(self.expr()?) };
                     self.simple_end()?;
@@ -1323,6 +1395,35 @@ fn looks_numeric(s: &str) -> Option<f64> {
     s[lo..hi].parse().ok()
 }
 
+#[cold]
+#[inline(never)]
+fn str_to_num_slow(s: &str, start: usize, ds: usize, mut i: usize) -> f64 {
+    let b = s.as_bytes();
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == ds || (i == ds + 1 && b[ds] == b'.') {
+        return 0.0;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let es = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > es {
+            i = j;
+        }
+    }
+    s[start..i].parse().unwrap_or(0.0)
+}
+
 /// awk's string-to-number: the longest numeric prefix, 0 if none.
 fn str_to_num(s: &str) -> f64 {
     let b = s.as_bytes();
@@ -1354,28 +1455,34 @@ fn str_to_num(s: &str) -> f64 {
         return if neg { -v } else { v };
     }
     if i < b.len() && b[i] == b'.' {
+        let dot_pos = i;
         i += 1;
+        let fs = i;
+        let mut f_acc = acc;
+        let mut sig = digits;
         while i < b.len() && b[i].is_ascii_digit() {
+            if sig < 16 {
+                f_acc = f_acc * 10 + (b[i] - b'0') as u64;
+                sig += 1;
+            }
             i += 1;
         }
-    }
-    if i == ds || (i == ds + 1 && b[ds] == b'.') {
-        return 0.0;
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
+        let fdigits = i - fs;
+        if digits + fdigits > 0
+            && sig <= 15
+            && fdigits <= 15
+            && (i >= b.len() || !matches!(b[i], b'e' | b'E'))
+        {
+            const POW10: [f64; 16] = [
+                1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+                1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            ];
+            let v = (f_acc as f64) / POW10[fdigits];
+            return if neg { -v } else { v };
         }
-        let es = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > es {
-            i = j;
-        }
+        return str_to_num_slow(s, start, ds, dot_pos);
     }
-    s[start..i].parse().unwrap_or(0.0)
+    str_to_num_slow(s, start, ds, i)
 }
 
 fn strnum(s: &str) -> Val {
@@ -1401,7 +1508,7 @@ fn fmt_num(n: f64, fmt: &str) -> String {
         }
         return format!("{:.0}", n);
     }
-    sprintf(fmt, &[Val::Num(n)])
+    sprintf(fmt, &[Val::Num(n)]).unwrap_or_else(|_| format!("{}", n))
 }
 
 // ===================================================================== sprintf
@@ -1474,22 +1581,35 @@ fn push_int_formatted(
     let left = (flags & F_MINUS) != 0;
     let zero = (flags & F_ZERO) != 0 && !left;
     let n = if v.is_finite() { v.trunc() } else { 0.0 };
-    let neg = n < 0.0;
+    let is_unsigned = matches!(conv, b'u' | b'x' | b'X' | b'o');
+    let neg = !is_unsigned && n < 0.0;
     let a = n.abs();
     let mut stack_buf = [0u8; 24];
     let big_str;
-    let digits: &str = if prec == Some(0) && a == 0.0 {
-        ""
-    } else if a < 1e18 {
-        fmt_u64_stack(a as u64, conv, &mut stack_buf)
+    let is_zero;
+    let digits: &str = if is_unsigned && n < 0.0 {
+        let u = (n as i64) as u64;
+        is_zero = u == 0;
+        if prec == Some(0) && is_zero {
+            ""
+        } else {
+            fmt_u64_stack(u, conv, &mut stack_buf)
+        }
     } else {
-        big_str = match conv {
-            b'o' => format!("{:o}", a as u64),
-            b'x' => format!("{:x}", a as u64),
-            b'X' => format!("{:X}", a as u64),
-            _ => format!("{:.0}", a),
-        };
-        big_str.as_str()
+        is_zero = a == 0.0;
+        if prec == Some(0) && is_zero {
+            ""
+        } else if a < 1e18 {
+            fmt_u64_stack(a as u64, conv, &mut stack_buf)
+        } else {
+            big_str = match conv {
+                b'o' => format!("{:o}", a as u64),
+                b'x' => format!("{:x}", a as u64),
+                b'X' => format!("{:X}", a as u64),
+                _ => format!("{:.0}", a),
+            };
+            big_str.as_str()
+        }
     };
     let sign = if neg {
         "-"
@@ -1500,7 +1620,7 @@ fn push_int_formatted(
     } else {
         ""
     };
-    let prefix = if (flags & F_HASH) != 0 && a != 0.0 {
+    let prefix = if (flags & F_HASH) != 0 && (!is_zero || (conv == b'o' && digits.is_empty())) {
         match conv {
             b'x' => "0x",
             b'X' => "0X",
@@ -1622,13 +1742,13 @@ fn push_float_fixed_fast(
     true
 }
 
-fn sprintf(fmt: &str, args: &[Val]) -> String {
+fn sprintf(fmt: &str, args: &[Val]) -> Result<String, String> {
     let mut out = String::with_capacity(fmt.len() + 16);
-    sprintf_into(fmt, args, &mut out);
-    out
+    sprintf_into(fmt, args, &mut out)?;
+    Ok(out)
 }
 
-fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
+fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) -> Result<(), String> {
     let fb = fmt.as_bytes();
     let mut ai = 0usize;
     let mut i = 0usize;
@@ -1696,7 +1816,9 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                 ai += 1;
                 idx
             };
-            let v = args.get(wi).unwrap_or(&Val::Uninit);
+            let Some(v) = args.get(wi) else {
+                return Err("fatal: not enough arguments to satisfy format string".into());
+            };
             let w = num_of(v);
             let w = if w.is_finite() { w as i64 } else { 0 };
             if w < 0 {
@@ -1733,10 +1855,17 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                     ai += 1;
                     idx
                 };
-                let v = args.get(pi).unwrap_or(&Val::Uninit);
+                let Some(v) = args.get(pi) else {
+                    return Err("fatal: not enough arguments to satisfy format string".into());
+                };
                 let p = num_of(v);
-                let p = if p.is_finite() && p > 0.0 { p.min(MAX_PRINTF_PAD as f64) as usize } else { 0 };
-                prec = Some(p);
+                prec = if !p.is_finite() {
+                    Some(0)
+                } else if p < 0.0 {
+                    None
+                } else {
+                    Some(p.min(MAX_PRINTF_PAD as f64) as usize)
+                };
             } else {
                 let s = j;
                 let mut val = 0usize;
@@ -1758,7 +1887,7 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
         i = j + conv.len_utf8();
         let left = (flags & F_MINUS) != 0;
         let zero = (flags & F_ZERO) != 0 && !left;
-        let next_arg = |pos_arg: Option<usize>, ai: &mut usize| -> &Val {
+        let next_arg = |pos_arg: Option<usize>, ai: &mut usize| -> Result<&Val, String> {
             let idx = match pos_arg {
                 Some(p) => p,
                 None => {
@@ -1767,15 +1896,15 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                     cur
                 }
             };
-            args.get(idx).unwrap_or(&Val::Uninit)
+            args.get(idx).ok_or_else(|| "fatal: not enough arguments to satisfy format string".to_string())
         };
         match conv {
             'd' | 'i' | 'o' | 'x' | 'X' | 'u' => {
-                let v = num_of(next_arg(pos_arg, &mut ai));
+                let v = num_of(next_arg(pos_arg, &mut ai)?);
                 push_int_formatted(out, v, conv as u8, flags, width, prec);
             }
             's' => {
-                let v = next_arg(pos_arg, &mut ai);
+                let v = next_arg(pos_arg, &mut ai)?;
                 let num_tmp;
                 let raw: &str = match v {
                     Val::Uninit => "",
@@ -1819,24 +1948,26 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                     out.push_str(slice);
                 }
             }
-            'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
-                let v = num_of(next_arg(pos_arg, &mut ai));
+            'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
+                let v = num_of(next_arg(pos_arg, &mut ai)?);
                 let p = prec.unwrap_or(6).min(1024);
                 if matches!(conv, 'f' | 'F') && push_float_fixed_fast(out, v, flags, width, p) {
                     continue;
                 }
+                let upper = matches!(conv, 'F' | 'E' | 'G' | 'A');
                 let mut s = if v.is_infinite() {
-                    "inf".to_string()
+                    if upper { "INF" } else { "inf" }.to_string()
                 } else if v.is_nan() {
-                    "nan".to_string()
+                    if upper { "NAN" } else { "nan" }.to_string()
                 } else {
                     match conv {
                         'f' | 'F' => format!("{:.*}", p, v.abs()),
-                        'e' | 'E' => crate::builtins::c_exp(v.abs(), p, conv == 'E'),
+                        'e' | 'E' => crate::builtins::c_exp(v.abs(), p, conv == 'E', (flags & F_HASH) != 0),
+                        'a' | 'A' => crate::builtins::c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', (flags & F_HASH) != 0),
                         _ => crate::builtins::c_general(v.abs(), p, conv == 'G', (flags & F_HASH) != 0),
                     }
                 };
-                if (flags & F_HASH) != 0 && p == 0 && matches!(conv, 'f' | 'F') {
+                if (flags & F_HASH) != 0 && p == 0 && matches!(conv, 'f' | 'F') && v.is_finite() {
                     s.push('.');
                 }
                 let sign = if v.is_sign_negative() && !v.is_nan() {
@@ -1851,8 +1982,14 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                 let pad = width.unwrap_or(0).saturating_sub(sign.len() + s.len());
                 if zero && v.is_finite() {
                     out.push_str(sign);
-                    push_zeros(out, pad);
-                    out.push_str(&s);
+                    if matches!(conv, 'a' | 'A') && s.len() >= 2 {
+                        out.push_str(&s[..2]);
+                        push_zeros(out, pad);
+                        out.push_str(&s[2..]);
+                    } else {
+                        push_zeros(out, pad);
+                        out.push_str(&s);
+                    }
                 } else if left {
                     out.push_str(sign);
                     out.push_str(&s);
@@ -1864,11 +2001,11 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                 }
             }
             'c' => {
-                let v = next_arg(pos_arg, &mut ai);
+                let v = next_arg(pos_arg, &mut ai)?;
                 let ch = match v {
                     Val::Num(n) => char::from_u32(*n as u32),
-                    Val::StrNum(s, _) | Val::Str(s) => s.chars().next(),
-                    Val::Uninit => None,
+                    Val::StrNum(s, _) | Val::Str(s) => Some(s.chars().next().unwrap_or('\0')),
+                    Val::Uninit => Some('\0'),
                 };
                 let len = usize::from(ch.is_some());
                 let pad = width.unwrap_or(0).saturating_sub(len);
@@ -1880,12 +2017,14 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) {
                     if let Some(c) = ch { out.push(c); }
                 }
             }
+            '%' => out.push('%'),
             other => {
                 out.push('%');
                 out.push(other);
             }
         }
     }
+    Ok(())
 }
 
 fn num_of(v: &Val) -> f64 {
@@ -2117,7 +2256,7 @@ fn parse_awk_prefix_class_cap(src: &str, icase: bool) -> Option<AwkPrefixClassCa
 
 struct AwkRegex {
     re: Regex,
-    posix_alts: Option<Vec<Regex>>,
+    posix_alts: Option<(usize, Vec<(Regex, Vec<usize>)>)>,
     /// For each branch in `posix_alts`, optional `(first_byte, anchored_re)` used when a
     /// previous branch already matched at `pos` so later branches only check at `pos`.
     anchored_alts: Option<Vec<(Option<u8>, Option<Regex>)>>,
@@ -2133,6 +2272,9 @@ struct AwkRegex {
 impl AwkRegex {
     #[inline]
     fn is_match(&self, s: &str) -> bool {
+        if let Some(ref pcc) = self.prefix_class_cap {
+            return pcc.find_at(s.as_bytes(), 0).is_some();
+        }
         self.re.is_match(s)
     }
 
@@ -2143,12 +2285,15 @@ impl AwkRegex {
 
     #[inline]
     fn find_at_posix(&self, s: &str, pos: usize) -> Option<(usize, usize)> {
-        let Some(alts) = self.posix_alts.as_deref() else {
+        if let Some(ref pcc) = self.prefix_class_cap {
+            return pcc.find_at(s.as_bytes(), pos);
+        }
+        let Some((_, ref alts)) = self.posix_alts else {
             return self.re.find_at(s, pos).map(|m| (m.start(), m.end()));
         };
         let anc = self.anchored_alts.as_deref();
         let mut best: Option<(usize, usize)> = None;
-        for (idx, b) in alts.iter().enumerate() {
+        for (idx, (b, _)) in alts.iter().enumerate() {
             if let Some(cur) = best {
                 if cur.0 == pos {
                     if let Some((fb, ref are)) = anc.and_then(|v| v.get(idx)) {
@@ -2182,36 +2327,48 @@ impl AwkRegex {
     }
 
     #[inline]
-    fn captures_posix<'t>(&self, s: &'t str) -> Option<regex::Captures<'t>> {
-        self.captures_at_posix(s, 0)
+    fn captures_posix_spans(&self, s: &str) -> Option<Vec<Option<(usize, usize)>>> {
+        self.captures_at_posix_spans(s, 0)
     }
 
     #[inline]
-    fn captures_at_posix<'t>(&self, s: &'t str, pos: usize) -> Option<regex::Captures<'t>> {
-        let Some(alts) = self.posix_alts.as_deref() else {
-            return self.re.captures_at(s, pos);
+    fn captures_at_posix_spans(&self, s: &str, pos: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        let Some((total_caps, ref alts)) = self.posix_alts else {
+            let mut locs = self.re.capture_locations();
+            self.re.captures_read_at(&mut locs, s, pos)?;
+            let n = locs.len();
+            let mut out = Vec::with_capacity(n);
+            for g in 0..n {
+                out.push(locs.get(g));
+            }
+            return Some(out);
         };
-        let mut best: Option<regex::Captures<'t>> = None;
-        for b in alts {
-            let Some(cand) = b.captures_at(s, pos) else {
+        let mut best: Option<Vec<Option<(usize, usize)>>> = None;
+        let mut cand: Vec<Option<(usize, usize)>> = vec![None; total_caps];
+        for (b, map) in alts {
+            let mut locs = b.capture_locations();
+            let Some(m) = b.captures_read_at(&mut locs, s, pos) else {
                 continue;
             };
+            cand.fill(None);
+            for (li, &gi) in map.iter().enumerate() {
+                cand[gi] = locs.get(li);
+            }
             let better = match &best {
                 None => true,
                 Some(cur) => {
-                    let cm0 = cand.get(0).unwrap();
-                    let bm0 = cur.get(0).unwrap();
-                    if cm0.start() != bm0.start() {
-                        cm0.start() < bm0.start()
-                    } else if cm0.end() != bm0.end() {
-                        cm0.end() > bm0.end()
+                    let (bs, be) = cur[0].unwrap();
+                    if m.start() != bs {
+                        m.start() < bs
+                    } else if m.end() != be {
+                        m.end() > be
                     } else {
-                        let n = cand.len().min(cur.len());
+                        let n = total_caps.min(cur.len());
                         let mut res = false;
                         for g in 1..n {
-                            match (cand.get(g), cur.get(g)) {
-                                (Some(cm), Some(bm)) if (cm.end() - cm.start()) != (bm.end() - bm.start()) => {
-                                    res = (cm.end() - cm.start()) > (bm.end() - bm.start());
+                            match (cand[g], cur[g]) {
+                                (Some((cs, ce)), Some((os, oe))) if (ce - cs) != (oe - os) => {
+                                    res = (ce - cs) > (oe - os);
                                     break;
                                 }
                                 (Some(_), None) => {
@@ -2230,7 +2387,7 @@ impl AwkRegex {
                 }
             };
             if better {
-                best = Some(cand);
+                best = Some(cand.clone());
             }
         }
         best
@@ -2410,11 +2567,27 @@ fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
     }
     let cs: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let flush_raw = |raw: &mut Vec<u8>, out: &mut String| {
+        if !raw.is_empty() {
+            let decoded = bytes_to_awk_str(raw);
+            for ch in decoded.chars() {
+                if ch == '\\' {
+                    out.push('\\');
+                    out.push('\\');
+                } else {
+                    out.push(ch);
+                }
+            }
+            raw.clear();
+        }
+    };
     let mut i = 0usize;
     while i < cs.len() {
         if cs[i] == '\\' && i + 1 < cs.len() {
             match cs[i + 1] {
                 '\\' => {
+                    flush_raw(&mut raw_bytes, &mut out);
                     out.push('\\');
                     out.push('\\');
                     i += 2;
@@ -2434,13 +2607,7 @@ fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
                         }
                     }
                     if k > 0 {
-                        let ch = char::from((v & 0xff) as u8);
-                        if ch == '\\' {
-                            out.push('\\');
-                            out.push('\\');
-                        } else {
-                            out.push(ch);
-                        }
+                        raw_bytes.push((v & 0xff) as u8);
                         i = j;
                         continue;
                     }
@@ -2458,26 +2625,23 @@ fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
                             break;
                         }
                     }
-                    let ch = char::from((v & 0xff) as u8);
-                    if ch == '\\' {
-                        out.push('\\');
-                        out.push('\\');
-                    } else {
-                        out.push(ch);
-                    }
+                    raw_bytes.push((v & 0xff) as u8);
                     i = j;
                     continue;
                 }
                 _ => {}
             }
+            flush_raw(&mut raw_bytes, &mut out);
             out.push('\\');
             out.push(cs[i + 1]);
             i += 2;
             continue;
         }
+        flush_raw(&mut raw_bytes, &mut out);
         out.push(cs[i]);
         i += 1;
     }
+    flush_raw(&mut raw_bytes, &mut out);
     std::borrow::Cow::Owned(out)
 }
 
@@ -2623,18 +2787,22 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
         .build()
         .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
     let (posix_alts, anchored_alts) = if pre.contains('|') {
-        if let Some(alt_strs) = crate::applets::grep::expand_posix_alts(&pre, 16) {
-            let compiled: Option<Vec<Regex>> = alt_strs
+        if let Some((total_caps, alt_strs)) = crate::applets::grep::expand_posix_alts_caps(&pre, 16) {
+            let compiled: Option<Vec<(Regex, Vec<usize>)>> = alt_strs
                 .iter()
-                .map(|a| {
+                .map(|(a, map)| {
                     let rpat = awk_ere_to_rust_inner(a);
-                    regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()
+                    let bre = regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()?;
+                    if bre.captures_len() != map.len() {
+                        return None;
+                    }
+                    Some((bre, map.clone()))
                 })
                 .collect();
             if let Some(alts) = compiled {
                 let anc: Vec<(Option<u8>, Option<Regex>)> = alt_strs
                     .iter()
-                    .map(|a| {
+                    .map(|(a, _)| {
                         let safe = !a.contains('^')
                             && !a.contains("\\b")
                             && !a.contains("\\B")
@@ -2651,7 +2819,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                         (fb, are)
                     })
                     .collect();
-                (Some(alts), Some(anc))
+                (Some((total_caps, alts)), Some(anc))
             } else {
                 (None, None)
             }
@@ -2931,6 +3099,12 @@ struct OrdMap {
     dense: Vec<Option<Val>>,
     dense_len: usize,
     dense_disabled: bool,
+    /// Zero-copy lazy 1-based `split()` buffer: stores a contiguous copy of the input string and
+    /// `(lo, hi)` byte spans so `split($0, a, ",")` avoids per-field `Rc<String>` writes and
+    /// `looks_numeric` parsing on unread elements. Materializes into `dense` on any mutation.
+    lazy_active: bool,
+    lazy_buf: String,
+    lazy_spans: Vec<(u32, u32)>,
 }
 
 thread_local! {
@@ -2998,7 +3172,99 @@ fn update_val_strnum(slot: &mut Val, part: &str) {
 }
 
 impl OrdMap {
+    #[inline]
+    fn materialize_lazy(&mut self) {
+        if !self.lazy_active {
+            return;
+        }
+        self.lazy_active = false;
+        self.dense_disabled = false;
+        self.dense.clear();
+        let n = self.lazy_spans.len();
+        if n > 0 {
+            self.dense.reserve(n + 1);
+            self.dense.push(None);
+            for &(lo, hi) in &self.lazy_spans {
+                self.dense.push(Some(strnum(&self.lazy_buf[lo as usize..hi as usize])));
+            }
+        }
+        self.dense_len = n;
+        self.seq_len = n;
+    }
+    #[inline]
+    fn set_lazy_split_byte(&mut self, st: &str, sep: u8) -> usize {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
+        if !self.lazy_active {
+            self.map.clear();
+            self.entries.clear();
+            self.dense.clear();
+            self.dense_len = 0;
+            self.dense_disabled = false;
+            self.seq_len = 0;
+            self.match_ngroups = 0;
+        }
+        self.lazy_buf.clear();
+        self.lazy_buf.push_str(st);
+        self.lazy_spans.clear();
+        if !st.is_empty() {
+            let bs = self.lazy_buf.as_bytes();
+            let mut start = 0usize;
+            for pos in memchr::memchr_iter(sep, bs) {
+                self.lazy_spans.push((start as u32, pos as u32));
+                start = pos + 1;
+            }
+            self.lazy_spans.push((start as u32, bs.len() as u32));
+        }
+        self.lazy_active = true;
+        self.lazy_spans.len()
+    }
+    #[inline]
+    fn set_lazy_split_ws(&mut self, st: &str) -> usize {
+        if self.len() > 0 {
+            self.del_gen = self.del_gen.wrapping_add(1);
+        }
+        if !self.lazy_active {
+            self.map.clear();
+            self.entries.clear();
+            self.dense.clear();
+            self.dense_len = 0;
+            self.dense_disabled = false;
+            self.seq_len = 0;
+            self.match_ngroups = 0;
+        }
+        self.lazy_buf.clear();
+        self.lazy_buf.push_str(st);
+        self.lazy_spans.clear();
+        let bs = self.lazy_buf.as_bytes();
+        let n = bs.len();
+        let mut i = 0usize;
+        while i < n {
+            while i < n && matches!(bs[i], b' ' | b'\t' | b'\n') {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let s = i;
+            i = memchr::memchr3(b' ', b'\t', b'\n', &bs[i..]).map_or(n, |r| i + r);
+            self.lazy_spans.push((s as u32, i as u32));
+        }
+        self.lazy_active = true;
+        self.lazy_spans.len()
+    }
+    #[inline]
+    fn get_lazy_slice(&self, i: usize) -> Option<&str> {
+        if i >= 1 && i <= self.lazy_spans.len() {
+            let (lo, hi) = self.lazy_spans[i - 1];
+            Some(&self.lazy_buf[lo as usize..hi as usize])
+        } else {
+            None
+        }
+    }
     fn materialize_dense(&mut self) {
+        self.materialize_lazy();
         if self.dense_disabled {
             return;
         }
@@ -3021,37 +3287,89 @@ impl OrdMap {
     }
     #[inline]
     fn len(&self) -> usize {
+        if self.lazy_active {
+            return self.lazy_spans.len();
+        }
         if !self.dense_disabled { self.dense_len } else { self.map.len() }
     }
     #[inline]
-    fn get(&self, k: &str) -> Option<&Val> {
-        if !self.dense_disabled {
-            return parse_dense_idx(k).and_then(|i| self.dense.get(i).and_then(|o| o.as_ref()));
+    fn get_val(&self, k: &str) -> Option<Val> {
+        if self.lazy_active {
+            return parse_dense_idx(k).and_then(|i| self.get_lazy_slice(i).map(strnum));
         }
-        self.map.get(k).and_then(|&i| self.entries[i].as_ref().map(|(_, v)| v))
+        if !self.dense_disabled {
+            return parse_dense_idx(k).and_then(|i| self.dense.get(i).and_then(|o| o.as_ref())).cloned();
+        }
+        self.map.get(k).and_then(|&i| self.entries[i].as_ref().map(|(_, v)| v.clone()))
+    }
+    #[inline]
+    fn get_num(&self, k: &str) -> Option<f64> {
+        if self.lazy_active {
+            return parse_dense_idx(k).and_then(|i| self.get_lazy_slice(i).map(str_to_num));
+        }
+        if !self.dense_disabled {
+            return parse_dense_idx(k).and_then(|i| self.dense.get(i).and_then(|o| o.as_ref())).map(num_of);
+        }
+        self.map.get(k).and_then(|&i| self.entries[i].as_ref().map(|(_, v)| num_of(v)))
     }
     #[inline]
     fn contains_key(&self, k: &str) -> bool {
-        self.get(k).is_some()
+        if self.lazy_active {
+            return parse_dense_idx(k).is_some_and(|i| i >= 1 && i <= self.lazy_spans.len());
+        }
+        if !self.dense_disabled {
+            return parse_dense_idx(k).and_then(|i| self.dense.get(i).and_then(|o| o.as_ref())).is_some();
+        }
+        self.map.contains_key(k)
     }
     #[inline]
-    fn get_int(&self, i: usize) -> Option<&Val> {
+    fn get_int_val(&self, i: usize) -> Option<Val> {
+        if self.lazy_active {
+            return self.get_lazy_slice(i).map(strnum);
+        }
         if !self.dense_disabled {
-            return self.dense.get(i).and_then(|o| o.as_ref());
+            return self.dense.get(i).and_then(|o| o.as_ref()).cloned();
         }
         if i < self.match_ngroups {
-            return self.entries[i * 3].as_ref().map(|(_, v)| v);
+            return self.entries[i * 3].as_ref().map(|(_, v)| v.clone());
         }
         let mut buf = [0u8; 24];
         let ks = fmt_u64_stack(i as u64, b'u', &mut buf);
-        self.map.get(ks).and_then(|&p| self.entries[p].as_ref().map(|(_, v)| v))
+        self.map.get(ks).and_then(|&p| self.entries[p].as_ref().map(|(_, v)| v.clone()))
+    }
+    #[inline]
+    fn get_int_num(&self, i: usize) -> Option<f64> {
+        if self.lazy_active {
+            return self.get_lazy_slice(i).map(str_to_num);
+        }
+        if !self.dense_disabled {
+            return self.dense.get(i).and_then(|o| o.as_ref()).map(num_of);
+        }
+        if i < self.match_ngroups {
+            return self.entries[i * 3].as_ref().map(|(_, v)| num_of(v));
+        }
+        let mut buf = [0u8; 24];
+        let ks = fmt_u64_stack(i as u64, b'u', &mut buf);
+        self.map.get(ks).and_then(|&p| self.entries[p].as_ref().map(|(_, v)| num_of(v)))
     }
     #[inline]
     fn contains_int(&self, i: usize) -> bool {
-        self.get_int(i).is_some()
+        if self.lazy_active {
+            return i >= 1 && i <= self.lazy_spans.len();
+        }
+        if !self.dense_disabled {
+            return self.dense.get(i).and_then(|o| o.as_ref()).is_some();
+        }
+        if i < self.match_ngroups {
+            return self.entries[i * 3].is_some();
+        }
+        let mut buf = [0u8; 24];
+        let ks = fmt_u64_stack(i as u64, b'u', &mut buf);
+        self.map.contains_key(ks)
     }
     #[inline]
     fn set_int(&mut self, i: usize, v: Val) {
+        self.materialize_lazy();
         self.seq_len = 0;
         self.match_ngroups = 0;
         if !self.dense_disabled {
@@ -3099,6 +3417,8 @@ impl OrdMap {
         if self.len() > 0 {
             self.del_gen = self.del_gen.wrapping_add(1);
         }
+        self.lazy_active = false;
+        self.lazy_spans.clear();
         self.map.clear();
         self.entries.clear();
         self.seq_len = 0;
@@ -3112,6 +3432,8 @@ impl OrdMap {
         if self.len() > 0 {
             self.del_gen = self.del_gen.wrapping_add(1);
         }
+        self.lazy_active = false;
+        self.lazy_spans.clear();
         self.map.clear();
         self.entries.clear();
         self.seq_len = 0;
@@ -3162,7 +3484,11 @@ impl OrdMap {
     }
     #[inline]
     fn prepare_seq(&mut self) -> usize {
-        if self.len() > 0 {
+        if self.lazy_active {
+            self.lazy_active = false;
+            self.lazy_spans.clear();
+            self.del_gen = self.del_gen.wrapping_add(1);
+        } else if self.len() > 0 {
             self.del_gen = self.del_gen.wrapping_add(1);
         }
         self.match_ngroups = 0;
@@ -3226,7 +3552,11 @@ impl OrdMap {
     }
     #[inline]
     fn prepare_seq0(&mut self) -> usize {
-        if self.len() > 0 {
+        if self.lazy_active {
+            self.lazy_active = false;
+            self.lazy_spans.clear();
+            self.del_gen = self.del_gen.wrapping_add(1);
+        } else if self.len() > 0 {
             self.del_gen = self.del_gen.wrapping_add(1);
         }
         self.match_ngroups = 0;
@@ -3301,6 +3631,7 @@ impl OrdMap {
     }
     #[inline]
     fn update_num_int(&mut self, i: usize, op: &str, r: f64) -> EResult<f64> {
+        self.materialize_lazy();
         self.seq_len = 0;
         self.match_ngroups = 0;
         if !self.dense_disabled {
@@ -3342,6 +3673,7 @@ impl OrdMap {
     }
     #[inline]
     fn remove(&mut self, k: &str) {
+        self.materialize_lazy();
         self.seq_len = 0;
         self.match_ngroups = 0;
         if !self.dense_disabled {
@@ -3368,6 +3700,12 @@ impl OrdMap {
         self.match_ngroups = 0;
         if let Some(&i) = self.map.get(k) {
             if let Some(ref mut e) = self.entries[i] {
+                if let Val::Num(ref mut x) = e.1 {
+                    let old = *x;
+                    let nv = old + d;
+                    *x = nv;
+                    return (old, nv);
+                }
                 let old = num_of(&e.1);
                 e.1 = Val::Num(old + d);
                 return (old, old + d);
@@ -3404,6 +3742,9 @@ impl OrdMap {
         v
     }
     fn keys_with_idx(&self) -> Vec<(Rc<str>, usize)> {
+        if self.lazy_active {
+            return (1..=self.lazy_spans.len()).map(|i| (num_key_rc(i), usize::MAX)).collect();
+        }
         if !self.dense_disabled {
             let mut out = Vec::with_capacity(self.dense_len);
             for (i, slot) in self.dense.iter().enumerate() {
@@ -3422,6 +3763,14 @@ impl OrdMap {
         out
     }
     fn to_entries_with_idx(&self) -> Vec<(Rc<str>, Val, usize)> {
+        if self.lazy_active {
+            return self
+                .lazy_spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(lo, hi))| (num_key_rc(i + 1), strnum(&self.lazy_buf[lo as usize..hi as usize]), usize::MAX))
+                .collect();
+        }
         if !self.dense_disabled {
             let mut out = Vec::with_capacity(self.dense_len);
             for (i, slot) in self.dense.iter().enumerate() {
@@ -3440,6 +3789,14 @@ impl OrdMap {
         out
     }
     fn to_entries_vec(&self) -> Vec<(Rc<str>, Val)> {
+        if self.lazy_active {
+            return self
+                .lazy_spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(lo, hi))| (num_key_rc(i + 1), strnum(&self.lazy_buf[lo as usize..hi as usize])))
+                .collect();
+        }
         if !self.dense_disabled {
             let mut out = Vec::with_capacity(self.dense_len);
             for (i, slot) in self.dense.iter().enumerate() {
@@ -3452,6 +3809,13 @@ impl OrdMap {
         self.entries.iter().filter_map(|e| e.clone()).collect()
     }
     fn to_vals_vec(&self) -> Vec<Val> {
+        if self.lazy_active {
+            return self
+                .lazy_spans
+                .iter()
+                .map(|&(lo, hi)| strnum(&self.lazy_buf[lo as usize..hi as usize]))
+                .collect();
+        }
         if !self.dense_disabled {
             let mut out = Vec::with_capacity(self.dense_len);
             for slot in &self.dense {
@@ -3473,6 +3837,8 @@ impl OrdMap {
         if self.len() > 0 {
             self.del_gen = self.del_gen.wrapping_add(1);
         }
+        self.lazy_active = false;
+        self.lazy_spans.clear();
         self.seq_len = 0;
         self.match_ngroups = 0;
         self.entries.clear();
@@ -4078,8 +4444,30 @@ impl<'a> Interp<'a> {
         self.fields_valid = false;
         self.field_spans.clear();
         self.span_cursor = 0;
-        self.span_fs = None;
         self.span_done = false;
+    }
+
+    #[inline]
+    fn on_special_raw_write(&mut self, raw: u32) {
+        if raw <= self.sp.rs as u32 {
+            self.on_special_raw_write_cold(raw as usize);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_special_raw_write_cold(&mut self, i: usize) {
+        if i == self.sp.ofs && !self.record_valid {
+            self.rebuild_record();
+        } else if i == self.sp.rs {
+            self.span_fs = None;
+        } else if i == self.sp.fs || i == self.sp.fpat || i == self.sp.fieldwidths {
+            if !self.fields_valid && !self.fields.is_empty() {
+                self.split_fields();
+            }
+            self.field_mode = if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 };
+            self.span_fs = None;
+        }
     }
 
     fn flush_out_buf(&mut self) -> std::io::Result<()> {
@@ -4167,36 +4555,43 @@ impl<'a> Interp<'a> {
 
     /// a Var node: cached local parameter slot or global slot in O(1)
     #[inline]
-    fn get_var_at(&mut self, name: &str, slot: &Slot) -> Val {
+    fn get_var_at(&mut self, name: &str, slot: &Slot) -> EResult<Val> {
         if name == "NF" {
             let n = self.count_nf();
-            return Val::Num(n as f64);
+            return Ok(Val::Num(n as f64));
         }
         let raw = self.resolve_slot(name, slot);
         let c = self.cell_at_mut(raw);
         match c {
             Cell::Untyped => {
                 *c = Cell::Scalar(Val::Uninit);
-                Val::Uninit
+                Ok(Val::Uninit)
             }
-            Cell::Scalar(v) => v.clone(),
-            Cell::Array(_) => Val::Uninit,
+            Cell::Scalar(v) => Ok(v.clone()),
+            Cell::Array(_) => Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", name))),
         }
     }
 
     #[inline]
-    fn set_var_at(&mut self, name: &str, slot: &Slot, v: Val) {
+    fn set_var_at(&mut self, name: &str, slot: &Slot, v: Val) -> EResult<()> {
         if name == "NF" {
-            return self.set_var(name, v);
+            self.set_var(name, v);
+            return Ok(());
         }
         let raw = self.resolve_slot(name, slot);
+        if matches!(self.cell_at(raw), Cell::Array(_)) {
+            return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", name)));
+        }
         if (raw & LOCAL_BIT) != 0 {
             self.frames.last_mut().unwrap().cells[(raw & !LOCAL_BIT) as usize] = Cell::Scalar(v);
-            return;
+            return Ok(());
         }
         let i = raw as usize;
         if i == self.sp.ofs && !self.record_valid {
             self.rebuild_record();
+        }
+        if i == self.sp.rs {
+            self.span_fs = None;
         }
         if i == self.sp.fs || i == self.sp.fpat || i == self.sp.fieldwidths {
             // Mutating FS/FPAT/FIELDWIDTHS mid-record only affects subsequent records (gawk).
@@ -4204,8 +4599,10 @@ impl<'a> Interp<'a> {
                 self.split_fields();
             }
             self.field_mode = if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 };
+            self.span_fs = None;
         }
         self.globals.vals[i] = Cell::Scalar(v);
+        Ok(())
     }
 
     #[inline]
@@ -4288,6 +4685,9 @@ impl<'a> Interp<'a> {
         if name == "OFS" && !self.record_valid {
             self.rebuild_record();
         }
+        if name == "RS" {
+            self.span_fs = None;
+        }
         if matches!(name, "FS" | "FPAT" | "FIELDWIDTHS") {
             if !self.fields_valid && !self.fields.is_empty() {
                 self.split_fields();
@@ -4297,6 +4697,7 @@ impl<'a> Interp<'a> {
                 "FPAT" => 1,
                 _ => 2,
             };
+            self.span_fs = None;
         }
         if let Some(c) = self.globals.get_mut(name) {
             *c = Cell::Scalar(v);
@@ -4913,7 +5314,7 @@ impl<'a> Interp<'a> {
             _ => self.sget_slot(self.sp.rs).is_empty(),
         };
         let ic = self.icase();
-        if !rs_empty && (fs == " " || (!ic && fs.len() == 1 && !"^$.[]|()*+?{}\\ ".contains(fs))) {
+        if !rs_empty && (fs == " " || (fs.len() == 1 && fs.as_bytes()[0] < 0x80)) {
             // common cases (default blanks, one plain character): split into the existing
             // field strings, reusing their buffers instead of allocating every field
             let mut n = 0;
@@ -5013,33 +5414,21 @@ impl<'a> Interp<'a> {
                         } else {
                             fields.push(part.to_string());
                         }
-                    } else if r.posix_alts.is_none() {
-                        let fields = &mut self.fields;
-                        for part in r.re.split(&rec) {
-                            n += 1;
-                            if n < fields.len() {
-                                let f = &mut fields[n];
-                                f.clear();
-                                f.push_str(part);
-                            } else {
-                                fields.push(part.to_string());
-                            }
-                        }
                     } else {
                         let fields = &mut self.fields;
                         let mut last = 0usize;
                         let mut pos = 0usize;
-                        let mut prev_nonempty = false;
-                        while pos <= rec.len() {
-                            let Some((ms, me)) = r.find_at_posix(&rec, pos) else {
+                        while pos < rec.len() {
+                            let hit = if r.posix_alts.is_some() {
+                                r.find_at_posix(&rec, pos)
+                            } else {
+                                r.re.find_at(&rec, pos).map(|m| (m.start(), m.end()))
+                            };
+                            let Some((ms, me)) = hit else {
                                 break;
                             };
-                            if ms == me && prev_nonempty && ms == last {
-                                let next = next_char_boundary(&rec, ms);
-                                if next > rec.len() {
-                                    break;
-                                }
-                                pos = next;
+                            if ms == me {
+                                pos = next_char_boundary(&rec, me);
                                 continue;
                             }
                             n += 1;
@@ -5051,17 +5440,8 @@ impl<'a> Interp<'a> {
                             } else {
                                 fields.push(part.to_string());
                             }
-                            prev_nonempty = me > ms;
                             last = me;
-                            if ms == me {
-                                let next = next_char_boundary(&rec, me);
-                                if next > rec.len() {
-                                    break;
-                                }
-                                pos = next;
-                            } else {
-                                pos = me;
-                            }
+                            pos = me;
                         }
                         n += 1;
                         let part = &rec[last..];
@@ -5093,57 +5473,33 @@ impl<'a> Interp<'a> {
         self.split_with_seps(s, fs, paragraph, None)
     }
 
-    fn split_regex_parts(r: &AwkRegex, s: &str, seps: Option<&mut Vec<(usize, String)>>) -> Vec<String> {
-        if r.posix_alts.is_some() {
-            let mut parts = Vec::new();
-            let mut last = 0usize;
-            let mut pos = 0usize;
-            let mut prev_nonempty = false;
-            let mut se = seps;
-            while pos <= s.len() {
-                let Some((ms, me)) = r.find_at_posix(s, pos) else {
-                    break;
-                };
-                if ms == me && prev_nonempty && ms == last {
-                    let next = next_char_boundary(s, ms);
-                    if next > s.len() {
-                        break;
-                    }
-                    pos = next;
-                    continue;
-                }
-                parts.push(s[last..ms].to_string());
-                if let Some(ref mut sev) = se {
-                    sev.push((parts.len(), s[ms..me].to_string()));
-                }
-                prev_nonempty = me > ms;
-                last = me;
-                if ms == me {
-                    let next = next_char_boundary(s, me);
-                    if next > s.len() {
-                        break;
-                    }
-                    pos = next;
-                } else {
-                    pos = me;
-                }
+    fn split_regex_parts(r: &AwkRegex, s: &str, mut seps: Option<&mut Vec<(usize, String)>>) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut last = 0usize;
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let hit = if r.posix_alts.is_some() {
+                r.find_at_posix(s, pos)
+            } else {
+                r.re.find_at(s, pos).map(|m| (m.start(), m.end()))
+            };
+            let Some((ms, me)) = hit else {
+                break;
+            };
+            // POSIX/gawk: zero-length regex matches never split a non-empty FS regex.
+            if ms == me {
+                pos = next_char_boundary(s, me);
+                continue;
             }
-            parts.push(s[last..].to_string());
-            return parts;
-        }
-        if let Some(se) = seps {
-            let mut parts = Vec::new();
-            let mut last = 0usize;
-            for m in r.re.find_iter(s) {
-                parts.push(s[last..m.start()].to_string());
-                se.push((parts.len(), m.as_str().to_string()));
-                last = m.end();
+            parts.push(s[last..ms].to_string());
+            if let Some(ref mut sev) = seps {
+                sev.push((parts.len(), s[ms..me].to_string()));
             }
-            parts.push(s[last..].to_string());
-            parts
-        } else {
-            r.re.split(s).map(String::from).collect()
+            last = me;
+            pos = me;
         }
+        parts.push(s[last..].to_string());
+        parts
     }
 
     fn split_with_seps(&mut self, s: &str, fs: &str, paragraph: bool, mut seps: Option<&mut Vec<(usize, String)>>) -> Vec<String> {
@@ -5184,23 +5540,15 @@ impl<'a> Interp<'a> {
             }
             return s.split(|c: char| c == ' ' || c == '\t' || c == '\n').filter(|x| !x.is_empty()).map(String::from).collect();
         }
-        let mut v: Vec<String> = if fs.chars().count() == 1 && fs != "\\" {
+        let mut v: Vec<String> = if fs.chars().count() == 1 {
             let c = fs.chars().next().unwrap();
-            if !self.icase() && (c == '\t' || !"^$.[]|()*+?{}".contains(c)) {
-                let parts: Vec<String> = s.split(c).map(String::from).collect();
-                if let Some(se) = seps {
-                    for idx in 1..parts.len() {
-                        se.push((idx, fs.to_string()));
-                    }
-                }
-                parts
-            } else {
-                let esc = regex::escape(fs);
-                match self.regex(&esc) {
-                    Ok(r) => Self::split_regex_parts(&r, s, seps.as_deref_mut()),
-                    Err(_) => vec![s.to_string()],
+            let parts: Vec<String> = s.split(c).map(String::from).collect();
+            if let Some(se) = seps {
+                for idx in 1..parts.len() {
+                    se.push((idx, fs.to_string()));
                 }
             }
+            parts
         } else {
             match self.regex(fs) {
                 Ok(r) => Self::split_regex_parts(&r, s, seps.as_deref_mut()),
@@ -5376,7 +5724,7 @@ impl<'a> Interp<'a> {
                         return Err(Ctl::Err(format!("NF set to invalid value {}", raw)));
                     }
                 }
-                self.set_var_at(n, slot, v.clone());
+                self.set_var_at(n, slot, v.clone())?;
             }
             Expr::Field(e) => {
                 let i = num_of(&self.eval(e)?);
@@ -5477,11 +5825,86 @@ impl<'a> Interp<'a> {
     /// $i as text, without making a value ("" past NF).
     /// When fields haven't been split yet and FS/RS are simple, hops directly to field `i`
     /// in `$0` without splitting remaining fields or allocating `String`s.
+    #[inline]
     fn field_str(&mut self, i: usize) -> &str {
         if i == 0 {
             self.ensure_record();
             return &self.fields[0];
         }
+        if !self.fields_valid {
+            if let Some(fb) = self.span_fs {
+                if let Some(&(s, e)) = self.field_spans.get(i - 1) {
+                    return &self.fields[0][s as usize..e as usize];
+                }
+                if self.span_done {
+                    return "";
+                }
+                if fb != b' ' && self.fields[0].len() <= u32::MAX as usize {
+                    let b = self.fields[0].as_bytes();
+                    if b.is_empty() {
+                        self.span_done = true;
+                        return "";
+                    }
+                    let mut p = self.span_cursor;
+                    while self.field_spans.len() < i && !self.span_done {
+                        if let Some(rel) = memchr::memchr(fb, &b[p..]) {
+                            let e = p + rel;
+                            self.field_spans.push((p as u32, e as u32));
+                            p = e + 1;
+                        } else {
+                            self.field_spans.push((p as u32, b.len() as u32));
+                            p = b.len();
+                            self.span_done = true;
+                        }
+                    }
+                    self.span_cursor = p;
+                    if let Some(&(s, e)) = self.field_spans.get(i - 1) {
+                        return &self.fields[0][s as usize..e as usize];
+                    }
+                    return "";
+                }
+            }
+            return self.field_str_slow(i);
+        }
+        self.fields.get(i).map_or("", String::as_str)
+    }
+
+    /// Perform `arr[$kf] += delta` without cloning the array `Rc` or allocating the key.
+    #[inline]
+    fn add_num_array_field(&mut self, name: &str, slot: &Slot, kf: usize, delta: f64) -> EResult<(f64, f64)> {
+        let _ = self.field_str(kf);
+        let raw = self.resolve_slot(name, slot);
+        let key: &str = if kf == 0 {
+            &self.fields[0]
+        } else if !self.fields_valid && self.span_fs.is_some() {
+            match self.field_spans.get(kf - 1) {
+                Some(&(s, e)) => &self.fields[0][s as usize..e as usize],
+                None => "",
+            }
+        } else if kf <= self.nf {
+            &self.fields[kf]
+        } else {
+            ""
+        };
+        let c = if (raw & LOCAL_BIT) != 0 {
+            &mut self.frames.last_mut().unwrap().cells[(raw & !LOCAL_BIT) as usize]
+        } else {
+            &mut self.globals.vals[raw as usize]
+        };
+        match c {
+            Cell::Array(a) => Ok(a.borrow_mut().add_num(key, delta)),
+            Cell::Untyped => {
+                let a: Arr = Rc::new(RefCell::new(OrdMap::default()));
+                let res = a.borrow_mut().add_num(key, delta);
+                *c = Cell::Array(a);
+                Ok(res)
+            }
+            Cell::Scalar(_) => Err(Ctl::Err(format!("fatal: attempt to use scalar `{}' as an array", name))),
+        }
+    }
+
+    #[inline(never)]
+    fn field_str_slow(&mut self, i: usize) -> &str {
         if !self.fields_valid {
             if self.field_mode == 0 {
                 let rs_nonempty = match &self.globals.vals[self.sp.rs] {
@@ -5658,6 +6081,9 @@ impl<'a> Interp<'a> {
                 }
                 let raw = self.resolve_slot(n, slot);
                 let c = self.cell_at_mut(raw);
+                if matches!(c, Cell::Array(_)) {
+                    return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
+                }
                 if matches!(c, Cell::Untyped) {
                     *c = Cell::Scalar(Val::Uninit);
                     return Ok(0.0);
@@ -5676,7 +6102,7 @@ impl<'a> Interp<'a> {
                 if let [ie] = idx.as_slice() {
                     if let Some(di) = self.peek_dense_idx(ie) {
                         let a = self.get_array_at(n, slot)?;
-                        let hit = a.borrow().get_int(di).map(num_of);
+                        let hit = a.borrow().get_int_num(di);
                         return match hit {
                             Some(nv) => Ok(nv),
                             None => {
@@ -5690,7 +6116,7 @@ impl<'a> Interp<'a> {
                             if kf >= 0.0 {
                                 let a = self.get_array_at(n, slot)?;
                                 let k = self.field_str(kf as usize);
-                                let hit = a.borrow().get(k).map(num_of);
+                                let hit = a.borrow().get_num(k);
                                 return match hit {
                                     Some(nv) => Ok(nv),
                                     None => {
@@ -5722,7 +6148,7 @@ impl<'a> Interp<'a> {
                                         }
                                     }
                                 }
-                                let hit = a.borrow().get(ks).map(num_of);
+                                let hit = a.borrow().get_num(ks);
                                 return match hit {
                                     Some(nv) => Ok(nv),
                                     None => {
@@ -6033,7 +6459,7 @@ impl<'a> Interp<'a> {
             Expr::Num(n) => Val::Num(*n),
             Expr::Str(s) => val_str_ref(s),
             Expr::Ere(i) => Val::Num(self.ere_matches_record(*i)? as i32 as f64),
-            Expr::Var(n, slot) => self.get_var_at(n, slot),
+            Expr::Var(n, slot) => self.get_var_at(n, slot)?,
             Expr::Field(i) => {
                 let n = self.eval_num(i)?;
                 if n < 0.0 {
@@ -6045,7 +6471,7 @@ impl<'a> Interp<'a> {
                 if let [ie] = idx.as_slice() {
                     if let Some(di) = self.peek_dense_idx(ie) {
                         let a = self.get_array_at(n, slot)?;
-                        let v = a.borrow().get_int(di).cloned();
+                        let v = a.borrow().get_int_val(di);
                         return Ok(match v {
                             Some(v) => v,
                             None => {
@@ -6059,7 +6485,7 @@ impl<'a> Interp<'a> {
                             if kf >= 0.0 {
                                 let a = self.get_array_at(n, slot)?;
                                 let k = self.field_str(kf as usize);
-                                let v = a.borrow().get(k).cloned();
+                                let v = a.borrow().get_val(k);
                                 return Ok(match v {
                                     Some(v) => v,
                                     None => {
@@ -6091,7 +6517,7 @@ impl<'a> Interp<'a> {
                                         }
                                     }
                                 }
-                                let v = a.borrow().get(ks).cloned();
+                                let v = a.borrow().get_val(ks);
                                 return Ok(match v {
                                     Some(v) => v,
                                     None => {
@@ -6110,7 +6536,7 @@ impl<'a> Interp<'a> {
                     return Err(e);
                 }
                 let a = self.get_array_at(n, slot)?;
-                let v = a.borrow().get(&key_buf).cloned();
+                let v = a.borrow().get_val(&key_buf);
                 let res = match v {
                     Some(v) => v,
                     None => {
@@ -6129,6 +6555,10 @@ impl<'a> Interp<'a> {
                     if let Expr::Var(n, slot) = &**lv {
                         if n != "NF" {
                             let raw = self.resolve_slot(n, slot);
+                            if matches!(self.cell_at(raw), Cell::Array(_)) {
+                                return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
+                            }
+                            self.on_special_raw_write(raw);
                             let old = cell_num(self.cell_at(raw));
                             let nv = arith(&op[..1], old, r)?;
                             *self.cell_at_mut(raw) = Cell::Scalar(Val::Num(nv));
@@ -6141,6 +6571,14 @@ impl<'a> Interp<'a> {
                             if let Expr::Field(fe) = ie {
                                 if let Expr::Num(kf) = **fe {
                                     if kf >= 0.0 {
+                                        if *op == "+=" {
+                                            let (_, nv) = self.add_num_array_field(n, slot, kf as usize, r)?;
+                                            return Ok(Val::Num(nv));
+                                        }
+                                        if *op == "-=" {
+                                            let (_, nv) = self.add_num_array_field(n, slot, kf as usize, -r)?;
+                                            return Ok(Val::Num(nv));
+                                        }
                                         let a = self.get_array_at(n, slot)?;
                                         let k = self.field_str(kf as usize);
                                         let nv = a.borrow_mut().update_num(k, &op[..1], r)?;
@@ -6301,6 +6739,10 @@ impl<'a> Interp<'a> {
                 if let Expr::Var(n, slot) = &**lv {
                     if n != "NF" {
                         let raw = self.resolve_slot(n, slot);
+                        if matches!(self.cell_at(raw), Cell::Array(_)) {
+                            return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
+                        }
+                        self.on_special_raw_write(raw);
                         let old = cell_num(self.cell_at(raw));
                         let new = old + *d as f64;
                         *self.cell_at_mut(raw) = Cell::Scalar(Val::Num(new));
@@ -6312,11 +6754,7 @@ impl<'a> Interp<'a> {
                     if let [Expr::Field(fe)] = idx.as_slice() {
                         if let Expr::Num(kf) = **fe {
                             if kf >= 0.0 {
-                                // the field text is the key: look it up borrowed, allocate only
-                                // for a new key (one hash per record instead of two)
-                                let a = self.get_array_at(n, slot)?;
-                                let k = self.field_str(kf as usize);
-                                let (old, new) = a.borrow_mut().add_num(k, *d as f64);
+                                let (old, new) = self.add_num_array_field(n, slot, kf as usize, *d as f64)?;
                                 return Ok(Val::Num(if *pre { new } else { old }));
                             }
                         }
@@ -6483,6 +6921,108 @@ impl<'a> Interp<'a> {
         };
         self.pop_call_frame(back);
         out
+    }
+
+    fn call_sort_cmp(&mut self, fi: usize, i1: &str, v1: &Val, i2: &str, v2: &Val) -> EResult<std::cmp::Ordering> {
+        if self.frames.len() > 256 {
+            return Err(Ctl::Err("function call nesting too deep".into()));
+        }
+        let nparams = self.prog.funcs[fi].1.params.len();
+        let mut cells = self.frame_pool.pop().unwrap_or_default();
+        cells.clear();
+        if cells.capacity() < nparams {
+            cells.reserve(nparams - cells.len());
+        }
+        for pi in 0..nparams {
+            let cell = match pi {
+                0 => Cell::Scalar(val_str_ref(i1)),
+                1 => Cell::Scalar(v1.clone()),
+                2 => Cell::Scalar(val_str_ref(i2)),
+                3 => Cell::Scalar(v2.clone()),
+                _ => Cell::Untyped,
+            };
+            cells.push(cell);
+        }
+        self.frames.push(Frame { func: self.prog.funcs[fi].1.clone(), cells });
+        let body = &self.prog.funcs[fi].1.body;
+        let raw_out: EResult<f64> = if let Some(ret_e) = Self::single_return_expr(body) {
+            self.eval_num(ret_e)
+        } else {
+            match self.exec(body) {
+                Ok(()) => Ok(0.0),
+                Err(Ctl::Return(v)) => Ok(num_of(&v)),
+                Err(e) => Err(e),
+            }
+        };
+        let mut frame = self.frames.pop().unwrap();
+        frame.cells.clear();
+        if self.frame_pool.len() < 64 {
+            self.frame_pool.push(frame.cells);
+        }
+        let n = match raw_out {
+            Ok(v) => v,
+            Err(Ctl::Exit(_)) => return Err(Ctl::Err("fatal: `exit' cannot be called in the current context".into())),
+            Err(e) => return Err(e),
+        };
+        Ok(if n < 0.0 {
+            std::cmp::Ordering::Less
+        } else if n > 0.0 {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        })
+    }
+
+    fn sort_entries_by_user_fn<T>(
+        &mut self,
+        fi: usize,
+        items: Vec<T>,
+        key_val: impl Fn(&T) -> (&str, &Val),
+    ) -> EResult<Vec<T>> {
+        let len = items.len();
+        if len <= 1 {
+            return Ok(items);
+        }
+        let mut cur: Vec<Option<T>> = items.into_iter().map(Some).collect();
+        let mut next: Vec<Option<T>> = (0..len).map(|_| None).collect();
+        let mut width = 1usize;
+        while width < len {
+            let mut left = 0usize;
+            while left < len {
+                let mid = left.saturating_add(width).min(len);
+                let right = mid.saturating_add(width).min(len);
+                let (mut l, mut r, mut out) = (left, mid, left);
+                while l < mid && r < right {
+                    let ord = {
+                        let (k1, v1) = key_val(cur[l].as_ref().unwrap());
+                        let (k2, v2) = key_val(cur[r].as_ref().unwrap());
+                        self.call_sort_cmp(fi, k1, v1, k2, v2)?
+                    };
+                    if ord != std::cmp::Ordering::Greater {
+                        next[out] = cur[l].take();
+                        l += 1;
+                    } else {
+                        next[out] = cur[r].take();
+                        r += 1;
+                    }
+                    out += 1;
+                }
+                while l < mid {
+                    next[out] = cur[l].take();
+                    l += 1;
+                    out += 1;
+                }
+                while r < right {
+                    next[out] = cur[r].take();
+                    r += 1;
+                    out += 1;
+                }
+                left = right;
+            }
+            std::mem::swap(&mut cur, &mut next);
+            width = width.saturating_mul(2);
+        }
+        Ok(cur.into_iter().map(|x| x.unwrap()).collect())
     }
 
     fn builtin(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
@@ -6741,9 +7281,9 @@ impl<'a> Interp<'a> {
                     let ic = self.icase();
                     let simple_delim = if !is_ere && pat == " " {
                         if sep_arr.is_none() { Some(None) } else { None }
-                    } else if pat.len() == 1 && (if is_ere { !b"^$.[]|()*+?{\\".contains(&pat.as_bytes()[0]) } else { pat != "\\" }) {
+                    } else if pat.len() == 1 && (!is_ere || !b"^$.[]|()*+?{\\".contains(&pat.as_bytes()[0])) {
                         let b = pat.as_bytes()[0];
-                        if b < 0x80 && (!b.is_ascii_alphabetic() || !ic) {
+                        if b < 0x80 {
                             Some(Some(b))
                         } else {
                             None
@@ -6769,6 +7309,13 @@ impl<'a> Interp<'a> {
                         if !aliased {
                             let st: &str = if is_field0 { &self.fields[0] } else { &st_owned };
                             let mut m = a.borrow_mut();
+                            if sa_opt.is_none() && st.len() <= u32::MAX as usize {
+                                let cnt = match delim_opt {
+                                    None => m.set_lazy_split_ws(st),
+                                    Some(b) => m.set_lazy_split_byte(st, b),
+                                };
+                                return Ok(Val::Num(cnt as f64));
+                            }
                             let prev_seq = m.prepare_seq();
                             if st.is_empty() {
                                 m.finish_seq(0, prev_seq);
@@ -6880,38 +7427,20 @@ impl<'a> Interp<'a> {
                                     }
                                     m.put_seq_part(cnt, prev_seq, &st[start..]);
                                     cnt += 1;
-                                } else if r.posix_alts.is_none() {
-                                    if let Some((ref mut sm, prev_s)) = sm_opt {
-                                        let mut last = 0usize;
-                                        for mat in r.re.find_iter(st) {
-                                            m.put_seq_part(cnt, prev_seq, &st[last..mat.start()]);
-                                            cnt += 1;
-                                            sm.put_seq_str(scnt, prev_s, mat.as_str());
-                                            scnt += 1;
-                                            last = mat.end();
-                                        }
-                                        m.put_seq_part(cnt, prev_seq, &st[last..]);
-                                        cnt += 1;
-                                    } else {
-                                        for part in r.re.split(st) {
-                                            m.put_seq_part(cnt, prev_seq, part);
-                                            cnt += 1;
-                                        }
-                                    }
                                 } else {
                                     let mut last = 0usize;
                                     let mut pos = 0usize;
-                                    let mut prev_nonempty = false;
-                                    while pos <= st.len() {
-                                        let Some((ms, me)) = r.find_at_posix(st, pos) else {
+                                    while pos < st.len() {
+                                        let hit = if r.posix_alts.is_some() {
+                                            r.find_at_posix(st, pos)
+                                        } else {
+                                            r.re.find_at(st, pos).map(|mat| (mat.start(), mat.end()))
+                                        };
+                                        let Some((ms, me)) = hit else {
                                             break;
                                         };
-                                        if ms == me && prev_nonempty && ms == last {
-                                            let next = next_char_boundary(st, ms);
-                                            if next > st.len() {
-                                                break;
-                                            }
-                                            pos = next;
+                                        if ms == me {
+                                            pos = next_char_boundary(st, me);
                                             continue;
                                         }
                                         m.put_seq_part(cnt, prev_seq, &st[last..ms]);
@@ -6920,17 +7449,8 @@ impl<'a> Interp<'a> {
                                             sm.put_seq_str(scnt, prev_s, &st[ms..me]);
                                             scnt += 1;
                                         }
-                                        prev_nonempty = me > ms;
                                         last = me;
-                                        if ms == me {
-                                            let next = next_char_boundary(st, me);
-                                            if next > st.len() {
-                                                break;
-                                            }
-                                            pos = next;
-                                        } else {
-                                            pos = me;
-                                        }
+                                        pos = me;
                                     }
                                     m.put_seq_part(cnt, prev_seq, &st[last..]);
                                     cnt += 1;
@@ -7257,6 +7777,20 @@ impl<'a> Interp<'a> {
                     Some(dn) => self.get_array(dn)?,
                     None => src_arr.clone(),
                 };
+                if !is_builtin_sort_order(&how) {
+                    let Some(&fi) = self.prog.func_idx.get(how.as_str()) else {
+                        return Err(Ctl::Err(format!("fatal: sort comparison function `{}' is not defined", how)));
+                    };
+                    let items = src_arr.borrow().to_entries_vec();
+                    let items = self.sort_entries_by_user_fn(fi, items, |e| (e.0.as_ref(), &e.1))?;
+                    let n = items.len();
+                    let out_vals: Vec<Val> = items
+                        .into_iter()
+                        .map(|(k, v)| if by_index { val_str_ref(&k) } else { v })
+                        .collect();
+                    dst_arr.borrow_mut().set_from_1based_vals(out_vals);
+                    return Ok(Val::Num(n as f64));
+                }
                 if !by_index && !how.starts_with("@ind_") {
                     let mut vals = src_arr.borrow().to_vals_vec();
                     sort_awk_vals(&mut vals, &how, &cf);
@@ -7330,7 +7864,7 @@ impl<'a> Interp<'a> {
                             let mut ttmp = String::new();
                             let src = val_as_str(&tv, &cf, &mut ttmp);
                             if let Some((res, n)) = substitute_simple(sr, src, repl, global, ic) {
-                                if n > 0 {
+                                if n > 0 && is_lvalue(target) {
                                     self.assign(target, val_str(res))?;
                                 }
                                 return Ok(Val::Num(n as f64));
@@ -7364,7 +7898,7 @@ impl<'a> Interp<'a> {
                     let src = str_of(&tv, &cf);
                     let mut res = String::new();
                     let n = substitute_into(&re, &src, repl, global, ic, &mut res);
-                    if n > 0 {
+                    if n > 0 && is_lvalue(target) {
                         self.assign(target, val_str(res))?;
                     }
                     return Ok(Val::Num(n as f64));
@@ -7413,7 +7947,7 @@ impl<'a> Interp<'a> {
                         let mut ttmp = String::new();
                         let src = val_as_str(&tv, &cf, &mut ttmp);
                         if let Some((res, n)) = substitute_simple(sr, src, repl, global, ic) {
-                            if n > 0 {
+                            if n > 0 && is_lvalue(target) {
                                 self.assign(target, val_str(res))?;
                             }
                             return Ok(Val::Num(n as f64));
@@ -7447,7 +7981,7 @@ impl<'a> Interp<'a> {
                 let src = str_of(&tv, &cf);
                 let mut res = String::new();
                 let n = substitute_into(&re, &src, repl, global, ic, &mut res);
-                if n > 0 {
+                if n > 0 && is_lvalue(target) {
                     self.assign(target, val_str(res))?;
                 }
                 Val::Num(n as f64)
@@ -7480,8 +8014,12 @@ impl<'a> Interp<'a> {
                             let (start, len) = if let Some(arr) = arr {
                                 let mut m = arr.borrow_mut();
                                 if let Some((pre, suf)) = re.fixed_cap1 {
-                                    if let Some(hit) = re.re.find(st) {
-                                        let (ms, me) = (hit.start(), hit.end());
+                                    let hit_span = if let Some(ref pcc) = re.prefix_class_cap {
+                                        pcc.find_at(st.as_bytes(), 0)
+                                    } else {
+                                        re.re.find(st).map(|h| (h.start(), h.end()))
+                                    };
+                                    if let Some((ms, me)) = hit_span {
                                         let (c1s, c1e) = (ms + pre, me - suf);
                                         let (gs0, gl0, gs1, gl1) = if is_ascii {
                                             ((ms + 1) as f64, (me - ms) as f64, (c1s + 1) as f64, (c1e - c1s) as f64)
@@ -7641,26 +8179,27 @@ impl<'a> Interp<'a> {
                                         (0.0, -1.0)
                                     }
                                 } else {
-                                    if let Some(c) = re.captures_posix(st) {
+                                    if let Some(spans) = re.captures_posix_spans(st) {
                                         m.clear_for_match();
                                         let mut full = (0.0, -1.0);
-                                        for (i, g) in c.iter().enumerate() {
-                                            if let Some(g) = g {
+                                        for (i, g) in spans.into_iter().enumerate() {
+                                            if let Some((s0, e0)) = g {
+                                                let txt = &st[s0..e0];
                                                 let (gs, gl) = if is_ascii {
-                                                    ((g.start() + 1) as f64, (g.end() - g.start()) as f64)
+                                                    ((s0 + 1) as f64, (e0 - s0) as f64)
                                                 } else {
-                                                    ((st[..g.start()].chars().count() + 1) as f64, g.as_str().chars().count() as f64)
+                                                    ((st[..s0].chars().count() + 1) as f64, txt.chars().count() as f64)
                                                 };
                                                 if i == 0 {
                                                     full = (gs, gl);
                                                 }
                                                 if let Some(ref subsep) = subsep_opt {
-                                                    m.set(i.to_string(), strnum(g.as_str()));
+                                                    m.set(i.to_string(), strnum(txt));
                                                     m.set(format!("{}{}start", i, subsep), Val::Num(gs));
                                                     m.set(format!("{}{}length", i, subsep), Val::Num(gl));
                                                 } else {
                                                     let [k0, ks, kl] = match_default_keys(i);
-                                                    m.set_rc(k0, strnum(g.as_str()));
+                                                    m.set_rc(k0, strnum(txt));
                                                     m.set_rc(ks, Val::Num(gs));
                                                     m.set_rc(kl, Val::Num(gl));
                                                 }
@@ -7747,27 +8286,28 @@ impl<'a> Interp<'a> {
                         if let Some(Expr::Var(a, slot)) = args.get(2) {
                             let arr = self.get_array_at(a, slot)?;
                             let mut m = arr.borrow_mut();
-                            if let Some(c) = re.captures_posix(&st) {
+                            if let Some(spans) = re.captures_posix_spans(&st) {
                                 let subsep_opt = if is_default_subsep { None } else { Some(self.sget_slot(self.sp.subsep)) };
                                 m.clear_for_match();
                                 let mut full = (0.0, -1.0);
-                                for (i, g) in c.iter().enumerate() {
-                                    if let Some(g) = g {
+                                for (i, g) in spans.into_iter().enumerate() {
+                                    if let Some((s0, e0)) = g {
+                                        let txt = &st[s0..e0];
                                         let (gs, gl) = if is_ascii {
-                                            ((g.start() + 1) as f64, (g.end() - g.start()) as f64)
+                                            ((s0 + 1) as f64, (e0 - s0) as f64)
                                         } else {
-                                            ((st[..g.start()].chars().count() + 1) as f64, g.as_str().chars().count() as f64)
+                                            ((st[..s0].chars().count() + 1) as f64, txt.chars().count() as f64)
                                         };
                                         if i == 0 {
                                             full = (gs, gl);
                                         }
                                         if let Some(ref subsep) = subsep_opt {
-                                            m.set(i.to_string(), strnum(g.as_str()));
+                                            m.set(i.to_string(), strnum(txt));
                                             m.set(format!("{}{}start", i, subsep), Val::Num(gs));
                                             m.set(format!("{}{}length", i, subsep), Val::Num(gl));
                                         } else {
                                             let [k0, ks, kl] = match_default_keys(i);
-                                            m.set_rc(k0, strnum(g.as_str()));
+                                            m.set_rc(k0, strnum(txt));
                                             m.set_rc(ks, Val::Num(gs));
                                             m.set_rc(kl, Val::Num(gl));
                                         }
@@ -7844,10 +8384,10 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
-                let res = val_str(sprintf(f, &vals));
+                let s_res = sprintf(f, &vals);
                 vals.clear();
                 self.fmt_args = vals;
-                res
+                val_str(s_res.map_err(Ctl::Err)?)
             }
             "int" => Val::Num(n!(0).trunc()),
             "sqrt" => Val::Num(n!(0).sqrt()),
@@ -8041,8 +8581,8 @@ impl<'a> Interp<'a> {
 
     fn awk_tz(&self) -> Option<String> {
         if let Some(Cell::Array(env_arr)) = self.globals.get("ENVIRON") {
-            if let Some(v) = env_arr.borrow().get("TZ") {
-                return Some(str_of(v, "%.6g"));
+            if let Some(v) = env_arr.borrow().get_val("TZ") {
+                return Some(str_of(&v, "%.6g"));
             }
         }
         std::env::var("TZ").ok()
@@ -8098,6 +8638,10 @@ impl<'a> Interp<'a> {
                         &key_owned
                     }
                 };
+                if key.is_empty() {
+                    let op_s = if is_cmd { "|" } else { "<" };
+                    return Err(Ctl::Err(format!("fatal: expression for `{}' redirection has null string value", op_s)));
+                }
                 let idx = match self.ins.iter().position(|(n, _)| n == key) {
                     Some(pos) => pos,
                     None => {
@@ -8110,13 +8654,21 @@ impl<'a> Interp<'a> {
                                     return Ok(Val::Num(-1.0));
                                 }
                             }
-                        } else if key == "-" || key == "/dev/stdin" {
-                            match &self.io.fds[0] {
-                                Some(f) => {
-                                    let f = f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?;
-                                    InStream::File(AwkInput::new(f, 64 * 1024))
+                        } else if let Some(fd_num) = if key == "-" { Some(0) } else { awk_dev_fd(key) } {
+                            if let Some(f) = self.io.get_fd(fd_num) {
+                                let f = f.try_clone().map_err(|e| Ctl::Err(e.to_string()))?;
+                                InStream::File(AwkInput::new(f, 64 * 1024))
+                            } else if cfg!(windows) || fd_num <= 2 {
+                                self.globals.insert("ERRNO".into(), Cell::Scalar(val_str_ref("Bad file descriptor")));
+                                return Ok(Val::Num(-1.0));
+                            } else {
+                                match std::fs::File::open(crate::path::resolve(&self.cwd, key)) {
+                                    Ok(f) => InStream::File(AwkInput::new(f, 64 * 1024)),
+                                    Err(e) => {
+                                        self.globals.insert("ERRNO".into(), Cell::Scalar(val_str(crate::shell::io_err_text(&e))));
+                                        return Ok(Val::Num(-1.0));
+                                    }
                                 }
-                                None => return Ok(Val::Num(-1.0)),
                             }
                         } else {
                             match std::fs::File::open(crate::path::resolve(&self.cwd, key)) {
@@ -8290,6 +8842,15 @@ impl<'a> Interp<'a> {
         self.bump_slot(self.sp.fnr);
     }
 
+    fn bump_nr_by(&mut self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let d = delta as f64;
+        self.bump_slot_by(self.sp.nr, d);
+        self.bump_slot_by(self.sp.fnr, d);
+    }
+
     fn bump_slot(&mut self, i: usize) {
         let c = &mut self.globals.vals[i];
         let n = match c {
@@ -8297,6 +8858,15 @@ impl<'a> Interp<'a> {
             Cell::Untyped | Cell::Array(_) => 0.0,
         };
         *c = Cell::Scalar(Val::Num(n + 1.0));
+    }
+
+    fn bump_slot_by(&mut self, i: usize, d: f64) {
+        let c = &mut self.globals.vals[i];
+        let n = match c {
+            Cell::Scalar(v) => num_of(v),
+            Cell::Untyped | Cell::Array(_) => 0.0,
+        };
+        *c = Cell::Scalar(Val::Num(n + d));
     }
 
     #[allow(dead_code)]
@@ -8481,9 +9051,10 @@ impl<'a> Interp<'a> {
                         if let Expr::Var(n, slot) = &**lv {
                             if n != "NF" {
                                 let raw = self.resolve_slot(n, slot);
-                                if !self.record_valid && (raw & LOCAL_BIT) == 0 && raw as usize == self.sp.ofs {
-                                    self.rebuild_record();
+                                if matches!(self.cell_at(raw), Cell::Array(_)) {
+                                    return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
                                 }
+                                self.on_special_raw_write(raw);
                                 let old = cell_num(self.cell_at(raw));
                                 *self.cell_at_mut(raw) = Cell::Scalar(Val::Num(old + *d as f64));
                                 return Ok(());
@@ -8493,9 +9064,7 @@ impl<'a> Interp<'a> {
                             if let [Expr::Field(fe)] = idx.as_slice() {
                                 if let Expr::Num(kf) = **fe {
                                     if kf >= 0.0 {
-                                        let a = self.get_array_at(n, slot)?;
-                                        let k = self.field_str(kf as usize);
-                                        a.borrow_mut().add_num(k, *d as f64);
+                                        self.add_num_array_field(n, slot, kf as usize, *d as f64)?;
                                         return Ok(());
                                     }
                                 }
@@ -8507,9 +9076,10 @@ impl<'a> Interp<'a> {
                             if n != "NF" {
                                 let r = self.eval_num(rhs)?;
                                 let raw = self.resolve_slot(n, slot);
-                                if !self.record_valid && (raw & LOCAL_BIT) == 0 && raw as usize == self.sp.ofs {
-                                    self.rebuild_record();
+                                if matches!(self.cell_at(raw), Cell::Array(_)) {
+                                    return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
                                 }
+                                self.on_special_raw_write(raw);
                                 let old = cell_num(self.cell_at(raw));
                                 let nv = arith(&op[..1], old, r)?;
                                 *self.cell_at_mut(raw) = Cell::Scalar(Val::Num(nv));
@@ -8523,16 +9093,18 @@ impl<'a> Interp<'a> {
                                         if let Expr::Num(kf) = **fe {
                                             if kf >= 0.0 {
                                                 let r = self.eval_num(rhs)?;
+                                                if *op == "+=" {
+                                                    self.add_num_array_field(n, slot, kf as usize, r)?;
+                                                    return Ok(());
+                                                }
+                                                if *op == "-=" {
+                                                    self.add_num_array_field(n, slot, kf as usize, -r)?;
+                                                    return Ok(());
+                                                }
                                                 let a = self.get_array_at(n, slot)?;
                                                 let k = self.field_str(kf as usize);
                                                 let mut m = a.borrow_mut();
-                                                if *op == "+=" {
-                                                    m.add_num(k, r);
-                                                } else if *op == "-=" {
-                                                    m.add_num(k, -r);
-                                                } else {
-                                                    m.update_num(k, &op[..1], r)?;
-                                                }
+                                                m.update_num(k, &op[..1], r)?;
                                                 return Ok(());
                                             }
                                         }
@@ -8551,180 +9123,7 @@ impl<'a> Interp<'a> {
                 self.eval(e)?;
             }
             Stmt::Print(args, dest) => {
-                let is_field0 = args.is_empty()
-                    || matches!(args.as_slice(), [Expr::Field(fe)] if matches!(**fe, Expr::Num(k) if k == 0.0));
-                if is_field0 {
-                    self.ensure_record();
-                    let ors = self.sget_slot(self.sp.ors);
-                    match dest.as_ref() {
-                        None => {
-                            if let Some(w) = self.out.as_mut() {
-                                if write_awk_str(w, &self.fields[0]).is_err() || write_awk_str(w, &ors).is_err() {
-                                    self.broken = true;
-                                    return Err(Ctl::Exit(141));
-                                }
-                            }
-                        }
-                        Some((op, e)) => {
-                            let key_owned: String;
-                            let key: &str = match e {
-                                Expr::Str(lit) => lit.as_str(),
-                                _ => {
-                                    let cf = self.convfmt();
-                                    let v = self.eval(e)?;
-                                    key_owned = str_of(&v, &cf);
-                                    &key_owned
-                                }
-                            };
-                            match self.resolve_out_target(*op, key)? {
-                                OutTarget::Stdout => {
-                                    if let Some(w) = self.out.as_mut() {
-                                        if write_awk_str(w, &self.fields[0]).is_err() || write_awk_str(w, &ors).is_err() {
-                                            self.broken = true;
-                                            return Err(Ctl::Exit(141));
-                                        }
-                                    }
-                                }
-                                OutTarget::Stderr => {
-                                    let _ = self.flush_out_buf();
-                                    if let Some(ref f) = self.io.fds[2] {
-                                        let mut w = &**f;
-                                        let _ = write_awk_str(&mut w, &self.fields[0]);
-                                        let _ = write_awk_str(&mut w, &ors);
-                                    }
-                                }
-                                OutTarget::Stream(idx) => {
-                                    let line = &self.fields[0];
-                                    match &mut self.outs[idx].1 {
-                                        OutStream::File(f) => {
-                                            let _ = write_awk_str(f, line);
-                                            let _ = write_awk_str(f, &ors);
-                                        }
-                                        OutStream::Cmd(_, writer) => {
-                                            let _ = write_awk_str(writer, line);
-                                            let _ = write_awk_str(writer, &ors);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                let pure_args = !args.iter().any(|a| expr_can_mutate(a, self.prog));
-                let mut buf = std::mem::take(&mut self.fmt_buf);
-                buf.clear();
-                let res: EResult<()> = (|| {
-                    let ofmt = self.ofmt();
-                    if pure_args {
-                        let ofs = self.sget_slot(self.sp.ofs);
-                        let mut multi_field_done = false;
-                        if args.len() >= 2 && !self.fields_valid && self.field_mode == 0 {
-                            let mut max_k = 0usize;
-                            let mut all_const_f = true;
-                            for a in args {
-                                if let Expr::Field(fe) = a {
-                                    if let Expr::Num(kf) = **fe {
-                                        let ki = kf as usize;
-                                        if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
-                                            if ki > max_k { max_k = ki; }
-                                            continue;
-                                        }
-                                    }
-                                }
-                                all_const_f = false;
-                                break;
-                            }
-                            if all_const_f && max_k >= 2 {
-                                let rs_nonempty = matches!(
-                                    &self.globals.vals[self.sp.rs],
-                                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if !s.is_empty()
-                                );
-                                let fs_sep = if rs_nonempty {
-                                    match &self.globals.vals[self.sp.fs] {
-                                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.len() == 1 => {
-                                            let b = s.as_bytes()[0];
-                                            if b != b' ' && b < 0x80 && !b"^$.[]|()*+?{\\".contains(&b) {
-                                                Some(b)
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                if let Some(fb) = fs_sep {
-                                    let rec = &self.fields[0];
-                                    let rb = rec.as_bytes();
-                                    let mut spans = [(0usize, 0usize); 16];
-                                    let mut count = 0usize;
-                                    if !rb.is_empty() {
-                                        let mut pos = 0usize;
-                                        while count < max_k {
-                                            match memchr::memchr(fb, &rb[pos..]) {
-                                                Some(rel) => {
-                                                    spans[count] = (pos, pos + rel);
-                                                    count += 1;
-                                                    pos += rel + 1;
-                                                }
-                                                None => {
-                                                    spans[count] = (pos, rb.len());
-                                                    count += 1;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for (idx, a) in args.iter().enumerate() {
-                                        if idx > 0 {
-                                            buf.push_str(&ofs);
-                                        }
-                                        if let Expr::Field(fe) = a {
-                                            if let Expr::Num(kf) = **fe {
-                                                let fi = kf as usize - 1;
-                                                if fi < count {
-                                                    let (s, e) = spans[fi];
-                                                    buf.push_str(&rec[s..e]);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    multi_field_done = true;
-                                }
-                            }
-                        }
-                        if !multi_field_done {
-                            for (idx, a) in args.iter().enumerate() {
-                                if idx > 0 {
-                                    buf.push_str(&ofs);
-                                }
-                                self.push_expr_text(a, &ofmt, &mut buf)?;
-                            }
-                        }
-                    } else {
-                        let mut parts = Vec::with_capacity(args.len());
-                        for a in args {
-                            let v = self.eval(a)?;
-                            parts.push(match v {
-                                Val::Num(n) => fmt_num(n, &ofmt),
-                                other => str_of(&other, &ofmt),
-                            });
-                        }
-                        let ofs = self.sget_slot(self.sp.ofs);
-                        for (idx, p) in parts.iter().enumerate() {
-                            if idx > 0 {
-                                buf.push_str(&ofs);
-                            }
-                            buf.push_str(p);
-                        }
-                    }
-                    let ors = self.sget_slot(self.sp.ors);
-                    self.emit(dest.as_ref(), &buf, &ors)
-                })();
-                self.fmt_buf = buf;
-                res?;
+                self.exec_print(args, dest.as_ref())?;
             }
             Stmt::Printf(args, dest) => {
                 if args.is_empty() {
@@ -8737,6 +9136,15 @@ impl<'a> Interp<'a> {
                         if !args[1..].iter().any(|a| expr_can_mutate(a, self.prog))
                             && self.try_printf_simple(fmt_lit, &args[1..], &mut buf)?
                         {
+                            if dest.is_none() {
+                                if let Some(w) = self.out.as_mut() {
+                                    if write_awk_str(w, &buf).is_err() {
+                                        self.broken = true;
+                                        return Err(Ctl::Exit(141));
+                                    }
+                                }
+                                return Ok(());
+                            }
                             return self.emit(dest.as_ref(), &buf, "");
                         }
                     }
@@ -8762,9 +9170,10 @@ impl<'a> Interp<'a> {
                             }
                         }
                     }
-                    sprintf_into(f, &vals, &mut buf);
+                    let s_res = sprintf_into(f, &vals, &mut buf);
                     vals.clear();
                     self.fmt_args = vals;
+                    s_res.map_err(Ctl::Err)?;
                     self.emit(dest.as_ref(), &buf, "")
                 })();
                 self.fmt_buf = buf;
@@ -8825,32 +9234,22 @@ impl<'a> Interp<'a> {
                         if bm.len() == 0 {
                             None
                         } else {
-                            bm.get("sorted_in").and_then(|v| {
+                            bm.get_val("sorted_in").and_then(|v| {
                                 let cf = self.convfmt();
-                                let s = str_of(v, &cf);
-                                if matches!(
-                                    s.as_str(),
-                                    "@ind_str_asc"
-                                        | "@ind_str_desc"
-                                        | "@ind_num_asc"
-                                        | "@ind_num_desc"
-                                        | "@val_type_asc"
-                                        | "@val_type_desc"
-                                        | "@val_str_asc"
-                                        | "@val_str_desc"
-                                        | "@val_num_asc"
-                                        | "@val_num_desc"
-                                ) {
-                                    Some(s)
-                                } else {
+                                let s = str_of(&v, &cf);
+                                if s.is_empty() || s == "@unsorted" {
                                     None
+                                } else {
+                                    Some(s)
                                 }
                             })
                         }
                     }
                     _ => None,
                 };
-                let keys: Vec<(Rc<str>, usize)> = if let Some(how) = sorted_in {
+                let keys: Vec<(Rc<str>, usize)> = if a.borrow().len() == 0 {
+                    Vec::new()
+                } else if let Some(how) = sorted_in {
                     match how.as_str() {
                         "@ind_str_asc" => {
                             let mut ks = a.borrow().keys_with_idx();
@@ -8876,10 +9275,23 @@ impl<'a> Interp<'a> {
                             });
                             ks.into_iter().map(|(_, k, idx)| (k, idx)).collect()
                         }
-                        _ => {
+                        "@val_type_asc"
+                        | "@val_type_desc"
+                        | "@val_str_asc"
+                        | "@val_str_desc"
+                        | "@val_num_asc"
+                        | "@val_num_desc" => {
                             let cf = self.convfmt();
                             let mut items = a.borrow().to_entries_with_idx();
                             sort_awk_entries_with_idx(&mut items, &how, &cf);
+                            items.into_iter().map(|(k, _, idx)| (k, idx)).collect()
+                        }
+                        _ => {
+                            let Some(&fi) = self.prog.func_idx.get(how.as_str()) else {
+                                return Err(Ctl::Err(format!("fatal: sort comparison function `{}' is not defined", how)));
+                            };
+                            let items = a.borrow().to_entries_with_idx();
+                            let items = self.sort_entries_by_user_fn(fi, items, |e| (e.0.as_ref(), &e.1))?;
                             items.into_iter().map(|(k, _, idx)| (k, idx)).collect()
                         }
                     }
@@ -9040,10 +9452,354 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn exec_print(&mut self, args: &[Expr], dest: Option<&(&'static str, Expr)>) -> EResult<()> {
+        let is_field0 = args.is_empty()
+            || matches!(args, [Expr::Field(fe)] if matches!(**fe, Expr::Num(k) if k == 0.0));
+        if is_field0 {
+            self.ensure_record();
+            let ors = self.sget_slot(self.sp.ors);
+            match dest {
+                None => {
+                    if let Some(w) = self.out.as_mut() {
+                        if write_awk_str(w, &self.fields[0]).is_err() || write_awk_str(w, &ors).is_err() {
+                            self.broken = true;
+                            return Err(Ctl::Exit(141));
+                        }
+                    }
+                }
+                Some((op, e)) => {
+                    let key_owned: String;
+                    let key: &str = match e {
+                        Expr::Str(lit) => lit.as_str(),
+                        _ => {
+                            let cf = self.convfmt();
+                            let v = self.eval(e)?;
+                            key_owned = str_of(&v, &cf);
+                            &key_owned
+                        }
+                    };
+                    if key.is_empty() {
+                        return Err(Ctl::Err(format!("fatal: expression for `{}' redirection has null string value", op)));
+                    }
+                    match self.resolve_out_target(*op, key)? {
+                        OutTarget::Stdout => {
+                            if let Some(w) = self.out.as_mut() {
+                                if write_awk_str(w, &self.fields[0]).is_err() || write_awk_str(w, &ors).is_err() {
+                                    self.broken = true;
+                                    return Err(Ctl::Exit(141));
+                                }
+                            }
+                        }
+                        OutTarget::Stderr => {
+                            let _ = self.flush_out_buf();
+                            if let Some(ref f) = self.io.fds[2] {
+                                let mut w = &**f;
+                                let _ = write_awk_str(&mut w, &self.fields[0]);
+                                let _ = write_awk_str(&mut w, &ors);
+                            }
+                        }
+                        OutTarget::Stream(idx) => {
+                            let line = &self.fields[0];
+                            match &mut self.outs[idx].1 {
+                                OutStream::File(f) => {
+                                    let _ = write_awk_str(f, line);
+                                    let _ = write_awk_str(f, &ors);
+                                }
+                                OutStream::Cmd(_, writer) => {
+                                    let _ = write_awk_str(writer, line);
+                                    let _ = write_awk_str(writer, &ors);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let pure_args = !args.iter().any(|a| expr_can_mutate(a, self.prog));
+        let mut buf = std::mem::take(&mut self.fmt_buf);
+        buf.clear();
+        let res: EResult<()> = (|| {
+            if pure_args {
+                let mut multi_field_done = false;
+                if !self.fields_valid && self.field_mode == 0 {
+                    fn check_print_atoms(e: &Expr, max_k: &mut usize) -> bool {
+                        match e {
+                            Expr::Str(_) => true,
+                            Expr::Field(fe) => {
+                                if let Expr::Num(kf) = **fe {
+                                    let ki = kf as usize;
+                                    if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
+                                        if ki > *max_k {
+                                            *max_k = ki;
+                                        }
+                                        return true;
+                                    }
+                                }
+                                false
+                            }
+                            Expr::Builtin(bname, bargs) => match bname.as_str() {
+                                "substr" if matches!(bargs.len(), 2 | 3) => {
+                                    check_print_atoms(&bargs[0], max_k)
+                                        && matches!(&bargs[0], Expr::Field(_) | Expr::Str(_))
+                                        && matches!(bargs[1], Expr::Num(_))
+                                        && bargs.get(2).is_none_or(|e| matches!(e, Expr::Num(_)))
+                                }
+                                "tolower" | "toupper" | "length" if bargs.len() == 1 => {
+                                    matches!(&bargs[0], Expr::Field(_)) && check_print_atoms(&bargs[0], max_k)
+                                }
+                                _ => false,
+                            },
+                            Expr::Concat(a, b) => {
+                                check_print_atoms(a, max_k) && check_print_atoms(b, max_k)
+                            }
+                            _ => false,
+                        }
+                    }
+                    fn emit_print_atoms(
+                        e: &Expr,
+                        rec: &str,
+                        spans: &[(usize, usize); 16],
+                        count: usize,
+                        buf: &mut String,
+                    ) {
+                        match e {
+                            Expr::Str(s) => buf.push_str(s.as_str()),
+                            Expr::Field(fe) => {
+                                if let Expr::Num(kf) = **fe {
+                                    let fi = kf as usize - 1;
+                                    if fi < count {
+                                        let (s, e) = spans[fi];
+                                        buf.push_str(&rec[s..e]);
+                                    }
+                                }
+                            }
+                            Expr::Builtin(bname, bargs) => {
+                                let src_s: &str = match &bargs[0] {
+                                    Expr::Str(lit) => lit.as_str(),
+                                    Expr::Field(fe) => {
+                                        if let Expr::Num(kf) = **fe {
+                                            let fi = kf as usize - 1;
+                                            if fi < count {
+                                                let (s, e) = spans[fi];
+                                                &rec[s..e]
+                                            } else {
+                                                ""
+                                            }
+                                        } else {
+                                            ""
+                                        }
+                                    }
+                                    _ => "",
+                                };
+                                match bname.as_str() {
+                                    "substr" => {
+                                        let m = match bargs[1] { Expr::Num(v) => v, _ => 0.0 };
+                                        let start = if m.is_nan() || m < 1.0 { 1.0 } else { m.trunc() };
+                                        let len = match bargs.get(2) {
+                                            Some(Expr::Num(l)) => {
+                                                if !(*l >= 1.0) { return; }
+                                                l.trunc()
+                                            }
+                                            _ => f64::INFINITY,
+                                        };
+                                        if src_s.is_ascii() {
+                                            let n = src_s.len();
+                                            if start <= n as f64 {
+                                                let skip = start as usize - 1;
+                                                let end = if len >= n as f64 { n } else { skip.saturating_add(len as usize).min(n) };
+                                                buf.push_str(&src_s[skip..end]);
+                                            }
+                                        } else {
+                                            let nchars = crate::shell::logical_char_count(src_s) as f64;
+                                            if start <= nchars {
+                                                let skip = start as usize - 1;
+                                                let take = if len >= nchars { usize::MAX } else { len as usize };
+                                                buf.push_str(&crate::shell::logical_char_slice(src_s, skip, take));
+                                            }
+                                        }
+                                    }
+                                    "tolower" | "toupper" => {
+                                        let is_lower = bname == "tolower";
+                                        if src_s.is_ascii() {
+                                            let sb = src_s.as_bytes();
+                                            let mut chunk = [0u8; 256];
+                                            let mut off = 0usize;
+                                            buf.reserve(sb.len());
+                                            while off < sb.len() {
+                                                let n = (sb.len() - off).min(256);
+                                                if is_lower {
+                                                    for k in 0..n { chunk[k] = sb[off + k].to_ascii_lowercase(); }
+                                                } else {
+                                                    for k in 0..n { chunk[k] = sb[off + k].to_ascii_uppercase(); }
+                                                }
+                                                buf.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+                                                off += n;
+                                            }
+                                        } else if is_lower {
+                                            buf.push_str(&src_s.to_lowercase());
+                                        } else {
+                                            buf.push_str(&src_s.to_uppercase());
+                                        }
+                                    }
+                                    "length" => {
+                                        let n = if src_s.is_ascii() {
+                                            src_s.len()
+                                        } else {
+                                            crate::shell::logical_char_count(src_s)
+                                        };
+                                        let mut nb = [0u8; 24];
+                                        buf.push_str(fmt_u64_stack(n as u64, b'u', &mut nb));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Expr::Concat(a, b) => {
+                                emit_print_atoms(a, rec, spans, count, buf);
+                                emit_print_atoms(b, rec, spans, count, buf);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut max_k = 0usize;
+                    let mut all_const_f = true;
+                    for a in args {
+                        if !check_print_atoms(a, &mut max_k) {
+                            all_const_f = false;
+                            break;
+                        }
+                    }
+                    if all_const_f && max_k >= 1 {
+                        let rs_nonempty = matches!(
+                            &self.globals.vals[self.sp.rs],
+                            Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if !s.is_empty()
+                        );
+                        let fs_sep = if rs_nonempty {
+                            match &self.globals.vals[self.sp.fs] {
+                                Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.len() == 1 => {
+                                    let b = s.as_bytes()[0];
+                                    if b != b' ' && b < 0x80 && !b"^$.[]|()*+?{\\".contains(&b) {
+                                        Some(b)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(fb) = fs_sep {
+                            let rec = &self.fields[0];
+                            let rb = rec.as_bytes();
+                            let mut spans = [(0usize, 0usize); 16];
+                            let mut count = 0usize;
+                            if !rb.is_empty() {
+                                let mut pos = 0usize;
+                                while count < max_k {
+                                    match memchr::memchr(fb, &rb[pos..]) {
+                                        Some(rel) => {
+                                            spans[count] = (pos, pos + rel);
+                                            count += 1;
+                                            pos += rel + 1;
+                                        }
+                                        None => {
+                                            spans[count] = (pos, rb.len());
+                                            count += 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let ofs_rc = if args.len() > 1 {
+                                Some(self.sget_slot(self.sp.ofs))
+                            } else {
+                                None
+                            };
+                            let ofs_s = ofs_rc.as_deref().map_or("", String::as_str);
+                            for (idx, a) in args.iter().enumerate() {
+                                if idx > 0 {
+                                    buf.push_str(ofs_s);
+                                }
+                                emit_print_atoms(a, &self.fields[0], &spans, count, &mut buf);
+                            }
+                            multi_field_done = true;
+                        }
+                    }
+                }
+                if !multi_field_done {
+                    let ofmt = self.ofmt();
+                    let ofs = if args.len() > 1 {
+                        Some(self.sget_slot(self.sp.ofs))
+                    } else {
+                        None
+                    };
+                    let ofs_s = ofs.as_deref().map_or("", String::as_str);
+                    for (idx, a) in args.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push_str(ofs_s);
+                        }
+                        self.push_expr_text(a, &ofmt, &mut buf)?;
+                    }
+                }
+            } else {
+                let ofmt = self.ofmt();
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    let v = self.eval(a)?;
+                    parts.push(match v {
+                        Val::Num(n) => fmt_num(n, &ofmt),
+                        other => str_of(&other, &ofmt),
+                    });
+                }
+                let ofs = self.sget_slot(self.sp.ofs);
+                for (idx, p) in parts.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push_str(&ofs);
+                    }
+                    buf.push_str(p);
+                }
+            }
+            if dest.is_none() {
+                if let Cell::Scalar(Val::Str(ors) | Val::StrNum(ors, _)) = &self.globals.vals[self.sp.ors] {
+                    let ors_str: &str = ors.as_str();
+                    if let Some(w) = self.out.as_mut() {
+                        if write_awk_str(w, &buf).is_err() || write_awk_str(w, ors_str).is_err() {
+                            self.broken = true;
+                            return Err(Ctl::Exit(141));
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            let ors = self.sget_slot(self.sp.ors);
+            self.emit(dest, &buf, &ors)
+        })();
+        self.fmt_buf = buf;
+        res
+    }
+
+    #[inline]
+    fn push_concat_text(&mut self, e: &Expr, cf: &str, out: &mut String) -> EResult<()> {
+        if let Expr::Concat(a, b) = e {
+            self.push_concat_text(a, cf, out)?;
+            self.push_concat_text(b, cf, out)
+        } else {
+            self.push_expr_text(e, cf, out)
+        }
+    }
+
     #[inline]
     fn push_expr_text(&mut self, e: &Expr, num_fmt: &str, out: &mut String) -> EResult<()> {
         match e {
             Expr::Str(lit) => out.push_str(lit),
+            Expr::Num(n) => out.push_str(&fmt_num(*n, num_fmt)),
+            Expr::Concat(a, b) => {
+                let cf = self.convfmt();
+                self.push_concat_text(a, &cf, out)?;
+                self.push_concat_text(b, &cf, out)?;
+            }
             Expr::Field(fe) => {
                 if let Expr::Num(k) = **fe {
                     if k >= 0.0 {
@@ -9062,7 +9818,10 @@ impl<'a> Interp<'a> {
                     Cell::Untyped => {
                         *c = Cell::Scalar(Val::Uninit);
                     }
-                    Cell::Scalar(Val::Uninit) | Cell::Array(_) => {}
+                    Cell::Scalar(Val::Uninit) => {}
+                    Cell::Array(_) => {
+                        return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
+                    }
                     Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => out.push_str(s),
                     Cell::Scalar(Val::Num(x)) => {
                         let x = *x;
@@ -9225,8 +9984,175 @@ impl<'a> Interp<'a> {
             self.fmt_cache = cached;
             return Ok(false);
         };
+        let needed_args = parts
+            .iter()
+            .filter(|p| !matches!(p, PrintfPart::Lit(..) | PrintfPart::Pct))
+            .count();
+        if args.len() < needed_args {
+            self.fmt_cache = Some((cached_fmt, Some(parts)));
+            return Ok(false);
+        }
         let mut ai = 0usize;
         let res: EResult<()> = (|| {
+            if !self.fields_valid && self.field_mode == 0 && !args.is_empty() && needed_args == args.len() {
+                let mut max_k = 0usize;
+                let mut all_const_f = true;
+                let mut pi = 0usize;
+                for &part in &parts {
+                    match part {
+                        PrintfPart::Lit(..) | PrintfPart::Pct => {}
+                        PrintfPart::Str | PrintfPart::Int { .. } | PrintfPart::Float { .. } => {
+                            let ok = match &args[pi] {
+                                Expr::Field(fe) => {
+                                    if let Expr::Num(kf) = **fe {
+                                        let ki = kf as usize;
+                                        if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
+                                            if ki > max_k { max_k = ki; }
+                                            true
+                                        } else { false }
+                                    } else { false }
+                                }
+                                Expr::Num(_) if !matches!(part, PrintfPart::Str) => true,
+                                Expr::Str(_) if matches!(part, PrintfPart::Str) => true,
+                                _ => false,
+                            };
+                            if !ok {
+                                all_const_f = false;
+                                break;
+                            }
+                            pi += 1;
+                        }
+                    }
+                }
+                if all_const_f && max_k >= 1 {
+                    let rs_nonempty = matches!(
+                        &self.globals.vals[self.sp.rs],
+                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if !s.is_empty()
+                    );
+                    let fs_sep = if rs_nonempty {
+                        match &self.globals.vals[self.sp.fs] {
+                            Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.len() == 1 => {
+                                let b = s.as_bytes()[0];
+                                if b != b' ' && b < 0x80 {
+                                    Some(b)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(fb) = fs_sep {
+                        let rec = &self.fields[0];
+                        let rb = rec.as_bytes();
+                        let mut spans = [(0usize, 0usize); 16];
+                        let mut count = 0usize;
+                        if !rb.is_empty() {
+                            let mut pos = 0usize;
+                            while count < max_k {
+                                match memchr::memchr(fb, &rb[pos..]) {
+                                    Some(rel) => {
+                                        spans[count] = (pos, pos + rel);
+                                        count += 1;
+                                        pos += rel + 1;
+                                    }
+                                    None => {
+                                        spans[count] = (pos, rb.len());
+                                        count += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        fn field_slice<'a>(
+                            arg: &'a Expr,
+                            rec: &'a str,
+                            spans: &[(usize, usize); 16],
+                            count: usize,
+                        ) -> &'a str {
+                            match arg {
+                                Expr::Str(lit) => lit.as_str(),
+                                Expr::Field(fe) => {
+                                    if let Expr::Num(kf) = **fe {
+                                        let fi = kf as usize - 1;
+                                        if fi < count {
+                                            let (s, e) = spans[fi];
+                                            return &rec[s..e];
+                                        }
+                                    }
+                                    ""
+                                }
+                                _ => "",
+                            }
+                        }
+                        let field_num = |arg: &Expr| -> f64 {
+                            match arg {
+                                Expr::Num(n) => *n,
+                                _ => str_to_num(field_slice(arg, rec, &spans, count)),
+                            }
+                        };
+                        for &part in &parts {
+                            match part {
+                                PrintfPart::Lit(s, e) => out.push_str(&cached_fmt[s..e]),
+                                PrintfPart::Pct => out.push('%'),
+                                PrintfPart::Str => {
+                                    out.push_str(field_slice(&args[ai], rec, &spans, count));
+                                    ai += 1;
+                                }
+                                PrintfPart::Int { conv, flags, width, prec } => {
+                                    let v = field_num(&args[ai]);
+                                    ai += 1;
+                                    push_int_formatted(out, v, conv, flags, width, prec);
+                                }
+                                PrintfPart::Float { flags, width, prec: p } => {
+                                    let v = field_num(&args[ai]);
+                                    ai += 1;
+                                    if !push_float_fixed_fast(out, v, flags, width, p) {
+                                        let mut s = if v.is_infinite() {
+                                            "inf".to_string()
+                                        } else if v.is_nan() {
+                                            "nan".to_string()
+                                        } else {
+                                            format!("{:.*}", p, v.abs())
+                                        };
+                                        if (flags & F_HASH) != 0 && p == 0 {
+                                            s.push('.');
+                                        }
+                                        let sign = if v < 0.0 {
+                                            "-"
+                                        } else if (flags & F_PLUS) != 0 {
+                                            "+"
+                                        } else if (flags & F_SPACE) != 0 {
+                                            " "
+                                        } else {
+                                            ""
+                                        };
+                                        let left = (flags & F_MINUS) != 0;
+                                        let zero = (flags & F_ZERO) != 0 && !left;
+                                        let pad = width.unwrap_or(0).saturating_sub(sign.len() + s.len());
+                                        if zero && v.is_finite() {
+                                            out.push_str(sign);
+                                            push_zeros(out, pad);
+                                            out.push_str(&s);
+                                        } else if left {
+                                            out.push_str(sign);
+                                            out.push_str(&s);
+                                            push_spaces(out, pad);
+                                        } else {
+                                            push_spaces(out, pad);
+                                            out.push_str(sign);
+                                            out.push_str(&s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             for &part in &parts {
                 match part {
                     PrintfPart::Lit(s, e) => out.push_str(&cached_fmt[s..e]),
@@ -9303,10 +10229,10 @@ impl<'a> Interp<'a> {
 
     fn resolve_out_target(&mut self, op: &'static str, key: &str) -> EResult<OutTarget> {
         if op != "|" {
-            if key == "/dev/stdout" || key == "-" {
+            if key == "/dev/stdout" || key == "/dev/fd/1" || key == "-" {
                 return Ok(OutTarget::Stdout);
             }
-            if key == "/dev/stderr" {
+            if key == "/dev/stderr" || key == "/dev/fd/2" {
                 return Ok(OutTarget::Stderr);
             }
         }
@@ -9320,6 +10246,26 @@ impl<'a> Interp<'a> {
                 .and_then(|mut c| crate::shell::spawn_piped(&mut c, self.io, 0))
                 .map_err(|e| Ctl::Err(e.to_string()))?;
             OutStream::Cmd(ch, writer)
+        } else if let Some(fd_num) = awk_dev_fd(key) {
+            if let Some(fd) = self.io.get_fd(fd_num) {
+                match fd.try_clone() {
+                    Ok(f) => OutStream::File(std::io::BufWriter::with_capacity(64 * 1024, f)),
+                    Err(e) => return Err(Ctl::Err(format!("can't redirect to `{}' ({})", key, crate::shell::io_err_text(&e)))),
+                }
+            } else if cfg!(windows) || fd_num <= 2 {
+                return Err(Ctl::Err(format!("can't redirect to `{}' (Bad file descriptor)", key)));
+            } else {
+                let p = crate::path::resolve(&self.cwd, key);
+                let f = if op == ">>" {
+                    crate::umask::open_create(&p, std::fs::OpenOptions::new().create(true).append(true))
+                } else {
+                    crate::umask::open_create(&p, std::fs::OpenOptions::new().write(true).create(true).truncate(true))
+                };
+                match f {
+                    Ok(f) => OutStream::File(std::io::BufWriter::with_capacity(64 * 1024, f)),
+                    Err(e) => return Err(Ctl::Err(format!("can't redirect to `{}' ({})", key, crate::shell::io_err_text(&e)))),
+                }
+            }
         } else {
             let p = crate::path::resolve(&self.cwd, key);
             let f = if op == ">>" {
@@ -9355,6 +10301,9 @@ impl<'a> Interp<'a> {
                         &key_owned
                     }
                 };
+                if key.is_empty() {
+                    return Err(Ctl::Err(format!("fatal: expression for `{}' redirection has null string value", op)));
+                }
                 match self.resolve_out_target(*op, key)? {
                     OutTarget::Stdout => {
                         if self.write_out_pair(s, ors).is_err() {
@@ -9400,18 +10349,146 @@ impl<'a> Interp<'a> {
 
     // ---------------------------------------------------------------- main input
 
+    #[inline]
+    fn put_rec_bytes(fields: &mut Vec<String>, slice: &[u8]) {
+        if fields.is_empty() {
+            fields.push(String::new());
+        }
+        let dst = &mut fields[0];
+        dst.clear();
+        if slice.is_ascii() {
+            // SAFETY: ASCII is valid UTF-8 and contains no U+10FF7F..=U+10FFFF raw-tunnel scalars.
+            dst.push_str(unsafe { std::str::from_utf8_unchecked(slice) });
+            return;
+        }
+        match std::str::from_utf8(slice) {
+            Ok(s) if !crate::shell::has_raw_tunnel(s) => dst.push_str(s),
+            _ => *dst = bytes_to_awk_str(slice),
+        }
+    }
+
+    /// SIMD chunk prefilter for single-rule literal regexes (`RS=="\n"`, `!IGNORECASE`, `END`
+    /// does not inspect `$0`/`NF`/`RT`). Skips entire non-matching 256 KiB chunks in one
+    /// `memmem::Finder` scan while maintaining exact `NR`/`FNR`/`FILENAME`/`ARGIND`.
+    /// Returns `Ok(None)` at EOF, `Ok(Some(true))` when the loaded record already matched the
+    /// filter, or `Ok(Some(false))` when fallback loaded a record that still needs `eval_cond`.
+    fn read_main_into_record_filtered(
+        &mut self,
+        finder: &memchr::memmem::Finder<'_>,
+        needle: &[u8],
+        mode: u8, // 0 = Contains, 1 = Prefix, 2 = Suffix, 3 = Exact
+    ) -> EResult<Option<bool>> {
+        loop {
+            if self.cur.is_none() {
+                if !self.open_next_file()? {
+                    return Ok(None);
+                }
+            }
+            let rs_is_nl = matches!(
+                &self.globals.vals[self.sp.rs],
+                Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.as_bytes() == b"\n"
+            );
+            let has_pending = {
+                let inp = self.cur.as_ref().unwrap();
+                inp.pos < inp.pending.len()
+            };
+            if !rs_is_nl || has_pending || self.icase() {
+                return Ok(if self.read_main_into_record()? { Some(false) } else { None });
+            }
+            enum ChunkAct {
+                Eof,
+                Fallback,
+                SkipAll { bytes: usize, lines: u64 },
+                Matched { consume: usize, skipped: u64 },
+            }
+            let act = {
+                let rd = &mut self.cur.as_mut().unwrap().rd;
+                match rd.fill_buf() {
+                    Ok([]) | Err(_) => ChunkAct::Eof,
+                    Ok(avail) => match memchr::memrchr(b'\n', avail) {
+                        None => ChunkAct::Fallback,
+                        Some(last_nl) => {
+                            let complete = &avail[..=last_nl];
+                            let mut scan = 0usize;
+                            let mut found = None;
+                            while scan < complete.len() {
+                                match finder.find(&complete[scan..]) {
+                                    None => break,
+                                    Some(rel) => {
+                                        let hit = scan + rel;
+                                        let ls = memchr::memrchr(b'\n', &complete[..hit]).map_or(0, |p| p + 1);
+                                        let le = hit + memchr::memchr(b'\n', &complete[hit..]).unwrap();
+                                        let line = &complete[ls..le];
+                                        let ok = match mode {
+                                            0 => true,
+                                            1 => line.starts_with(needle),
+                                            2 => line.ends_with(needle),
+                                            _ => line == needle,
+                                        };
+                                        if ok {
+                                            found = Some((ls, le));
+                                            break;
+                                        }
+                                        scan = le + 1;
+                                    }
+                                }
+                            }
+                            match found {
+                                Some((ls, le)) => {
+                                    Self::put_rec_bytes(&mut self.fields, &complete[ls..le]);
+                                    let skipped = if ls == 0 {
+                                        0
+                                    } else {
+                                        memchr::memchr_iter(b'\n', &complete[..ls]).count() as u64
+                                    };
+                                    ChunkAct::Matched { consume: le + 1, skipped }
+                                }
+                                None => {
+                                    let lines = memchr::memchr_iter(b'\n', complete).count() as u64;
+                                    ChunkAct::SkipAll { bytes: last_nl + 1, lines }
+                                }
+                            }
+                        }
+                    },
+                }
+            };
+            match act {
+                ChunkAct::Eof => {
+                    self.cur = None;
+                    continue;
+                }
+                ChunkAct::Fallback => {
+                    return Ok(if self.read_main_into_record()? { Some(false) } else { None });
+                }
+                ChunkAct::SkipAll { bytes, lines } => {
+                    self.cur.as_mut().unwrap().rd.consume(bytes);
+                    self.bump_nr_by(lines);
+                    continue;
+                }
+                ChunkAct::Matched { consume, skipped } => {
+                    self.cur.as_mut().unwrap().rd.consume(consume);
+                    if skipped > 0 {
+                        self.bump_nr_by(skipped);
+                    }
+                    let rt_matches = matches!(
+                        &self.globals.vals[self.sp.rt],
+                        Cell::Scalar(Val::Str(r)) if r.as_bytes() == b"\n"
+                    );
+                    if !rt_matches {
+                        let rt = self.sget_slot(self.sp.rs);
+                        self.globals.vals[self.sp.rt] = Cell::Scalar(Val::Str(rt));
+                    }
+                    self.invalidate_fields();
+                    self.record_valid = true;
+                    return Ok(Some(true));
+                }
+            }
+        }
+    }
+
     /// Read next main-loop record straight into `self.fields[0]` with zero per-record
     /// heap allocations for single-byte `RS` (the 99.9% case).
     fn read_main_into_record(&mut self) -> EResult<bool> {
-        fn put_rec(fields: &mut Vec<String>, slice: &[u8]) {
-            if fields.is_empty() { fields.push(String::new()); }
-            let dst = &mut fields[0];
-            dst.clear();
-            match std::str::from_utf8(slice) {
-                Ok(s) if !crate::shell::has_raw_tunnel(s) => dst.push_str(s),
-                _ => *dst = bytes_to_awk_str(slice),
-            }
-        }
         loop {
             if self.cur.is_none() {
                 if !self.open_next_file()? {
@@ -9439,7 +10516,7 @@ impl<'a> Interp<'a> {
                                 }
                                 Ok(avail) => {
                                     if let Some(rel) = memchr::memchr(d, avail) {
-                                        put_rec(&mut self.fields, &avail[..rel]);
+                                        Self::put_rec_bytes(&mut self.fields, &avail[..rel]);
                                         rd.consume(rel + 1);
                                         Some(true)
                                     } else {
@@ -9467,7 +10544,7 @@ impl<'a> Interp<'a> {
                                     if gd {
                                         self.rec_buf.pop();
                                     }
-                                    put_rec(&mut self.fields, &self.rec_buf);
+                                    Self::put_rec_bytes(&mut self.fields, &self.rec_buf);
                                     gd
                                 }
                             };
@@ -9497,7 +10574,7 @@ impl<'a> Interp<'a> {
                             let rd = &mut self.cur.as_mut().unwrap().rd;
                             match read_para_into_buf(rd, &mut self.rec_buf) {
                                 Some(nls) => {
-                                    put_rec(&mut self.fields, &self.rec_buf);
+                                    Self::put_rec_bytes(&mut self.fields, &self.rec_buf);
                                     self.set_rt_newlines(nls);
                                     self.invalidate_fields();
                                     self.record_valid = true;
@@ -9569,20 +10646,20 @@ impl<'a> Interp<'a> {
         loop {
             let argc = num_of(&self.get_var("ARGC"));
             let argc = if argc.is_finite() && argc > 0.0 { (argc as usize).min(1_000_000) } else { 0 };
-            let (fname, opened, mem_in, err_text) = if self.argv_idx >= argc {
+            let (fname, opened, mem_in, err_text, cur_argind) = if self.argv_idx >= argc {
                 if !self.any_file_opened && !self.stdin_fallback_done {
                     // no non-empty file operands were opened: read stdin once, advancing argv_idx
                     // like gawk so runtime ARGV[k]/ARGC additions after stdin EOF are still visited.
                     self.stdin_fallback_done = true;
                     self.argv_idx += 1;
                     if let Some(mb) = self.mem_stdin.take() {
-                        ("-".to_string(), None, Some(mb), None)
+                        ("-".to_string(), None, Some(mb), None, None)
                     } else {
                         let opened = self.io.fds[0].as_ref().and_then(|f| f.try_clone().ok());
                         if opened.is_none() {
                             return Ok(false);
                         }
-                        ("-".to_string(), opened, None, None)
+                        ("-".to_string(), opened, None, None, None)
                     }
                 } else {
                     return Ok(false);
@@ -9593,7 +10670,7 @@ impl<'a> Interp<'a> {
                 let cf = self.convfmt();
                 let key = num_key_rc(idx);
                 let f_opt: Option<String> = match self.globals.get("ARGV") {
-                    Some(Cell::Array(arr)) => arr.borrow().get(&key).map(|v| str_of(v, &cf)),
+                    Some(Cell::Array(arr)) => arr.borrow().get_val(&key).map(|v| str_of(&v, &cf)),
                     _ => None,
                 };
                 let Some(f) = f_opt else { continue; };
@@ -9607,25 +10684,42 @@ impl<'a> Interp<'a> {
                     continue;
                 }
                 self.any_file_opened = true;
-                if f == "-" || f == "/dev/stdin" {
+                if f == "-" || awk_dev_fd(&f) == Some(0) {
                     if let Some(mb) = self.mem_stdin.take() {
-                        (f, None, Some(mb), None)
+                        (f, None, Some(mb), None, Some(idx))
                     } else {
                         let opened = self.io.fds[0].as_ref().and_then(|fd| fd.try_clone().ok());
                         if opened.is_none() {
                             continue;
                         }
-                        (f, opened, None, None)
+                        (f, opened, None, None, Some(idx))
+                    }
+                } else if let Some(fd_num) = awk_dev_fd(&f) {
+                    if let Some(fd) = self.io.get_fd(fd_num) {
+                        match fd.try_clone() {
+                            Ok(h) => (f, Some(h), None, None, Some(idx)),
+                            Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e)), Some(idx)),
+                        }
+                    } else if cfg!(windows) || fd_num <= 2 {
+                        (f, None, None, Some("Bad file descriptor".to_string()), Some(idx))
+                    } else {
+                        match std::fs::File::open(crate::path::resolve(&self.cwd, &f)) {
+                            Ok(h) => (f, Some(h), None, None, Some(idx)),
+                            Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e)), Some(idx)),
+                        }
                     }
                 } else {
                     match std::fs::File::open(crate::path::resolve(&self.cwd, &f)) {
-                        Ok(h) => (f, Some(h), None, None),
-                        Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e))),
+                        Ok(h) => (f, Some(h), None, None, Some(idx)),
+                        Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e)), Some(idx)),
                     }
                 }
             };
             self.globals.insert("FNR".into(), Cell::Scalar(Val::Num(0.0)));
             self.globals.insert("FILENAME".into(), Cell::Scalar(val_str_ref(&fname)));
+            if let Some(ai) = cur_argind {
+                self.globals.insert("ARGIND".into(), Cell::Scalar(Val::Num(ai as f64)));
+            }
             self.globals.insert(
                 "ERRNO".into(),
                 Cell::Scalar(val_str_ref(err_text.as_deref().unwrap_or(""))),
@@ -9645,6 +10739,9 @@ impl<'a> Interp<'a> {
                     }
                 }
                 if skip {
+                    if err_text.is_none() {
+                        self.run_endfile()?;
+                    }
                     continue;
                 }
             }
@@ -9662,6 +10759,1024 @@ impl<'a> Interp<'a> {
                 return Err(Ctl::Err(format!("fatal: cannot open file `{}' for reading: {}", fname, et)));
             }
         }
+    }
+
+    #[inline(never)]
+    fn try_fast_sub_print(&mut self) -> Option<i32> {
+        let prog = self.prog;
+        if !prog.end.is_empty()
+            || !prog.beginfile.is_empty()
+            || !prog.endfile.is_empty()
+            || prog.rules.len() != 1
+        {
+            return None;
+        }
+        let (Pattern::All, Some(Stmt::Block(stmts))) = &prog.rules[0] else {
+            return None;
+        };
+        if self.sget_slot(self.sp.rs).as_str() != "\n"
+            || self.sget_slot(self.sp.ors).as_str() != "\n"
+            || self.icase()
+        {
+            return None;
+        }
+        enum FastSubPlan {
+            Lit {
+                lit: Vec<u8>,
+                repl: Vec<u8>,
+                global: bool,
+            },
+            AsciiClassPlus {
+                lut: [bool; 256],
+                repl: Vec<u8>,
+                global: bool,
+            },
+            Case {
+                upper: bool,
+            },
+        }
+        let plan = if stmts.len() == 1 {
+            let Stmt::Print(pargs, None) = &stmts[0] else {
+                return None;
+            };
+            if pargs.len() != 1 {
+                return None;
+            }
+            let Expr::Builtin(cname, cargs) = &pargs[0] else {
+                return None;
+            };
+            let upper = match cname.as_str() {
+                "tolower" => false,
+                "toupper" => true,
+                _ => return None,
+            };
+            if cargs.len() != 1
+                || !matches!(&cargs[0], Expr::Field(fe) if matches!(**fe, Expr::Num(k) if k == 0.0))
+            {
+                return None;
+            }
+            Some(FastSubPlan::Case { upper })
+        } else if stmts.len() == 2 {
+            let Stmt::Expr(Expr::Builtin(bname, args)) = &stmts[0] else {
+                return None;
+            };
+            let global = match bname.as_str() {
+                "gsub" => true,
+                "sub" => false,
+                _ => return None,
+            };
+            match args.len() {
+                2 => {}
+                3 => match &args[2] {
+                    Expr::Field(fe) if matches!(**fe, Expr::Num(k) if k == 0.0) => {}
+                    _ => return None,
+                },
+                _ => return None,
+            }
+            let Stmt::Print(pargs, None) = &stmts[1] else {
+                return None;
+            };
+            if !(pargs.is_empty()
+                || (pargs.len() == 1 && matches!(&pargs[0], Expr::Field(fe) if matches!(**fe, Expr::Num(k) if k == 0.0))))
+            {
+                return None;
+            }
+            let Expr::Str(repl_s) = &args[1] else {
+                return None;
+            };
+            let pat_str: &str = match &args[0] {
+                Expr::Ere(idx) => prog.regexes[*idx].as_str(),
+                Expr::Str(s) => s.as_str(),
+                _ => return None,
+            };
+            if let Some(crate::applets::grep::SimpleRe::Contains(lit)) =
+                crate::applets::grep::parse_simple_re(pat_str)
+            {
+                if !lit.is_empty() && lit.is_ascii() && !lit.as_bytes().contains(&b'\n') {
+                    let mut exp = String::with_capacity(repl_s.len());
+                    if repl_s.as_bytes().iter().any(|&b| b == b'&' || b == b'\\') {
+                        push_awk_repl(&mut exp, repl_s, lit);
+                    } else {
+                        exp.push_str(repl_s);
+                    }
+                    Some(FastSubPlan::Lit {
+                        lit: lit.as_bytes().to_vec(),
+                        repl: exp.into_bytes(),
+                        global,
+                    })
+                } else {
+                    None
+                }
+            } else if !repl_s.as_bytes().iter().any(|&b| b == b'&' || b == b'\\') {
+                let re = match &args[0] {
+                    Expr::Ere(idx) => self.reg_at(*idx).ok()?,
+                    Expr::Str(s) => self.regex(s).ok()?,
+                    _ => return None,
+                };
+                match &re.ascii_class_plus {
+                    Some((lut, false)) if !lut[b'\n' as usize] => Some(FastSubPlan::AsciiClassPlus {
+                        lut: **lut,
+                        repl: repl_s.as_bytes().to_vec(),
+                        global,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }?;
+
+        let finder_owned = match &plan {
+            FastSubPlan::Lit { lit, .. } => Some(memchr::memmem::Finder::new(lit).into_owned()),
+            FastSubPlan::AsciiClassPlus { .. } | FastSubPlan::Case { .. } => None,
+        };
+        let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+
+        let transform_block = |block: &[u8], out_buf: &mut Vec<u8>| match &plan {
+            FastSubPlan::Case { upper } => {
+                if block.is_ascii() {
+                    let old_len = out_buf.len();
+                    out_buf.extend_from_slice(block);
+                    if *upper {
+                        out_buf[old_len..].make_ascii_uppercase();
+                    } else {
+                        out_buf[old_len..].make_ascii_lowercase();
+                    }
+                } else if let Ok(s) = std::str::from_utf8(block) {
+                    if *upper {
+                        out_buf.extend_from_slice(s.to_uppercase().as_bytes());
+                    } else {
+                        out_buf.extend_from_slice(s.to_lowercase().as_bytes());
+                    }
+                } else {
+                    let old_len = out_buf.len();
+                    out_buf.extend_from_slice(block);
+                    if *upper {
+                        out_buf[old_len..].make_ascii_uppercase();
+                    } else {
+                        out_buf[old_len..].make_ascii_lowercase();
+                    }
+                }
+            }
+            FastSubPlan::Lit { lit, repl, global: true } => {
+                let finder = finder_owned.as_ref().unwrap();
+                let mut last = 0usize;
+                for pos in finder.find_iter(block) {
+                    out_buf.extend_from_slice(&block[last..pos]);
+                    out_buf.extend_from_slice(repl);
+                    last = pos + lit.len();
+                }
+                out_buf.extend_from_slice(&block[last..]);
+            }
+            FastSubPlan::Lit { lit, repl, global: false } => {
+                let finder = finder_owned.as_ref().unwrap();
+                let mut pos = 0usize;
+                for nl in memchr::memchr_iter(b'\n', block) {
+                    let line = &block[pos..nl];
+                    if let Some(m) = finder.find(line) {
+                        out_buf.extend_from_slice(&line[..m]);
+                        out_buf.extend_from_slice(repl);
+                        out_buf.extend_from_slice(&line[m + lit.len()..]);
+                    } else {
+                        out_buf.extend_from_slice(line);
+                    }
+                    out_buf.push(b'\n');
+                    pos = nl + 1;
+                }
+                if pos < block.len() {
+                    let line = &block[pos..];
+                    if let Some(m) = finder.find(line) {
+                        out_buf.extend_from_slice(&line[..m]);
+                        out_buf.extend_from_slice(repl);
+                        out_buf.extend_from_slice(&line[m + lit.len()..]);
+                    } else {
+                        out_buf.extend_from_slice(line);
+                    }
+                }
+            }
+            FastSubPlan::AsciiClassPlus { lut, repl, global: true } => {
+                let mut i = 0usize;
+                let mut last = 0usize;
+                let len = block.len();
+                while i < len {
+                    if lut[block[i] as usize] {
+                        out_buf.extend_from_slice(&block[last..i]);
+                        out_buf.extend_from_slice(repl);
+                        i += 1;
+                        while i < len && lut[block[i] as usize] {
+                            i += 1;
+                        }
+                        last = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out_buf.extend_from_slice(&block[last..]);
+            }
+            FastSubPlan::AsciiClassPlus { lut, repl, global: false } => {
+                let mut pos = 0usize;
+                for nl in memchr::memchr_iter(b'\n', block) {
+                    let line = &block[pos..nl];
+                    let mut i = 0usize;
+                    while i < line.len() && !lut[line[i] as usize] {
+                        i += 1;
+                    }
+                    if i < line.len() {
+                        out_buf.extend_from_slice(&line[..i]);
+                        out_buf.extend_from_slice(repl);
+                        i += 1;
+                        while i < line.len() && lut[line[i] as usize] {
+                            i += 1;
+                        }
+                        out_buf.extend_from_slice(&line[i..]);
+                    } else {
+                        out_buf.extend_from_slice(line);
+                    }
+                    out_buf.push(b'\n');
+                    pos = nl + 1;
+                }
+                if pos < block.len() {
+                    let line = &block[pos..];
+                    let mut i = 0usize;
+                    while i < line.len() && !lut[line[i] as usize] {
+                        i += 1;
+                    }
+                    if i < line.len() {
+                        out_buf.extend_from_slice(&line[..i]);
+                        out_buf.extend_from_slice(repl);
+                        i += 1;
+                        while i < line.len() && lut[line[i] as usize] {
+                            i += 1;
+                        }
+                        out_buf.extend_from_slice(&line[i..]);
+                    } else {
+                        out_buf.extend_from_slice(line);
+                    }
+                }
+            }
+        };
+
+        loop {
+            if self.cur.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(Ctl::Exit(c)) => {
+                        if !out_buf.is_empty() {
+                            if let Some(w) = self.out.as_mut() {
+                                let _ = w.write_all(&out_buf);
+                            }
+                        }
+                        let _ = self.flush_out_buf();
+                        return Some(c);
+                    }
+                    Err(Ctl::Err(e)) => {
+                        if !out_buf.is_empty() {
+                            if let Some(w) = self.out.as_mut() {
+                                let _ = w.write_all(&out_buf);
+                            }
+                        }
+                        self.err(&e);
+                        let _ = self.flush_out_buf();
+                        return Some(2);
+                    }
+                    Err(_) => break,
+                }
+                // An interleaved ARGV assignment may have changed RS/ORS/IGNORECASE:
+                // flush what we have and seamlessly hand `self.cur` to the general loop.
+                if self.sget_slot(self.sp.rs).as_str() != "\n"
+                    || self.sget_slot(self.sp.ors).as_str() != "\n"
+                    || self.icase()
+                {
+                    if !out_buf.is_empty() {
+                        if let Some(w) = self.out.as_mut() {
+                            if w.write_all(&out_buf).is_err() {
+                                self.broken = true;
+                                return Some(141);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+            let cur = self.cur.as_mut().unwrap();
+            if cur.pos < cur.pending.len() {
+                if !out_buf.is_empty() {
+                    if let Some(w) = self.out.as_mut() {
+                        if w.write_all(&out_buf).is_err() {
+                            self.broken = true;
+                            return Some(141);
+                        }
+                    }
+                }
+                return None;
+            }
+            loop {
+                let consumed = {
+                    let rd = &mut self.cur.as_mut().unwrap().rd;
+                    match rd.fill_buf() {
+                        Ok([]) => None,
+                        Ok(avail) => {
+                            if let Some(last_nl) = memchr::memrchr(b'\n', avail) {
+                                let end = last_nl + 1;
+                                transform_block(&avail[..end], &mut out_buf);
+                                Some(end)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match consumed {
+                    None => {
+                        self.cur = None;
+                        break;
+                    }
+                    Some(n) if n > 0 => {
+                        self.cur.as_mut().unwrap().rd.consume(n);
+                    }
+                    Some(_) => {
+                        self.rec_buf.clear();
+                        let rd = &mut self.cur.as_mut().unwrap().rd;
+                        match rd.read_until(b'\n', &mut self.rec_buf) {
+                            Ok(0) | Err(_) => {
+                                self.cur = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                        let had_nl = self.rec_buf.last() == Some(&b'\n');
+                        let line = if had_nl {
+                            &self.rec_buf[..self.rec_buf.len() - 1]
+                        } else {
+                            &self.rec_buf[..]
+                        };
+                        transform_block(line, &mut out_buf);
+                        out_buf.push(b'\n');
+                    }
+                }
+                if out_buf.len() >= 128 * 1024 {
+                    if let Some(w) = self.out.as_mut() {
+                        if w.write_all(&out_buf).is_err() {
+                            self.broken = true;
+                            return Some(141);
+                        }
+                    }
+                    out_buf.clear();
+                }
+            }
+        }
+        if !out_buf.is_empty() {
+            if let Some(w) = self.out.as_mut() {
+                if w.write_all(&out_buf).is_err() {
+                    self.broken = true;
+                    return Some(141);
+                }
+            }
+        }
+        let mut code = if self.open_err { 2 } else { 0 };
+        if self.flush_out_buf().is_err() && code == 0 {
+            code = 141;
+        }
+        Some(code)
+    }
+
+    /// Streaming 256 KiB chunked field-projection / `printf` fast path for single-rule awk
+    /// programs (`{print substr($1,1,10), $2, $4}`, `{print tolower($2), $4}`,
+    /// `{printf "%s:%d\n", $2, $4}`, `$6=="err" {printf "%s=%s\n", $2, $4}`): avoids per-line
+    /// `String` record copies, full field splitting, `NR`/`FNR` updates, and AST dispatch.
+    #[inline(never)]
+    fn try_fast_field_emit(&mut self) -> Option<i32> {
+        const F_MINUS: u8 = 1;
+        const F_PLUS: u8 = 2;
+        const F_SPACE: u8 = 4;
+        const F_HASH: u8 = 8;
+        const F_ZERO: u8 = 16;
+
+        let prog = self.prog;
+        if !prog.end.is_empty()
+            || !prog.beginfile.is_empty()
+            || !prog.endfile.is_empty()
+            || prog.rules.len() != 1
+        {
+            return None;
+        }
+        if self.field_mode != 0
+            || self.icase()
+            || self.sget_slot(self.sp.rs).as_str() != "\n"
+            || self.sget_slot(self.sp.ors).as_str() != "\n"
+        {
+            return None;
+        }
+        let fs_str = self.sget_slot(self.sp.fs);
+        if fs_str.len() != 1 || fs_str.as_bytes()[0] >= 0x80 {
+            return None;
+        }
+        let fs_byte = fs_str.as_bytes()[0];
+        let ofs_bytes = self.sget_slot(self.sp.ofs).as_bytes().to_vec();
+
+        enum FastCond<'a> {
+            Always,
+            StrEq(usize, &'a [u8], bool), // (field_idx_0based, lit, negate)
+            NumCmp(usize, &'static str, f64, String, bool), // (field_idx_0based, op, y, y_str, swap)
+        }
+        let mut max_k = 0usize;
+        let convfmt = self.convfmt();
+        let cond = match &prog.rules[0].0 {
+            Pattern::All => FastCond::Always,
+            Pattern::Expr(Expr::Cmp(op, a, b)) => {
+                let parse_fld = |e: &Expr| -> Option<usize> {
+                    if let Expr::Field(fe) = e {
+                        if let Expr::Num(kf) = **fe {
+                            let ki = kf as usize;
+                            if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
+                                return Some(ki);
+                            }
+                        }
+                    }
+                    None
+                };
+                match (parse_fld(a), &**b, parse_fld(b), &**a) {
+                    (Some(ki), Expr::Str(lit), _, _) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
+                        if ki > max_k { max_k = ki; }
+                        FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
+                    }
+                    (_, _, Some(ki), Expr::Str(lit)) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
+                        if ki > max_k { max_k = ki; }
+                        FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
+                    }
+                    (Some(ki), Expr::Num(y), _, _) => {
+                        if ki > max_k { max_k = ki; }
+                        FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), false)
+                    }
+                    (_, _, Some(ki), Expr::Num(y)) => {
+                        if ki > max_k { max_k = ki; }
+                        FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), true)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+
+        let single_stmt: &Stmt = match &prog.rules[0].1 {
+            Some(Stmt::Block(stmts)) if stmts.len() == 1 => &stmts[0],
+            Some(st) => st,
+            None => return None,
+        };
+
+        enum EmitOp<'a> {
+            Lit(&'a [u8]),
+            Field(usize), // 0 = $0, 1..=16 = $k
+            Substr(usize, usize, Option<usize>), // (k, skip0, len_opt)
+            SubstrEmpty,
+            Lower(usize),
+            Upper(usize),
+            Len(usize),
+            Int { k: usize, const_v: Option<f64>, conv: u8, flags: u8, width: Option<usize>, prec: Option<usize> },
+            Float { k: usize, const_v: Option<f64>, flags: u8, width: Option<usize>, prec: usize },
+        }
+
+        fn push_atom_ops<'a>(e: &'a Expr, max_k: &mut usize, ops: &mut Vec<EmitOp<'a>>) -> bool {
+            match e {
+                Expr::Str(s) => {
+                    if !s.is_empty() {
+                        ops.push(EmitOp::Lit(s.as_bytes()));
+                    }
+                    true
+                }
+                Expr::Field(fe) => {
+                    if let Expr::Num(kf) = **fe {
+                        let ki = kf as usize;
+                        if kf >= 0.0 && ki <= 16 && (ki as f64) == kf {
+                            if ki > *max_k { *max_k = ki; }
+                            ops.push(EmitOp::Field(ki));
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Expr::Concat(a, b) => push_atom_ops(a, max_k, ops) && push_atom_ops(b, max_k, ops),
+                Expr::Builtin(bname, bargs) => match bname.as_str() {
+                    "substr" if matches!(bargs.len(), 2 | 3) => {
+                        let Expr::Field(fe) = &bargs[0] else { return false };
+                        let Expr::Num(kf) = **fe else { return false };
+                        let ki = kf as usize;
+                        if !(kf >= 0.0 && ki <= 16 && (ki as f64) == kf) { return false; }
+                        let Expr::Num(m) = bargs[1] else { return false };
+                        let start = if m.is_nan() || m < 1.0 { 1.0 } else { m.trunc() };
+                        if start > (usize::MAX as f64) { return false; }
+                        let skip = (start as usize) - 1;
+                        let len_opt = match bargs.get(2) {
+                            None => None,
+                            Some(Expr::Num(l)) => {
+                                if !(*l >= 1.0) {
+                                    ops.push(EmitOp::SubstrEmpty);
+                                    return true;
+                                }
+                                if l.is_infinite() || *l > (usize::MAX as f64) {
+                                    None
+                                } else {
+                                    Some(l.trunc() as usize)
+                                }
+                            }
+                            _ => return false,
+                        };
+                        if ki > *max_k { *max_k = ki; }
+                        ops.push(EmitOp::Substr(ki, skip, len_opt));
+                        true
+                    }
+                    "tolower" | "toupper" | "length" if bargs.len() == 1 => {
+                        let Expr::Field(fe) = &bargs[0] else { return false };
+                        let Expr::Num(kf) = **fe else { return false };
+                        let ki = kf as usize;
+                        if !(kf >= 0.0 && ki <= 16 && (ki as f64) == kf) { return false; }
+                        if ki > *max_k { *max_k = ki; }
+                        match bname.as_str() {
+                            "tolower" => ops.push(EmitOp::Lower(ki)),
+                            "toupper" => ops.push(EmitOp::Upper(ki)),
+                            _ => ops.push(EmitOp::Len(ki)),
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+
+        let mut ops: Vec<EmitOp<'_>> = Vec::with_capacity(12);
+        let append_nl: bool;
+        match single_stmt {
+            Stmt::Print(args, None) if !args.is_empty() => {
+                for (idx, a) in args.iter().enumerate() {
+                    if idx > 0 && !ofs_bytes.is_empty() {
+                        ops.push(EmitOp::Lit(&ofs_bytes));
+                    }
+                    if !push_atom_ops(a, &mut max_k, &mut ops) {
+                        return None;
+                    }
+                }
+                append_nl = true;
+            }
+            Stmt::Printf(pargs, None) => {
+                let Some(Expr::Str(fmt)) = pargs.first() else {
+                    return None;
+                };
+                let args = &pargs[1..];
+                let parts = compile_printf_simple(fmt)?;
+                let needed = parts
+                    .iter()
+                    .filter(|p| !matches!(p, PrintfPart::Lit(..) | PrintfPart::Pct))
+                    .count();
+                if needed != args.len() {
+                    return None;
+                }
+                let fb = fmt.as_bytes();
+                let mut ai = 0usize;
+                for part in parts {
+                    match part {
+                        PrintfPart::Lit(s, e) => {
+                            if e > s {
+                                ops.push(EmitOp::Lit(&fb[s..e]));
+                            }
+                        }
+                        PrintfPart::Pct => ops.push(EmitOp::Lit(b"%")),
+                        PrintfPart::Str => {
+                            if !push_atom_ops(&args[ai], &mut max_k, &mut ops) {
+                                return None;
+                            }
+                            ai += 1;
+                        }
+                        PrintfPart::Int { conv, flags, width, prec } => {
+                            let (k, const_v) = match &args[ai] {
+                                Expr::Field(fe) => {
+                                    let Expr::Num(kf) = **fe else { return None };
+                                    let ki = kf as usize;
+                                    if !(kf >= 0.0 && ki <= 16 && (ki as f64) == kf) { return None; }
+                                    if ki > max_k { max_k = ki; }
+                                    (ki, None)
+                                }
+                                Expr::Num(n) => (0, Some(*n)),
+                                _ => return None,
+                            };
+                            ops.push(EmitOp::Int { k, const_v, conv, flags, width, prec });
+                            ai += 1;
+                        }
+                        PrintfPart::Float { flags, width, prec } => {
+                            let (k, const_v) = match &args[ai] {
+                                Expr::Field(fe) => {
+                                    let Expr::Num(kf) = **fe else { return None };
+                                    let ki = kf as usize;
+                                    if !(kf >= 0.0 && ki <= 16 && (ki as f64) == kf) { return None; }
+                                    if ki > max_k { max_k = ki; }
+                                    (ki, None)
+                                }
+                                Expr::Num(n) => (0, Some(*n)),
+                                _ => return None,
+                            };
+                            ops.push(EmitOp::Float { k, const_v, flags, width, prec });
+                            ai += 1;
+                        }
+                    }
+                }
+                append_nl = false;
+            }
+            _ => return None,
+        }
+        if max_k == 0 {
+            return None;
+        }
+
+        let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut num_tmp = String::with_capacity(64);
+        let mut spans = [(0usize, 0usize); 16];
+
+        let mut process_line = |line: &[u8], out_buf: &mut Vec<u8>| {
+            let mut count = 0usize;
+            if !line.is_empty() {
+                if fs_byte == b' ' {
+                    let mut pos = 0usize;
+                    while count < max_k && pos < line.len() {
+                        while pos < line.len() && matches!(line[pos], b' ' | b'\t' | b'\n') {
+                            pos += 1;
+                        }
+                        if pos >= line.len() {
+                            break;
+                        }
+                        let s = pos;
+                        match memchr::memchr3(b' ', b'\t', b'\n', &line[s..]) {
+                            Some(rel) => {
+                                spans[count] = (s, s + rel);
+                                count += 1;
+                                pos = s + rel + 1;
+                            }
+                            None => {
+                                spans[count] = (s, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let mut pos = 0usize;
+                    while count < max_k {
+                        match memchr::memchr(fs_byte, &line[pos..]) {
+                            Some(rel) => {
+                                spans[count] = (pos, pos + rel);
+                                count += 1;
+                                pos += rel + 1;
+                            }
+                            None => {
+                                spans[count] = (pos, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let get_f = |k: usize| -> &[u8] {
+                if k == 0 {
+                    line
+                } else if k <= count {
+                    let (s, e) = spans[k - 1];
+                    &line[s..e]
+                } else {
+                    b""
+                }
+            };
+            match &cond {
+                FastCond::Always => {}
+                FastCond::StrEq(fi, lit, neg) => {
+                    let fb = if *fi < count {
+                        let (s, e) = spans[*fi];
+                        &line[s..e]
+                    } else {
+                        b""
+                    };
+                    if (fb == *lit) == *neg {
+                        return;
+                    }
+                }
+                FastCond::NumCmp(fi, op, y, y_str, swap) => {
+                    let fb = if *fi < count {
+                        let (s, e) = spans[*fi];
+                        &line[s..e]
+                    } else {
+                        b""
+                    };
+                    let fs = std::str::from_utf8(fb).unwrap_or("");
+                    let hit = if let Some(x) = looks_numeric(fs) {
+                        if *swap { cmp_num(op, *y, x) } else { cmp_num(op, x, *y) }
+                    } else {
+                        let ord = if *swap { y_str.as_str().cmp(fs) } else { fs.cmp(y_str.as_str()) };
+                        match *op {
+                            "<" => ord == std::cmp::Ordering::Less,
+                            "<=" => ord != std::cmp::Ordering::Greater,
+                            ">" => ord == std::cmp::Ordering::Greater,
+                            ">=" => ord != std::cmp::Ordering::Less,
+                            "==" => ord == std::cmp::Ordering::Equal,
+                            _ => ord != std::cmp::Ordering::Equal,
+                        }
+                    };
+                    if !hit {
+                        return;
+                    }
+                }
+            }
+            for op in &ops {
+                match op {
+                    EmitOp::Lit(b) => out_buf.extend_from_slice(b),
+                    EmitOp::Field(k) => out_buf.extend_from_slice(get_f(*k)),
+                    EmitOp::SubstrEmpty => {}
+                    EmitOp::Substr(k, skip, len_opt) => {
+                        let fb = get_f(*k);
+                        if fb.is_ascii() {
+                            if *skip < fb.len() {
+                                let end = match len_opt {
+                                    Some(l) => skip.saturating_add(*l).min(fb.len()),
+                                    None => fb.len(),
+                                };
+                                out_buf.extend_from_slice(&fb[*skip..end]);
+                            }
+                        } else if let Ok(s) = std::str::from_utf8(fb) {
+                            let take = len_opt.unwrap_or(usize::MAX);
+                            for ch in s.chars().skip(*skip).take(take) {
+                                let mut enc = [0u8; 4];
+                                out_buf.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                            }
+                        } else {
+                            let s = bytes_to_string(fb.to_vec());
+                            let take = len_opt.unwrap_or(usize::MAX);
+                            let sub = crate::shell::logical_char_slice(&s, *skip, take);
+                            let raw = crate::shell::decode_raw_bytes(&sub);
+                            out_buf.extend_from_slice(raw.as_ref());
+                        }
+                    }
+                    EmitOp::Lower(k) => {
+                        let fb = get_f(*k);
+                        if fb.is_ascii() {
+                            let start = out_buf.len();
+                            out_buf.extend_from_slice(fb);
+                            out_buf[start..].make_ascii_lowercase();
+                        } else if let Ok(s) = std::str::from_utf8(fb) {
+                            out_buf.extend_from_slice(s.to_lowercase().as_bytes());
+                        } else {
+                            let start = out_buf.len();
+                            out_buf.extend_from_slice(fb);
+                            out_buf[start..].make_ascii_lowercase();
+                        }
+                    }
+                    EmitOp::Upper(k) => {
+                        let fb = get_f(*k);
+                        if fb.is_ascii() {
+                            let start = out_buf.len();
+                            out_buf.extend_from_slice(fb);
+                            out_buf[start..].make_ascii_uppercase();
+                        } else if let Ok(s) = std::str::from_utf8(fb) {
+                            out_buf.extend_from_slice(s.to_uppercase().as_bytes());
+                        } else {
+                            let start = out_buf.len();
+                            out_buf.extend_from_slice(fb);
+                            out_buf[start..].make_ascii_uppercase();
+                        }
+                    }
+                    EmitOp::Len(k) => {
+                        let fb = get_f(*k);
+                        let n = if fb.is_ascii() {
+                            fb.len()
+                        } else if let Ok(s) = std::str::from_utf8(fb) {
+                            s.chars().count()
+                        } else {
+                            let s = bytes_to_string(fb.to_vec());
+                            crate::shell::logical_char_count(&s)
+                        };
+                        let mut nb = [0u8; 24];
+                        out_buf.extend_from_slice(fmt_u64_stack(n as u64, b'u', &mut nb).as_bytes());
+                    }
+                    EmitOp::Int { k, const_v, conv, flags, width, prec } => {
+                        if const_v.is_none()
+                            && *flags == 0
+                            && width.is_none()
+                            && prec.is_none()
+                            && matches!(*conv, b'd' | b'i' | b'u')
+                        {
+                            let fb = get_f(*k);
+                            let canonical_pos = fb == b"0"
+                                || (!fb.is_empty()
+                                    && fb.len() <= 15
+                                    && (b'1'..=b'9').contains(&fb[0])
+                                    && fb[1..].iter().all(u8::is_ascii_digit));
+                            let canonical_neg = !canonical_pos
+                                && *conv != b'u'
+                                && fb.len() >= 2
+                                && fb.len() <= 16
+                                && fb[0] == b'-'
+                                && (b'1'..=b'9').contains(&fb[1])
+                                && fb[2..].iter().all(u8::is_ascii_digit);
+                            if canonical_pos || canonical_neg {
+                                out_buf.extend_from_slice(fb);
+                                continue;
+                            }
+                        }
+                        let v = match const_v {
+                            Some(n) => *n,
+                            None => {
+                                let fb = get_f(*k);
+                                std::str::from_utf8(fb).map_or(0.0, str_to_num)
+                            }
+                        };
+                        num_tmp.clear();
+                        push_int_formatted(&mut num_tmp, v, *conv, *flags, *width, *prec);
+                        out_buf.extend_from_slice(num_tmp.as_bytes());
+                    }
+                    EmitOp::Float { k, const_v, flags, width, prec } => {
+                        let v = match const_v {
+                            Some(n) => *n,
+                            None => {
+                                let fb = get_f(*k);
+                                std::str::from_utf8(fb).map_or(0.0, str_to_num)
+                            }
+                        };
+                        num_tmp.clear();
+                        if !push_float_fixed_fast(&mut num_tmp, v, *flags, *width, *prec) {
+                            let mut s = if v.is_infinite() {
+                                "inf".to_string()
+                            } else if v.is_nan() {
+                                "nan".to_string()
+                            } else {
+                                format!("{:.*}", *prec, v.abs())
+                            };
+                            if (*flags & F_HASH) != 0 && *prec == 0 {
+                                s.push('.');
+                            }
+                            let sign = if v < 0.0 {
+                                "-"
+                            } else if (*flags & F_PLUS) != 0 {
+                                "+"
+                            } else if (*flags & F_SPACE) != 0 {
+                                " "
+                            } else {
+                                ""
+                            };
+                            let left = (*flags & F_MINUS) != 0;
+                            let zero = (*flags & F_ZERO) != 0 && !left;
+                            let pad = width.unwrap_or(0).saturating_sub(sign.len() + s.len());
+                            if zero && v.is_finite() {
+                                num_tmp.push_str(sign);
+                                push_zeros(&mut num_tmp, pad);
+                                num_tmp.push_str(&s);
+                            } else if left {
+                                num_tmp.push_str(sign);
+                                num_tmp.push_str(&s);
+                                push_spaces(&mut num_tmp, pad);
+                            } else {
+                                push_spaces(&mut num_tmp, pad);
+                                num_tmp.push_str(sign);
+                                num_tmp.push_str(&s);
+                            }
+                        }
+                        out_buf.extend_from_slice(num_tmp.as_bytes());
+                    }
+                }
+            }
+            if append_nl {
+                out_buf.push(b'\n');
+            }
+        };
+
+        loop {
+            if self.cur.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(Ctl::Exit(c)) => {
+                        if !out_buf.is_empty() {
+                            if let Some(w) = self.out.as_mut() {
+                                let _ = w.write_all(&out_buf);
+                            }
+                        }
+                        let _ = self.flush_out_buf();
+                        return Some(c);
+                    }
+                    Err(Ctl::Err(e)) => {
+                        if !out_buf.is_empty() {
+                            if let Some(w) = self.out.as_mut() {
+                                let _ = w.write_all(&out_buf);
+                            }
+                        }
+                        self.err(&e);
+                        let _ = self.flush_out_buf();
+                        return Some(2);
+                    }
+                    Err(_) => break,
+                }
+                if self.field_mode != 0
+                    || self.icase()
+                    || self.sget_slot(self.sp.rs).as_str() != "\n"
+                    || self.sget_slot(self.sp.ors).as_str() != "\n"
+                    || self.sget_slot(self.sp.fs).as_bytes() != [fs_byte]
+                    || self.sget_slot(self.sp.ofs).as_bytes() != ofs_bytes.as_slice()
+                {
+                    if !out_buf.is_empty() {
+                        if let Some(w) = self.out.as_mut() {
+                            if w.write_all(&out_buf).is_err() {
+                                self.broken = true;
+                                return Some(141);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+            let cur = self.cur.as_mut().unwrap();
+            if cur.pos < cur.pending.len() {
+                if !out_buf.is_empty() {
+                    if let Some(w) = self.out.as_mut() {
+                        if w.write_all(&out_buf).is_err() {
+                            self.broken = true;
+                            return Some(141);
+                        }
+                    }
+                }
+                return None;
+            }
+            loop {
+                let consumed = {
+                    let rd = &mut self.cur.as_mut().unwrap().rd;
+                    match rd.fill_buf() {
+                        Ok([]) => None,
+                        Ok(avail) => {
+                            if let Some(last_nl) = memchr::memrchr(b'\n', avail) {
+                                let block = &avail[..last_nl + 1];
+                                let mut pos = 0usize;
+                                for nl in memchr::memchr_iter(b'\n', block) {
+                                    process_line(&block[pos..nl], &mut out_buf);
+                                    pos = nl + 1;
+                                }
+                                Some(last_nl + 1)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match consumed {
+                    None => {
+                        self.cur = None;
+                        break;
+                    }
+                    Some(n) if n > 0 => {
+                        self.cur.as_mut().unwrap().rd.consume(n);
+                    }
+                    Some(_) => {
+                        self.rec_buf.clear();
+                        let rd = &mut self.cur.as_mut().unwrap().rd;
+                        match rd.read_until(b'\n', &mut self.rec_buf) {
+                            Ok(0) | Err(_) => {
+                                self.cur = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                        let had_nl = self.rec_buf.last() == Some(&b'\n');
+                        let line = if had_nl {
+                            &self.rec_buf[..self.rec_buf.len() - 1]
+                        } else {
+                            &self.rec_buf[..]
+                        };
+                        process_line(line, &mut out_buf);
+                    }
+                }
+                if out_buf.len() >= 128 * 1024 {
+                    if let Some(w) = self.out.as_mut() {
+                        if w.write_all(&out_buf).is_err() {
+                            self.broken = true;
+                            return Some(141);
+                        }
+                    }
+                    out_buf.clear();
+                }
+            }
+        }
+        if !out_buf.is_empty() {
+            if let Some(w) = self.out.as_mut() {
+                if w.write_all(&out_buf).is_err() {
+                    self.broken = true;
+                    return Some(141);
+                }
+            }
+        }
+        let mut code = if self.open_err { 2 } else { 0 };
+        if self.flush_out_buf().is_err() && code == 0 {
+            code = 141;
+        }
+        Some(code)
     }
 
     fn run(&mut self) -> i32 {
@@ -9683,50 +11798,115 @@ impl<'a> Interp<'a> {
                 Err(_) => {}
             }
         }
+        if !exited {
+            if let Some(fc) = self.try_fast_sub_print() {
+                return fc;
+            }
+            if let Some(fc) = self.try_fast_field_emit() {
+                return fc;
+            }
+        }
         if !exited && (!prog.rules.is_empty() || !prog.end.is_empty() || !prog.beginfile.is_empty() || !prog.endfile.is_empty()) {
+            let chunk_filter: Option<(memchr::memmem::Finder<'_>, &[u8], u8)> = if prog.rules.len() == 1
+                && prog.beginfile.is_empty()
+                && prog.endfile.is_empty()
+                && !stmts_use_record(&prog.end)
+            {
+                let pat_str: Option<&str> = match &prog.rules[0].0 {
+                    Pattern::Expr(Expr::Ere(idx)) => Some(prog.regexes[*idx].as_str()),
+                    Pattern::Expr(Expr::Match(false, lhs, rhs))
+                        if matches!(&**lhs, Expr::Field(fe) if matches!(&**fe, Expr::Num(k) if *k == 0.0)) =>
+                    {
+                        match &**rhs {
+                            Expr::Ere(idx) => Some(prog.regexes[*idx].as_str()),
+                            Expr::Str(s) => Some(s.as_str()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                pat_str.and_then(|ps| {
+                    use crate::applets::grep::SimpleRe;
+                    let (lit, mode) = match crate::applets::grep::parse_simple_re(ps)? {
+                        SimpleRe::Contains(l) => (l, 0u8),
+                        SimpleRe::Prefix(l) => (l, 1u8),
+                        SimpleRe::Suffix(l) => (l, 2u8),
+                        SimpleRe::Exact(l) => (l, 3u8),
+                    };
+                    if lit.is_empty() || lit.contains('\n') || crate::shell::has_raw_tunnel(lit) {
+                        return None;
+                    }
+                    let nb = lit.as_bytes();
+                    Some((memchr::memmem::Finder::new(nb), nb, mode))
+                })
+            } else {
+                None
+            };
             'records: loop {
-                match self.read_main_into_record() {
-                    Ok(true) => {}
-                    Ok(false) => break 'records,
-                    Err(Ctl::Exit(c)) => {
-                        code = c;
-                        exited = true;
-                        break 'records;
+                let prefiltered = if let Some((ref finder, needle, mode)) = chunk_filter {
+                    match self.read_main_into_record_filtered(finder, needle, mode) {
+                        Ok(Some(hit)) => hit,
+                        Ok(None) => break 'records,
+                        Err(Ctl::Exit(c)) => {
+                            code = c;
+                            exited = true;
+                            break 'records;
+                        }
+                        Err(Ctl::Err(e)) => {
+                            self.err(&e);
+                            let _ = self.flush_out_buf();
+                            return 2;
+                        }
+                        Err(_) => break 'records,
                     }
-                    Err(Ctl::Err(e)) => {
-                        self.err(&e);
-                        let _ = self.flush_out_buf();
-                        return 2;
+                } else {
+                    match self.read_main_into_record() {
+                        Ok(true) => false,
+                        Ok(false) => break 'records,
+                        Err(Ctl::Exit(c)) => {
+                            code = c;
+                            exited = true;
+                            break 'records;
+                        }
+                        Err(Ctl::Err(e)) => {
+                            self.err(&e);
+                            let _ = self.flush_out_buf();
+                            return 2;
+                        }
+                        Err(_) => break 'records,
                     }
-                    Err(_) => break 'records,
-                }
+                };
                 self.bump_nr();
                 for (ri, (pat, act)) in prog.rules.iter().enumerate() {
-                    let fire = match pat {
-                        Pattern::All => Ok(true),
-                        Pattern::Expr(e) => self.eval_cond(e),
-                        Pattern::Range(a, b) => {
-                            if self.range_on[ri] {
-                                match self.eval_cond(b) {
-                                    Ok(hit) => {
-                                        if hit {
-                                            self.range_on[ri] = false;
-                                        }
-                                        Ok(true)
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                match self.eval_cond(a) {
-                                    Ok(true) => match self.eval_cond(b) {
+                    let fire = if prefiltered && ri == 0 {
+                        Ok(true)
+                    } else {
+                        match pat {
+                            Pattern::All => Ok(true),
+                            Pattern::Expr(e) => self.eval_cond(e),
+                            Pattern::Range(a, b) => {
+                                if self.range_on[ri] {
+                                    match self.eval_cond(b) {
                                         Ok(hit) => {
-                                            self.range_on[ri] = !hit;
+                                            if hit {
+                                                self.range_on[ri] = false;
+                                            }
                                             Ok(true)
                                         }
                                         Err(e) => Err(e),
-                                    },
-                                    Ok(false) => Ok(false),
-                                    Err(e) => Err(e),
+                                    }
+                                } else {
+                                    match self.eval_cond(a) {
+                                        Ok(true) => match self.eval_cond(b) {
+                                            Ok(hit) => {
+                                                self.range_on[ri] = !hit;
+                                                Ok(true)
+                                            }
+                                            Err(e) => Err(e),
+                                        },
+                                        Ok(false) => Ok(false),
+                                        Err(e) => Err(e),
+                                    }
                                 }
                             }
                         }
@@ -9830,6 +12010,73 @@ impl<'a> Interp<'a> {
     }
 }
 
+fn stmts_use_record(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_uses_record)
+}
+
+fn stmt_uses_record(s: &Stmt) -> bool {
+    match s {
+        Stmt::Expr(e) => expr_uses_record(e),
+        Stmt::Print(args, dest) => {
+            args.is_empty()
+                || args.iter().any(expr_uses_record)
+                || dest.as_ref().is_some_and(|(_, e)| expr_uses_record(e))
+        }
+        Stmt::Printf(args, dest) => {
+            args.iter().any(expr_uses_record)
+                || dest.as_ref().is_some_and(|(_, e)| expr_uses_record(e))
+        }
+        Stmt::If(c, a, b) => {
+            expr_uses_record(c)
+                || stmt_uses_record(a)
+                || b.as_deref().is_some_and(stmt_uses_record)
+        }
+        Stmt::While(c, b) | Stmt::Do(b, c) => expr_uses_record(c) || stmt_uses_record(b),
+        Stmt::For(i, c, p, b) => {
+            i.as_deref().is_some_and(stmt_uses_record)
+                || c.as_ref().is_some_and(expr_uses_record)
+                || p.as_deref().is_some_and(stmt_uses_record)
+                || stmt_uses_record(b)
+        }
+        Stmt::ForIn(_, _, b) => stmt_uses_record(b),
+        Stmt::Switch(e, cases) => {
+            expr_uses_record(e)
+                || cases.iter().any(|(_, body)| stmts_use_record(body))
+        }
+        Stmt::Block(v) => stmts_use_record(v),
+        Stmt::Exit(e) | Stmt::Return(e) => e.as_ref().is_some_and(expr_uses_record),
+        Stmt::Delete(_, idx) => idx.as_ref().is_some_and(|v| v.iter().any(expr_uses_record)),
+        Stmt::Next | Stmt::NextFile | Stmt::Break | Stmt::Continue => false,
+    }
+}
+
+fn expr_uses_record(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::Str(_) => false,
+        Expr::Ere(_) | Expr::Field(_) | Expr::Call(..) | Expr::IndirectCall(..) | Expr::Getline(..) => true,
+        Expr::Var(n, _) => matches!(n.as_str(), "NF" | "RT" | "RSTART" | "RLENGTH"),
+        Expr::Index(_, idx, _) | Expr::In(idx, _) => idx.iter().any(expr_uses_record),
+        Expr::Assign(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Bin(_, a, b)
+        | Expr::Cmp(_, a, b)
+        | Expr::Concat(a, b)
+        | Expr::Match(_, a, b) => expr_uses_record(a) || expr_uses_record(b),
+        Expr::Cond(c, a, b) => expr_uses_record(c) || expr_uses_record(a) || expr_uses_record(b),
+        Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) | Expr::Incr(_, _, a) | Expr::Group(a) => expr_uses_record(a),
+        Expr::Builtin(name, args) => {
+            if (name == "length" && args.is_empty())
+                || ((name == "sub" || name == "gsub") && args.len() < 3)
+                || (name == "gensub" && args.len() < 4)
+            {
+                return true;
+            }
+            args.iter().any(expr_uses_record)
+        }
+    }
+}
+
 fn field_slice_fast(rec: &str, idx: usize, fs: u8) -> &str {
     let b = rec.as_bytes();
     let target = idx - 1;
@@ -9876,6 +12123,15 @@ fn is_assign_operand(f: &str) -> bool {
     match f.split_once('=') {
         Some((k, _)) => !k.is_empty() && k.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && k.chars().all(|c| c.is_alphanumeric() || c == '_'),
         None => false,
+    }
+}
+
+fn awk_dev_fd(path: &str) -> Option<usize> {
+    match path {
+        "/dev/stdin" => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        _ => path.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
     }
 }
 
@@ -10002,19 +12258,23 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
         return None;
     }
     let slice = &inp.pending[inp.pos..];
-    match re.find(slice) {
-        Some(m) => {
-            let ms = m.start();
-            let me = m.end();
+    let mut search_pos = 0usize;
+    let mut found = None;
+    while search_pos < slice.len() {
+        let Some(m) = re.find_at(slice, search_pos) else {
+            break;
+        };
+        if m.end() > m.start() {
+            found = Some((m.start(), m.end()));
+            break;
+        }
+        search_pos = next_char_boundary(slice, m.end());
+    }
+    match found {
+        Some((ms, me)) => {
             let first = slice[..ms].to_string();
             let rt = slice[ms..me].to_string();
-            if me > 0 {
-                inp.pos += me;
-            } else {
-                // Zero-width match at start of slice: avoid infinite loop
-                let adv = slice.chars().next().map_or(1, char::len_utf8);
-                inp.pos += adv;
-            }
+            inp.pos += me;
             Some((first, rt))
         }
         None => {
@@ -10397,15 +12657,15 @@ fn next_char_boundary(s: &str, i: usize) -> usize {
     j
 }
 
-fn push_gensub_repl(out: &mut String, repl: &str, caps: &regex::Captures<'_>) {
+fn push_gensub_repl_spans(out: &mut String, repl: &str, src: &str, caps: &[Option<(usize, usize)>]) {
     let bs = repl.as_bytes();
     let mut i = 0;
     let mut chunk = 0;
     while i < bs.len() {
         if bs[i] == b'&' {
             out.push_str(&repl[chunk..i]);
-            if let Some(m) = caps.get(0) {
-                out.push_str(m.as_str());
+            if let Some(Some((s, e))) = caps.first() {
+                out.push_str(&src[*s..*e]);
             }
             i += 1;
             chunk = i;
@@ -10416,8 +12676,8 @@ fn push_gensub_repl(out: &mut String, repl: &str, caps: &regex::Captures<'_>) {
                 b'\\' | b'&' => out.push(nx as char),
                 b'0'..=b'9' => {
                     let g = (nx - b'0') as usize;
-                    if let Some(m) = caps.get(g) {
-                        out.push_str(m.as_str());
+                    if let Some(Some((s, e))) = caps.get(g) {
+                        out.push_str(&src[*s..*e]);
                     }
                 }
                 _ => out.push(nx as char),
@@ -10679,12 +12939,12 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
     let mut prev_nonempty = false;
     let mut matched_any = false;
     while pos <= src.len() {
-        let Some(caps) = re.captures_at_posix(src, pos) else {
+        let Some(caps) = re.captures_at_posix_spans(src, pos) else {
             break;
         };
-        let m = caps.get(0).unwrap();
-        if m.start() == m.end() && prev_nonempty && m.start() == last {
-            let next = next_char_boundary(src, m.start());
+        let (ms, me) = caps[0].unwrap();
+        if ms == me && prev_nonempty && ms == last {
+            let next = next_char_boundary(src, ms);
             if next > src.len() {
                 break;
             }
@@ -10692,34 +12952,34 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
             continue;
         }
         count += 1;
-        prev_nonempty = m.end() > m.start();
+        prev_nonempty = me > ms;
         if global || count == nth {
-            out.push_str(&src[last..m.start()]);
-            push_gensub_repl(out, repl, &caps);
+            out.push_str(&src[last..ms]);
+            push_gensub_repl_spans(out, repl, src, &caps);
             matched_any = true;
-            last = m.end();
+            last = me;
             if !global {
                 break;
             }
-            if m.start() == m.end() {
-                let next = next_char_boundary(src, m.end());
-                if m.end() < src.len() {
-                    out.push_str(&src[m.end()..next]);
+            if ms == me {
+                let next = next_char_boundary(src, me);
+                if me < src.len() {
+                    out.push_str(&src[me..next]);
                 }
                 last = next.min(src.len());
                 pos = next;
             } else {
-                pos = m.end();
+                pos = me;
             }
         } else {
-            pos = if m.start() == m.end() {
-                let next = next_char_boundary(src, m.end());
+            pos = if ms == me {
+                let next = next_char_boundary(src, me);
                 if next > src.len() {
                     break;
                 }
                 next
             } else {
-                m.end()
+                me
             };
         }
     }
@@ -10898,28 +13158,40 @@ fn sort_awk_entries(items: &mut [(Rc<str>, Val)], how: &str, cf: &str) {
     });
 }
 
+fn is_builtin_sort_order(s: &str) -> bool {
+    matches!(
+        s,
+        "@unsorted"
+            | "@ind_str_asc"
+            | "@ind_str_desc"
+            | "@ind_num_asc"
+            | "@ind_num_desc"
+            | "@val_type_asc"
+            | "@val_type_desc"
+            | "@val_str_asc"
+            | "@val_str_desc"
+            | "@val_num_asc"
+            | "@val_num_desc"
+    )
+}
+
 fn unescape(s: &str) -> String {
     let mut out = String::new();
+    let mut raw_bytes: Vec<u8> = Vec::new();
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < cs.len() {
         if cs[i] != '\\' || i + 1 >= cs.len() {
+            if !raw_bytes.is_empty() {
+                out.push_str(&bytes_to_awk_str(&raw_bytes));
+                raw_bytes.clear();
+            }
             out.push(cs[i]);
             i += 1;
             continue;
         }
         i += 1;
         match cs[i] {
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'f' => out.push('\x0c'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\x0b'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            '/' => out.push('/'),
             'x' => {
                 let mut v = 0u32;
                 let mut k = 0;
@@ -10933,8 +13205,12 @@ fn unescape(s: &str) -> String {
                     }
                 }
                 if k > 0 {
-                    out.push(char::from((v & 0xff) as u8));
+                    raw_bytes.push((v & 0xff) as u8);
                 } else {
+                    if !raw_bytes.is_empty() {
+                        out.push_str(&bytes_to_awk_str(&raw_bytes));
+                        raw_bytes.clear();
+                    }
                     out.push('\\');
                     out.push('x');
                 }
@@ -10952,14 +13228,35 @@ fn unescape(s: &str) -> String {
                     }
                 }
                 i -= 1;
-                out.push(char::from((v & 0xff) as u8));
+                raw_bytes.push((v & 0xff) as u8);
             }
-            o => {
-                out.push('\\');
-                out.push(o);
+            other => {
+                if !raw_bytes.is_empty() {
+                    out.push_str(&bytes_to_awk_str(&raw_bytes));
+                    raw_bytes.clear();
+                }
+                match other {
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'v' => out.push('\x0b'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '/' => out.push('/'),
+                    o => {
+                        out.push('\\');
+                        out.push(o);
+                    }
+                }
             }
         }
         i += 1;
+    }
+    if !raw_bytes.is_empty() {
+        out.push_str(&bytes_to_awk_str(&raw_bytes));
     }
     out
 }
@@ -11056,7 +13353,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         return None;
     }
     let toks = lex(src).ok()?;
-    let mut p = Parser { t: toks, p: 0, regexes: vec![], no_gt: 0, no_in: 0 };
+    let mut p = Parser { t: toks, p: 0, regexes: vec![], no_gt: 0, no_in: 0, block_ctx: 0, in_func: false, loop_depth: 0, switch_depth: 0 };
     let prog = p.program().ok()?;
     let mut regs = Vec::with_capacity(prog.regexes.len());
     for r in &prog.regexes {
@@ -11122,6 +13419,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
     argv.borrow_mut().set("0".into(), val_str_ref("awk"));
     g.insert("ARGV".into(), Cell::Array(argv));
     g.insert("ARGC".into(), Cell::Scalar(Val::Num(1.0)));
+    g.insert("ARGIND".into(), Cell::Scalar(Val::Num(0.0)));
     g.insert("PROCINFO".into(), Cell::Array(Rc::new(RefCell::new(OrdMap::default()))));
     it.sp = Specials {
         nr: g.slot_of("NR"),
@@ -11237,6 +13535,27 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         for p in &progfiles {
             if let Some(inline) = p.strip_prefix('\u{0}') {
                 s.push_str(inline);
+            } else if let Some(fd_num) = if p == "-" { Some(0) } else { awk_dev_fd(p) } {
+                let mut b = Vec::new();
+                let res = if let Some(fd) = io.get_fd(fd_num) {
+                    let mut r = &**fd;
+                    std::io::Read::read_to_end(&mut r, &mut b)
+                } else if cfg!(windows) || fd_num <= 2 {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Bad file descriptor"))
+                } else {
+                    std::fs::read(crate::path::resolve(&cwd, p)).map(|v| {
+                        let n = v.len();
+                        b = v;
+                        n
+                    })
+                };
+                match res {
+                    Ok(_) => s.push_str(&bytes_to_string(b)),
+                    Err(e) => {
+                        io.errf(format_args!("awk: fatal: can't open source file `{}' for reading: {}\n", p, crate::shell::io_err_text(&e)));
+                        return 2;
+                    }
+                }
             } else {
                 match std::fs::read(crate::path::resolve(&cwd, p)) {
                     Ok(b) => s.push_str(&bytes_to_string(b)),
@@ -11255,15 +13574,15 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         Ok(t) => t,
         Err(e) => {
             io.errf(format_args!("awk: {}\n", e));
-            return 2;
+            return 1;
         }
     };
-    let mut p = Parser { t: toks, p: 0, regexes: vec![], no_gt: 0, no_in: 0 };
+    let mut p = Parser { t: toks, p: 0, regexes: vec![], no_gt: 0, no_in: 0, block_ctx: 0, in_func: false, loop_depth: 0, switch_depth: 0 };
     let prog = match p.program() {
         Ok(pr) => pr,
         Err(e) => {
             io.errf(format_args!("awk: {}\n", e));
-            return 2;
+            return 1;
         }
     };
     let mut regs = vec![];
@@ -11357,6 +13676,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
     }
     g.insert("ARGV".into(), Cell::Array(argv));
     g.insert("ARGC".into(), Cell::Scalar(Val::Num((files.len() + 1) as f64)));
+    g.insert("ARGIND".into(), Cell::Scalar(Val::Num(0.0)));
     let procinfo: Arr = Rc::new(RefCell::new(OrdMap::default()));
     g.insert("PROCINFO".into(), Cell::Array(procinfo));
     it.sp = Specials {

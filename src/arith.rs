@@ -61,7 +61,7 @@ fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -
         }
         Some(s) => {
             let t = s.trim();
-            let digits = t.strip_prefix('-').unwrap_or(t);
+            let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
             let octal_like = digits.len() > 1 && digits.starts_with('0');
             if t.is_empty() {
                 Ok(0)
@@ -423,7 +423,7 @@ impl P {
             if self.peek().is_none() {
                 return self.err("expression expected");
             }
-            let b = self.assign()?;
+            let b = self.ternary()?;
             return Ok(E::Tern(Box::new(c), Box::new(a), Box::new(b)));
         }
         Ok(c)
@@ -1104,7 +1104,7 @@ fn binop(op: &str, l: i64, r: i64) -> Result<i64, &'static str> {
             if r < 0 {
                 return Err("exponent less than 0");
             }
-            l.wrapping_pow(r.min(u32::MAX as i64) as u32)
+            wrapping_pow_u64(l, r as u64)
         }
         "<<" => l.wrapping_shl(r as u32),
         ">>" => l.wrapping_shr(r as u32),
@@ -1119,6 +1119,33 @@ fn binop(op: &str, l: i64, r: i64) -> Result<i64, &'static str> {
         "|" => l | r,
         _ => return Err("arithmetic syntax error: invalid arithmetic operator"),
     })
+}
+
+#[inline]
+fn wrapping_pow_u64(mut base: i64, mut exp: u64) -> i64 {
+    if exp == 0 {
+        return 1;
+    }
+    if base == 1 {
+        return 1;
+    }
+    if base == -1 {
+        return if exp & 1 == 0 { 1 } else { -1 };
+    }
+    if base == 0 {
+        return 0;
+    }
+    let mut acc: i64 = 1;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = acc.wrapping_mul(base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.wrapping_mul(base);
+        }
+    }
+    acc
 }
 
 /// Compact stack-machine opcodes for pure-integer `for ((...)); do ((...)); done` loops
@@ -1423,7 +1450,7 @@ fn exec_reg_ops(ops: &[RegOp], regs: &mut [i64; 8], stack: &mut [i64; 32]) -> Op
                 sp -= 1;
                 let r = stack[sp];
                 if r < 0 { return None; }
-                stack[sp - 1] = stack[sp - 1].wrapping_pow(r.min(u32::MAX as i64) as u32);
+                stack[sp - 1] = wrapping_pow_u64(stack[sp - 1], r as u64);
             }
             RegOp::Shl => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_shl(stack[sp] as u32); }
             RegOp::Shr => { sp -= 1; stack[sp - 1] = stack[sp - 1].wrapping_shr(stack[sp] as u32); }

@@ -1588,7 +1588,7 @@ printf 'a\nb\na\n' | grep -c '^a$'
 awk 'END{print "end"}' no_such_awk_f 2>/dev/null; echo "awkrc=$?"
 awk 'BEGIN{print 10000000000000000 + 0}'
 printf 'a:b c\n' | awk '{FS=":"; print $1, $2}'
-printf 'Hello\n' | awk 'BEGIN{IGNORECASE=1} /hello/{print index("Hello","LO"), split("aXb",p,"x")}'
+printf 'Hello\n' | awk 'BEGIN{IGNORECASE=1} /hello/{print index("Hello","LO"), split("aXb",p,"[x]")}'
 printf "'unclosed" | xargs echo nope 2>/dev/null; echo "xqu=$?"
 printf 'a\nb\n' > xa.txt; xargs -a xa.txt --max-args=1 echo | tr '\n' ','
 echo
@@ -2229,7 +2229,7 @@ awk 'BEGIN{
   n = split("  foo   bar\tbaz ", w, " ")
   print n, w[1], w[2], w[3]
   IGNORECASE = 1
-  n = split("aXbXc", ci, "x")
+  n = split("aXbXc", ci, "[x]")
   print n, ci[1], ci[2], ci[3]
 }'
 printf 'k1,10\nk2,5\nk1,7\n' | awk -F, '{a[$1]+=$2} END{print a["k1"], a["k2"]}'
@@ -2631,7 +2631,7 @@ printf 'INFO a INFO\nWARN b\n10,20\n,nonnum\n' | awk -F, '
         ),
     );
 
-    // 2. sed: ASCII & Unicode y/// (dup first-wins, multi-file unterminated), single-match lit,
+    // 2. sed: ASCII & Unicode y/// (dup last-wins matching GNU sed, multi-file unterminated), single-match lit,
     //    ^/$ anchors, chunk-safe regex & fixed-prefix capture, dot/POSIX newline safety, addressed s///.
     w.check(
         &[
@@ -2656,7 +2656,7 @@ printf 'ERROR world\nINFO world\n' | sed '/ERROR/!s/world/MOON/g'
         0,
         concat!(
             "X世Y界Z\n",
-            "bbb\n",
+            "cbc\n",
             "ΑΒ\n",
             "AB\nCD\n",
             "OK 1 INFO\nWARN 2\n",
@@ -3530,7 +3530,7 @@ join -t , -e EMPTY -o 0,1.2,2.2 j3 j4
             "001\n002\n003\n",
             "sp_conf=1\n",
             "sp_bad=1\n",
-            "abc:de:fg\n",
+            "ab:cd:efg\n",
             "a,1\n\nb,2\n",
             "EMPTY,x,y\n",
         ),
@@ -5443,6 +5443,123 @@ fn env_strips_flash_sh_applet_before_spawning_non_applets() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_cp936_audit_bypasses_and_dbcs_5c() {
+    let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+    let oem = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+    if acp != 936 && oem != 936 {
+        return;
+    }
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. mkdir -p with DBCS 0x5C (GBK 0x81 0x5C = 乗) must NOT create a ghost dir `\x81`
+d5c=$(printf '\201\134sub')
+mkdir -p "mtest/$d5c"
+echo "mkdir_cnt=$(ls -1 mtest | wc -l)"
+test -d "mtest/乗sub"; echo "mkdir_ok=$?"
+
+# 2. cp --parents with CP936 & DBCS 0x5C
+sub=$(printf '\327\323\304\277\302\274')
+fcp=$(printf '\272\317\262\242.txt')
+f5c=$(printf '\201\134file.txt')
+mkdir -p "$sub" "$d5c" out
+printf 'CP_OK\n' > "$sub/$fcp"
+printf '5C_OK\n' > "$d5c/$f5c"
+cp --parents "$sub/$fcp" out
+cp --parents "$d5c/$f5c" out
+echo "cp1=$(cat 'out/子目录/合并.txt')"
+echo "cp2=$(cat 'out/乗sub/乗file.txt')"
+
+# 3. ln hardlink into dir and single-arg
+mkdir -p lndir lndir2
+ln "$sub/$fcp" lndir
+ln "$d5c/$f5c" lndir
+echo "ln1=$(cat 'lndir/合并.txt')"
+echo "ln2=$(cat 'lndir/乗file.txt')"
+(cd lndir2 && ln "../$sub/$fcp")
+echo "ln3=$(cat 'lndir2/合并.txt')"
+
+# 4. mktemp bare template, -p template with DBCS 0x5C, and CP936 --suffix
+t1=$(mktemp "$(printf '\272\317\262\242_XXXXXX')")
+test -f "$t1"; echo "mk1=$?"
+t2=$(mktemp -p . "$(printf '\201\134_XXXXXX')")
+test -f "$t2"; echo "mk2=$?"
+t3=$(mktemp -p . --suffix="$(printf '_\201\134.tmp')" "pre_XXXXXX")
+test -f "$t3"; echo "mk3=$?"
+
+# 5. source via PATH with CP936 & DBCS 0x5C
+mkdir -p bindir
+printf 'SRC_A=ok_cp936\n' > "bindir/合并.sh"
+printf 'SRC_B=ok_5c\n' > "bindir/乗.sh"
+PATH="$PWD/bindir:$PATH" source "$(printf '\272\317\262\242.sh')"
+PATH="$PWD/bindir:$PATH" source "$(printf '\201\134.sh')"
+echo "src=$SRC_A:$SRC_B"
+
+# 6. diff dir file & diff file dir with CP936 & DBCS 0x5C
+diff lndir "$sub/$fcp"; echo "diff1=$?"
+diff "$d5c/$f5c" lndir; echo "diff2=$?"
+
+# 7. PATH command lookup with CP936 & DBCS 0x5C
+printf '@echo CMD_CP936\r\n' > "bindir/合并.cmd"
+printf '@echo CMD_5C\r\n' > "bindir/乗.cmd"
+c1=$(PATH="$PWD/bindir:$PATH" "$(printf '\272\317\262\242.cmd')" | tr -d '\r')
+c2=$(PATH="$PWD/bindir:$PATH" "$(printf '\201\134.cmd')" | tr -d '\r')
+echo "cmd=$c1:$c2"
+
+# 8. rmdir -p with DBCS 0x5C
+rp=$(printf '\201\134p/\201\134c')
+mkdir -p "$rp"
+rmdir -p "$rp" && test ! -e '乗p'
+echo "rmdir_p=$?"
+
+# 9. find with CP936/DBCS root must not leak U+10FFxx tunnel sentinels
+mkdir -p "$(printf '\201\134fdir')"
+touch "$(printf '\201\134fdir/\272\317\262\242.txt')"
+echo "find_out=$(find "$(printf '\201\134fdir')" -type f)"
+
+# 10. basename & dirname preserve DBCS 0x5C (never split trail byte 0x5C, do split real `\`)
+p5c=$(printf '\201\134dir/\201\134file.txt')
+p5cb=$(printf '\201\134dir\\\201\134file.txt')
+echo "bd1=$(basename "$p5c" | base64 -w0):$(dirname "$p5c" | base64 -w0)"
+echo "bd2=$(basename "$p5cb" | base64 -w0):$(dirname "$p5cb" | base64 -w0)"
+
+# 11. Shell glob with CP936/DBCS 0x5C prefix matches UTF-16 disk entries
+mkdir -p gdir
+touch "gdir/$(printf '\201\134a.txt')"
+echo "glob1=$(echo gdir/$(printf '\201\134')*.txt)"
+echo "glob2=$(echo "$(printf '\201\134fdir')"/*.txt)"
+"#,
+        ],
+        0,
+        concat!(
+            "mkdir_cnt=1\n",
+            "mkdir_ok=0\n",
+            "cp1=CP_OK\n",
+            "cp2=5C_OK\n",
+            "ln1=CP_OK\n",
+            "ln2=5C_OK\n",
+            "ln3=CP_OK\n",
+            "mk1=0\n",
+            "mk2=0\n",
+            "mk3=0\n",
+            "src=ok_cp936:ok_5c\n",
+            "diff1=0\n",
+            "diff2=0\n",
+            "cmd=CMD_CP936:CMD_5C\n",
+            "rmdir_p=0\n",
+            "find_out=乗fdir/合并.txt\n",
+            "bd1=gVxmaWxlLnR4dAo=:gVxkaXIK\n",
+            "bd2=gVxmaWxlLnR4dAo=:gVxkaXIK\n",
+            "glob1=gdir/乗a.txt\n",
+            "glob2=乗fdir/合并.txt\n",
+        ),
+    );
+}
+
 #[test]
 fn r14_sed_y_plain_delimiter_no_bracket_mode() {
     let w = Work::new();
@@ -5458,6 +5575,99 @@ fn r14_sed_y_plain_delimiter_no_bracket_mode() {
     assert!(
         stderr.contains("not the same length"),
         "sed y/[/a]/aaaa/ must fail with mismatched length, not enter bracket mode: stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn v118_compat_audit_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. expr BRE greedy leftmost-first semantics matching GNU expr
+echo "e1=$(expr 'abc123def' : '.*\([0-9][0-9]*\)')"
+echo "e2=$(expr '12345' : '\([0-9]*\)[0-9]*')"
+echo "e3=$(expr 'aaab' : 'a*\(a*\)b')"
+echo "e4=$(expr 'abc' : '\([a-z]*\)\([a-z]*\)')"
+echo "e5=$(expr 'ab' : 'a\(b\)\?b\?')"
+echo "e6=$(expr 'x1y23' : '.*\([0-9]\).*')"
+echo "e7=$(expr 'abbc' : '\(a\|ab\)b*c')"
+echo "e8=$(expr 'ab' : '.*\(a\)\?b')"
+echo "e9=$(expr 'ab' : 'a\|ab')"
+echo "e10=$(expr 'abc' : '.*\(a\|ab\)')"
+echo "e11=$(expr 'aa' : '\(a*\)\1')"
+echo "e12=$(expr 'abcd' : 'a\(b\|bc\)\(cd\|d\)')"
+
+# 2. sed #n first-line autoprint suppression (stream, -e, -f, in-memory cmdsub)
+echo "s1=$(printf 'a\nb\n' | sed $'#n\n1p' | tr '\n' ',')"
+echo "s2=$(printf 'a\nb\n' | sed -e '#n' -e '1p' | tr '\n' ',')"
+echo "s3=$(printf 'a\nb\n' | sed -e '#n comment' -e '2p' | tr '\n' ',')"
+echo "s4=$(printf 'a\nb\n' | sed -e ' #n' -e '1p' | tr '\n' ',')"
+echo "s5=$(printf 'a\nb\n' | sed -e '1p' -e '#n' | tr '\n' ',')"
+printf '#n\n2p\n' > script.sed
+echo "s6=$(printf 'a\nb\n' | sed -f script.sed | tr '\n' ',')"
+s7=$(printf 'a\nb\n' | sed $'#n\n2p')
+echo "s7=$s7"
+
+# 3. builtin jq grouped optional (.a.b)? and object recursive merge (*)
+j1=$(printf '123\n' | jq -c '(.a.b)?' 2>/dev/null); echo "j1=$?:$j1"
+j2=$(printf '123\n' | jq -c '(.a[])?' 2>/dev/null); echo "j2=$?:$j2"
+printf '123\n' | jq -c '.a.b?' >/dev/null 2>&1; echo "j3=$?"
+printf '123\n' | jq -c '(.a).b?' >/dev/null 2>&1; echo "j4=$?"
+echo "j5=$(printf '{"a":{"b":7}}\n' | jq -c '(.a.b)?')"
+echo "j6=$(printf '{"a":{"x":1,"y":2},"b":1} {"a":{"y":9,"z":3},"c":2}\n' | jq -s -c '.[0] * .[1]')"
+echo "j7=$(printf '{"a":{"x":1},"b":null} {"a":null,"b":{"y":2}}\n' | jq -s -c '.[0] * .[1]')"
+echo "j8=$(printf '{"a":{"x":1}} {"a":42}\n' | jq -s -c '.[0] * .[1]')"
+echo "j9=$(printf '{"a":42} {"a":{"x":1}}\n' | jq -s -c '.[0] * .[1]')"
+echo "j10=$(printf '{"a":[1,2]} {"a":[3]}\n' | jq -s -c '.[0] * .[1]')"
+printf '{"a":1}\n' | jq -c '. * null' >/dev/null 2>&1; echo "j11=$?"
+
+# 4. Literal PUA-B (U+10FF80) filenames must not double-decode in mkdir -p / cp --parents / diff dir file
+pua=$(printf '\xf4\x8f\xbe\x80')
+mkdir -p "pua_root/$pua/leaf" pua_out pua_cmp
+printf 'PUA_OK\n' > "pua_root/$pua/leaf/$pua.txt"
+cp --parents "pua_root/$pua/leaf/$pua.txt" pua_out
+echo "pua_cp=$(cat "pua_out/pua_root/$pua/leaf/$pua.txt")"
+cp "pua_root/$pua/leaf/$pua.txt" "pua_cmp/$pua.txt"
+diff pua_cmp "pua_root/$pua/leaf/$pua.txt"; echo "pua_diff=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "e1=3\n",
+            "e2=12345\n",
+            "e3=\n",
+            "e4=abc\n",
+            "e5=b\n",
+            "e6=3\n",
+            "e7=a\n",
+            "e8=\n",
+            "e9=2\n",
+            "e10=ab\n",
+            "e11=a\n",
+            "e12=b\n",
+            "s1=a,\n",
+            "s2=a,\n",
+            "s3=b,\n",
+            "s4=a,a,b,\n",
+            "s5=a,a,b,\n",
+            "s6=b,\n",
+            "s7=b\n",
+            "j1=0:\n",
+            "j2=0:\n",
+            "j3=5\n",
+            "j4=5\n",
+            "j5=7\n",
+            "j6={\"a\":{\"x\":1,\"y\":9,\"z\":3},\"b\":1,\"c\":2}\n",
+            "j7={\"a\":null,\"b\":{\"y\":2}}\n",
+            "j8={\"a\":42}\n",
+            "j9={\"a\":{\"x\":1}}\n",
+            "j10={\"a\":[3]}\n",
+            "j11=5\n",
+            "pua_cp=PUA_OK\n",
+            "pua_diff=0\n",
+        ),
     );
 }
 
@@ -5509,6 +5719,98 @@ printf '%s\n' "$v_raw" | xargs -I{} bash -c 'printf "%s" "$1" | base64 -w0; echo
         &[("FLASH_SH_SELF_SH", "1"), ("FLASH_SH_NO_INPROC", "1")],
         0,
         expected,
+    );
+}
+
+#[test]
+fn v118_expanded_audit_waves5_9_regressions() {
+    let w = Work::new();
+    w.write("flags_check.sh", "echo \"file=$- \"\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+# A1. awk -f - reads AWK program from stdin
+printf '10\n20\n' > nums.txt
+echo "awk_fm=$(printf '{s+=$1} END{print s}\n' | awk -f - nums.txt)"
+
+# A2. awk ARGIND tracking across BEGIN / BEGINFILE / ENDFILE / multiple files / stdin
+printf 'a\n' > af1
+printf 'b\n' > af2
+echo "awk_ai=$(awk 'BEGIN{printf "0:%d ", ARGIND} BEGINFILE{printf "B%d:%s ", ARGIND, FILENAME} {printf "%s ", $0} ENDFILE{printf "E%d ", ARGIND}' af1 af2)"
+echo "awk_ai_in=$(printf 'z\n' | awk '{print ARGIND ":" $0}')"
+
+# A3. ANSI-C $'...' truncates at first NUL (\0, \x00, \u0000, \c@)
+s1=$'ab\0cd'; s2=$'ab\x00cd'; s3=$'ab\u0000cd'; s4=$'ab\c@cd'; s5=$'\0xyz'
+echo "ansic=${#s1}:$s1|${#s2}:$s2|${#s3}:$s3|${#s4}:$s4|${#s5}:$s5"
+
+# A4. $- contains c only in -c mode, s in stdin mode, neither in script file mode
+f_flags=$(bash flags_check.sh | tr -d ' ')
+c_flags=$(bash -c 'echo $-')
+s_flags=$(printf 'echo $-\n' | bash -s)
+echo "flags=$f_flags|$c_flags|$s_flags"
+
+# A5. enable builtin disables and re-enables builtins
+enable -n true
+case "$(type -t true)" in builtin) echo "en1=BAD";; *) echo "en1=disabled_ok";; esac
+builtin true 2>/dev/null; echo "en2=$?"
+echo "en3=$(enable -n -p)"
+enable true
+echo "en4=$(type -t true)"
+enable no_such_builtin_xyz 2>/dev/null; echo "en5=$?"
+
+# B-extra. dirname & glob preserve literal PUA-B (U+10FF80) without tunnel leak
+pua=$(printf '\xf4\x8f\xbe\x80')
+echo "dn_pua=$(dirname "$pua/leaf" | base64 -w0)"
+mkdir -p "gpua"
+touch "gpua/${pua}1.txt"
+echo "gl_pua=$(echo gpua/${pua}*.txt | base64 -w0)"
+
+# C1. env -S / --split-string
+echo "envS1=$(env -S 'printf <%s>| a b c')"
+echo "envS2=$(env -S 'FOO=bar printenv FOO')"
+echo "envS3=$(X=42 env -S 'Y=${X} A="hi there" printenv Y A' | tr '\n' ',')"
+echo "envS4=$(env --split-string='K=a\_b printenv K')"
+
+# C2. split -C / --line-bytes
+printf 'aa\nbb\ncc\n' | split -C 5 - sc_
+echo "spC1=$(ls -1 sc_* | wc -l):$(cat sc_aa | tr '\n' ',')"
+printf '1234567\nab\n' | split -C 4 - scl_
+echo "spC2=$(ls -1 scl_* | wc -l):$(cat scl_aa)|$(cat scl_ab | tr '\n' ',')"
+printf '12345\na\n' | split -C 4 - scl2_
+echo "spC3=$(ls -1 scl2_* | wc -l):$(cat scl2_aa)|$(cat scl2_ab | tr '\n' ',')"
+
+# C3. tac -r / --regex (normal and -b)
+echo "tacr1=$(printf 'a1b22c3' | tac -r -s '[0-9]+')"
+echo "tacr2=$(printf '1a22b3c' | tac -b -r -s '[0-9]+')"
+echo "tacr3=$(printf 'a1b2c' | tac -r -s '[0-9]')"
+"#,
+        ],
+        0,
+        concat!(
+            "awk_fm=30\n",
+            "awk_ai=0:0 B1:af1 a E1 B2:af2 b E2 \n",
+            "awk_ai_in=0:z\n",
+            "ansic=2:ab|2:ab|2:ab|2:ab|0:\n",
+            "flags=file=hB|hBc|hBs\n",
+            "en1=disabled_ok\n",
+            "en2=1\n",
+            "en3=enable -n true\n",
+            "en4=builtin\n",
+            "en5=1\n",
+            "dn_pua=9I++gAo=\n",
+            "gl_pua=Z3B1YS/0j76AMS50eHQK\n",
+            "envS1=<a>|<b>|<c>|\n",
+            "envS2=bar\n",
+            "envS3=42,hi there,\n",
+            "envS4=a b\n",
+            "spC1=3:aa,\n",
+            "spC2=3:1234|567,\n",
+            "spC3=2:1234|5,a,\n",
+            "tacr1=c32b2a1\n",
+            "tacr2=3c2b21a\n",
+            "tacr3=cb2a1\n",
+        ),
     );
 }
 
@@ -5592,5 +5894,1767 @@ fn r14_env_respects_effective_env_list_flags() {
         &[("PATH", ""), ("FLASH_SH_SELF_SH", "0")],
         0,
         "ok\n",
+    );
+}
+
+#[test]
+fn v118_goal_r1_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. for (( ; ; )) empty/whitespace condition is TRUE (both static & dynamic)
+i=0
+for (( ; ; )); do
+  (( ++i >= 3 )) && break
+done
+echo "for_empty=$i"
+c="   "; j=0
+for (( ; $c ; )); do
+  (( ++j >= 2 )) && break
+done
+echo "for_dyn_empty=$j"
+
+# 2. Double-quoted "${a:-'}'}" single-quote protection in Mode::ParamDQ
+unset a
+echo "dq1=<${a:-'}'}>"
+echo "dq2=<${a:-'a}b'}>"
+echo "dq3=<${a:-"}"}>"
+bash -n -c 'echo "${a:-'\''x}"' 2>/dev/null; echo "dq4_rc=$?"
+
+# 3. Line continuation inside multi-char operators (&&, ||, ;;, <<, >>)
+echo a &\
+& echo b
+false |\
+| echo or_ok
+case x in x) echo case_ok ;\
+; esac
+cat <\
+<EOF
+hd_ok
+EOF
+
+# 4. grep PrefixClass SIMD fast path (-Eo and -E with suffix/non-match/edge)
+printf 'req_01 req_999 req_ req_abc\nfoo 12 bar 345\n' > g.txt
+echo "go1=$(grep -Eo 'req_[0-9]+' g.txt | tr '\n' ',')"
+echo "go2=$(grep -Eo '[0-9]+' g.txt | tr '\n' ',')"
+echo "go3=$(grep -Eo 'req_[0-9]+ ' g.txt | tr '\n' ',')"
+echo "gc1=$(grep -Ec 'req_[0-9]+' g.txt)"
+
+# 5. awk LazySplit correctness (read, strnum compare, mutate, delete, for-in, OOB autovivify)
+echo "aw1=$(printf '010,10,30\n' | awk '{n=split($0,a,","); print n, (a[1]==a[2]), a[3]}')"
+echo "aw2=$(printf 'x,y,z\n' | awk '{split($0,a,","); a[2]="Y"; delete a[1]; print length(a), (1 in a), a[2], a[3]}')"
+echo "aw3=$(printf '1,2\n' | awk '{split($0,a,","); v=a[5]; print length(a), (5 in a)}')"
+echo "aw4=$(printf 'a b  c\n' | awk '{n=split($0,a," "); s=""; for(i=1;i<=n;i++) s=s a[i]; print n ":" s}')"
+
+# 6. Shell [[ =~ ]] FastCap1 + ${arr[1]} arith + flat additive $(( ... ))
+n=0
+for ((k=1; k<=5; k++)); do
+  [[ "req_$k" =~ ^req_([0-9]+)$ ]] && ((n += ${BASH_REMATCH[1]}))
+done
+echo "re1=$n:${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ "req_abc" =~ ^req_([0-9]+)$ ]]; echo "re2=$?:${#BASH_REMATCH[@]}"
+[[ "xx req_42 yy" =~ req_([0-9]+) ]]; echo "re3=$?:${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+a="hello"; b="world!"; tot=10
+tot=$((tot + ${#a} + ${#b} - 1))
+echo "add=$tot"
+"#,
+        ],
+        0,
+        concat!(
+            "for_empty=3\n",
+            "for_dyn_empty=2\n",
+            "dq1=<'}'>\n",
+            "dq2=<'a}b'>\n",
+            "dq3=<}>\n",
+            "dq4_rc=2\n",
+            "a\n",
+            "b\n",
+            "or_ok\n",
+            "case_ok\n",
+            "hd_ok\n",
+            "go1=req_01,req_999,\n",
+            "go2=01,999,12,345,\n",
+            "go3=req_01 ,req_999 ,\n",
+            "gc1=1\n",
+            "aw1=3 1 30\n",
+            "aw2=2 0 Y z\n",
+            "aw3=3 1\n",
+            "aw4=3:abc\n",
+            "re1=15:req_5:5\n",
+            "re2=1:0\n",
+            "re3=0:req_42:42\n",
+            "add=20\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r2_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+# 1. Comment-only / empty eval & source return 0 even after failure
+false; eval "# only comment"; echo "eval_c=$?"
+false; eval $'  \n# comment\n'; echo "eval_nl=$?"
+false; eval "false"$'\n'"# trailing"; echo "eval_f=$?"
+tmpd=$(mktemp -d)
+trap 'rm -rf "$tmpd"' EXIT
+: > "$tmpd/empty.sh"
+printf '# just a comment\n' > "$tmpd/comment.sh"
+false; source "$tmpd/empty.sh"; echo "src_empty=$?"
+false; source "$tmpd/comment.sh"; echo "src_comment=$?"
+
+# 2. Tilde expansion after = and : in assignment-shaped command arguments
+HOME=/home/tester
+echo "t1=" x=~/foo
+echo "t2=" _a=~/foo:~/bar:z
+echo "t3=" 1=~/foo
+echo "t4=" --flag=~/foo
+echo "t5=" x='~'/foo
+
+# 3. `for` invalid identifier is a runtime error (not parse-time) and checks before word expansion
+if false; then for 123 in a b; do echo bad; done; fi
+echo "for_dead=$?"
+side=""
+(for 123 in $(echo ran >&2; echo a); do :; done) 2>"$tmpd/ferr1"
+echo "for_live=$?:$(grep -c 'not a valid identifier' "$tmpd/ferr1"):$(grep -c 'ran' "$tmpd/ferr1")"
+(for 123 in; do :; done) 2>"$tmpd/ferr2"
+echo "for_empty=$?:$(grep -c 'not a valid identifier' "$tmpd/ferr2")"
+
+# 4. [[ =~ ]] fast path with merged regex literal and variable RHS
+re='^req_([0-9]+)$'
+s=0
+for i in 1 2 3 4 5; do
+    if [[ "req_$i" =~ ^req_([0-9]+)$ ]]; then
+        (( s += BASH_REMATCH[1] ))
+    fi
+done
+echo "re_lit=$s:${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+s2=0
+for i in 10 20 30; do
+    if [[ "req_$i" =~ $re ]]; then
+        (( s2 += BASH_REMATCH[1] ))
+    fi
+done
+echo "re_var=$s2:${BASH_REMATCH[0]}:${BASH_REMATCH[1]}"
+[[ "req_xx" =~ $re ]]; echo "re_miss=$?:${#BASH_REMATCH[@]}"
+
+# 5. sed -n 'A,Bp;Cq' / 'A,Bp;CQ' range+quit fast path & exit codes
+printf 'L1\nL2\nL3\nL4\nL5\nL6\n' > "$tmpd/lines.txt"
+echo "sed_q=$(sed -n '2,4p;5q' "$tmpd/lines.txt" | tr '\n' ',')"
+sed -n '2,4p;4q 7' "$tmpd/lines.txt" > "$tmpd/sq1"; echo "sed_q7=$?:$(tr '\n' ',' < "$tmpd/sq1")"
+sed -n '2,4p;4Q 9' "$tmpd/lines.txt" > "$tmpd/sQ9"; echo "sed_Q9=$?:$(tr '\n' ',' < "$tmpd/sQ9")"
+sed -n '2,4p;3q' "$tmpd/lines.txt" > "$tmpd/sq3"; echo "sed_q3=$?:$(tr '\n' ',' < "$tmpd/sq3")"
+
+# 6. tr -d branchless & tr -s SIMD across 128 KiB chunk boundary
+printf 'a1b2c3d4e50\n' | tr -d '0-9'
+awk 'BEGIN{for(i=0;i<131070;i++) printf "a"; printf "     "; for(i=0;i<10;i++) printf "b"; printf "\n"}' > "$tmpd/trbig.txt"
+tr -s ' ' < "$tmpd/trbig.txt" > "$tmpd/trbig.out"
+echo "tr_len=$(wc -c < "$tmpd/trbig.out")"
+printf '  a   b    c  \n' | tr -s ' '
+
+# 7. paste parallel batched output with unequal lengths & custom delimiters
+printf 'a\nb\nc\n' > "$tmpd/p1.txt"
+printf '1\n2\n' > "$tmpd/p2.txt"
+echo "paste1=$(paste -d : "$tmpd/p1.txt" "$tmpd/p2.txt" | tr '\n' '|')"
+
+# 8. sort single-key -t, -k3,3nr parallel extraction (>65536 lines)
+awk 'BEGIN{for(i=1;i<=70000;i++) printf "r%d,k%d,%d\n", i, i%7, (i*37)%10000}' > "$tmpd/sortbig.csv"
+sort -t, -k3,3nr "$tmpd/sortbig.csv" > "$tmpd/sortbig.out"
+echo "sort_cnt=$(wc -l < "$tmpd/sortbig.out"):$(head -n 1 "$tmpd/sortbig.out" | cut -d, -f3):$(tail -n 1 "$tmpd/sortbig.out" | cut -d, -f3)"
+"##,
+        ],
+        0,
+        concat!(
+            "eval_c=0\n",
+            "eval_nl=0\n",
+            "eval_f=1\n",
+            "src_empty=0\n",
+            "src_comment=0\n",
+            "t1= x=/home/tester/foo\n",
+            "t2= _a=/home/tester/foo:/home/tester/bar:z\n",
+            "t3= 1=~/foo\n",
+            "t4= --flag=~/foo\n",
+            "t5= x=~/foo\n",
+            "for_dead=0\n",
+            "for_live=1:1:0\n",
+            "for_empty=1:1\n",
+            "re_lit=15:req_5:5\n",
+            "re_var=60:req_30:30\n",
+            "re_miss=1:0\n",
+            "sed_q=L2,L3,L4,\n",
+            "sed_q7=7:L2,L3,L4,\n",
+            "sed_Q9=9:L2,L3,L4,\n",
+            "sed_q3=0:L2,L3,\n",
+            "abcde\n",
+            "tr_len=131082\n",
+            " a b c \n",
+            "paste1=a:1|b:2|c:|\n",
+            "sort_cnt=70000:9999:0\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r3_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. for (( e1; e2; e3 )) rejects extra top-level semicolon at parse time (even in dead branch)
+bash -c 'for ((i=0; i<3; i++; )); do echo $i; done' 2>/dev/null; echo "for_semi_live=$?"
+bash -c 'if false; then for ((i=0; i<3; i++; )); do echo $i; done; fi' 2>/dev/null; echo "for_semi_dead=$?"
+bash -c 'if false; then (( 1; 2 )); fi; echo "arith_dead=$?"'
+for ((i=0; i<1; i+=$(printf '1;2' | cut -d';' -f1))); do echo "for_cmdsub=$i"; done
+
+# 2. Empty array subscript a[]=1 / a[]+=1 / declare a[]=1 / ${a[]} rejected, while blank/var subscripts work
+bash -c 'a[]=1; echo unreachable' 2>/dev/null; echo "arr_set_empty=$?"
+bash -c 'a[]+=1; echo unreachable' 2>/dev/null; echo "arr_app_empty=$?"
+bash -c 'declare a[]=1; echo "decl_empty=$?"' 2>/dev/null
+bash -c 'a=(x y); echo "${a[]}"' 2>/dev/null; echo "arr_read_empty=$?"
+a[   ]=42; echo "arr_blank=$?:${a[0]}:${a[ ]}"
+k=''; b[$k]=99; echo "arr_var_empty=$?:${b[0]}:${b[$k]}"
+bash -c 'declare -A m; m[]=1' 2>/dev/null; echo "assoc_empty=$?"
+
+# 3. Bare time / time -p / time ! / ! time & invalid continuations
+TIMEFORMAT=''
+time; echo "time_bare=$?:${PIPESTATUS[*]}"
+{ time -p; } 2>"$TMPD/tp.err"; echo "time_p=$?:$(grep -c '^real ' "$TMPD/tp.err")"
+time !; echo "time_bang=$?:${PIPESTATUS[*]}"
+! time; echo "bang_time=$?:${PIPESTATUS[*]}"
+{ time; }; echo "time_brace=$?"
+(time;); echo "time_sub=$?"
+if time; then echo "time_if=yes"; fi
+bash -c "TIMEFORMAT=''; time" 2>/dev/null; echo "time_eof=$?"
+bash -c "TIMEFORMAT=''; time && echo ok" 2>/dev/null; echo "time_and=$?"
+bash -c "TIMEFORMAT=''; time || echo no" 2>/dev/null; echo "time_or=$?"
+bash -c "TIMEFORMAT=''; time | cat" 2>/dev/null; echo "time_pipe=$?"
+bash -c "TIMEFORMAT=''; (time)" 2>/dev/null; echo "time_sub_bad=$?"
+
+# 4. sed undefined branch targets fail at parse time with exit code 4
+printf 'a\n' | sed 'b nope' 2>"$TMPD/sb.err"; echo "sed_b=$?:$(grep -c 'nope' "$TMPD/sb.err")"
+printf 'a\n' | sed 't nope' 2>/dev/null; echo "sed_t=$?"
+printf 'a\n' | sed 'T nope' 2>/dev/null; echo "sed_T=$?"
+sed '1{b nope;}' </dev/null 2>/dev/null; echo "sed_blk_nope=$?"
+printf 'a\n' | sed '1{b ok;}; :ok; s/a/OK/'
+printf 'a\n' | sed '1{b ok;}; 2{:ok;};'
+sed 'Z' </dev/null 2>/dev/null; echo "sed_bad_cmd=$?"
+
+# 5. awk print concat fast path, CONVFMT vs OFMT, mid-record FS mutation, and str_to_num decimals
+printf 'id1,u1,east,49.25,OK\nid2,u2,west,-0.5,ERR\nid3,u3,east,.25,OK\nid4,u4,east,12.5e1,OK\nid5,u5,east,10.25xyz,OK\n' > "$TMPD/a.csv"
+echo "awk_fmt=$(awk -F, '{print $1":"$4}' "$TMPD/a.csv" | tr '\n' '|')"
+echo "awk_3c=$(awk -F, '{print $1":"$3"="$9}' "$TMPD/a.csv" | head -n 1)"
+echo "awk_varc=$(awk -F, 'BEGIN{p="P:"; CONVFMT="%.1f"; OFMT="%.3f"} NR==1{print p 1.26, 1.26}' "$TMPD/a.csv")"
+echo "awk_mut=$(awk -F, 'NR<=2{print $1, ++x, $1":"x}' "$TMPD/a.csv" | tr '\n' '|')"
+echo "awk_agg=$(awk -F, '$5=="OK"{s[$3]+=$4; c[$3]++} END{printf "%.2f:%d", s["east"], c["east"]}' "$TMPD/a.csv")"
+echo "awk_fs_mid=$(printf 'a,b,c\n1:2:3\n' | awk -F, 'NR==1{$2=="b"; FS=":"; print $1,$2,$3} NR==2{print $1,$2,$3}' | tr '\n' '|')"
+awk -F, 'NR==1{print $1":"$3 > "'"$TMPD/awk_out.txt"'"}' "$TMPD/a.csv"
+echo "awk_redir=$(cat "$TMPD/awk_out.txt")"
+
+# 6. xargs in-process stateless applet dispatch (-0, -n, -P, -I, -a, -r, -t, exit 123, stdin isolation)
+mkdir -p "$TMPD/xdir"
+printf 'hello TODO world\n' > "$TMPD/xdir/f1.txt"
+printf 'nothing here\n' > "$TMPD/xdir/f2.txt"
+printf 'another TODO line\n' > "$TMPD/xdir/f3.txt"
+echo "xargs_grep=$(find "$TMPD/xdir" -name '*.txt' -print0 | xargs -0 grep -l TODO | sort | wc -l)"
+printf '%s\0%s\0' "$TMPD/xdir/f2.txt" "$TMPD/xdir/f2.txt" | xargs -0 grep -l TODO >/dev/null; echo "xargs_123=$?"
+printf 'alpha\nbeta\ngamma\n' | xargs -n 2 echo | tr '\n' '|'; echo ""
+printf '1\n2\n3\n4\n' | xargs -P 2 -n 1 echo | sort | tr '\n' ','; echo ""
+printf 'foo\nbar\n' | xargs -I '{}' echo '[{}]' | tr '\n' ','; echo ""
+printf '' | xargs -r echo SHOULD_NOT_PRINT; echo "xargs_r=$?"
+printf '' | xargs cat; echo "xargs_stdin_null=$?"
+printf '-\n' > "$TMPD/args.list"
+printf 'kept_stdin\n' | xargs -a "$TMPD/args.list" cat
+printf 'hi\n' | xargs -t echo 2>"$TMPD/xt.err" >/dev/null; echo "xargs_t=$(cat "$TMPD/xt.err")"
+
+# 7. grep -rl literal fast path (-l, -Z, -I binary skip, -w, empty pattern on empty file)
+mkdir -p "$TMPD/gdir"
+printf 'alpha TODO beta\n' > "$TMPD/gdir/a.txt"
+printf 'alpha XTODOX beta\n' > "$TMPD/gdir/b.txt"
+printf 'bin\0TODO\n' > "$TMPD/gdir/bin.dat"
+: > "$TMPD/gdir/empty.txt"
+echo "grep_rl=$(grep -rl TODO "$TMPD/gdir" | sort | wc -l)"
+echo "grep_rlI=$(grep -rlI TODO "$TMPD/gdir" | sort | wc -l)"
+echo "grep_rlw=$(grep -rlw TODO "$TMPD/gdir" | sort | wc -l)"
+echo "grep_rlZ=$(grep -rlIZ TODO "$TMPD/gdir" | tr '\0' '|' | grep -o '|' | wc -l)"
+grep -l '' "$TMPD/gdir/empty.txt"; echo "grep_empty=$?"
+"##,
+        ],
+        0,
+        concat!(
+            "for_semi_live=2\n",
+            "for_semi_dead=2\n",
+            "arith_dead=0\n",
+            "for_cmdsub=0\n",
+            "arr_set_empty=1\n",
+            "arr_app_empty=1\n",
+            "decl_empty=1\n",
+            "arr_read_empty=1\n",
+            "arr_blank=0:42:42\n",
+            "arr_var_empty=0:99:99\n",
+            "assoc_empty=1\n",
+            "time_bare=0:0\n",
+            "time_p=0:1\n",
+            "time_bang=1:0\n",
+            "bang_time=1:0\n",
+            "time_brace=0\n",
+            "time_sub=0\n",
+            "time_if=yes\n",
+            "time_eof=0\n",
+            "time_and=2\n",
+            "time_or=2\n",
+            "time_pipe=2\n",
+            "time_sub_bad=2\n",
+            "sed_b=4:1\n",
+            "sed_t=4\n",
+            "sed_T=4\n",
+            "sed_blk_nope=4\n",
+            "OK\n",
+            "a\n",
+            "sed_bad_cmd=1\n",
+            "awk_fmt=id1:49.25|id2:-0.5|id3:.25|id4:12.5e1|id5:10.25xyz|\n",
+            "awk_3c=id1:east=\n",
+            "awk_varc=P:1.3 1.260\n",
+            "awk_mut=id1 1 id1:1|id2 2 id2:2|\n",
+            "awk_agg=184.75:4\n",
+            "awk_fs_mid=a b c|1 2 3|\n",
+            "awk_redir=id1:east\n",
+            "xargs_grep=2\n",
+            "xargs_123=123\n",
+            "alpha beta|gamma|\n",
+            "1,2,3,4,\n",
+            "[foo],[bar],\n",
+            "xargs_r=0\n",
+            "xargs_stdin_null=0\n",
+            "kept_stdin\n",
+            "xargs_t=echo hi\n",
+            "grep_rl=3\n",
+            "grep_rlI=2\n",
+            "grep_rlw=2\n",
+            "grep_rlZ=2\n",
+            "grep_empty=1\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r4_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. break / continue out-of-range loop counts unwind enclosing loops with status 1; too many args exits 2
+for i in 1 2; do break 0 2>/dev/null; echo "unreachable"; done; echo "brk0=$?"
+for i in 1 2; do break -1 2>/dev/null; echo "unreachable"; done; echo "brkneg=$?"
+for i in 1 2; do for j in a b; do break 0 2>/dev/null; echo "inner"; done; echo "outer"; done; echo "brknest=$?"
+for i in 1 2; do continue 0 2>/dev/null; echo "unreachable"; done; echo "cnt0=$?"
+for i in 1 2; do for j in a b; do continue -2 2>/dev/null; echo "inner"; done; echo "outer"; done; echo "cntnest=$?"
+f_brk() { for i in 1 2; do break 0 2>/dev/null; echo "in"; done; echo "fn_after=$?"; }
+f_brk; echo "fn_top=$?"
+bash -c 'for i in 1 2; do break 1 2; echo nope; done; echo after' 2>/dev/null; echo "brk2=$?"
+
+# 2. shift negative count (rc=1) and too many arguments (fatal rc=2)
+set -- a b
+shift -1 2>/dev/null; echo "shift_neg=$?:$#"
+shift 5 2>/dev/null; echo "shift_oob=$?:$#"
+bash -c 'set -- a b; shift 1 2; echo after' 2>/dev/null; echo "shift_2args=$?"
+
+# 3. eval -- end-of-options and invalid option rejection
+echo "eval_dd=$(eval -- echo hi)"
+false; eval --; echo "eval_dd_empty=$?"
+echo "eval_dd_dash=$(eval -- echo -n ok)"
+eval -z echo hi 2>/dev/null; echo "eval_bad_opt=$?"
+
+# 4. declare -n validation (empty, invalid target, self-ref vs local -n) & circular nameref
+declare -n r_empty='' 2>/dev/null; echo "nref_empty=$?"
+declare -n r_bad=123 2>/dev/null; echo "nref_bad=$?"
+declare -n r_self=r_self 2>/dev/null; echo "nref_self=$?:${r_self-unset}"
+declare -n r_self_arr='r_self_arr[0]' 2>/dev/null; echo "nref_self_arr=$?"
+f_loc_nref() { local -n x=x 2>/dev/null; echo "nref_local_self=$?"; }
+f_loc_nref
+a=1; declare -n r_re=a; r_re=2; declare -n r_re=r_re 2>/dev/null; echo "nref_rebind=$?:$a"
+bash -c 'declare -n ca=cb; declare -n cb=ca; echo "cyc_r=${ca:-ok}"; ca=9; echo "unreachable"' 2>"$TMPD/cyc.err"
+echo "cyc_w=$?:$(grep -c 'circular name reference' "$TMPD/cyc.err")"
+bash -c 'declare -n c1=c2 c2=c3 c3=c1; echo "cyc3=${c1-unset}"' 2>/dev/null
+
+# 5. jq streaming top-level field extraction (duplicate keys, nested skips, escaped keys, invalid JSON) & fused [src[]|select|proj]|add
+printf '{"a":1,"b":{"x":[1,2,3],"y":"hi"},"id":42,"id":99,"f":12.5,"z":1.0}\n{"a":2,"id":"str","f":-0.25}\n{"other":true}\n' > "$TMPD/j.ndjson"
+echo "jq_id=$(jq -r '.id' "$TMPD/j.ndjson" | tr '\n' ',')"
+echo "jq_f=$(jq -r '.f' "$TMPD/j.ndjson" | tr '\n' ',')"
+echo "jq_z=$(jq -r '.z' "$TMPD/j.ndjson" | tr '\n' ',')"
+printf '{"a\\nb":7,"x":1}\n' | jq -r '."a\nb"'
+printf '{"id":1,"bad":[1,}\n' | jq -r '.id' 2>/dev/null; echo "jq_bad_skip=$?"
+printf '{"items":[{"ok":true,"val":1.25},{"ok":false,"val":100},{"ok":true,"val":2.5},{"ok":true,"val":null}]}\n' > "$TMPD/arr.json"
+echo "jq_sum=$(jq '[.items[] | select(.ok) | .val] | add' "$TMPD/arr.json")"
+echo "jq_sum_empty=$(printf '{"items":[]}\n' | jq '[.items[] | select(.ok) | .val] | add')"
+echo "jq_sum_str=$(printf '{"items":[{"ok":true,"val":"a"},{"ok":true,"val":"b"}]}\n' | jq -r '[.items[] | select(.ok) | .val] | add')"
+
+# 6. awk printf single-pass memchr fast path & edge cases (missing fields, %% escape, redirection)
+printf 'a,b,c,10.5\nx,y\n' > "$TMPD/p.csv"
+echo "awk_pf=$(awk -F, '{printf "%s:%s%%\n", $1, $4}' "$TMPD/p.csv" | tr '\n' '|')"
+awk -F, 'NR==1{printf "%s=%s\n", $1, $3 > "'"$TMPD/pf.out"'"}' "$TMPD/p.csv"
+echo "awk_pf_redir=$(cat "$TMPD/pf.out")"
+"##,
+        ],
+        0,
+        concat!(
+            "brk0=1\n",
+            "brkneg=1\n",
+            "brknest=1\n",
+            "cnt0=1\n",
+            "cntnest=1\n",
+            "fn_after=1\n",
+            "fn_top=0\n",
+            "brk2=2\n",
+            "shift_neg=1:2\n",
+            "shift_oob=1:2\n",
+            "shift_2args=2\n",
+            "eval_dd=hi\n",
+            "eval_dd_empty=0\n",
+            "eval_dd_dash=ok\n",
+            "eval_bad_opt=2\n",
+            "nref_empty=1\n",
+            "nref_bad=1\n",
+            "nref_self=1:unset\n",
+            "nref_self_arr=1\n",
+            "nref_local_self=0\n",
+            "nref_rebind=1:2\n",
+            "cyc_r=ok\n",
+            "cyc_w=1:2\n",
+            "cyc3=unset\n",
+            "jq_id=99,str,null,\n",
+            "jq_f=12.5,-0.25,null,\n",
+            "jq_z=1.0,null,null,\n",
+            "7\n",
+            "jq_bad_skip=5\n",
+            "jq_sum=3.75\n",
+            "jq_sum_empty=null\n",
+            "jq_sum_str=ab\n",
+            "awk_pf=a:10.5%|x:%|\n",
+            "awk_pf_redir=a=c\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r5_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. Backslash-newline line continuations inside shell keywords & parameter names
+i\
+f true; th\
+en echo "kw_if=ok"; f\
+i
+out=""
+f\
+or x i\
+n a b; d\
+o out="$out$x"; do\
+ne
+echo "kw_for=$out"
+ca\
+se z i\
+n z) echo "kw_case=ok" ;; es\
+ac
+foo=bar
+echo "p_brace=${fo\
+o} p_bare=$fo\
+o p_len=${#fo\
+o}"
+set -- 1 2 3 4 5 6 7 8 9 TEN
+echo "p_pos=${1\
+0}"
+
+# 2. jq string interpolation (literals, exprs, Cartesian generators, nested strings, object keys, ."\(...)")
+printf '{"a":"us","b":42,"ok":true,"k_2":"found","n":2}\n' > "$TMPD/one.json"
+echo "jq_i1=$(jq -r '"\(.a):\(.b)"' "$TMPD/one.json")"
+echo "jq_i2=$(jq '"\(.a)-\(.ok)"' "$TMPD/one.json")"
+echo "jq_i3=$(jq -r '"\(.b + 8)"' "$TMPD/one.json")"
+echo "jq_i4=$(printf 'null\n' | jq -r '"\((1,2))-\((3,4))"' | tr '\n' ',')"
+echo "jq_i5=$(printf '{"x":"ok"}\n' | jq -r '"outer:\("inner:\(.x)")"')"
+echo "jq_i6=$(jq -c '{ "k_\(.n)": .b }' "$TMPD/one.json")"
+echo "jq_i7=$(jq -r '."k_\(.n)"' "$TMPD/one.json")"
+
+# 3. jq multi-field streaming pruning (ObjProj, SelectField, StrInterp) with duplicate keys, nested skips, and invalid JSON detection
+printf '{"skip":[1,{"z":2}],"lvl":"ERR","req":"r1","ms":12.5,"req":"r1b"}\n{"skip":99,"lvl":"OK","req":"r2","ms":3.25}\n{"lvl":"ERR","ms":7.5}\n' > "$TMPD/nd.ndjson"
+echo "jq_p1=$(jq -c '{req:.req,ms:.ms}' "$TMPD/nd.ndjson" | tr '\n' '|')"
+echo "jq_p2=$(jq -c 'select(.lvl=="ERR") | {req:.req,ms:.ms}' "$TMPD/nd.ndjson" | tr '\n' '|')"
+echo "jq_p3=$(jq -r 'select(.lvl=="ERR") | .req' "$TMPD/nd.ndjson" | tr '\n' ',')"
+echo "jq_p4=$(jq -r 'select(.lvl=="ERR") | "\(.req)=\(.ms)"' "$TMPD/nd.ndjson" | tr '\n' ',')"
+printf '{"lvl":"ERR","req":"ok","broken":[1,}\n' | jq -c 'select(.lvl=="ERR") | {req:.req}' 2>/dev/null; echo "jq_p_bad=$?"
+"##,
+        ],
+        0,
+        concat!(
+            "kw_if=ok\n",
+            "kw_for=ab\n",
+            "kw_case=ok\n",
+            "p_brace=bar p_bare=bar p_len=3\n",
+            "p_pos=TEN\n",
+            "jq_i1=us:42\n",
+            "jq_i2=\"us-true\"\n",
+            "jq_i3=50\n",
+            "jq_i4=1-3,1-4,2-3,2-4,\n",
+            "jq_i5=outer:inner:ok\n",
+            "jq_i6={\"k_2\":42}\n",
+            "jq_i7=found\n",
+            "jq_p1={\"req\":\"r1b\",\"ms\":12.5}|{\"req\":\"r2\",\"ms\":3.25}|{\"req\":null,\"ms\":7.5}|\n",
+            "jq_p2={\"req\":\"r1b\",\"ms\":12.5}|{\"req\":null,\"ms\":7.5}|\n",
+            "jq_p3=r1b,null,\n",
+            "jq_p4=r1b=12.5,null=7.5,\n",
+            "jq_p_bad=5\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r6_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. jq if / then / elif / else / end (including optional else and generator condition)
+echo "jq_if1=$(printf -- '-3\n0\n4\n' | jq -r 'if . < 0 then "neg" elif . == 0 then "zero" else "pos" end' | tr '\n' ',')"
+echo "jq_if2=$(printf '2\n8\n' | jq 'if . > 5 then . * 10 end' | tr '\n' ',')"
+echo "jq_if3=$(printf 'null\n' | jq -r 'if (true, false) then "T" else "F" end' | tr '\n' ',')"
+echo "jq_if4=$(printf '{"ok":true,"a":10,"b":20}\n{"ok":false,"a":10,"b":20}\n' | jq 'if .ok then .a else .b end | . + 1' | tr '\n' ',')"
+
+# 2. jq tostring across all JSON value types
+echo "jq_ts=$(printf '[1,"hi",true,null,[1,2],{"a":1}]\n' | jq -r '.[] | tostring' | tr '\n' '|')"
+
+# 3. jq array and string slicing .[a:b], .[:b], .[a:], negative indices, UTF-8, null, and ?
+echo "jq_sl1=$(printf '[10,20,30,40,50]\n' | jq -c '.[1:3], .[:2], .[3:], .[-2:], .[4:2], .[null:2], .[3:null]' | tr '\n' '|')"
+echo "jq_sl2=$(printf '"a中b文c"\n' | jq -r '.[1:3], .[-2:]' | tr '\n' ',')"
+echo "jq_sl3=$(printf 'null\n' | jq '.[1:3]')"
+printf '42\n' | jq '.[1:2]?' ; echo "jq_sl_opt=$?"
+printf '42\n' | jq '.[1:2]' 2>/dev/null; echo "jq_sl_err=$?"
+
+# 4. jq early-reject equality streaming filter edge cases (rewind on dup key, missing key, escaped val, invalid JSON)
+cat > "$TMPD/eq.ndjson" <<'EOF'
+{"lvl":"OK","req":"skip1","ms":1.5}
+{"lvl":"ERR","req":"hit1","ms":2.5}
+{"lvl":"OK","req":"dup_flip_on","lvl":"ERR","ms":3.5}
+{"lvl":"ERR","req":"dup_flip_off","lvl":"OK","ms":4.5}
+{"lvl":"E\u0052R","req":"esc_hit","ms":5.5}
+{"req":"missing_lvl","ms":6.5}
+EOF
+echo "jq_eq1=$(jq -r 'select(.lvl=="ERR") | .req' "$TMPD/eq.ndjson" | tr '\n' ',')"
+echo "jq_eq2=$(jq -c 'select(.lvl=="ERR") | {req:.req,ms:.ms}' "$TMPD/eq.ndjson" | tr '\n' '|')"
+echo "jq_eq3=$(jq -r 'select(.lvl==null) | .req' "$TMPD/eq.ndjson")"
+echo "jq_eq4=$(jq -r 'select(.lvl=="ERR") | "\(.lvl):\(.req)"' "$TMPD/eq.ndjson" | tr '\n' ',')"
+printf '{"lvl":"OK","bad":[1,}\n' | jq -r 'select(.lvl=="ERR") | .req' 2>/dev/null; echo "jq_eq_bad=$?"
+"##,
+        ],
+        0,
+        concat!(
+            "jq_if1=neg,zero,pos,\n",
+            "jq_if2=2,80,\n",
+            "jq_if3=T,F,\n",
+            "jq_if4=11,21,\n",
+            "jq_ts=1|hi|true|null|[1,2]|{\"a\":1}|\n",
+            "jq_sl1=[20,30]|[10,20]|[40,50]|[40,50]|[]|[10,20]|[40,50]|\n",
+            "jq_sl2=中b,文c,\n",
+            "jq_sl3=null\n",
+            "jq_sl_opt=0\n",
+            "jq_sl_err=5\n",
+            "jq_eq1=hit1,dup_flip_on,esc_hit,\n",
+            "jq_eq2={\"req\":\"hit1\",\"ms\":2.5}|{\"req\":\"dup_flip_on\",\"ms\":3.5}|{\"req\":\"esc_hit\",\"ms\":5.5}|\n",
+            "jq_eq3=missing_lvl\n",
+            "jq_eq4=ERR:hit1,ERR:dup_flip_on,ERR:esc_hit,\n",
+            "jq_eq_bad=5\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r7_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. sed: t/T substitution-flag lifecycle across N, n, D, b, and non-branching T
+echo "sed_t1=$(printf 'a\nb\nc\n' | sed 's/a/A/; N; t hit; s/$/_NO/; b; :hit; s/$/_YES/' | tr '\n' '|')"
+echo "sed_t2=$(printf 'a\nb\n'    | sed 's/a/A/; n; t hit; s/$/_NO/; b; :hit; s/$/_YES/' | tr '\n' '|')"
+echo "sed_t3=$(printf 'a\nb\n'    | sed '1{N; s/a/A/; D}; t hit; s/$/_NO/; b; :hit; s/$/_YES/' | tr '\n' '|')"
+echo "sed_t4=$(printf 'a\n'       | sed 's/a/A/; b next; :next; t hit; s/$/_NO/; b; :hit; s/$/_YES/')"
+echo "sed_t5=$(printf 'a\n'       | sed 's/a/A/; T nope; t hit; s/$/_NO/; b; :hit; s/$/_YES/; b; :nope; s/$/_NOPE/')"
+
+# 2. sed: filename args extend to EOL (allowing ';' and '}') & eager open/truncate of w/W/s///w
+(
+  cd "$TMPD"
+  printf 'hi\n' > 'f;g'
+  echo "sed_fn1=$(printf '1\n' | sed '1r f;g' | tr '\n' '|')"
+  echo "sed_fn2=$(printf 'a\n' | sed 's/a/A/w o;g')"
+  echo "sed_fn3=$(cat 'o;g')"
+  printf 'aaa\n' | sed 's/zzz/ZZZ/w eager1.txt' >/dev/null
+  printf '' | sed 'w eager2.txt' >/dev/null
+  test -f eager1.txt && test -f eager2.txt && echo "sed_eager=ok"
+)
+
+# 3. sed: Q suppresses pending appends; N at EOF flushes appends after pattern space
+echo "sed_q1=$(printf '1\n2\n3\n' | sed '2{a\PEND
+Q}' | tr '\n' '|')"
+echo "sed_q2=$(printf '1\n2\n3\n' | sed '3{a\PEND
+N}' | tr '\n' '|')"
+echo "sed_q3=$(printf '1\n2\n3\n' | sed '2{a\PEND
+q}' | tr '\n' '|')"
+
+# 4. bash/awk/seq: printf %#.0e / %#.0E / %#.1g / %#.1G alternate-form decimal point
+echo "pf_alt1=$(printf '[%#.0e][%#.0E][%#.0e][%#.1g][%#.1G][%#.1g]' 1.5 1.5 0 5 5 1e5)"
+echo "pf_alt2=$(awk 'BEGIN { printf "[%#.0e][%#.0E][%#.0e][%#.1g][%#.1G][%#.1g]", 1.5, 1.5, 0, 5, 5, 1e5 }')"
+echo "pf_alt3=$(seq -f '[%#.0e]' 1 2 | tr '\n' ',')"
+
+# 5. bash: empty case clause returns 0 without clobbering $? for ;& fallthrough
+false; case x in x) ;; esac; echo "case1=$?"
+case x in x) (exit 7) ;& y) ;; esac; echo "case2=$?"
+case x in x) (exit 7) ;;& x) ;; esac; echo "case3=$?"
+false; case x in x) ;& y) echo "case4=$?" ;; esac
+
+# 6. bash: ${r:=x} and ${r=x} on readonly variable abort with status 2
+readonly ro_empty=
+readonly ro_unset
+(echo "${ro_empty:=x}"; echo AFTER) 2>/dev/null; echo "ro1=$?"
+(echo "${ro_unset=x}"; echo AFTER) 2>/dev/null; echo "ro2=$?"
+(if echo "${ro_empty:=x}"; then echo T; else echo F; fi; echo AFTER) 2>/dev/null; echo "ro3=$?"
+
+# 7. awk: printf negative '*' prec, missing args rc=2, %c empty/uninit -> NUL, %5%, %F/%E/%G INF/NAN, IGNORECASE single-char FS/split
+echo "awk_p1=$(awk 'BEGIN { printf "[%.*s][%.*f][%.*g]", -3, "abcdef", -3, 1.5, -3, 1.5 }')"
+awk 'BEGIN { printf "[%s][%d]\n", "only" }' 2>/dev/null; echo "awk_m1=$?"
+awk 'BEGIN { printf "%*s\n", 5 }' 2>/dev/null; echo "awk_m2=$?"
+awk 'BEGIN { printf "%s %d\n", "only" }' 2>/dev/null; echo "awk_m3=$?"
+awk 'BEGIN { s = sprintf("%s %d", "only"); print s }' 2>/dev/null; echo "awk_m4=$?"
+echo "awk_c=$(awk 'BEGIN { printf "u=%d e=%d", length(sprintf("%c", u)), length(sprintf("%c", "")) }')"
+echo "awk_pct=$(awk 'BEGIN { printf "[%5%][%%]" }')"
+echo "awk_inf=$(awk 'BEGIN { inf = 1e309; printf "[%F][%E][%G][%f][%F]", inf, inf, inf, -inf, -inf }')"
+echo "awk_ic1=$(printf 'aXbxc\n' | awk 'BEGIN { IGNORECASE=1; FS="x" } { print NF, $1, $2 }')"
+echo "awk_ic2=$(awk 'BEGIN { IGNORECASE=1; print split("aXbxc", a, "x"), split("aXbxc", b, /x/), split("aXbxc", c, "[x]") }')"
+
+# 8. grep: --label=LABEL / --label LABEL and -L -m 0
+echo "grep_lbl1=$(printf 'hello\n' | grep -H --label=MYSTDIN 'hello')"
+echo "grep_lbl2=$(printf 'hello\n' | grep -H --label MY2 'hello')"
+printf 'foo\n' > "$TMPD/g1.txt"
+g_out=$(cd "$TMPD" && grep -L -m 0 'foo' g1.txt); g_rc=$?
+echo "grep_Lm1=${g_out}:${g_rc}"
+g_out2=$(printf 'foo\n' | grep -L -m 0 --label=STDIN_L 'foo'); g_rc2=$?
+echo "grep_Lm2=${g_out2}:${g_rc2}"
+
+# 9. jq -c streaming patch_top_object edge cases (canonical raw slices, dup keys, escaped keys/vals, floats, //=, arith err)
+cat > "$TMPD/patch.ndjson" <<'EOF'
+{}
+{"a":1,"b":2,"a":3,"c":4}
+{"a\nb":1,"c":2}
+{"z":-0,"f1":1.0,"f2":0.00005,"f3":0.0005,"arr":[1,"x",true,false,null,[],{}],"c":1}
+{"a":null,"b":false,"c":0,"d":"ok"}
+{"a":10,"b":20,"msg":"你好"}
+EOF
+echo "jq_p1=$(jq -c '.c += 1 | .k = "v"' "$TMPD/patch.ndjson" | tr '\n' '|')"
+echo "jq_p2=$(printf '{"a":null,"b":false,"c":0}\n' | jq -c '.a //= 1 | .b //= 2 | .c //= 3 | .d //= 4')"
+echo "jq_p3=$(printf '{"a":10,"b":20}\n' | jq -c '.b = .a | .a = 99')"
+printf '{"a":1}\n{"a":"bad"}\n{"a":2}\n' | jq -c '.a += 1' 2>/dev/null | tr '\n' '|'; echo "err_rc=${PIPESTATUS[1]}"
+
+# 10. join & cut R7 fast-path edge cases (1-to-1, dup groups, -i, --header, -o auto, -z, -f1/2/1,3,5)
+printf 'a 1 2\nb 3\nb 4\nd 5\n' > "$TMPD/ja"
+printf 'a x\nb y\nb z\nc w' > "$TMPD/jb"
+echo "jn1=$(join "$TMPD/ja" "$TMPD/jb" | tr '\n' '|')"
+echo "jn2=$(join -a 1 -a 2 -e EMPTY -o auto "$TMPD/ja" "$TMPD/jb" | tr '\n' '|')"
+printf 'A,1,2\nb,3\nc\n' > "$TMPD/jc1"
+printf 'a,x,y\nB,z\nc,w\n' > "$TMPD/jc2"
+echo "jn3=$(join -t, -i "$TMPD/jc1" "$TMPD/jc2" | tr '\n' '|')"
+printf 'a,b,c,d,e\nonlyone\n,x,,y,\n' > "$TMPD/cut1"
+echo "ct1=$(cut -d, -f2 "$TMPD/cut1" | tr '\n' '|')"
+echo "ct2=$(cut -d, -s -f1,3,5 "$TMPD/cut1" | tr '\n' '|')"
+echo "ct3=$(cut -d, --output-delimiter='|' -f1,3,5 "$TMPD/cut1" | tr '\n' ';')"
+"##,
+        ],
+        0,
+        concat!(
+            "sed_t1=A|b_NO|c|\n",
+            "sed_t2=A|b_NO|\n",
+            "sed_t3=b_YES|\n",
+            "sed_t4=A_YES\n",
+            "sed_t5=A_NO\n",
+            "sed_fn1=1|hi|\n",
+            "sed_fn2=A\n",
+            "sed_fn3=A\n",
+            "sed_eager=ok\n",
+            "sed_q1=1|\n",
+            "sed_q2=1|2|3|PEND|\n",
+            "sed_q3=1|2|PEND|\n",
+            "pf_alt1=[2.e+00][2.E+00][0.e+00][5.][5.][1.e+05]\n",
+            "pf_alt2=[2.e+00][2.E+00][0.e+00][5.][5.][1.e+05]\n",
+            "pf_alt3=[1.e+00],[2.e+00],\n",
+            "case1=0\n",
+            "case2=0\n",
+            "case3=0\n",
+            "case4=1\n",
+            "ro1=2\n",
+            "ro2=2\n",
+            "ro3=2\n",
+            "awk_p1=[abcdef][1.500000][1.5]\n",
+            "awk_m1=2\n",
+            "awk_m2=2\n",
+            "awk_m3=2\n",
+            "awk_m4=2\n",
+            "awk_c=u=1 e=1\n",
+            "awk_pct=[%][%]\n",
+            "awk_inf=[INF][INF][INF][-inf][-INF]\n",
+            "awk_ic1=2 aXb c\n",
+            "awk_ic2=2 2 3\n",
+            "grep_lbl1=MYSTDIN:hello\n",
+            "grep_lbl2=MY2:hello\n",
+            "grep_Lm1=g1.txt:1\n",
+            "grep_Lm2=STDIN_L:1\n",
+            "jq_p1={\"c\":1,\"k\":\"v\"}|{\"a\":3,\"b\":2,\"c\":5,\"k\":\"v\"}|{\"a\\nb\":1,\"c\":3,\"k\":\"v\"}|{\"z\":-0,\"f1\":1.0,\"f2\":5e-05,\"f3\":0.0005,\"arr\":[1,\"x\",true,false,null,[],{}],\"c\":2,\"k\":\"v\"}|{\"a\":null,\"b\":false,\"c\":1,\"d\":\"ok\",\"k\":\"v\"}|{\"a\":10,\"b\":20,\"msg\":\"你好\",\"c\":1,\"k\":\"v\"}|\n",
+            "jq_p2={\"a\":1,\"b\":2,\"c\":0,\"d\":4}\n",
+            "jq_p3={\"a\":99,\"b\":10}\n",
+            "{\"a\":2}|{\"a\":3}|err_rc=0\n",
+            "jn1=a 1 2 x|b 3 y|b 3 z|b 4 y|b 4 z|\n",
+            "jn2=a 1 2 x|b 3 EMPTY y|b 3 EMPTY z|b 4 EMPTY y|b 4 EMPTY z|c EMPTY EMPTY w|d 5 EMPTY EMPTY|\n",
+            "jn3=A,1,2,x,y|b,3,z|c,w|\n",
+            "ct1=b|onlyone|x|\n",
+            "ct2=a,c,e|,,|\n",
+            "ct3=a|c|e;onlyone;||;\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r8_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+# 1. P0: declare -p escapes \, ", $, ` in indexed and associative array values (no command injection on eval)
+a=('$HOME' 'a\b' '`echo PWN`')
+s=$(declare -p a)
+eval "${s/ a=/ b=}"
+echo "dp_arr=$(printf '[%s]' "${b[@]}")"
+declare -A m=([k1]='$HOME' [k2]='`echo PWN`' [k3]='x\y')
+s2=$(declare -p m)
+eval "${s2/ m=/ m2=}"
+echo "dp_assoc=[${m2[k1]}][${m2[k2]}][${m2[k3]}]"
+
+# 2. xargs clustered short options & -d octal/hex escapes
+echo "xa1=$(printf 'a\0b\0' | xargs -0rn1 echo | tr '\n' ',')"
+echo "xa2=$(printf '' | xargs -0r echo NEVER)"
+echo "xa3=$(printf 'a:b:c' | xargs -d '\072' -n1 printf '[%s]')"
+echo "xa4=$(printf 'a:b:c' | xargs -d '\x3a' -n1 printf '[%s]')"
+
+# 3. sort -k leading blanks, per-endpoint b, invalid -k1.0/-k1., -h SI unit rank, -g hex floats
+echo "sk1=$(printf 'a  1\na 0\n' | sort -s -k2,2.2 | tr '\n' '|')"
+echo "sk2=$(printf 'a   2\na  10\n' | sort -k2b,2.2 | tr '\n' '|')"
+echo "sk3=$(printf 'a:  1\na:  0\n' | sort -t: -s -k2,2.1b | tr '\n' '|')"
+printf 'a\n' | sort -k1.0 2>/dev/null; echo "sk_e1=$?"
+printf 'a\n' | sort -k1. 2>/dev/null; echo "sk_e2=$?"
+echo "sh1=$(printf '99999\n1K\n0K\n0\n-99999\n-1K\n-2K\n1E\n1Z\n1Y\n' | sort -h -s | tr '\n' ',')"
+echo "sg1=$(printf '0x1.8p3\n10\n0x1.0p4\n-0x1p2\n' | sort -g | tr '\n' ',')"
+
+# 4. declare -a/-A conversion rejection, declare -nr / +n, set -, test 4-arg ( ! X )
+declare -a ca=(1 2); declare -A ca 2>/dev/null; echo "cv1=$?:${ca[0]}"
+declare -A cm=([k]=v); declare -a cm 2>/dev/null; echo "cv2=$?:${cm[k]}"
+nx=1; declare -nr nr=nx; declare -n nr=ny 2>/dev/null; echo "nr1=$?:$nr"
+nx=1; declare -n nr2=nx; declare +n nr2; nr2_before=$nr2; nr2=2; echo "nr2=${nr2_before}:${nr2}:${nx}"
+set -- p q r; set -; echo "setd=$#:$*"
+test '(' ! -n ')'; r1=$?; test '(' ! -f ')'; r2=$?; test '(' ! -a ')'; r3=$?; echo "t4=$r1:$r2:$r3"
+
+# 5. Builtins -- handling & exit/return extra args & printf %(...)T TZ & arith ?: precedence
+gf() { local OPTIND=1 o; while getopts -- ':a:b' o; do printf '%s:%s|' "$o" "$OPTARG"; done; }; echo "go=$(gf -b -a hi)"
+set -- a b c; shift -- 2; echo "shf=$#:$1"
+(exit -- 7); echo "ex1=$?"
+(exit 5 extra 2>/dev/null; echo AFTER); echo "ex2=$?"
+rf() { return -- 7; }; rf; echo "rt1=$?"
+(rf2() { return 5 extra 2>/dev/null; echo IN; }; rf2; echo OUT); echo "rt2=$?"
+echo "cnt=$(for i in 1 2 3; do [ $i = 2 ] && continue -- 1; echo $i; done | tr '\n' ',')"
+printf 'echo src:$1\n' > "$TMPD/s.sh"; echo "src=$(source -- "$TMPD/s.sh" ok)"
+let -- lx=2+3; echo "let=$lx"
+echo "tz=$(TZ=UTC-8 printf '%(%H:%M)T' 0)|$(TZ=UTC+5 printf '%(%H:%M)T' 0)"
+a=0; b=0; (echo $(( 0 ? a=1 : b=2 ))) 2>/dev/null; echo "tern=$?"
+
+# 6. split -n last-chunk remainder & fold -b -s tab break
+(
+  cd "$TMPD"
+  printf '1234567890' > f1; split -n 3 f1 p_
+  echo "sp1=$(for x in p_*; do printf '%s:%s|' "$x" "$(cat $x)"; done)"
+  printf 'a\nb\nc\nd\ne\n' > f2; split -n l/3 f2 q_
+  echo "sp2=$(for x in q_*; do printf '%s:%s|' "$x" "$(tr '\n' '/' < $x)"; done)"
+)
+echo "fld=$(printf 'ab\tcd ef\n' | fold -b -s -w 5 | tr '\t\n' 'T|')"
+
+# 7. sed ChunkTwoClassDelimCap & MultiChunkStep::TwoClassDelimCap
+printf 'a_b_c_d\nfoo_123 bar_456\n12-34-56\n' > "$TMPD/s2.txt"
+echo "s2a=$(sed -E 's/([a-z]+)_([a-z]+)/\1:\2/g' "$TMPD/s2.txt" | tr '\n' '|')"
+echo "s2b=$(sed -E 's/([a-z]+)_([0-9]+)/\1=\2/g; s/([0-9]+)-([0-9]+)/\1+\2/g' "$TMPD/s2.txt" | tr '\n' '|')"
+
+# 8. jq .., type filters, as $var, reduce, @csv/@tsv/@sh/@uri/@html/@base64/@base64d & slurp field pruning
+echo "jq_rec=$(jq -c '[.. | numbers], [.. | strings]' <<< '{"a":1,"b":[2,{"c":3,"d":"x"},true,null]}' | tr '\n' '|')"
+echo "jq_as=$(jq -c '1 as $x | (2 as $x | $x), $x' <<< 'null' | tr '\n' ',')"
+echo "jq_red=$(jq -c 'reduce .[] as $x ({}; .[$x] += 1)' <<< '["a","b","a","c","a"]')"
+echo "jq_csv=$(jq -r '@csv' <<< '[1,"a\"b",null,true,"hi,there"]')"
+echo "jq_sh=$(jq -r '@sh' <<< '["a b","it'\''s",42,null]')"
+echo "jq_uri=$(jq -r '@uri' <<< '"a b?c=1"')"
+echo "jq_b64=$(jq -r '@base64 | @base64d' <<< '"hello 世界"')"
+printf '{"a":1,"b":2,"a":9,"z":99}\n{"a":3,"b":4,"z":88}\n' > "$TMPD/sl.ndjson"
+echo "jq_sl1=$(jq -sc 'map(.a) | add' "$TMPD/sl.ndjson")"
+echo "jq_sl2=$(jq -sc 'map(select(.a < 5))' "$TMPD/sl.ndjson")"
+echo "jq_sl3=$(jq -sc 'group_by(.b) | map({b:.[0].b, n:length})' "$TMPD/sl.ndjson")"
+"##,
+        ],
+        0,
+        concat!(
+            "dp_arr=[$HOME][a\\b][`echo PWN`]\n",
+            "dp_assoc=[$HOME][`echo PWN`][x\\y]\n",
+            "xa1=a,b,\n",
+            "xa2=\n",
+            "xa3=[a][b][c]\n",
+            "xa4=[a][b][c]\n",
+            "sk1=a  1|a 0|\n",
+            "sk2=a   2|a  10|\n",
+            "sk3=a:  0|a:  1|\n",
+            "sk_e1=2\n",
+            "sk_e2=2\n",
+            "sh1=-2K,-1K,-99999,0K,0,99999,1K,1E,1Z,1Y,\n",
+            "sg1=-0x1p2,10,0x1.8p3,0x1.0p4,\n",
+            "cv1=1:1\n",
+            "cv2=1:v\n",
+            "nr1=1:1\n",
+            "nr2=nx:2:1\n",
+            "setd=3:p q r\n",
+            "t4=1:1:1\n",
+            "go=b:|a:hi|\n",
+            "shf=1:c\n",
+            "ex1=7\n",
+            "ex2=2\n",
+            "rt1=7\n",
+            "rt2=2\n",
+            "cnt=1,3,\n",
+            "src=src:ok\n",
+            "let=5\n",
+            "tz=08:00|19:00\n",
+            "tern=1\n",
+            "sp1=p_aa:123|p_ab:456|p_ac:7890|\n",
+            "sp2=q_aa:a/b/|q_ab:c/|q_ac:d/e/|\n",
+            "fld=abT|cd ef|\n",
+            "s2a=a:b_c:d|foo_123 bar_456|12-34-56|\n",
+            "s2b=a_b_c_d|foo=123 bar=456|12+34-56|\n",
+            "jq_rec=[1,2,3]|[\"x\"]|\n",
+            "jq_as=2,1,\n",
+            "jq_red={\"a\":3,\"b\":1,\"c\":1}\n",
+            "jq_csv=1,\"a\"\"b\",,true,\"hi,there\"\n",
+            "jq_sh='a b' 'it'\\''s' 42 null\n",
+            "jq_uri=a%20b%3Fc%3D1\n",
+            "jq_b64=hello 世界\n",
+            "jq_sl1=12\n",
+            "jq_sl2=[{\"a\":3,\"b\":4,\"z\":88}]\n",
+            "jq_sl3=[{\"b\":2,\"n\":1},{\"b\":4,\"n\":1}]\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r9_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+export LC_ALL=C LANG=C TZ=UTC
+
+# 1. Wave 9 remaining 4: xargs -L/-E, xargs -I (default & -0), find -printf width/flags/prec, split -x/-t, tail +N, uniq -N/+N
+echo "w9_xL=$(printf 'a \nb\nc\nEND\nd\n' | xargs -L 1 -E END echo | tr '\n' '|')"
+echo "w9_xI=$(printf 'a  b\n"c d"\n' | xargs -I{} printf '[%s]' {})"
+echo "w9_xI0=$(printf 'a\0\0b\0' | xargs -0 -I{} printf '[%s]' {})"
+mkdir -p "$TMPD/fp" && printf 'hello' > "$TMPD/fp/f"
+echo "w9_fp=$(find "$TMPD/fp" -name f -printf '|%5s|%-5s|%05s|%4d|%.2f|')"
+mkdir -p "$TMPD/sp" && printf 'a:b:c:' | (cd "$TMPD/sp" && split -t: -l 1 -x - p_ && head -n 5 p_* | grep -v '^$' | tr '\n' '|')
+echo
+echo "w9_tp=$(printf '1\n2\n3\n4\n' | tail +3 | tr '\n' ',')"
+echo "w9_uN=$(printf 'a 1\nb 1\nc 2\n' | uniq -1 | tr '\n' '|')"
+
+# 2. Wave 10 shell grammar/expansion/traps (#1-#6, #8, #14-#16)
+x=hi; x1=ONE; x2=TWO
+echo "w10_01=$($x{1,2} 2>/dev/null; echo $x{1,2} ${x}{1,2})"
+f_err() { trap 'return 5' ERR; false; echo AFTER; }
+f_err; echo "w10_02a=$?"
+out02b=""
+for i in 1 2 3; do trap 'break' DEBUG; out02b+="$i,"; done; trap - DEBUG
+echo "w10_02b=${out02b}done"
+(trap 'true; exit' EXIT; exit 5); r03a=$?
+(trap 'false; exit' EXIT; exit 7); r03b=$?
+echo "w10_03=${r03a}:${r03b}"
+a=([3]=foo); declare -A m=([x]=y)
+echo "w10_04=<${!a[0]}><${!a[0]:-DEF}><${!m[missing]}>"
+(shopt -s nullglob failglob; echo "$TMPD"/*.nope) 2>/dev/null; echo "w10_05=$?"
+(HOME=/h; mkdir -p "$TMPD/td"; cd "$TMPD/td"; unset ua; s=/h/foo; echo "w10_06=$(basename ~+)" ${ua:-~} ${ua:=~/x} "${s#~}" ${s/~/_})
+sE='\cA\"\?\101'
+echo "w10_08=$(printf '%s' "${sE@E}" | od -An -tx1 | tr -s ' ')"
+sP='\a\e\n\r\\\$'
+echo "w10_14=$(printf '%s' "${sP@P}" | od -An -tx1 | tr -s ' ')"
+out15=$( (shopt -s extdebug; trap 'false' DEBUG; echo SKIPPED; trap - DEBUG; echo AFTER) )
+echo "w10_15=<$out15>"
+declare -A empty_m=()
+echo "w10_16=$(declare -p empty_m)"
+
+# 3. Wave 10 find (#9-#12, #17)
+mkdir -p "$TMPD/fd/s1" "$TMPD/fd/s2"
+touch "$TMPD/fd/s1/a" "$TMPD/fd/s1/b" "$TMPD/fd/s2/c"
+echo "w10_09a=$(find "$TMPD/fd" -type f -execdir sh -c 'echo "$(basename "$PWD"):$#"' _ {} + | sort | tr '\n' '|')"
+find "$TMPD/fd" -type f -execdir sh -c 'exit 1' {} +; echo "w10_09b=$?"
+echo "w10_10=$(cd "$TMPD/fd" && find -- s2 -type f)"
+echo "w10_11=$(cd "$TMPD/fd/s1" && find . -name a -print , -name b -print | sort | tr '\n' '|')"
+mkdir -p "$TMPD/fr" && touch "$TMPD/fr/aa" "$TMPD/fr/a{2}"
+echo "w10_12=$(cd "$TMPD/fr" && find . -regex '.*/a\{2\}')"
+find "$TMPD/fr" -type f -exec echo {} {} + 2>/dev/null; echo "w10_17=$?"
+
+# 4. Wave 10 diff (#13, #18, #19, #24b)
+mkdir -p "$TMPD/d1" "$TMPD/d2"
+echo 1 > "$TMPD/d1/a.tmp"; echo 2 > "$TMPD/d2/a.tmp"
+printf '1\n2\n3\n4\n5\n' > "$TMPD/d1/f"; printf '1\n2\nX\n4\n5\n' > "$TMPD/d2/f"
+echo "w10_13a=$(cd "$TMPD" && diff -rqx'*.tmp' d1 d2)"
+echo "w10_13b=$(cd "$TMPD" && diff -rU1 -x'*.tmp' d1 d2 | tail -n +4 | tr '\n' '|')"
+printf 'a\nb' > "$TMPD/e1"; printf 'a\nc' > "$TMPD/e2"
+diff -e "$TMPD/e1" "$TMPD/e2" >/dev/null 2>&1; echo "w10_18=$?"
+mkdir -p "$TMPD/s1" "$TMPD/s2"
+echo 1 > "$TMPD/s1/a"; echo 2 > "$TMPD/s2/a"; echo 1 > "$TMPD/s1/b"; echo 2 > "$TMPD/s2/b"
+echo "w10_19=$(cd "$TMPD" && diff -rq -S b s1 s2)"
+printf '1\n2\n3\n4\n5\n6\n7\n' > "$TMPD/u1"; printf '1\n2\n3\n4\n5\nX\n7\n' > "$TMPD/u2"
+echo "w10_24b=$(diff -u -U 1 "$TMPD/u1" "$TMPD/u2" | sed -n '3p')"
+
+# 5. Wave 10 date, cp, nl, ls (#20-#24a)
+echo "w10_20=$(date -u -d '@0' '+%^a|%^A|%^b|%^B|%#p|%q')"
+echo "w10_21=$(date -u -d 'Mon, 01 Jan 2024 12:34:56 +0000' '+%F %T')|$(date -u -d 'Jan 15 2024' '+%F')|$(date -u -d '06/15/2024' '+%F')|$(date -u -d '20240615' '+%F')"
+echo old > "$TMPD/dst"; echo new > "$TMPD/src"; cp -b "$TMPD/src" "$TMPD/dst"
+echo new2 > "$TMPD/src"; cp --backup=numbered "$TMPD/src" "$TMPD/dst"
+echo "w10_22=$(cat "$TMPD/dst")|$(cat "$TMPD/dst~")|$(cat "$TMPD/dst.~1~")"
+printf 'a\nb\n' | nl -ba -v 5 -i -2 2>/dev/null; echo "w10_23=$?"
+mkdir -p "$TMPD/lb" && touch "$TMPD/lb/a b" "$TMPD/lb/c"
+echo "w10_24a=$(ls -b "$TMPD/lb" | tr '\n' '|')"
+
+# 6. Round 9 perf fast paths: jq reduce (slurp pruning + scalar/obj/select + dup keys) & awk gsub/sub chunked fast path
+printf '{"svc":"a","ms":10,"lvl":"INFO","ms":20}\n{"svc":"b","ms":5,"lvl":"ERROR"}\n{"svc":"a","ms":7,"lvl":"ERROR"}\n' > "$TMPD/r9.ndjson"
+echo "jq_r1=$(jq -sc 'reduce .[] as $x ({}; .[$x.svc] += 1)' "$TMPD/r9.ndjson")"
+echo "jq_r2=$(jq -sc 'reduce .[] as $x (0; . + $x.ms)' "$TMPD/r9.ndjson")"
+echo "jq_r3=$(jq -sc 'reduce .[] as $x ({}; .[$x.svc] += $x.ms)' "$TMPD/r9.ndjson")"
+echo "jq_r4=$(jq -sc 'reduce (.[] | select(.lvl=="ERROR")) as $x (0; . + $x.ms)' "$TMPD/r9.ndjson")"
+printf 'foo12bar foo34\nnohit\nfoo56' > "$TMPD/ag.txt"
+echo "awk_g1=$(awk '{gsub(/foo/, "BAR"); print}' "$TMPD/ag.txt" | tr '\n' '|')"
+echo "awk_g2=$(awk '{gsub(/foo/, "[&]"); print}' "$TMPD/ag.txt" | tr '\n' '|')"
+echo "awk_g3=$(awk '{gsub(/[0-9]+/, "N"); print}' "$TMPD/ag.txt" | tr '\n' '|')"
+echo "awk_s1=$(awk '{sub(/foo/, "BAR"); print}' "$TMPD/ag.txt" | tr '\n' '|')"
+echo "awk_s2=$(awk '{sub(/[0-9]+/, "N"); print}' "$TMPD/ag.txt" | tr '\n' '|')"
+"##,
+        ],
+        0,
+        concat!(
+            "w9_xL=a b|c|\n",
+            "w9_xI=[a  b][c d]\n",
+            "w9_xI0=[a][][b]\n",
+            "w9_fp=|    5|5    |00005|   1|f|\n",
+            "==> p_00 <==|a:|==> p_01 <==|b:|==> p_02 <==|c:|\n",
+            "w9_tp=3,4,\n",
+            "w9_uN=a 1|c 2|\n",
+            "w10_01=ONE TWO hi1 hi2\n",
+            "w10_02a=5\n",
+            "w10_02b=1,done\n",
+            "w10_03=5:7\n",
+            "w10_04=<><DEF><>\n",
+            "w10_05=1\n",
+            "w10_06=td /h /h/x /foo _/foo\n",
+            "w10_08= 01 22 3f 41\n",
+            "w10_14= 07 1b 0a 0d 5c 24\n",
+            "w10_15=<>\n",
+            "w10_16=declare -A empty_m=()\n",
+            "w10_09a=s1:2|s2:1|\n",
+            "w10_09b=1\n",
+            "w10_10=s2/c\n",
+            "w10_11=./a|./b|\n",
+            "w10_12=./a{2}\n",
+            "w10_17=1\n",
+            "w10_13a=Files d1/f and d2/f differ\n",
+            "w10_13b=@@ -2,3 +2,3 @@| 2|-3|+X| 4|\n",
+            "w10_18=2\n",
+            "w10_19=Files s1/b and s2/b differ\n",
+            "w10_24b=@@ -3,5 +3,5 @@\n",
+            "w10_20=THU|THURSDAY|JAN|JANUARY|am|1\n",
+            "w10_21=2024-01-01 12:34:56|2024-01-15|2024-06-15|2024-06-15\n",
+            "w10_22=new2|old|new\n",
+            "w10_23=1\n",
+            "w10_24a=a\\ b|c|\n",
+            "jq_r1={\"a\":2,\"b\":1}\n",
+            "jq_r2=32\n",
+            "jq_r3={\"a\":27,\"b\":5}\n",
+            "jq_r4=12\n",
+            "awk_g1=BAR12bar BAR34|nohit|BAR56|\n",
+            "awk_g2=[foo]12bar [foo]34|nohit|[foo]56|\n",
+            "awk_g3=fooNbar fooN|nohit|fooN|\n",
+            "awk_s1=BAR12bar foo34|nohit|BAR56|\n",
+            "awk_s2=fooNbar foo34|nohit|fooN|\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r10_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+set -o pipefail
+
+# 1. Wave 10 #7: LC_ALL=C byte-level parameter length/substr/trim/replace vs UTF-8
+(
+  LC_ALL=C
+  s=$'\xc3\xa9x'
+  printf 'c_len=%s sub01=%s remp=%s rems=%s rep1=%s repall=%s\n' \
+    "${#s}" \
+    "$(printf '%s' "${s:0:1}" | od -An -tx1 | tr -s ' ')" \
+    "$(printf '%s' "${s#?}" | od -An -tx1 | tr -s ' ')" \
+    "$(printf '%s' "${s%?}" | od -An -tx1 | tr -s ' ')" \
+    "$(printf '%s' "${s/?/Z}" | od -An -tx1 | tr -s ' ')" \
+    "$(printf '%s' "${s//?/Z}" | od -An -tx1 | tr -s ' ')"
+)
+(
+  LC_ALL=C.UTF-8
+  s=$'\xc3\xa9x'
+  printf 'u_len=%s remp=%s repall=%s\n' "${#s}" "${s#?}" "${s//?/Z}"
+)
+
+# 2. Wave 11 #1 (P0): posix_alts capture group index preservation in [[ =~ ]], sed -E, awk match()/gensub()
+[[ "123" =~ ([a-z]+)|([0-9]+) ]]
+echo "p0_sh1=${#BASH_REMATCH[@]}|${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}"
+[[ "b-d" =~ ((a)|(b))-(c|(d)) ]]
+echo "p0_sh2=${#BASH_REMATCH[@]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}|${BASH_REMATCH[3]}|${BASH_REMATCH[4]}|${BASH_REMATCH[5]}"
+echo "p0_sed1=$(printf 'b a\n' | sed -E 's/(a)|(b)/[\1|\2]/g')"
+echo "p0_sed2=$(printf 'b-d\n' | sed -E 's/((a)|(b))-(c|(d))/[1=\1 2=\2 3=\3 4=\4 5=\5]/')"
+echo "p0_awk1=$(printf 'b\n' | awk '{m=match($0, /(a)|(b)/, a); print m, a[0], "[" a[1] "]", "[" a[2] "]", a[1,"start"], a[2,"start"]}')"
+echo "p0_awk2=$(printf 'b a\n' | awk '{print gensub(/(a)|(b)/, "[\\1|\\2]", "g")}')"
+echo "p0_awk3=$(printf 'b-d\n' | awk '{print gensub(/((a)|(b))-(c|(d))/, "[1=\\1 2=\\2 3=\\3 4=\\4 5=\\5]", "g")}')"
+
+# 3. Wave 11 #2 & #18: read -- and missing option argument rc=2
+read -- rx <<< "hello"; echo "r_dd1=$?:$rx"
+read -r -- ry <<< 'a\nb'; echo "r_dd2=$?:$ry"
+read -- <<< "hi"; echo "r_dd3=$?:$REPLY"
+r_miss=""
+for f in -d -a -n -N -u -p -t -i; do
+  read $f </dev/null 2>/dev/null
+  r_miss+="$f:$?,"
+done
+echo "r_miss=$r_miss"
+
+# 4. Wave 11 #3: exec {a[0]}>file and {m[k]}>file
+a=(); exec {a[0]}> fd_a; echo hi >&${a[0]}; exec {a[0]}>&-; echo "fd_a=$(cat fd_a)"
+declare -A m; exec {m[k]}> fd_m; echo ok >&${m[k]}; exec {m[k]}>&-; echo "fd_m=$(cat fd_m)"
+
+# 5. Wave 11 #4: set -u ${#arr[idx]} / ${#map[k]} vs unset/declared/scalar
+echo "nu1=$( (set -u; a=(); echo ${#a[0]}) ) nu2=$( (set -u; a=(10 20); echo ${#a[5]}) ) nu3=$( (set -u; declare -A m=([a]=1); echo ${#m[miss]}) )"
+(set -u; unset u; echo "${#u[0]}") 2>/dev/null; u1=$?
+(set -u; declare -a da; echo "${#da[0]}") 2>/dev/null; u2=$?
+(set -u; x=hi; echo "${#x[5]}") 2>/dev/null; u3=$?
+echo "nu_err=$u1,$u2,$u3"
+
+# 6. Wave 11 #5: shopt -s/-u extquote inside "${x:-$'...'}"
+unset exq
+shopt -s extquote
+printf 'eq_on=[%s]\n' "${exq:-$'a\tb'}"
+shopt -u extquote
+printf 'eq_off=[%s]\n' "${exq:-$'a\tb'}"
+shopt -s extquote
+
+# 7. Wave 11 #6 & #7: printf %T "" and integer overflow rc=1
+pt=$(TZ=UTC printf '%(%Y-%m-%d %H:%M:%S)T' "" 2>/dev/null); ptrc=$?
+echo "pt=$pt|$ptrc"
+p1=$(printf '%d' 99999999999999999999999 2>/dev/null); p1rc=$?
+p2=$(printf '%u' 99999999999999999999999 2>/dev/null); p2rc=$?
+echo "pov=$p1|$p1rc|$p2|$p2rc"
+
+# 8. Wave 11 #8, #9, #21: awk BEGINFILE nextfile -> ENDFILE, unsigned %u/%x/%X/%o, string nl & ENDFILE nextfile
+printf 'a\n' > af1; printf 'b\n' > af2
+echo "bf1=$(awk 'BEGINFILE{printf "BF:%s|", FILENAME; if(FILENAME=="af1") nextfile} {printf "M:%s|", $0} ENDFILE{printf "EF:%s:%d|", FILENAME, FNR}' af1 af2)"
+echo "bf2=$(awk 'BEGINFILE{printf "BF:%s:%s|", FILENAME, (ERRNO!=""?"E":"O"); if(ERRNO!="") nextfile} {printf "M:%s|", $0} ENDFILE{printf "EF:%s:%d|", FILENAME, FNR}' no_file_r10 af2)"
+echo "au=$(awk 'BEGIN{printf "%u|%x|%o|%X|%#x", -1, -2, -2, -1, -1}')"
+awk 'BEGIN{print "a
+b"}' 2>/dev/null; anl=$?
+awk 'ENDFILE{nextfile}' af1 2>/dev/null; aef=$?
+awk 'END{nextfile}' af1 2>/dev/null; aend=$?
+awk 'BEGIN{next}' af1 2>/dev/null; abeg=$?
+echo "awk_err=$anl,$aef,$aend,$abeg"
+
+# 9. Wave 11 #10, #11, #12, #20: sed \L\u / \U\l, range first~step / ~0, grep -Pw \K, sed y/// dup last-wins
+echo "sc1=$(printf 'hELLO wORLD\n' | sed 's/\(.*\)/\L\u\1\E/')"
+echo "sc2=$(printf 'hELLO wORLD\n' | sed 's/\(.*\)/\U\l\1\E/')"
+echo "sc3=$(printf 'fOO-bAR\n' | sed -E 's/(.*)-(.*)/\L\u\1-\u\2\E/')"
+echo "sc4=$(printf 'fOO=bAR\n' | sed -E 's/([a-zA-Z]+)=([a-zA-Z]+)/\L\u\1:\u\2\E/')"
+echo "sr=$(printf '1\n2\n3\n4\n5\n' | sed -n '2,2~2p' | tr '\n' ',')|$(printf '1\nb\n3\n4\n5\n' | sed -n '/b/,2~2p' | tr '\n' ',')|$(printf '1\n2\n3\n4\n' | sed -n '2,~0p' | tr '\n' ',')"
+echo "gpw=$(printf 'ab\nabc\nxab\n' | grep -Pw 'a\Kb')|$(printf 'ab\nabc\nxab\n' | grep -Pwo 'a\Kb')"
+echo "syd=$(printf 'ab\n' | sed 'y/aba/123/')|$(printf 'αβ\n' | LC_ALL=C.UTF-8 sed 'y/αβα/123/')"
+
+# 10. Wave 11 #19: closed stdout rc=1 on pwd, type, declare -p, dirs
+cs=""
+for cmd in "pwd" "type echo" "declare -p PATH" "dirs"; do
+  eval "$cmd >&- 2>/dev/null"
+  cs+="$cmd:$?,"
+done
+echo "cs=$cs"
+
+# 11. Wave 11 #13-#17 + jq del() + streaming TopKeys/TopLen/DelFields/RowFmt/pruned_keys
+echo "jq_div=$(FLASH_SH_JQ=builtin jq -nc '"ab" / ""')"
+FLASH_SH_JQ=builtin jq -nc '" 42 " | tonumber' 2>/dev/null; jt1=$?
+echo "jq_tn=$jt1|$(FLASH_SH_JQ=builtin jq -nc '"42" | tonumber')"
+echo "jq_fe=$(FLASH_SH_JQ=builtin jq -nc '[{"Key":"A","name":"B","value":1}] | from_entries')"
+echo "jq_neg=$(FLASH_SH_JQ=builtin jq -nc -- '--5')|$(FLASH_SH_JQ=builtin jq -nc '1 + - - 5')"
+FLASH_SH_JQ=builtin jq -nr '"====" | @base64d' 2>/dev/null; jb1=$?
+FLASH_SH_JQ=builtin jq -nr '"A===" | @base64d' 2>/dev/null; jb2=$?
+FLASH_SH_JQ=builtin jq -nr '"YQ==YQ==" | @base64d' 2>/dev/null; jb3=$?
+echo "jq_b64=$jb1,$jb2,$jb3|$(FLASH_SH_JQ=builtin jq -nr '"YQ==" | @base64d')"
+printf '{"b":2,"a":1,"c":3,"s":"q\\"r"}\n{"a":1,"a":9,"b":0,"c":4,"s":"ok"}\n' > jdata.ndjson
+echo "jq_k=$(FLASH_SH_JQ=builtin jq -c 'keys' jdata.ndjson | tr '\n' '|')"
+echo "jq_ku=$(FLASH_SH_JQ=builtin jq -c 'keys_unsorted' jdata.ndjson | tr '\n' '|')"
+echo "jq_len=$(FLASH_SH_JQ=builtin jq -c 'length' jdata.ndjson | tr '\n' '|')"
+echo "jq_del=$(FLASH_SH_JQ=builtin jq -c 'del(.b, .c)' jdata.ndjson | tr '\n' '|')"
+echo "jq_deln=$(FLASH_SH_JQ=builtin jq -nc '{"a":{"b":1,"d":2},"c":[10,20,30]} | del(.a.b, .c[1])')"
+echo "jq_csv=$(FLASH_SH_JQ=builtin jq -r '[.a,.b,.s] | @csv' jdata.ndjson | tr '\n' '|')"
+echo "jq_selcsv=$(FLASH_SH_JQ=builtin jq -r 'select(.c==4) | [.a,.s] | @csv' jdata.ndjson)"
+
+# 12. Perf fast paths: awk chunk prefilter (NR/FNR/END $0/anchors/dup-suffix/no-nl/getline/FS++) + < <(cmd) owned pipe hand-off
+printf 'a,1\nERROR,10\nb,2\nERROR,20\nc,3\n' > pf1
+printf 'x,9\ny,8\n' > pf2
+printf 'ERROR,30\nz,7' > pf3
+echo "apf1=$(awk -F, '/ERROR/{s+=$2; printf "%s:%d:%d|", FILENAME, NR, FNR} END{printf "END:%d:%d:%s:%d", NR, FNR, FILENAME, s}' pf1 pf2 pf3)"
+echo "apf2=$(awk -F, '/ERROR/{c++} END{print c, NR, NF, $0, length(RT)}' pf1)"
+echo "apf3=$(printf 'ERROR_foo_ERROR\nERROR_only\nonly_ERROR\nERROR\n' | awk '/ERROR$/{printf "%d,", NR}')"
+exec 3< <(printf 'L1\nL2\nL3\n')
+read -r -u 3 first_l
+rest_l=$(cat <&3 | tr '\n' ',')
+exec 3<&-
+echo "psub=$first_l|$rest_l"
+"#,
+        ],
+        0,
+        concat!(
+            "c_len=3 sub01= c3 remp= a9 78 rems= c3 a9 rep1= 5a a9 78 repall= 5a 5a 5a\n",
+            "u_len=2 remp=x repall=ZZ\n",
+            "p0_sh1=3|123||123\n",
+            "p0_sh2=6|b||b|d|d\n",
+            "p0_sed1=[|b] [a|]\n",
+            "p0_sed2=[1=b 2= 3=b 4=d 5=d]\n",
+            "p0_awk1=1 b [] [b]  1\n",
+            "p0_awk2=[|b] [a|]\n",
+            "p0_awk3=[1=b 2= 3=b 4=d 5=d]\n",
+            "r_dd1=0:hello\n",
+            "r_dd2=0:a\\nb\n",
+            "r_dd3=0:hi\n",
+            "r_miss=-d:2,-a:2,-n:2,-N:2,-u:2,-p:2,-t:2,-i:2,\n",
+            "fd_a=hi\n",
+            "fd_m=ok\n",
+            "nu1=0 nu2=0 nu3=0\n",
+            "nu_err=1,1,1\n",
+            "eq_on=[a\tb]\n",
+            "eq_off=[$'a\\tb']\n",
+            "pt=1970-01-01 00:00:00|1\n",
+            "pov=9223372036854775807|1|18446744073709551615|1\n",
+            "bf1=BF:af1|EF:af1:0|BF:af2|M:b|EF:af2:1|\n",
+            "bf2=BF:no_file_r10:E|BF:af2:O|M:b|EF:af2:1|\n",
+            "au=18446744073709551615|fffffffffffffffe|1777777777777777777776|FFFFFFFFFFFFFFFF|0xffffffffffffffff\n",
+            "awk_err=1,1,1,1\n",
+            "sc1=Hello world\n",
+            "sc2=hELLO WORLD\n",
+            "sc3=Foo-Bar\n",
+            "sc4=Foo:Bar\n",
+            "sr=2,|b,|2,\n",
+            "gpw=ab|b\n",
+            "syd=32|32\n",
+            "cs=pwd:1,type echo:1,declare -p PATH:1,dirs:1,\n",
+            "jq_div=[\"a\",\"b\"]\n",
+            "jq_tn=5|42\n",
+            "jq_fe={\"A\":1}\n",
+            "jq_neg=5|6\n",
+            "jq_b64=5,5,5|a\n",
+            "jq_k=[\"a\",\"b\",\"c\",\"s\"]|[\"a\",\"b\",\"c\",\"s\"]|\n",
+            "jq_ku=[\"b\",\"a\",\"c\",\"s\"]|[\"a\",\"b\",\"c\",\"s\"]|\n",
+            "jq_len=4|4|\n",
+            "jq_del={\"a\":1,\"s\":\"q\\\"r\"}|{\"a\":9,\"s\":\"ok\"}|\n",
+            "jq_deln={\"a\":{\"d\":2},\"c\":[10,30]}\n",
+            "jq_csv=1,2,\"q\"\"r\"|9,0,\"ok\"|\n",
+            "jq_selcsv=9,\"ok\"\n",
+            "apf1=pf1:2:2|pf1:4:4|pf3:8:1|END:9:2:pf3:60\n",
+            "apf2=2 5 2 c,3 1\n",
+            "apf3=1,3,4,\n",
+            "psub=L1|L2,L3,\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r11_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+export LC_ALL=C LANG=C TZ=UTC FLASH_SH_JQ=builtin
+
+# B01: [[ ... ]] does not terminate words on mid-word ']]'
+[[ "5" == [[:digit:]] ]] && b01a=Y || b01a=N
+[[ "a" == [[:alpha:]] ]] && b01b=Y || b01b=N
+[[ "]" == [!]a] ]] && b01c=Y || b01c=N
+[[ "a]]" == a]] ]] && b01d=Y || b01d=N
+echo "b01=$b01a$b01b$b01c$b01d"
+
+# B02/B03/B04/B05/B14: glob extglob, globskipdots, globstar+GLOBIGNORE, C locale, GLOBIGNORE+nocaseglob
+mkdir -p g02 g03 g04/.h g05 g14
+(cd g02 && shopt -u extglob && touch xa xb xc && p="x@(a|b)*" && echo "b02=$(echo $p)")
+(cd g03 && shopt -u globskipdots && touch a .b && echo "b03=$(echo .*)")
+(cd g04 && touch .h/f a && shopt -s globstar && GLOBIGNORE=x && echo "b04=$(echo **)")
+(cd g05 && touch a "α" && echo "b05=$(echo [[:alpha:]])")
+(cd g14 && touch Foo.txt bar.TXT && shopt -s nocaseglob && GLOBIGNORE="*.txt" && echo "b14=$(echo *)")
+
+# B06/B12/B13: extglob +(|a), [:ascii:], nocase preserving [:upper:]/[:lower:]
+shopt -s extglob
+[[ "" == +(|a) ]] && b06a=Y || b06a=N
+[[ "x" == +(|a)x ]] && b06b=Y || b06b=N
+case "a" in [[:ascii:]]) b12=Y;; *) b12=N;; esac
+shopt -s nocasematch
+case "a" in [[:upper:]]) b13a=Y;; *) b13a=N;; esac
+shopt -u nocasematch
+mkdir -p g13 && (cd g13 && shopt -s nocaseglob && touch Foo baz && echo "b13b=$(echo [[:upper:]]*)")
+echo "b06=$b06a$b06b b12=$b12 b13a=$b13a"
+
+# B07/B08/B15: +010/+08 octal in arith, brace i64::MIN overflow, ** u64 exponent
+x="+010"; b07a=$((x))
+y="+08"; (echo $((y))) 2>/dev/null; b07r=$?
+b08=$(echo {1..3..-9223372036854775808})
+b15="$(( (-1) ** 4294967296 ))|$(( (-1) ** 4294967297 ))"
+echo "b07=$b07a:$b07r b08=$b08 b15=$b15"
+
+# B09/B10/B11/B16: trap -p INVALID, trap -- -p EXIT, DEBUG trap on compounds, caller -1
+b09=$(trap "echo hi" EXIT; trap -p BOGUS 2>/dev/null; echo "rc=$?")
+b10=$(trap -- -p EXIT; trap -p EXIT; trap - EXIT)
+n=0; trap 'n=$((n+1))' DEBUG; for i in 1 2 3; do :; done; trap - DEBUG; d_for=$n
+n=0; trap 'n=$((n+1))' DEBUG; [[ 1 == 1 ]]; trap - DEBUG; d_br=$n
+n=0; trap 'n=$((n+1))' DEBUG; (( 1 )); trap - DEBUG; d_ar=$n
+n=0; trap 'n=$((n+1))' DEBUG; case a in a) :;; esac; trap - DEBUG; d_cs=$n
+caller -1 2>/dev/null; b16=$?
+echo "b09=$(printf '%s' "$b09" | tr '\n' '|') b10=$b10 b11=$d_for,$d_br,$d_ar,$d_cs b16=$b16"
+
+# B17/B18/B25: split -n small file, -e elide empty suffixes, --additional-suffix SPACE
+mkdir -p sp
+(
+  cd sp
+  printf "abcd" > f; split -n 5 f b_
+  out=""
+  for x in b_*; do out="${out}[$x:$(cat "$x")]"; done
+  printf "1\n2\n" > g; split -n l/5 g l_
+  out2=""
+  for x in l_*; do out2="${out2}[$x:$(tr '\n' N < "$x")]"; done
+  printf "123456789\n0\n" > h; split -e -n l/4 h e_
+  printf "1\n2\n" > k; split -l 1 --additional-suffix .txt k s_
+  echo "b17=$out|$out2"
+  echo "b18=$(echo e_*) b25=$(echo s_*)"
+)
+
+# B19/B20: join multiple -o and clustered short options
+printf "1 a b\n" > j1; printf "1 x y\n" > j2
+printf "a:1\nB:2\n" > j3; printf "A:x\nb:y\n" > j4
+echo "b19=$(join -o 1.1 -o 1.2 -o 2.3 j1 j2) b20=$(join -it: j3 j4 | tr '\n' '|')"
+
+# B21/B22/B23: sort --output/-o missing arg, -c multi files, --check=quiet & --files0-from
+printf "b\na\n" | sort --output 2>/dev/null; s21a=$?
+printf "b\na\n" | sort -o 2>/dev/null; s21b=$?
+printf "a\n" > sf1; printf "b\n" > sf2
+sort -c sf1 sf2 2>/dev/null; s22=$?
+printf "a\nc\nb\n" | sort --check=quiet; s23a=$?
+s23b=$(printf "sf2\0sf1\0" | sort --files0-from=- | tr '\n' ',')
+echo "b21=$s21a,$s21b b22=$s22 b23=$s23a:$s23b"
+
+# B24/B26/B27: od clustered -vAn, fold -5, sha256sum leading whitespace
+echo "b24=$(printf 'ABCD' | od -vAn -tx1 | tr -d ' ')"
+echo "b26=$(printf 'abcdefghij\n' | fold -5 | tr '\n' '|')"
+printf "hi\n" > s27.txt
+h27=$(sha256sum s27.txt | cut -d' ' -f1)
+printf "  %s  s27.txt\n" "$h27" | sha256sum -c >/dev/null 2>&1; echo "b27=$?"
+
+# B28/B29/B30/B31: mv trailing slash, cp -T checks, cp -b existing, ln -t
+mkdir -p fs
+(
+  cd fs
+  echo hi > mf; mv mf nodir/ 2>/dev/null; r28=$?
+  [ -f mf ] && [ ! -e nodir ] && k28=ok || k28=bad
+  echo 1 > c1; echo 2 > c2; echo 3 > c3
+  cp -T c1 c2 c3 2>/dev/null; r29a=$?
+  mkdir cd1; cp -T -t cd1 c1 2>/dev/null; r29b=$?
+  echo v1 > dst; echo old1 > dst.~1~; echo v2 > src
+  cp -b src dst
+  mkdir ld; echo hi > lf; ln -t ld lf; r31=$?
+  echo "b28=$r28:$k28 b29=$r29a,$r29b:$(cat c3) b30=$(echo dst* | tr ' ' ',') b31=$r31:$(cat ld/lf)"
+)
+
+# B32/B33/B34/B35/B36/B37/B38: date, env, du -S, rm -rfv, touch --time, timeout
+d32a=$(date -u -d "@0" -- "+%Y")
+d32b=$(date -ud "@0" "+%Y")
+date -d 2>/dev/null; d32c=$?
+date -r 2>/dev/null; d32d=$?
+date -u -d "@0" "+%Y" "+%m" 2>/dev/null; d32e=$?
+date -R "+%Y" 2>/dev/null; d32f=$?
+env -C /nonexistent_r11_xyz true 2>/dev/null; e33=$?
+env -u "A=B" true 2>/dev/null; e34a=$?
+env -u "" true 2>/dev/null; e34b=$?
+mkdir -p du_d/sub; printf "12345" > du_d/f1; printf "1234567890" > du_d/sub/f2
+du35f=$(du -b -S du_d/f1 du_d/sub/f2 | tr '\n\t' '|,')
+du_all=$(du -b du_d | awk '$2=="du_d"{print $1}')
+du_sub=$(du -b du_d | awk '$2=="du_d/sub"{print $1}')
+du_sep=$(du -b -S du_d | awk '$2=="du_d"{print $1}')
+du_tot=$(du -b -S -c du_d | awk '$2=="total"{print $1}')
+du_sum=$(du -b -S -s du_d | awk '$2=="du_d"{print $1}')
+du35_ok="$((du_all - du_sep == du_sub)),$((du_tot == du_all)),$((du_sum == du_sep))"
+echo 1 > rm_a; mkdir -p rm_d/sub; echo 2 > rm_d/sub/b
+rm36=$(rm -rfv rm_a rm_d | wc -l | tr -d ' ')
+touch -d "@1000" tf37
+touch --time=mtime -d "@2000" tf37; t37a=$?
+t37m=$(date -r tf37 "+%s")
+touch --time=bogus tf37 2>/dev/null; t37b=$?
+to38a=$(timeout -vs 9 2 echo ok1); to38r1=$?
+to38b=$(timeout -s ALRM 2 echo ok2); to38r2=$?
+echo "b32=$d32a,$d32b,$d32c,$d32d,$d32e,$d32f b33=$e33 b34=$e34a,$e34b"
+echo "b35=$du35f/$du35_ok b36=$rm36 b37=$t37a:$t37m:$t37b b38=$to38a:$to38r1,$to38b:$to38r2"
+
+# R11 perf fast paths: grep MultiLit (-E/-F/-w/-v/-c/(A|B)) and jq SlurpFast (add & group_by)
+printf 'INFO a\nERROR b\nWARN c\nERR d\nERROR_X e\nINFO f\n' > gr.txt
+g1=$(grep -Ec 'ERROR|WARN' gr.txt)
+g2=$(grep -Ew 'ERROR|WARN' gr.txt | tr '\n' '|')
+g3=$(grep -Ev '(ERROR|WARN)' gr.txt | wc -l | tr -d ' ')
+g4=$(grep -Fw -e ERROR -e ERR gr.txt | tr '\n' '|')
+echo "g_ml=$g1|$g2|$g3|$g4"
+
+printf '{"svc":"b","ms":10}\n{"svc":"a","ms":20}\n{"svc":"b","ms":5,"svc":"a"}\n{"svc":"\\u0061","ms":7}\n{"ms":null}\n' > jqs.nd
+jq1=$(jq -s 'map(.ms) | add' jqs.nd)
+jq2=$(jq -s '[.[] | .ms] | add' jqs.nd)
+jq3=$(printf '' | jq -se 'map(.ms) | add'; echo ":$?")
+jq4=$(printf '{"s":"x"}\n{"s":"y"}\n' | jq -sr 'map(.s) | add')
+jq5=$(jq -sc 'group_by(.svc) | map({s:.[0].svc, n:length})' jqs.nd)
+jq6=$(jq -sc 'group_by(.svc) | map([.[0].svc, length])' jqs.nd)
+printf '123\n' | jq -s 'map(.ms) | add' 2>/dev/null; jq7=$?
+printf '123\n' | jq -s 'group_by(.svc) | map({n:length})' 2>/dev/null; jq8=$?
+echo "jq_sf=$jq1|$jq2|$jq3|$jq4|$jq5|$jq6|$jq7,$jq8"
+"#,
+        ],
+        0,
+        concat!(
+            "b01=YYNY\n",
+            "b02=x@(a|b)*\n",
+            "b03=. .. .b\n",
+            "b04=.h .h/f a\n",
+            "b05=a\n",
+            "b14=*\n",
+            "b13b=Foo\n",
+            "b06=YY b12=Y b13a=N\n",
+            "b07=8:1 b08={1..3..-9223372036854775808} b15=1|-1\n",
+            "b09=rc=1|hi b10=trap -- '-p' EXIT b11=7,2,2,3 b16=2\n",
+            "b17=[b_aa:a][b_ab:b][b_ac:c][b_ad:d][b_ae:]|[l_aa:1N][l_ab:][l_ac:2N][l_ad:][l_ae:]\n",
+            "b18=e_aa e_ab b25=s_aa.txt s_ab.txt\n",
+            "b19=1 a y b20=a:1:x|B:2:y|\n",
+            "b21=2,2 b22=2 b23=1:a,b,\n",
+            "b24=41424344\n",
+            "b26=abcde|fghij|\n",
+            "b27=0\n",
+            "b28=1:ok b29=1,1:3 b30=dst,dst.~1~,dst.~2~ b31=0:hi\n",
+            "b32=1970,1970,1,1,1,1 b33=125 b34=125,125\n",
+            "b35=5,du_d/f1|10,du_d/sub/f2|/1,1,1 b36=4 b37=0:2000:1 b38=ok1:0,ok2:0\n",
+            "g_ml=3|ERROR b|WARN c||3|ERROR b|ERR d|\n",
+            "jq_sf=42|42|null\n:1|xy|[{\"s\":null,\"n\":1},{\"s\":\"a\",\"n\":3},{\"s\":\"b\",\"n\":1}]|[[null,1],[\"a\",3],[\"b\",1]]|5,5\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r12_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+cd "$TMPD"
+
+# 1. Shell: loop break exit status (for ((;;)) & while), declare/local +r rejection, cd '', builtin --
+i=0; cfor_out=$(for (( ; ; )); do printf '%d,' "$i"; ((++i == 3)) && break; done); cfor_rc=$?
+i=0; while ((i<3)); do ((++i==2)) && break; false; done; wh_rc=$?
+declare -r ro1=1; declare +r ro1 2>/dev/null; dpr1=$?
+f_ro() { local -r ro2=1; local +r ro2 2>/dev/null; echo $?; }; dpr2=$(f_ro)
+cd '' 2>/dev/null; cd1=$?; HOME='' cd; cd2=$?
+bi_out=$(builtin -- echo hi)
+echo "sh1=$cfor_out:$cfor_rc,$wh_rc sh2=$dpr1,$dpr2 sh3=$cd1,$cd2 sh4=$bi_out"
+
+# 2. sed: l width boundary, !! rejection, \n delim in s/y, v version, empty a/i/c at EOF vs newline
+sl4=$(printf 'abcdef\n' | sed -n 'l 4' | tr '\n' '|')
+sl5=$(printf 'abcd\n' | sed -n 'l 5' | tr '\n' '|')
+printf '1\n2\n' | sed '2!!s/^/X/' 2>/dev/null; sneg=$?
+printf 'a\n' | sed $'s\na\nb\n' 2>/dev/null; ssnl=$?
+printf 'a\n' | sed $'y\na\nb\n' 2>/dev/null; synl=$?
+sv1=$(printf 'a\n' | sed 'v 4.0; s/a/b/')
+printf 'a\n' | sed 'v 99.0' 2>/dev/null; sv2=$?
+sa1=$(printf '1\n' | sed '1a\' | tr '\n' '|')
+sa2=$(printf '1\n' | sed $'1a\\\n' | tr '\n' '|')
+si1=$(printf '1\n' | sed '1i\' | tr '\n' '|')
+sc1=$(printf '1\n2\n' | sed '1c\' | tr '\n' '|')
+sc2=$(printf '1\n2\n' | sed $'1c\\\n' | tr '\n' '|')
+echo "sed1=$sl4#$sl5 sed2=$sneg,$ssnl,$synl sed3=$sv1,$sv2 sed4=$sa1#$sa2#$si1#$sc1#$sc2"
+
+# 3. awk: array-in-scalar fatal rc=2, %#.0o, %a/%A, regex RS/split zero-width, getline/print empty target, sub non-lvalue
+awk 'BEGIN{a[1]=2; print a}' 2>/dev/null; aw1=$?
+awk 'BEGIN{a[1]=2; print a+1}' 2>/dev/null; aw2=$?
+awk 'BEGIN{a[1]=2; a=5}' 2>/dev/null; aw3=$?
+awk 'BEGIN{a[1]=2; a++}' 2>/dev/null; aw4=$?
+awk 'BEGIN{a[1]=2; delete a; print a}' 2>/dev/null; aw5=$?
+aw_oct=$(awk 'BEGIN{printf "[%.0d][%.0x][%#.0x][%#.0o][%.0o]", 0, 0, 0, 0, 0}')
+aw_hex=$(awk 'BEGIN{printf "%.2a|%.2A|%012.2a", 1.5, 1.5, 1.5}')
+aw_rs=$(printf 'ab\n' | awk 'BEGIN{RS="x*"}{printf "[%s]", $0}' | tr '\n' 'N')
+aw_sp=$(awk 'BEGIN{n=split("abc", a, /x*/); m=split("axxb", b, /x*/); printf "%d:%s|%d:%s,%s", n, a[1], m, b[1], b[2]}')
+awk 'BEGIN{r=(getline x < "")}' 2>/dev/null; aw_g1=$?
+awk 'BEGIN{r=("" | getline x)}' 2>/dev/null; aw_g2=$?
+awk 'BEGIN{print 1 > ""}' 2>/dev/null; aw_g3=$?
+aw_sub=$(awk 'BEGIN{printf "%d,%d", sub(/a/, "b", "abc"), gsub(/a/, "b", "aba")}')
+echo "awk1=$aw1,$aw2,$aw3,$aw4,$aw5 awk2=$aw_oct|$aw_hex awk3=$aw_rs|$aw_sp awk4=$aw_g1,$aw_g2,$aw_g3|$aw_sub"
+
+# 4. find -printf: octal escapes, \c halt, all C escapes (\a \b \f \r \t \v \\)
+mkdir -p fd && touch fd/a
+fp1=$(find fd -name a -printf 'x\072y')
+fp2=$(find fd -name a -printf 'hi\cignored')
+fp3=$(find fd -name a -printf '\a\b\f\r\t\v\\' | od -An -tx1 | tr -s ' ' | sed 's/^ //; s/ $//')
+echo "fp=$fp1|$fp2|$fp3"
+
+# 5. jq: del(.[a:b]) slice deletion & R12 perf fast paths (entries fusion, split|join, startswith prune, SlurpFast unique & select+add)
+jq_d1=$(jq -c 'del(.[1:3])' <<< '[10,20,30,40,50]')
+jq_d2=$(jq -c 'del(.[-2:])' <<< '[10,20,30,40]')
+jq_d3=$(jq -c 'del(.a[1:3])' <<< '{"a":[1,2,3,4],"b":9}')
+jq_d4=$(jq -c 'del(.[1:3], .[2:4])' <<< '[0,1,2,3,4]')
+printf '{"id":1,"svc":"a","lvl":"ERROR","ms":10,"path":"/x/y"}\n{"id":2,"svc":"b","lvl":"INFO","ms":20,"path":"/x/z"}\n{"id":3,"svc":"a","lvl":"ERROR","ms":5,"path":"/p/q"}\n' > r12.nd
+jq_e1=$(jq -c 'to_entries | map(select(.key == "svc" or .key == "ms")) | from_entries' r12.nd | tr '\n' '|')
+jq_e2=$(jq -c 'with_entries(select(.key == "svc" or .key == "ms"))' r12.nd | tr '\n' '|')
+jq_e3=$(jq -c 'to_entries | map(select(.value == 10)) | from_entries' r12.nd | tr '\n' '|')
+jq_sj=$(jq -r '.path | split("/") | join(":")' r12.nd | tr '\n' '|')
+jq_sw=$(jq -c 'select(.path | startswith("/x/")) | .id' r12.nd | tr '\n' ',')
+jq_su=$(jq -sc 'map(.svc) | unique' r12.nd)
+jq_ss=$(jq -sc '[.[] | select(.lvl == "ERROR") | .ms] | add' r12.nd)
+echo "jq_del=$jq_d1|$jq_d2|$jq_d3|$jq_d4"
+echo "jq_p1=$jq_e1#$jq_e2#$jq_e3"
+echo "jq_p2=$jq_sj#$jq_sw#$jq_su#$jq_ss"
+
+# 6. awk perf fast paths: tolower/toupper 256KiB chunk (incl. no trailing nl + UTF-8) & prefix_class_cap match
+aw_lo=$(printf 'AbC 123\nDéF' | awk '{print tolower($0)}' | tr '\n' '|')
+aw_up=$(printf 'AbC 123\nDéF' | awk '{print toupper($0)}' | tr '\n' '|')
+aw_mc=$(printf 'x req-0a1f y\nno match\nz req-ff00\n' | awk 'match($0, /req-[0-9a-f]+/) {printf "%d:%d,", RSTART, RLENGTH}')
+echo "awk_p=$aw_lo#$aw_up#$aw_mc"
+"##,
+        ],
+        0,
+        concat!(
+            "sh1=0,1,2,:0,0 sh2=1,1 sh3=1,0 sh4=hi\n",
+            "sed1=abc\\|def$|#abcd$| sed2=1,1,1 sed3=b,1 sed4=1|#1||#1|#2|#|2|\n",
+            "awk1=2,2,2,2,2 awk2=[][][][0][]|0x1.80p+0|0X1.80P+0|0x0001.80p+0 awk3=[abN]|1:abc|2:a,b awk4=2,2,2|1,2\n",
+            "fp=x:y|hi|07 08 0c 0d 09 0b 5c\n",
+            "jq_del=[10,40,50]|[10,20]|{\"a\":[1,4],\"b\":9}|[0,4]\n",
+            "jq_p1={\"svc\":\"a\",\"ms\":10}|{\"svc\":\"b\",\"ms\":20}|{\"svc\":\"a\",\"ms\":5}|#{\"svc\":\"a\",\"ms\":10}|{\"svc\":\"b\",\"ms\":20}|{\"svc\":\"a\",\"ms\":5}|#{\"ms\":10}|{}|{}|\n",
+            "jq_p2=:x:y|:x:z|:p:q|#1,2,#[\"a\",\"b\"]#15\n",
+            "awk_p=abc 123|déf|#ABC 123|DÉF|#3:8,3:8,\n",
+        ),
+    );
+}
+
+#[test]
+fn v118_goal_r13_syntax_and_perf_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+cd "$TMPD"
+
+# 1. Shell builtins: declare -c / +c, option validation for declare/local/readonly/export, shopt -s -u, cd too many args
+declare -c c1=hELLO c2='123aBC' c3='  fOO'
+declare -c -a ca=(hELLO wORLD); ca+=(fOO)
+ca_attr="${c1@a}"
+c_p=$(declare -p c1)
+declare +c c1; c1=wORLD
+declare -l cl=ABC; declare -c cl; cl=aBC
+c_ex=hELLO; declare -c c_ex; c_ex_before=$c_ex; c_ex+=wORLD
+f_lc() { local -c lv=aBC; echo "$lv"; }; lc_out=$(f_lc)
+declare -z _x 2>/dev/null; d_bad=$?
+declare -a -A _y 2>/dev/null; d_aA=$?
+x_pp=1; pp_out=$(declare +p x_pp); pp_rc=$?
+readonly -x _rx 2>/dev/null; ro_x=$?; readonly -i _ri 2>/dev/null; ro_i=$?; readonly +r _rp 2>/dev/null; ro_p=$?
+export -r _er 2>/dev/null; ex_r=$?; export -i _ei 2>/dev/null; ex_i=$?; export +x _ep 2>/dev/null; ex_p=$?
+shopt -s -u nullglob 2>/dev/null; sh_su=$?
+mkdir -p cd1 cd2; cd cd1 cd2 2>/dev/null; cd_many=$?
+echo "sh1=$c1|$c2|$c3|${ca[*]}|$ca_attr|$c_p|$cl|$c_ex_before:$c_ex|$lc_out"
+echo "sh2=$d_bad,$d_aA|$pp_out:$pp_rc|ro=$ro_x,$ro_i,$ro_p|ex=$ex_r,$ex_i,$ex_p|su=$sh_su|cd=$cd_many"
+
+# 2. grep: conflicting matchers (-E/-F/-G/-P, egrep -F, fgrep -E), duplicate same ok, -d / --directories
+printf 'a\n' | grep -E -F 'a' 2>/dev/null; g1=$?
+printf 'a\n' | grep -G -E 'a' 2>/dev/null; g2=$?
+printf 'a\n' | grep -P -F 'a' 2>/dev/null; g3=$?
+printf 'a\n' | egrep -F 'a' 2>/dev/null; g4=$?
+printf 'a\n' | fgrep -E 'a' 2>/dev/null; g5=$?
+g6=$(printf 'a\n' | egrep -E 'a'); g6_rc=$?
+mkdir -p gd; printf 'hit\n' > gd/f
+g_skip=$(grep -d skip hit gd); g_skip_rc=$?
+g_rec=$(grep -d recurse hit gd); g_rec_rc=$?
+g_lrec=$(grep --directories=recurse hit gd); g_lskip=$(grep --directories=skip hit gd); g_lskip_rc=$?
+echo "grep=$g1,$g2,$g3,$g4,$g5|$g6:$g6_rc|$g_skip:$g_skip_rc|$g_rec:$g_rec_rc|$g_lrec|$g_lskip:$g_lskip_rc"
+
+# 3. diff: --normal, conflicting styles, >2 labels, dir size-mismatch brief fast path
+printf 'a\n' > df1; printf 'b\n' > df2
+diff --normal df1 df2 > dn.out; dn_rc=$?; dn=$(tr '\n' '|' < dn.out)
+diff -u -c df1 df2 2>/dev/null; dc1=$?
+diff -e -u df1 df2 2>/dev/null; dc2=$?
+diff -y -u df1 df2 2>/dev/null; dc3=$?
+diff -u --normal df1 df2 2>/dev/null; dc4=$?
+diff -u -L a -L b -L c df1 df2 2>/dev/null; dl3=$?
+mkdir -p dd1 dd2; printf 'same\n' > dd1/a; printf 'same\n' > dd2/a; printf 'short\n' > dd1/b; printf 'longer_file\n' > dd2/b; : > dd1/e; : > dd2/e
+drq=$(diff -rq dd1 dd2); drq_rc=$?
+echo "diff=$dn:$dn_rc|$dc1,$dc2,$dc3,$dc4|$dl3|$drq:$drq_rc"
+
+# 4. xargs: -n/-L/-I mutual exclusion (incl. GNU -I {} -n 1 keeping -I vs -n 2 clearing -I) & -d validation
+x1=$(printf '1 2\n3 4\n' | xargs -L 1 -n 1 echo | tr '\n' '|')
+x2=$(printf '1 2\n3 4\n' | xargs -n 1 -L 1 echo | tr '\n' '|')
+x3=$(printf 'a b\nc d\n' | xargs -I {} -L 1 echo '[{}]' | tr '\n' '|')
+x4=$(printf 'a b\nc d\n' | xargs -I {} -n 1 echo '[{}]' | tr '\n' '|')
+x5=$(printf 'a b\nc d\n' | xargs -I {} -n 2 echo '[{}]' | tr '\n' '|')
+x6=$(printf 'a b\nc d\n' | xargs -L 1 -I {} echo '[{}]' | tr '\n' '|')
+printf 'a\n' | xargs -d '' echo 2>/dev/null; xd1=$?
+printf 'a\n' | xargs -d ab echo 2>/dev/null; xd2=$?
+x7=$(printf 'a:b:c' | xargs -d '\x3a' -n 1 printf '<%s>')
+echo "xargs=$x1#$x2#$x3#$x4#$x5#$x6|$xd1,$xd2|$x7"
+
+# 5. awk: return/break/continue outside context, -F'\\' literal backslash, print > "", streaming field-emit fast path
+awk 'BEGIN { return 1 }' 2>/dev/null; aw_r=$?
+awk 'BEGIN { break }' 2>/dev/null; aw_b=$?
+awk 'BEGIN { continue }' 2>/dev/null; aw_c=$?
+awk 'BEGIN { switch (1) { case 1: continue } }' 2>/dev/null; aw_sc=$?
+aw_sw=$(awk 'BEGIN { switch (1) { case 1: print "ok"; break } }')
+aw_bs=$(printf 'a\\b\\c\n' | awk -F'\\' '{print NF, $1, $2, $3}')
+aw_sp=$(awk 'BEGIN { n=split("x\\y\\z", a, "\\"); print n, a[1], a[2], a[3] }')
+printf 'a\n' | awk '{ print > "" }' 2>/dev/null; aw_pr=$?
+printf '2026-03-01T12:00:00Z,Alice,eng,42,err\n2026-03-02T12:00:00Z,Bob,ops,-7,ok\n2026-03-03T12:00:00Z,Éva,eng,0,err' > aw.csv
+aw_f1=$(awk -F, '{print substr($1,1,10), tolower($2), $4}' aw.csv | tr '\n' '|')
+aw_f2=$(awk -F, '{printf "%s:%d:%s|", $2, $4, toupper($3)}' aw.csv)
+aw_f3=$(awk -F, '$5=="err" {printf "%s=%d,", $2, $4}' aw.csv)
+aw_f4=$(awk -F, '$4>0 {print $2, length($2)}' aw.csv | tr '\n' '|')
+echo "awk1=$aw_r,$aw_b,$aw_c,$aw_sc|$aw_sw|$aw_bs|$aw_sp|$aw_pr"
+echo "awk2=$aw_f1#$aw_f2#$aw_f3#$aw_f4"
+
+# 6. jq: slice = / |=, non-array slice error, streaming FieldPath (.a.b.c) & ArrProj ([.id, (.tags | length), .score])
+jq1=$(jq -c '.[1:3] = [99]' <<< '[0,1,2,3,4]')
+jq2=$(jq -c '.[1:2] = [10,20,30]' <<< '[0,1,2,3,4]')
+jq3=$(jq -c '.[-3:-1] = [88]' <<< '[0,1,2,3,4]')
+jq4=$(jq -c '.a[1:3] = [9]' <<< '{"a":[0,1,2,3]}')
+jq -c '.[0:1] = 99' <<< '[0,1,2]' 2>/dev/null; jq5=$?
+jq6=$(jq -c '.[1:3] |= reverse' <<< '[0,1,2,3,4]')
+jq7=$(jq -c '.[1:3] |= map(. * 10)' <<< '[0,1,2,3,4]')
+jq8=$(jq -c '.[1:3] |= empty' <<< '[0,1,2,3,4]')
+printf '{"id":1,"tags":["a","b","c"],"score":-15,"meta":{"region":"r1","tier":1}}\n{"id":2,"tags":[],"score":40,"meta":{"region":"r2","tier":2}}\n{"id":3,"tags":"hi","score":0,"meta":null}\n' > r13.nd
+jq_fp=$(jq -r '.meta.region' r13.nd | tr '\n' '|')
+jq_ap=$(jq -c '[.id, (.tags | length), .score, (.score | length)]' r13.nd | tr '\n' '|')
+jq -c '[(.tags | length)]' <<< '{"tags":true}' 2>/dev/null; jq_ae=$?
+echo "jq1=$jq1|$jq2|$jq3|$jq4|$jq5|$jq6|$jq7|$jq8"
+echo "jq2=$jq_fp#$jq_ap#$jq_ae"
+"##,
+        ],
+        0,
+        concat!(
+            "sh1=wORLD|123abc|  foo|Hello World Foo|c|declare -c c1=\"Hello\"|Abc|hELLO:Helloworld|Abc\n",
+            "sh2=2,2|declare -- x_pp=\"1\":0|ro=2,2,1|ex=2,2,1|su=1|cd=2\n",
+            "grep=2,2,2,2,2|a:0|:1|gd/f:hit:0|gd/f:hit|:1\n",
+            "diff=1c1|< a|---|> b|:1|2,2,2,2|2|Files dd1/b and dd2/b differ:1\n",
+            "xargs=1|2|3|4|#1 2|3 4|#[{}] a b|[{}] c d|#[a b]|[c d]|#[{}] a b|[{}] c d|#[a b]|[c d]||1,1|<a><b><c>\n",
+            "awk1=1,1,1,1|ok|3 a b c|3 x y z|2\n",
+            "awk2=2026-03-01 alice 42|2026-03-02 bob -7|2026-03-03 éva 0|#Alice:42:ENG|Bob:-7:OPS|Éva:0:ENG|#Alice=42,Éva=0,#Alice 5|\n",
+            "jq1=[0,99,3,4]|[0,10,20,30,2,3,4]|[0,1,88,4]|{\"a\":[0,9,3]}|5|[0,2,1,3,4]|[0,10,20,3,4]|[0,3,4]\n",
+            "jq2=r1|r2|null|#[1,3,-15,15]|[2,0,40,40]|[3,2,0,0]|#5\n",
+        ),
+    );
+}
+
+#[test]
+fn issues_20_21_22_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+export LC_ALL=C.UTF-8 LANG=C.UTF-8 TZ=UTC FLASH_SH_JQ=builtin
+
+# #20.1: traps run on timeout and kill
+t1=$(timeout 1 bash -c 'trap "echo cleanup" EXIT; sleep 5'); rc1=$?
+t2=$(bash -c 'trap "echo stopping; exit 3" TERM; sleep 2' & p=$!; sleep 0.4; kill $p; wait $p; echo "st=$?")
+t3=$(timeout -k 0.3 0.3 bash -c 'trap "" TERM; echo alive; sleep 5'); rc3=$?
+echo "traps=$t1:$rc1|$(printf '%s' "$t2" | tr '\n' ',')|$t3:$rc3"
+
+# #20.2: errors in a pipe are flushed before subsequent stdout
+echo hello > f_pipe
+p_err=$(cat missing_pipe_file f_pipe 2>&1 | head -1)
+case "$p_err" in "cat: missing_pipe_file:"*) echo "pipe_err=ok";; *) echo "pipe_err=BAD:$p_err";; esac
+
+# #20.3: xargs preserves non-UTF-8 raw bytes
+xr=$(printf 'k\351y' | xargs printf %s | od -An -tx1 | tr -d ' \n')
+echo "xargs_raw=$xr"
+
+# #20.4: ERR trap set inside a function fires inside that function
+fn_err() { trap 'echo fn_failed' ERR; false; true; }
+e4=$(fn_err); trap - ERR
+echo "err_fn=$e4"
+
+# #20.5: associative array compound assignment with spaces in key
+declare -A m20=([a b]=1 ["c d"]+=2 ['e f']=3)
+echo "assoc=${m20[a b]}|${m20[c d]}|${m20[e f]}"
+
+# #20.6: sed \L\u& and a/i/c \xHH escapes
+s6a=$(echo 'hELLO wORLD' | sed 's/.*/\L\u&/')
+s6b=$(echo x | sed 'a it\x27s' | tr '\n' '|')
+echo "sed=$s6a|$s6b"
+
+# #20.7: awk \xHH UTF-8 byte sequence and PROCINFO["sorted_in"] user comparator
+a7a=$(awk 'BEGIN { print length("\xc3\xa9") }')
+a7b=$(awk 'function desc(i1,v1,i2,v2) { return i1 < i2 ? 1 : -1 }
+     BEGIN { a["x"]; a["y"]; PROCINFO["sorted_in"] = "desc"; for (k in a) printf "%s,", k }')
+echo "awk=$a7a|$a7b"
+
+# #20.8: builtin expand
+ex1=$(printf 'a\tb\n' | expand -t4)
+ex2=$(printf '\ta\tb\n' | expand -i -t4)
+ex3=$(printf 'a\tb\tc\n' | expand -t4,10)
+echo "expand=[$ex1]|[$ex2]|[$ex3]"
+
+# #20.9 & #22: date DST + English month names
+d_dst="$(TZ=America/New_York date -d '2026-01-01T12:00:00Z' +%z)|$(TZ=America/New_York date -d '2026-07-01T12:00:00Z' +%z)"
+d_mon="$(date -d 'Dec 23 2026' +%F)|$(date -d '23 Dec 2026' +%F)|$(date -d 'Wed, 23 Dec 2026 14:30:00 +0000' '+%F %T')"
+date -d 'Feb 30 2026' +%F 2>/dev/null; d_bad=$?
+echo "date=$d_dst|$d_mon|$d_bad"
+
+# #22: /dev/stdin across applets
+ds1=$(printf 'b\na\n' | sort /dev/stdin | tr '\n' ',')
+ds2=$(printf 'cp_ok\n' | cp /dev/stdin cp_dst && cat cp_dst)
+ds3=$(printf 'foo\nbar\n' | grep bar /dev/stdin)
+ds4=$(printf 'hi\n' | sed 's/hi/HI/' /dev/stdin)
+ds5=$(printf '1 2\n' | awk '{print $2}' /dev/stdin)
+ds6=$(printf '{"x":7}\n' | jq .x /dev/stdin)
+printf 'same\n' > df_ref; printf 'same\n' | diff /dev/stdin df_ref; ds7=$?
+echo "devstdin=$ds1|$ds2|$ds3|$ds4|$ds5|$ds6|$ds7"
+
+# #22: tail -f
+printf 'L1\n' > tf22.log
+(sleep 0.25; printf 'L2\n' >> tf22.log; sleep 0.25; printf 'L3\n' >> tf22.log) &
+tf_bg=$!
+tf_out=$(timeout 1.2 tail -f -s 0.05 tf22.log | tr '\n' ','); tf_rc=$?
+wait $tf_bg 2>/dev/null || true
+echo "tailf=$tf_out:$tf_rc"
+
+# #22: find -perm / -readable / -newermt + ls --full-time
+mkdir -p f22
+touch -d '2019-06-01 00:00:00' f22/old.txt
+touch -d '2024-06-01 00:00:00' f22/new.txt
+fp1=$(find f22 -type f -perm -u+r | sort | tr '\n' ',')
+fp2=$(find f22 -type f -readable | sort | tr '\n' ',')
+fp3=$(find f22 -type f -newermt 2020-01-01 | sort | tr '\n' ',')
+lsf=$(ls --full-time f22/new.txt | awk '{print $(NF-3), $(NF-2), $(NF-1), $NF}')
+echo "find=$fp1|$fp2|$fp3"
+echo "lsft=$lsf"
+
+# #22: /bin/* and /usr/bin/* Unix program paths
+u1=$(/bin/echo u_echo)
+u2=$(/usr/bin/env echo u_env)
+u3=$(/bin/sh -c 'echo u_sh')
+echo "ubin=$u1|$u2|$u3"
+"##,
+        ],
+        0,
+        concat!(
+            "traps=cleanup:124|stopping,st=3|alive:137\n",
+            "pipe_err=ok\n",
+            "xargs_raw=6be979\n",
+            "err_fn=fn_failed\n",
+            "assoc=1|2|3\n",
+            "sed=Hello world|x|it's|\n",
+            "awk=1|y,x,\n",
+            "expand=[a   b]|[    a\tb]|[a   b     c]\n",
+            "date=-0500|-0400|2026-12-23|2026-12-23|2026-12-23 14:30:00|1\n",
+            "devstdin=a,b,|cp_ok|bar|HI|2|7|0\n",
+            "tailf=L1,L2,L3,:0\n",
+            "find=f22/new.txt,f22/old.txt,|f22/new.txt,f22/old.txt,|f22/new.txt,\n",
+            "lsft=2024-06-01 00:00:00.000000000 +0000 f22/new.txt\n",
+            "ubin=u_echo|u_env|u_sh\n",
+        ),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn issues_21_22_windows_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r##"
+# #21: FLASH_SH_KEEP_DESCENDANTS=1 works via inline prefix and shell export, default reaps
+printf '@start /b cmd /c .\\later.cmd\r\n' > start.cmd
+printf '@ping -n 2 127.0.0.1 >nul\r\n@echo alive>out\r\n' > later.cmd
+./start.cmd >/dev/null; sleep 2; [ -f out ] && r1=$(cat out | tr -d '\r') || r1=REAPED
+rm -f out
+FLASH_SH_KEEP_DESCENDANTS=1 ./start.cmd >/dev/null; sleep 2; [ -f out ] && r2=$(cat out | tr -d '\r') || r2=REAPED
+rm -f out
+export FLASH_SH_KEEP_DESCENDANTS=1
+./start.cmd >/dev/null; sleep 2; [ -f out ] && r3=$(cat out | tr -d '\r') || r3=REAPED
+unset FLASH_SH_KEEP_DESCENDANTS
+echo "keep=$r1|$r2|$r3"
+
+# #22: path list conversion, env path conversion, MSYS_NO_PATHCONV=1, MSYS2_ARG_CONV_EXCL
+p1=$(cmd //c echo /c/a:/d/b | tr -d '\r')
+p2=$(MY_DIRS=/c/a:/d/b cmd //c 'echo %MY_DIRS%' | tr -d '\r')
+p3=$(MSYS_NO_PATHCONV=1 cmd /c echo /c/a | tr -d '\r')
+p4=$(MSYS_NO_PATHCONV=1 MY_DIRS=/c/a:/d/b cmd /c 'echo %MY_DIRS%' | tr -d '\r')
+p5=$(MSYS2_ARG_CONV_EXCL=/c cmd //c echo /c/a | tr -d '\r')
+p6=$(cmd //c echo /c/src:/app | tr -d '\r')
+echo "pathconv=$p1|$p2|$p3|$p4|$p5|$p6"
+"##,
+        ],
+        0,
+        concat!(
+            "keep=REAPED|alive|alive\n",
+            "pathconv=C:\\a;D:\\b|C:\\a;D:\\b|/c/a|/c/a:/d/b|/c/a|/c/src:/app\n",
+        ),
     );
 }

@@ -124,8 +124,12 @@ fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool, extglob: bool
 }
 
 pub fn compile_str(s: &str) -> Pattern {
+    compile_str_ext(s, true)
+}
+
+pub fn compile_str_ext(s: &str, extglob: bool) -> Pattern {
     let v: Vec<(char, bool)> = s.chars().map(|c| (c, false)).collect();
-    compile(&v)
+    compile_ext(&v, extglob)
 }
 
 fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
@@ -175,32 +179,36 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
 }
 
 fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: bool) -> bool {
-    let test = |c: char| {
-        items.iter().any(|it| match it {
-            ClassItem::Ch(x) => *x == c,
-            ClassItem::Range(a, b) => *a <= c && c <= *b,
-            ClassItem::Named(n) => match n.as_str() {
-                "alpha" => if c_locale { c.is_ascii_alphabetic() } else { c.is_alphabetic() },
-                "digit" => c.is_ascii_digit(),
-                "alnum" => if c_locale { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() },
-                "upper" => if c_locale { c.is_ascii_uppercase() } else { c.is_uppercase() },
-                "lower" => if c_locale { c.is_ascii_lowercase() } else { c.is_lowercase() },
-                "space" => if c_locale { c.is_ascii_whitespace() } else { c.is_whitespace() },
-                "blank" => c == ' ' || c == '\t',
-                "punct" => c.is_ascii_punctuation(),
-                "xdigit" => c.is_ascii_hexdigit(),
-                "cntrl" => if c_locale { c.is_ascii_control() } else { c.is_control() },
-                "print" => if c_locale { matches!(c, '\x20'..='\x7e') } else { !c.is_control() },
-                "graph" => if c_locale { matches!(c, '\x21'..='\x7e') } else { !c.is_control() && c != ' ' },
-                "word" => if c_locale { c.is_ascii_alphanumeric() || c == '_' } else { c.is_alphanumeric() || c == '_' },
+    let cl = if nocase { c.to_ascii_lowercase() } else { c };
+    let cu = if nocase { c.to_ascii_uppercase() } else { c };
+    let m = items.iter().any(|it| match it {
+        ClassItem::Ch(x) => *x == c || (nocase && (*x == cl || *x == cu)),
+        ClassItem::Range(a, b) => (*a <= c && c <= *b) || (nocase && ((*a <= cl && cl <= *b) || (*a <= cu && cu <= *b))),
+        ClassItem::Named(n) => {
+            let named = |ch: char| match n.as_str() {
+                "alpha" => if c_locale { ch.is_ascii_alphabetic() } else { ch.is_alphabetic() },
+                "digit" => ch.is_ascii_digit(),
+                "alnum" => if c_locale { ch.is_ascii_alphanumeric() } else { ch.is_alphanumeric() },
+                "upper" => if c_locale { ch.is_ascii_uppercase() } else { ch.is_uppercase() },
+                "lower" => if c_locale { ch.is_ascii_lowercase() } else { ch.is_lowercase() },
+                "space" => if c_locale { ch.is_ascii_whitespace() } else { ch.is_whitespace() },
+                "blank" => ch == ' ' || ch == '\t',
+                "punct" => ch.is_ascii_punctuation(),
+                "xdigit" => ch.is_ascii_hexdigit(),
+                "cntrl" => if c_locale { ch.is_ascii_control() } else { ch.is_control() },
+                "print" => if c_locale { matches!(ch, '\x20'..='\x7e') } else { !ch.is_control() },
+                "graph" => if c_locale { matches!(ch, '\x21'..='\x7e') } else { !ch.is_control() && ch != ' ' },
+                "word" => if c_locale { ch.is_ascii_alphanumeric() || ch == '_' } else { ch.is_alphanumeric() || ch == '_' },
+                "ascii" => ch.is_ascii(),
                 _ => false,
-            },
-        })
-    };
-    let mut m = test(c);
-    if !m && nocase {
-        m = test(c.to_ascii_lowercase()) || test(c.to_ascii_uppercase());
-    }
+            };
+            if matches!(n.as_str(), "upper" | "lower") {
+                named(c)
+            } else {
+                named(c) || (nocase && (named(cl) || named(cu)))
+            }
+        }
+    });
     m != neg
 }
 
@@ -490,6 +498,9 @@ fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool) -> bool {
                 _ => {
                     // '*' zero or more, '+' one or more
                     if *kind == '*' && rmatch(rest, s, nocase, c_locale) {
+                        return true;
+                    }
+                    if *kind == '+' && any_alt(alts, &[], nocase, c_locale) && rmatch(rest, s, nocase, c_locale) {
                         return true;
                     }
                     (1..=s.len()).any(|k| {

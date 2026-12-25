@@ -26,7 +26,7 @@ impl Word {
     /// True if any part of the word was quoted (used for heredoc delimiters, empty-field rules).
     #[allow(dead_code)]
     pub fn has_quotes(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p, WordPart::SQ(_) | WordPart::DQ(_)))
+        self.parts.iter().any(|p| matches!(p, WordPart::SQ(_) | WordPart::DQ(_) | WordPart::ExtQuote(..)))
     }
 }
 
@@ -39,6 +39,9 @@ pub enum WordPart {
     SQ(String),
     /// Double-quoted region.
     DQ(Vec<WordPart>),
+    /// `$'...'` inside a double-quoted parameter expansion (`"${x:-$'...'}"`),
+    /// controlled at runtime by `shopt extquote`: `(raw_literal, decoded_ansi_c)`.
+    ExtQuote(String, String),
     Param(Box<ParamExp>),
     CmdSub(Arc<Program>),
     /// `<(cmd)` (true) / `>(cmd)` (false)
@@ -63,6 +66,7 @@ pub struct ParamExp {
     pub name: String,
     pub sub: Subscript,
     pub op: ParamOp,
+    pub unbraced: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -33,11 +33,56 @@ impl Child {
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.wait_for(INFINITE)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
+        self.wait_inner(true)
+    }
+
+    pub(crate) fn wait_bg(&mut self) -> io::Result<ExitStatus> {
+        self.wait_inner(false)
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.wait_for(0)
+    }
+
+    fn wait_inner(&mut self, kill_on_sig: bool) -> io::Result<ExitStatus> {
+        let process = self.process.as_raw_handle();
+        let sig_evt = if crate::jobs::current().is_none() {
+            super::sig_event_handle()
+        } else {
+            null_mut()
+        };
+        if sig_evt.is_null() {
+            return self.wait_for(INFINITE)?.ok_or_else(|| io::ErrorKind::TimedOut.into());
+        }
+        let handles = [process, sig_evt];
+        loop {
+            match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    check(unsafe { GetExitCodeProcess(process, &mut code) })?;
+                    if let Some(tree) = self.tree.take() {
+                        tree.finish();
+                    }
+                    return Ok(ExitStatus::from_raw(code));
+                }
+                x if x == WAIT_OBJECT_0 + 1 => {
+                    if let Some(sig) = super::peek_unignored_signal() {
+                        if kill_on_sig {
+                            let code = 128 + sig as u32;
+                            if let Some(tree) = self.tree.take() {
+                                tree.terminate_now(code);
+                            } else {
+                                unsafe { TerminateProcess(process, code) };
+                            }
+                            let _ = unsafe { WaitForSingleObject(process, 50) };
+                            return Ok(ExitStatus::from_raw(code));
+                        }
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+                    }
+                }
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
     }
 
     fn wait_for(&mut self, ms: u32) -> io::Result<Option<ExitStatus>> {
@@ -176,9 +221,9 @@ fn unsupported(err: &io::Error) -> bool {
     )
 }
 
-pub(crate) fn spawn(cmd: &Command, io: &Io, kind: CommandKind) -> io::Result<Child> {
+pub(crate) fn spawn(cmd: &Command, io: &Io, kind: CommandKind, keep_desc: Option<bool>) -> io::Result<Child> {
     let launch = command::Launch::new(cmd)?;
-    let tree = CommandTree::prepare(kind)?;
+    let tree = CommandTree::prepare(kind, keep_desc)?;
     let streams = Stdio::new(io)?;
     create(&launch, &streams, tree, false)
 }

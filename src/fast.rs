@@ -112,7 +112,7 @@ fn sed_needs_shell_env(args: &[String]) -> bool {
 pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
     match name {
         "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "tac" | "paste"
-        | "comm" | "nl" | "fold" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
+        | "comm" | "nl" | "fold" | "expand" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
         | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
         | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami"
         | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
@@ -121,6 +121,7 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
         "awk" | "gawk" => !awk_needs_shell_env(args),
         "jq" => !jq_needs_shell_env(args),
         "find" => !find_needs_subprocess(args),
+        "xargs" => crate::applets::xargs::is_inproc_eligible(args),
         _ => false,
     }
 }
@@ -144,6 +145,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "comm" => Some(text::comm_with_locale(args, io, cwd, tz)),
         "nl" => Some(text::nl_with_locale(args, io, cwd, tz == Some("C"))),
         "fold" => Some(text::fold(args, io, cwd)),
+        "expand" => Some(text::expand(args, io, cwd)),
         "join" => Some(text::join_with_locale(args, io, cwd, tz == Some("C"))),
         "split" => Some(text::split(args, io, cwd)),
         "shuf" => Some(text::shuf(args, io, cwd)),
@@ -161,7 +163,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "cp" => Some(fs_ops::cp(args, io, cwd)),
         "mv" => Some(fs_ops::mv(args, io, cwd)),
         "touch" => Some(fs_ops::touch_with_tz(args, io, cwd, tz)),
-        "ls" => Some(fs_ops::ls_with_posix(args, io, cwd, tz == Some("P"))),
+        "ls" => Some(fs_ops::ls_with_ctx(args, io, cwd, tz)),
         "ln" => Some(fs_ops::ln(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
         "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
@@ -191,6 +193,9 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "cmp" => Some(small::cmp_with_locale(args, io, cwd, tz == Some("C"))),
         "find" if !find_needs_subprocess(args) => {
             Some(crate::applets::find::run_inproc_with_ctx(args.to_vec(), io, cwd.to_path_buf(), tz))
+        }
+        "xargs" if crate::applets::xargs::is_inproc_eligible(args) => {
+            Some(crate::applets::xargs::run_inproc(args.to_vec(), io, cwd.to_path_buf()))
         }
         _ => None,
     }
@@ -271,7 +276,15 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
         "sed" | "expr" | "cut" | "nl" | "join" | "cmp" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
-        "ls" | "basename" | "dirname" => {
+        "ls" => {
+            let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
+            let tz = sh.get_exported("TZ", temps).or_else(|| sh.get_str("TZ"));
+            match (posix, tz) {
+                (false, None) => None,
+                (p, t) => Some(format!("{}\0{}", if p { "P" } else { "" }, t.unwrap_or_default())),
+            }
+        }
+        "basename" | "dirname" => {
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
             if posix { Some("P".to_string()) } else { None }
         }
@@ -320,6 +333,13 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                 None
             };
             Some(crate::applets::jq::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev))
+        }
+        "xargs" => {
+            if !temps.is_empty() || !crate::applets::xargs::is_inproc_eligible(args) {
+                None
+            } else {
+                Some(crate::applets::xargs::run_inproc(args.to_vec(), io, sh.cwd.clone()))
+            }
         }
         name => {
             let ctx = applet_ctx(sh, name, temps);

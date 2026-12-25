@@ -248,7 +248,7 @@ fn bugfix_regressions() {
 
     // sed in-process + error handling (no panic on unknown command)
     assert_eq!(out("printf 'a/b\\nc/d\\n' | sed -E 's#([a-z])/([a-z])#\\2:\\1#g'"), "b:a\nd:c\n");
-    assert_ne!(run("echo x | sed 'v'").1, 0);
+    assert_ne!(run("echo x | sed 'j'").1, 0);
 
     // Coreutils in-process smoke tests
     assert_eq!(out("printf 'b\\na\\nb\\n' | sort | uniq -c | tr -s ' '"), " 1 a\n 2 b\n");
@@ -1073,9 +1073,8 @@ fn upstream_and_downstream_compat_regressions() {
     std::fs::write(td.join("fdir/keep.txt"), "hi").unwrap();
     std::fs::write(td.join("fdir/sub/inner.txt"), "yo").unwrap();
     for pred in [
-        "-perm 644", "-user root", "-group root", "-uid 0", "-gid 0",
-        "-links 1", "-inum 1", "-fstype ext4", "-readable", "-writable",
-        "-executable", "-ls", "-fprint out.txt",
+        "-user root", "-group root", "-uid 0", "-gid 0",
+        "-links 1", "-inum 1", "-fstype ext4", "-ls", "-fprint out.txt",
     ] {
         let (_, _, rc) = run_with_err(&format!("find fdir {} -delete", pred), &td);
         assert_ne!(rc, 0, "find {} must fail instead of acting as True", pred);
@@ -1200,6 +1199,8 @@ fn upstream_and_downstream_compat_regressions() {
     assert_eq!(rc, 0);
     assert_eq!(String::from_utf8_lossy(&o), "'old_hard.txt' => 'old.txt'\n");
     let (_, _, rc) = run_with_err("ls --time-style=iso fdir", &td);
+    assert_eq!(rc, 0);
+    let (_, _, rc) = run_with_err("ls --time-style=bogus fdir", &td);
     assert_eq!(rc, 2);
     let (_, _, rc) = run_with_err("ls -i fdir", &td);
     assert_eq!(rc, 2);

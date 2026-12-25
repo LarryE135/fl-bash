@@ -182,6 +182,105 @@ pub fn to_native(s: &str) -> String {
     posix_to_native_w(&decoded, IS_WIN, None)
 }
 
+/// Decode shell raw-byte tunnel sentinels (Windows CP936/system codepage & escaped PUA-B)
+/// once without rewriting POSIX drive prefixes (`/c/...`, `/tmp/...`).
+/// Strings returned by `decode_path` must NOT be passed back to `path::resolve` (which would
+/// interpret literal PUA-B as raw bytes); use `resolve_decoded` or `Path::join` instead.
+pub fn decode_path(s: &str) -> Cow<'_, str> {
+    decode_native_path(s)
+}
+
+/// Resolve an already-decoded (non-tunneled) path string against `cwd`.
+pub fn resolve_decoded(cwd: &Path, decoded: &str) -> PathBuf {
+    let n = posix_to_native_w(decoded, IS_WIN, None);
+    resolve_native(cwd, &n)
+}
+
+/// Decode a shell-tunneled path string to raw bytes and normalize Windows `\` path separators
+/// to `/` without splitting Windows DBCS trail byte `0x5C` (such as GBK `0x81 0x5C` = `乗`).
+pub fn raw_path_with_slashes(s: &str) -> Vec<u8> {
+    let raw = crate::shell::decode_raw_bytes(s);
+    if !IS_WIN {
+        return raw.into_owned();
+    }
+    if !crate::shell::has_raw_bytes(s) {
+        let mut v = raw.into_owned();
+        for b in &mut v {
+            if *b == b'\\' {
+                *b = b'/';
+            }
+        }
+        return v;
+    }
+    #[cfg(windows)]
+    {
+        let (cps, n_cps) = system_codepages();
+        let cps = &cps[..n_cps];
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] >= 0x80
+                && i + 1 < raw.len()
+                && cps.iter().any(|&cp| {
+                    decode_bytes_with_codepage(cp, &raw[i..i + 2])
+                        .is_some_and(|u| u.chars().count() == 1)
+                })
+            {
+                out.push(raw[i]);
+                out.push(raw[i + 1]);
+                i += 2;
+            } else if raw[i] == b'\\' {
+                out.push(b'/');
+                i += 1;
+            } else {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+/// Join a shell-tunneled relative filename/subpath onto an already-resolved directory `dir`,
+/// decoding CP936 bytes (with multi-codepage existence probing on Windows) and unescaping PUA-B.
+pub fn join_raw(dir: &Path, rel: &str) -> PathBuf {
+    if !crate::shell::has_raw_tunnel(rel) {
+        return dir.join(rel);
+    }
+    if !crate::shell::has_raw_bytes(rel) {
+        let raw = crate::shell::decode_raw_bytes(rel);
+        return match std::str::from_utf8(&raw) {
+            Ok(u) => dir.join(u),
+            Err(_) => dir.join(rel),
+        };
+    }
+    #[cfg(windows)]
+    {
+        let (cps, n_cps) = system_codepages();
+        let cps = &cps[..n_cps];
+        let mut first_valid: Option<PathBuf> = None;
+        for &cp in cps {
+            if let Some(dec) = decode_segments_with_codepage(cp, rel) {
+                let cand = dir.join(&dec);
+                if cps.len() <= 1 || std::fs::symlink_metadata(&cand).is_ok() {
+                    return cand;
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(cand);
+                }
+            }
+        }
+        if let Some(p) = first_valid {
+            return p;
+        }
+    }
+    dir.join(rel)
+}
+
 pub fn to_posix(p: &Path) -> String {
     native_to_posix_w(&p.to_string_lossy(), IS_WIN)
 }
@@ -258,20 +357,67 @@ pub fn resolve(cwd: &Path, s: &str) -> PathBuf {
     resolve_native(cwd, &n)
 }
 
+fn looks_posix_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/')
+        || s == "/dev/null"
+        || s == "/tmp"
+        || s.starts_with("/tmp/")
+}
+
+fn convert_path_list_w(s: &str, win: bool, tmp: Option<&str>) -> Option<String> {
+    if !win || !s.contains(':') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    for seg in s.split(':') {
+        if seg.is_empty() || !looks_posix_path(seg) {
+            return None;
+        }
+        if count > 0 {
+            out.push(';');
+        }
+        out.push_str(&posix_to_native_w(seg, win, tmp));
+        count += 1;
+    }
+    (count >= 2).then_some(out)
+}
+
+/// True when MSYS-style path conversion is disabled by `MSYS_NO_PATHCONV` or `MSYS2_ARG_CONV_EXCL`.
+pub fn arg_conv_excluded(arg: &str, no_pathconv: bool, excl: Option<&str>) -> bool {
+    if no_pathconv {
+        return true;
+    }
+    if let Some(ex) = excl {
+        for pat in ex.split(';') {
+            if pat.is_empty() {
+                continue;
+            }
+            if pat == "*" || arg.starts_with(pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when an env value for `MSYS_NO_PATHCONV` disables POSIX-to-Windows conversion.
+pub fn is_no_pathconv(val: Option<&str>) -> bool {
+    matches!(val, Some(v) if !v.is_empty() && v != "0")
+}
+
 /// Convert command arguments for a native Windows program: only args that clearly
-/// are POSIX drive paths (or `--opt=/c/...`) are converted, everything else is passed as is.
+/// are POSIX drive paths, colon-separated POSIX drive path lists (`/c/a:/d/b`), or
+/// `--opt=/c/...` are converted; everything else is passed as is.
 fn convert_arg_w(a: &str, win: bool, tmp: Option<&str>) -> String {
     if !win {
         return a.to_string();
     }
-    let looks = |s: &str| {
-        let b = s.as_bytes();
-        (b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/')
-            || s == "/dev/null"
-            || s == "/tmp"
-            || s.starts_with("/tmp/")
-    };
-    if looks(a) {
+    if let Some(list) = convert_path_list_w(a, win, tmp) {
+        return list;
+    }
+    if !a.contains(':') && looks_posix_path(a) {
         return posix_to_native_w(a, win, tmp);
     }
     // MSYS convention: `cmd //c dir` -> `/c`; a leading double slash escapes the conversion
@@ -281,7 +427,10 @@ fn convert_arg_w(a: &str, win: bool, tmp: Option<&str>) -> String {
     if a.starts_with('-') {
         if let Some(eq) = a.find('=') {
             let (k, v) = a.split_at(eq + 1);
-            if looks(v) {
+            if let Some(list) = convert_path_list_w(v, win, tmp) {
+                return format!("{}{}", k, list);
+            }
+            if !v.contains(':') && looks_posix_path(v) {
                 return format!("{}{}", k, posix_to_native_w(v, win, tmp));
             }
         }
@@ -289,11 +438,40 @@ fn convert_arg_w(a: &str, win: bool, tmp: Option<&str>) -> String {
     a.to_string()
 }
 
-pub fn convert_arg(a: &str) -> String {
-    if !IS_WIN {
+pub fn convert_arg_with_env(a: &str, no_pathconv: bool, excl: Option<&str>) -> String {
+    if !IS_WIN || arg_conv_excluded(a, no_pathconv, excl) {
         return a.to_string();
     }
     convert_arg_w(a, true, None)
+}
+
+/// Strictly convert POSIX drive/tmp paths (and colon-separated lists of them) inside an
+/// environment variable value passed to an external native Windows program.
+pub fn convert_env_val_with_env(k: &str, v: &str, no_pathconv: bool, excl: Option<&str>) -> String {
+    if !IS_WIN || no_pathconv || v.is_empty() || arg_conv_excluded(v, false, excl) {
+        return v.to_string();
+    }
+    if k.eq_ignore_ascii_case("PATH")
+        || k.eq_ignore_ascii_case("PWD")
+        || k.eq_ignore_ascii_case("OLDPWD")
+        || k.eq_ignore_ascii_case("HOME")
+        || k.eq_ignore_ascii_case("SHLVL")
+        || k.eq_ignore_ascii_case("TERM")
+        || k.eq_ignore_ascii_case("TZ")
+        || k.eq_ignore_ascii_case("LANG")
+        || k.to_ascii_uppercase().starts_with("LC_")
+        || k.to_ascii_uppercase().starts_with("MSYS")
+        || k.to_ascii_uppercase().starts_with("FLASH_SH_")
+    {
+        return v.to_string();
+    }
+    if let Some(list) = convert_path_list_w(v, true, None) {
+        return list;
+    }
+    if !v.contains(':') && looks_posix_path(v) {
+        return posix_to_native_w(v, true, None);
+    }
+    v.to_string()
 }
 
 /// Logical path normalisation: removes `.` and resolves `..` textually (like `cd` without -P).
@@ -350,6 +528,13 @@ mod tests {
         assert_eq!(convert_arg_w("/?", true, t), "/?");
         assert_eq!(convert_arg_w("s/a/b/", true, t), "s/a/b/");
         assert_eq!(convert_arg_w("/c/x", false, t), "/c/x");
+        assert_eq!(convert_arg_w("/c/a:/d/b", true, t), r"C:\a;D:\b");
+        assert_eq!(convert_arg_w("--path=/c/a:/d/b", true, t), r"--path=C:\a;D:\b");
+        assert_eq!(convert_arg_w("/c/src:/app", true, t), "/c/src:/app");
+        assert!(arg_conv_excluded("/c/a", true, None));
+        assert!(arg_conv_excluded("/c/a", false, Some("*")));
+        assert!(arg_conv_excluded("/c/a", false, Some("/d;/c")));
+        assert!(!arg_conv_excluded("/c/a", false, Some("/d")));
     }
     #[test]
     fn norm() {

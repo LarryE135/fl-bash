@@ -334,7 +334,7 @@ pub(crate) fn resolve_tz_at(tz: Option<&str>, utc: bool, unix_secs: i64) -> (i64
         return (0, "UTC".into(), None);
     }
     let Some(raw) = tz else {
-        let (o, n) = local_tz_offset();
+        let (o, n) = local_tz_offset_at(unix_secs);
         return (o, n, None);
     };
     let t = raw.trim().strip_prefix(':').unwrap_or(raw.trim());
@@ -355,13 +355,15 @@ pub(crate) fn resolve_tz_at(tz: Option<&str>, utc: bool, unix_secs: i64) -> (i64
 }
 
 #[cfg(windows)]
-fn local_tz_offset() -> (i64, String) {
+fn local_tz_offset_at(unix_secs: i64) -> (i64, String) {
     #[repr(C)]
+    #[allow(dead_code)]
     struct SystemTimeW {
         year: u16, month: u16, dow: u16, day: u16,
         hour: u16, minute: u16, second: u16, ms: u16,
     }
     #[repr(C)]
+    #[allow(dead_code)]
     struct TzInfo {
         bias: i32,
         std_name: [u16; 32],
@@ -373,8 +375,59 @@ fn local_tz_offset() -> (i64, String) {
     }
     extern "system" {
         fn GetTimeZoneInformation(lp: *mut TzInfo) -> u32;
+        fn GetTimeZoneInformationForYear(
+            w_year: u16,
+            pdtzi: *const std::ffi::c_void,
+            ptzi: *mut TzInfo,
+        ) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            lp_tzi: *const TzInfo,
+            lp_utc: *const SystemTimeW,
+            lp_local: *mut SystemTimeW,
+        ) -> i32;
     }
+    let fmt_name = |east: i64| -> String {
+        if east == 0 {
+            "UTC".into()
+        } else {
+            let s = if east >= 0 { '+' } else { '-' };
+            let a = east.unsigned_abs();
+            format!("UTC{}{:02}{:02}", s, a / 3600, (a % 3600) / 60)
+        }
+    };
     unsafe {
+        let days = unix_secs.div_euclid(86400);
+        let rem = unix_secs.rem_euclid(86400);
+        let (y, m, d) = civil_from_days(days);
+        if (1601..=9999).contains(&y) {
+            let utc_st = SystemTimeW {
+                year: y as u16,
+                month: m as u16,
+                dow: weekday_sun0(days) as u16,
+                day: d as u16,
+                hour: (rem / 3600) as u16,
+                minute: ((rem % 3600) / 60) as u16,
+                second: (rem % 60) as u16,
+                ms: 0,
+            };
+            let mut tzi: TzInfo = std::mem::zeroed();
+            let tzi_ptr = if GetTimeZoneInformationForYear(utc_st.year, std::ptr::null(), &mut tzi) != 0 {
+                &tzi as *const TzInfo
+            } else {
+                std::ptr::null()
+            };
+            let mut local_st: SystemTimeW = std::mem::zeroed();
+            if SystemTimeToTzSpecificLocalTime(tzi_ptr, &utc_st, &mut local_st) != 0 {
+                let local_days = days_from_civil(local_st.year as i64, local_st.month as u32, local_st.day as u32);
+                let local_epoch = local_days * 86400
+                    + (local_st.hour as i64) * 3600
+                    + (local_st.minute as i64) * 60
+                    + (local_st.second as i64);
+                let east = local_epoch - unix_secs;
+                return (east, fmt_name(east));
+            }
+        }
+        // Fallback outside Win32 SYSTEMTIME year range (1601..=9999) or API error
         let mut tzi: TzInfo = std::mem::zeroed();
         let kind = GetTimeZoneInformation(&mut tzi);
         let bias_min = match kind {
@@ -384,30 +437,37 @@ fn local_tz_offset() -> (i64, String) {
         };
         // Windows bias is UTC = local + bias => offset east = -bias
         let east = -(bias_min as i64) * 60;
-        let name = if east == 0 {
-            "UTC".into()
-        } else {
-            let s = if east >= 0 { '+' } else { '-' };
-            let a = east.unsigned_abs();
-            format!("UTC{}{:02}{:02}", s, a / 3600, (a % 3600) / 60)
-        };
-        (east, name)
+        (east, fmt_name(east))
     }
 }
 
 #[cfg(not(windows))]
-fn local_tz_offset() -> (i64, String) {
+fn local_tz_offset_at(unix_secs: i64) -> (i64, String) {
     unsafe {
+        if let Ok(t) = libc::time_t::try_from(unix_secs) {
+            let mut tm: libc::tm = std::mem::zeroed();
+            if !libc::localtime_r(&t, &mut tm).is_null() {
+                let off = tm.tm_gmtoff as i64;
+                let name = if !tm.tm_zone.is_null() {
+                    std::ffi::CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned()
+                } else {
+                    "UTC".into()
+                };
+                return (off, name);
+            }
+        }
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        let off = tm.tm_gmtoff as i64;
-        let name = if !tm.tm_zone.is_null() {
-            std::ffi::CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned()
-        } else {
-            "UTC".into()
-        };
-        (off, name)
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            let off = tm.tm_gmtoff as i64;
+            let name = if !tm.tm_zone.is_null() {
+                std::ffi::CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned()
+            } else {
+                "UTC".into()
+            };
+            return (off, name);
+        }
+        (0, "UTC".into())
     }
 }
 
@@ -449,20 +509,215 @@ fn is_signed_rel_tok(toks: &[String], idx: usize) -> bool {
         && is_rel_unit(&toks[idx + 1])
 }
 
+fn parse_month_name(tok: &str) -> Option<u32> {
+    let lo = tok.trim_end_matches(',').trim_end_matches('.').to_ascii_lowercase();
+    match lo.as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn is_weekday_prefix(tok: &str) -> bool {
+    parse_weekday_name(tok.trim_end_matches(',').trim_end_matches('.')).is_some()
+}
+
 fn parse_iso_date_tok(tok: &str) -> Option<(i64, u32, u32)> {
-    let norm = tok.replace('/', "-");
-    let dparts: Vec<&str> = norm.split('-').collect();
-    if dparts.len() != 3 || dparts[0].len() < 4 || !dparts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+    // Compact 8-digit YYYYMMDD
+    if tok.len() == 8 && tok.bytes().all(|b| b.is_ascii_digit()) {
+        let y = tok[0..4].parse::<i64>().ok()?;
+        let m = tok[4..6].parse::<u32>().ok()?;
+        let d = tok[6..8].parse::<u32>().ok()?;
+        if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
+            return Some((y, m, d));
+        }
         return None;
     }
-    let y = dparts[0].parse::<i64>().ok()?;
-    let m = dparts[1].parse::<u32>().ok()?;
-    let d = dparts[2].parse::<u32>().ok()?;
-    if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
-        Some((y, m, d))
-    } else {
-        None
+    // MM/DD/YYYY (slash-separated US form)
+    if tok.contains('/') && !tok.contains('-') {
+        let sp: Vec<&str> = tok.split('/').collect();
+        if sp.len() == 3
+            && sp[0].len() <= 2
+            && sp[1].len() <= 2
+            && sp[2].len() == 4
+            && sp.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let m = sp[0].parse::<u32>().ok()?;
+            let d = sp[1].parse::<u32>().ok()?;
+            let y = sp[2].parse::<i64>().ok()?;
+            if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
+                return Some((y, m, d));
+            }
+            return None;
+        }
     }
+    let norm = tok.replace('/', "-");
+    let dparts: Vec<&str> = norm.split('-').collect();
+    if dparts.len() != 3 || dparts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    // Numeric YYYY-MM-DD / YYYY/MM/DD
+    if dparts[0].len() >= 4 && dparts.iter().all(|p| all_digits(p)) {
+        let y = dparts[0].parse::<i64>().ok()?;
+        let m = dparts[1].parse::<u32>().ok()?;
+        let d = dparts[2].parse::<u32>().ok()?;
+        if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
+            return Some((y, m, d));
+        }
+        return None;
+    }
+    // Hyphenated named month forms: DD-Mon-YYYY, YYYY-Mon-DD, Mon-DD-YYYY
+    if let Some(m) = parse_month_name(dparts[1]) {
+        if all_digits(dparts[0]) && dparts[0].len() <= 2 && all_digits(dparts[2]) && dparts[2].len() >= 4 {
+            let d = dparts[0].parse::<u32>().ok()?;
+            let y = dparts[2].parse::<i64>().ok()?;
+            if d >= 1 && d <= days_in_month(y, m) {
+                return Some((y, m, d));
+            }
+            return None;
+        }
+        if all_digits(dparts[0]) && dparts[0].len() >= 4 && all_digits(dparts[2]) && dparts[2].len() <= 2 {
+            let y = dparts[0].parse::<i64>().ok()?;
+            let d = dparts[2].parse::<u32>().ok()?;
+            if d >= 1 && d <= days_in_month(y, m) {
+                return Some((y, m, d));
+            }
+            return None;
+        }
+    } else if let Some(m) = parse_month_name(dparts[0]) {
+        if all_digits(dparts[1]) && dparts[1].len() <= 2 && all_digits(dparts[2]) && dparts[2].len() >= 4 {
+            let d = dparts[1].parse::<u32>().ok()?;
+            let y = dparts[2].parse::<i64>().ok()?;
+            if d >= 1 && d <= days_in_month(y, m) {
+                return Some((y, m, d));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+struct ParsedNamedDate {
+    y: i64,
+    m: u32,
+    d: u32,
+    time: Option<(i64, i64, i64, u32)>,
+    explicit_off: Option<i64>,
+    next_idx: usize,
+}
+
+fn parse_year_tok(toks: &[String], k: usize) -> Option<i64> {
+    let s = toks.get(k)?.trim_end_matches(',');
+    if s.len() < 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if toks.get(k + 1).is_some_and(|nxt| is_rel_unit(nxt)) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Parse English named-month date forms (with optional weekday prefix, time, TZ, and year):
+/// - `Dec 23 2026`, `Dec 23, 2026`, `December 23 2026`, `Dec 23,2026`
+/// - `23 Dec 2026`, `Wed, 23 Dec 2026 14:30:00 +0000`
+/// - `Dec 23 14:30:00 2026`, `Wed Dec 23 14:30:00 2026`, `Wed Dec 23 14:30:00 UTC 2026`
+/// - `Dec 23`, `23 Dec` (uses `default_year`, 00:00:00)
+/// - `Wed, 23-Dec-2026`
+/// Returns `Err(())` when a month+day form was recognized but has an invalid calendar day.
+fn parse_named_date_toks(toks: &[String], start: usize, default_year: i64) -> Result<Option<ParsedNamedDate>, ()> {
+    let mut i = start;
+    if i < toks.len() && is_weekday_prefix(&toks[i]) {
+        i += 1;
+        if i < toks.len() {
+            if let Some((y, m, d)) = parse_iso_date_tok(toks[i].trim_end_matches(',')) {
+                return Ok(Some(ParsedNamedDate { y, m, d, time: None, explicit_off: None, next_idx: i + 1 }));
+            }
+        }
+    }
+    if i + 2 > toks.len() {
+        return Ok(None);
+    }
+    let t0_raw = toks[i].as_str();
+    let t1_raw = toks[i + 1].as_str();
+    let t0 = t0_raw.trim_end_matches(',');
+    let t1 = t1_raw.trim_end_matches(',');
+
+    let (m, d, inline_year, mut k): (u32, u32, Option<i64>, usize) = if let Some(mo) = parse_month_name(t0) {
+        if let Some((ds, ys)) = t1_raw.split_once(',') {
+            if !ds.is_empty()
+                && ds.bytes().all(|b| b.is_ascii_digit())
+                && ys.len() >= 4
+                && ys.bytes().all(|b| b.is_ascii_digit())
+            {
+                let d = ds.parse::<u32>().map_err(|_| ())?;
+                let y = ys.parse::<i64>().map_err(|_| ())?;
+                (mo, d, Some(y), i + 2)
+            } else if !t1.is_empty() && t1.bytes().all(|b| b.is_ascii_digit()) {
+                let d = t1.parse::<u32>().map_err(|_| ())?;
+                (mo, d, None, i + 2)
+            } else {
+                return Ok(None);
+            }
+        } else if !t1.is_empty() && t1.bytes().all(|b| b.is_ascii_digit()) {
+            let d = t1.parse::<u32>().map_err(|_| ())?;
+            (mo, d, None, i + 2)
+        } else {
+            return Ok(None);
+        }
+    } else if let Some(mo) = parse_month_name(t1) {
+        if !t0.is_empty() && t0.bytes().all(|b| b.is_ascii_digit()) {
+            let d = t0.parse::<u32>().map_err(|_| ())?;
+            (mo, d, None, i + 2)
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let mut y_opt = inline_year;
+    let mut time_opt: Option<(i64, i64, i64, u32)> = None;
+    let mut explicit_off: Option<i64> = None;
+
+    if y_opt.is_none() {
+        if let Some(yy) = parse_year_tok(toks, k) {
+            y_opt = Some(yy);
+            k += 1;
+        } else if k < toks.len() {
+            if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[k]) {
+                time_opt = Some((hh, mi, sc, nss));
+                explicit_off = eoff;
+                k += 1;
+                if explicit_off.is_none() && k < toks.len() && !is_signed_rel_tok(toks, k) {
+                    if let Some(eo) = parse_tz_offset_tok(&toks[k]) {
+                        explicit_off = Some(eo);
+                        k += 1;
+                    }
+                }
+                if let Some(yy) = parse_year_tok(toks, k) {
+                    y_opt = Some(yy);
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    let y = y_opt.unwrap_or(default_year);
+    if d < 1 || d > days_in_month(y, m) {
+        return Err(());
+    }
+    Ok(Some(ParsedNamedDate { y, m, d, time: time_opt, explicit_off, next_idx: k }))
 }
 
 /// Parse HH:MM[:SS][.frac][Z|±HH[:]MM] -> (h, min, sec, ns, explicit_tz_off)
@@ -516,13 +771,41 @@ fn parse_time_tok(tok: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
 }
 
 fn parse_tz_offset_tok(tok: &str) -> Option<i64> {
-    if tok.eq_ignore_ascii_case("UTC") || tok.eq_ignore_ascii_case("GMT") || tok == "Z" {
-        return Some(0);
+    let up = tok.to_ascii_uppercase();
+    match up.as_str() {
+        "UTC" | "GMT" | "Z" => return Some(0),
+        "EST" => return Some(-5 * 3600),
+        "EDT" => return Some(-4 * 3600),
+        "CST" => return Some(-6 * 3600),
+        "CDT" => return Some(-5 * 3600),
+        "MST" => return Some(-7 * 3600),
+        "MDT" => return Some(-6 * 3600),
+        "PST" => return Some(-8 * 3600),
+        "PDT" => return Some(-7 * 3600),
+        "AKST" => return Some(-9 * 3600),
+        "AKDT" => return Some(-8 * 3600),
+        "HST" => return Some(-10 * 3600),
+        "CET" | "BST" | "WEST" | "WAT" => return Some(3600),
+        "CEST" | "EET" | "SAST" => return Some(2 * 3600),
+        "EEST" | "MSK" => return Some(3 * 3600),
+        "IST" => return Some(5 * 3600 + 1800),
+        "HKT" | "SGT" => return Some(8 * 3600),
+        "JST" | "KST" => return Some(9 * 3600),
+        "AEST" => return Some(10 * 3600),
+        "AEDT" => return Some(11 * 3600),
+        "NZST" => return Some(12 * 3600),
+        "NZDT" => return Some(13 * 3600),
+        _ => {}
     }
-    let b = tok.as_bytes();
+    let off_tok = up
+        .strip_prefix("UTC")
+        .or_else(|| up.strip_prefix("GMT"))
+        .filter(|r| r.starts_with('+') || r.starts_with('-'))
+        .unwrap_or(tok);
+    let b = off_tok.as_bytes();
     if b.len() >= 3 && (b[0] == b'+' || b[0] == b'-') {
         let sign = if b[0] == b'+' { 1i64 } else { -1 };
-        let z = tok[1..].replace(':', "");
+        let z = off_tok[1..].replace(':', "");
         if (z.len() == 2 || z.len() == 4) && z.bytes().all(|c| c.is_ascii_digit()) {
             let zh = z[..2].parse::<i64>().ok()?;
             let zm = if z.len() == 4 { z[2..4].parse::<i64>().ok()? } else { 0 };
@@ -583,7 +866,8 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     if s.is_empty() {
         let local_days = (now_s + init_off).div_euclid(86400);
         let wall = local_days * 86400;
-        let off = resolve_off(wall - init_off);
+        let off1 = resolve_off(wall - init_off);
+        let off = resolve_off(wall - off1);
         return Ok((wall - off, 0));
     }
 
@@ -651,19 +935,35 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         }
     }
 
-    // 1. Optional leading explicit ISO date / time / keyword
+    // 1. Optional leading explicit ISO / named / RFC-2822 date / time / keyword
     if idx < toks.len() {
-        if let Some((yy, mm, dd)) = parse_iso_date_tok(&toks[idx]) {
-            y = yy;
-            m = mm as i64;
-            d = dd as i64;
-            h = 0;
-            min = 0;
-            sec = 0;
-            ns = 0;
+        let parsed_base = if let Some((yy, mm, dd)) = parse_iso_date_tok(&toks[idx]) {
+            Some(ParsedNamedDate { y: yy, m: mm, d: dd, time: None, explicit_off: None, next_idx: idx + 1 })
+        } else {
+            parse_named_date_toks(&toks, idx, now_y).map_err(|_| bad_date())?
+        };
+        if let Some(pb) = parsed_base {
+            y = pb.y;
+            m = pb.m as i64;
+            d = pb.d as i64;
+            if let Some((hh, mi, sc, nss)) = pb.time {
+                h = hh;
+                min = mi;
+                sec = sc;
+                ns = nss;
+                has_base_time = true;
+            } else {
+                h = 0;
+                min = 0;
+                sec = 0;
+                ns = 0;
+            }
+            if let Some(eo) = pb.explicit_off {
+                explicit_off = Some(eo);
+            }
             has_base_date = true;
-            idx += 1;
-            if idx < toks.len() {
+            idx = pb.next_idx;
+            if !has_base_time && idx < toks.len() {
                 if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
                     h = hh;
                     min = mi;
@@ -674,7 +974,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
                     idx += 1;
                 }
             }
-            if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
+            if explicit_off.is_none() && idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
                 if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
                     explicit_off = Some(eo);
                     idx += 1;
@@ -921,10 +1221,33 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
         let spec_start = i;
         i += 1;
         let mut pad: Option<char> = None;
-        while i < cs.len() && matches!(cs[i], '-' | '_' | '0') {
-            pad = Some(cs[i]);
+        let mut upper = false;
+        let mut swap_case = false;
+        while i < cs.len() && matches!(cs[i], '-' | '_' | '0' | '^' | '#') {
+            match cs[i] {
+                '^' => upper = true,
+                '#' => swap_case = true,
+                c => pad = Some(c),
+            }
             i += 1;
         }
+        let push_case = |out: &mut String, s: &str, up: bool, sw: bool| {
+            if up {
+                out.push_str(&s.to_ascii_uppercase());
+            } else if sw {
+                for ch in s.chars() {
+                    if ch.is_ascii_uppercase() {
+                        out.push(ch.to_ascii_lowercase());
+                    } else if ch.is_ascii_lowercase() {
+                        out.push(ch.to_ascii_uppercase());
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            } else {
+                out.push_str(s);
+            }
+        };
         let mut explicit_width: Option<usize> = None;
         if i < cs.len() && cs[i].is_ascii_digit() {
             let mut w = 0usize;
@@ -977,12 +1300,13 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 }
             }
             's' => push_date_num(&mut out, unix_secs, 1, explicit_width, pad, if explicit_width.is_some() || pad.is_some() { '0' } else { '-' }),
-            'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
-            'P' => out.push_str(if hour < 12 { "am" } else { "pm" }),
-            'a' => out.push_str(DAYS_SHORT[wday as usize]),
-            'A' => out.push_str(DAYS_LONG[wday as usize]),
-            'b' | 'h' => out.push_str(MON_SHORT[(m - 1) as usize]),
-            'B' => out.push_str(MON_LONG[(m - 1) as usize]),
+            'p' => push_case(&mut out, if hour < 12 { "AM" } else { "PM" }, upper, swap_case),
+            'P' => push_case(&mut out, if hour < 12 { "am" } else { "pm" }, upper, swap_case),
+            'a' => push_case(&mut out, DAYS_SHORT[wday as usize], upper, swap_case),
+            'A' => push_case(&mut out, DAYS_LONG[wday as usize], upper, swap_case),
+            'b' | 'h' => push_case(&mut out, MON_SHORT[(m - 1) as usize], upper, swap_case),
+            'B' => push_case(&mut out, MON_LONG[(m - 1) as usize], upper, swap_case),
+            'q' => push_date_num(&mut out, ((m - 1) / 3 + 1) as i64, 1, explicit_width, pad, '0'),
             'w' => push_date_num(&mut out, wday as i64, 1, None, Some('-'), '0'),
             'u' => push_date_num(&mut out, (if wday == 0 { 7 } else { wday }) as i64, 1, None, Some('-'), '0'),
             'j' => push_date_num(&mut out, doy as i64, 3, explicit_width, pad, '0'),
@@ -1033,7 +1357,7 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 let a = off.unsigned_abs();
                 let _ = write!(out, "{}{:02}{:02}", sign, a / 3600, (a % 3600) / 60);
             }
-            'Z' => out.push_str(tz_name),
+            'Z' => push_case(&mut out, tz_name, upper, swap_case),
             'c' => {
                 use std::fmt::Write;
                 let _ = write!(
@@ -1071,80 +1395,210 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
     let mut rfile: Option<String> = None;
     let mut ffile: Option<String> = None;
     let mut fmt: Option<String> = None;
+    let mut saw_pos_fmt = false;
+    let mut done = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if let Some(f) = a.strip_prefix('+') {
-            fmt = Some(f.to_string());
-        } else if a == "-u" || a == "--utc" || a == "--universal" {
-            utc = true;
-        } else if a == "-d" || a == "--date" {
+        if !done && a == "--" {
+            done = true;
             i += 1;
-            dspec = args.get(i).cloned();
-        } else if let Some(v) = a.strip_prefix("--date=").or_else(|| a.strip_prefix("-d")) {
-            dspec = Some(v.to_string());
-        } else if a == "-f" || a == "--file" {
-            i += 1;
-            match args.get(i) {
-                Some(s) => ffile = Some(s.clone()),
-                None => {
-                    crate::applets::err_opt_arg(io, "date", a);
-                    return 1;
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--file=").or_else(|| a.strip_prefix("-f")) {
-            ffile = Some(v.to_string());
-        } else if a == "-r" || a == "--reference" {
-            i += 1;
-            rfile = args.get(i).cloned();
-        } else if let Some(v) = a.strip_prefix("--reference=").or_else(|| a.strip_prefix("-r")) {
-            rfile = Some(v.to_string());
-        } else if a == "-R" || a == "--rfc-email" || a == "--rfc-2822" {
-            fmt = Some("%a, %d %b %Y %H:%M:%S %z".into());
-        } else if a == "--rfc-3339" || a.starts_with("--rfc-3339=") {
-            let v = if let Some(v) = a.strip_prefix("--rfc-3339=") {
-                v
-            } else {
+            continue;
+        }
+        if !done && a.starts_with('-') && a.len() > 1 {
+            if a == "--utc" || a == "--universal" {
+                utc = true;
+            } else if a == "--date" {
                 i += 1;
                 match args.get(i) {
-                    Some(s) => s.as_str(),
+                    Some(s) => dspec = Some(s.clone()),
                     None => {
-                        crate::applets::err_opt_arg(io, "date", "--rfc-3339");
+                        crate::applets::err_opt_arg(io, "date", a);
                         return 1;
                     }
                 }
-            };
-            fmt = Some(match v {
-                "date" => "%Y-%m-%d",
-                "seconds" => "%Y-%m-%d %H:%M:%S%:z",
-                "ns" => "%Y-%m-%d %H:%M:%S.%N%:z",
-                _ => {
-                    crate::applets::err_arg_for(io, "date", &(v), "--rfc-3339");
+            } else if let Some(v) = a.strip_prefix("--date=") {
+                dspec = Some(v.to_string());
+            } else if a == "--file" {
+                i += 1;
+                match args.get(i) {
+                    Some(s) => ffile = Some(s.clone()),
+                    None => {
+                        crate::applets::err_opt_arg(io, "date", a);
+                        return 1;
+                    }
+                }
+            } else if let Some(v) = a.strip_prefix("--file=") {
+                ffile = Some(v.to_string());
+            } else if a == "--reference" {
+                i += 1;
+                match args.get(i) {
+                    Some(s) => rfile = Some(s.clone()),
+                    None => {
+                        crate::applets::err_opt_arg(io, "date", a);
+                        return 1;
+                    }
+                }
+            } else if let Some(v) = a.strip_prefix("--reference=") {
+                rfile = Some(v.to_string());
+            } else if a == "--rfc-email" || a == "--rfc-2822" {
+                if fmt.is_some() {
+                    io.err("date: multiple output formats specified\n");
                     return 1;
                 }
-            }.into());
-        } else if a == "-I" || a == "--iso-8601" {
-            fmt = Some("%Y-%m-%d".into());
-        } else if let Some(v) = a.strip_prefix("--iso-8601=").or_else(|| a.strip_prefix("-I")) {
-            fmt = Some(match v {
-                "date" => "%Y-%m-%d",
-                "hours" => "%Y-%m-%dT%H%:z",
-                "minutes" => "%Y-%m-%dT%H:%M%:z",
-                "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
-                "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z",
-                _ => {
-                    crate::applets::err_arg_for(io, "date", &(v), "--iso-8601");
+                fmt = Some("%a, %d %b %Y %H:%M:%S %z".into());
+            } else if a == "--rfc-3339" || a.starts_with("--rfc-3339=") {
+                let v = if let Some(v) = a.strip_prefix("--rfc-3339=") {
+                    v
+                } else {
+                    i += 1;
+                    match args.get(i) {
+                        Some(s) => s.as_str(),
+                        None => {
+                            crate::applets::err_opt_arg(io, "date", "--rfc-3339");
+                            return 1;
+                        }
+                    }
+                };
+                if fmt.is_some() {
+                    io.err("date: multiple output formats specified\n");
                     return 1;
                 }
-            }.into());
-        } else if a == "--help" {
-            io.out("Usage: date [-u] [-d STRING] [-f FILE] [-r FILE] [+FORMAT]\n");
-            return 0;
-        } else if a == "--version" {
-            io.out("date (flash-sh)\n");
-            return 0;
+                fmt = Some(match v {
+                    "date" => "%Y-%m-%d",
+                    "seconds" => "%Y-%m-%d %H:%M:%S%:z",
+                    "ns" => "%Y-%m-%d %H:%M:%S.%N%:z",
+                    _ => {
+                        crate::applets::err_arg_for(io, "date", &(v), "--rfc-3339");
+                        return 1;
+                    }
+                }.into());
+            } else if a == "--iso-8601" || a.starts_with("--iso-8601=") {
+                if fmt.is_some() {
+                    io.err("date: multiple output formats specified\n");
+                    return 1;
+                }
+                let v = a.strip_prefix("--iso-8601=").unwrap_or("date");
+                fmt = Some(match v {
+                    "date" => "%Y-%m-%d",
+                    "hours" => "%Y-%m-%dT%H%:z",
+                    "minutes" => "%Y-%m-%dT%H:%M%:z",
+                    "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
+                    "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z",
+                    _ => {
+                        crate::applets::err_arg_for(io, "date", &(v), "--iso-8601");
+                        return 1;
+                    }
+                }.into());
+            } else if a == "--help" {
+                io.out("Usage: date [-u] [-d STRING] [-f FILE] [-r FILE] [+FORMAT]\n");
+                return 0;
+            } else if a == "--version" {
+                io.out("date (flash-sh)\n");
+                return 0;
+            } else if !a.starts_with("--") {
+                let mut chars = a[1..].chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'u' => utc = true,
+                        'd' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                dspec = Some(rest.to_string());
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(s) => dspec = Some(s.clone()),
+                                    None => {
+                                        crate::applets::err_opt_arg(io, "date", "-d");
+                                        return 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        'f' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                ffile = Some(rest.to_string());
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(s) => ffile = Some(s.clone()),
+                                    None => {
+                                        crate::applets::err_opt_arg(io, "date", "-f");
+                                        return 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        'r' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                rfile = Some(rest.to_string());
+                            } else {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(s) => rfile = Some(s.clone()),
+                                    None => {
+                                        crate::applets::err_opt_arg(io, "date", "-r");
+                                        return 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        'R' => {
+                            if fmt.is_some() {
+                                io.err("date: multiple output formats specified\n");
+                                return 1;
+                            }
+                            fmt = Some("%a, %d %b %Y %H:%M:%S %z".into());
+                        }
+                        'I' => {
+                            if fmt.is_some() {
+                                io.err("date: multiple output formats specified\n");
+                                return 1;
+                            }
+                            let rest = chars.as_str();
+                            let v = if rest.is_empty() { "date" } else { rest };
+                            fmt = Some(match v {
+                                "date" => "%Y-%m-%d",
+                                "hours" => "%Y-%m-%dT%H%:z",
+                                "minutes" => "%Y-%m-%dT%H:%M%:z",
+                                "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
+                                "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z",
+                                _ => {
+                                    crate::applets::err_arg_for(io, "date", &(v), "--iso-8601");
+                                    return 1;
+                                }
+                            }.into());
+                            break;
+                        }
+                        _ => {
+                            crate::applets::err_invalid_opt(io, "date", c);
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                crate::applets::err_unrec_opt(io, "date", a);
+                return 1;
+            }
+        } else if let Some(f) = a.strip_prefix('+') {
+            if saw_pos_fmt {
+                crate::applets::err_extra(io, "date", a);
+                return 1;
+            }
+            if fmt.is_some() {
+                io.err("date: multiple output formats specified\n");
+                return 1;
+            }
+            saw_pos_fmt = true;
+            fmt = Some(f.to_string());
         } else {
-            crate::applets::err_unrec_opt(io, "date", a);
+            io.errf(format_args!("date: invalid date '{}'\n", a));
             return 1;
         }
         i += 1;
@@ -1201,7 +1655,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                         None => &line[..],
                     };
                     let spec = String::from_utf8_lossy(raw);
-                    match parse_date_with_tz(&spec, Some(now_s), tz_env, utc) {
+                    match parse_date_with_base(&spec, None, tz_env, utc, Some((now_s, now_ns))) {
                         Ok((secs, nanos)) => {
                             let (off, tz_name, _) = resolve_tz_at(tz_env, utc, secs);
                             let mut s = format_date(format_str, secs, nanos, off, &tz_name);
@@ -1432,18 +1886,130 @@ struct EnvSpec {
     chdir: Option<String>,
     unsets: Vec<String>,
     sets: Vec<(String, String)>,
-    cmd_idx: usize,
+    cmd_args: Vec<String>,
 }
 
-fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
+/// Split a GNU `env -S` / `--split-string` argument into separate arguments.
+fn split_env_string(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut sq = false;
+    let mut dq = false;
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < cs.len() {
+        let ch = cs[i];
+        if sq {
+            if ch == '\'' {
+                sq = false;
+                i += 1;
+            } else if ch == '\\' && i + 1 < cs.len() && matches!(cs[i + 1], '\'' | '\\') {
+                cur.push(cs[i + 1]);
+                i += 2;
+            } else {
+                cur.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+        if !dq && ch.is_ascii_whitespace() {
+            if in_word {
+                out.push(std::mem::take(&mut cur));
+                in_word = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !dq && !in_word && ch == '#' {
+            break;
+        }
+        if !dq && ch == '\'' {
+            sq = true;
+            in_word = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            dq = !dq;
+            in_word = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i += 1;
+            let Some(&nx) = cs.get(i) else {
+                return Err("invalid backslash at end of string in -S".into());
+            };
+            i += 1;
+            match nx {
+                'c' => break,
+                '_' => {
+                    cur.push(' ');
+                    in_word = true;
+                }
+                'n' => { cur.push('\n'); in_word = true; }
+                'r' => { cur.push('\r'); in_word = true; }
+                't' => { cur.push('\t'); in_word = true; }
+                'f' => { cur.push('\x0c'); in_word = true; }
+                'v' => { cur.push('\x0b'); in_word = true; }
+                '\\' | '\'' | '"' | '$' | '#' => {
+                    cur.push(nx);
+                    in_word = true;
+                }
+                _ => return Err(format!("invalid sequence '\\{}' in -S", nx)),
+            }
+            continue;
+        }
+        if ch == '$' {
+            if cs.get(i + 1) == Some(&'{') {
+                let start = i + 2;
+                let mut end = start;
+                while end < cs.len() && cs[end] != '}' {
+                    end += 1;
+                }
+                if end >= cs.len() {
+                    return Err("unterminated ${VARNAME} in -S".into());
+                }
+                let var: String = cs[start..end].iter().collect();
+                let valid = !var.is_empty()
+                    && (var.as_bytes()[0].is_ascii_alphabetic() || var.as_bytes()[0] == b'_')
+                    && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid {
+                    return Err(format!("only ${{VARNAME}} expansion is supported, error at: ${{{}}}", var));
+                }
+                if let Some(val) = lookup(&var) {
+                    cur.push_str(&val);
+                }
+                in_word = true;
+                i = end + 1;
+                continue;
+            }
+            return Err("only ${VARNAME} expansion is supported".into());
+        }
+        cur.push(ch);
+        in_word = true;
+        i += 1;
+    }
+    if sq || dq {
+        return Err("no terminating quote in -S string".into());
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn parse_env_args(args: &[String], io: &Io, lookup: &dyn Fn(&str) -> Option<String>) -> Result<EnvSpec, i32> {
     let mut spec = EnvSpec {
         ignore: false, nul: false, chdir: None,
-        unsets: Vec::new(), sets: Vec::new(), cmd_idx: args.len(),
+        unsets: Vec::new(), sets: Vec::new(), cmd_args: Vec::new(),
     };
+    let mut eff: Vec<String> = args.to_vec();
     let mut i = 0;
     let mut opts_done = false;
-    while i < args.len() {
-        let a = args[i].as_str();
+    while i < eff.len() {
+        let a = eff[i].clone();
         if !opts_done && a == "--" {
             opts_done = true;
             i += 1;
@@ -1461,18 +2027,28 @@ fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
                 spec.nul = true;
             } else if a == "--unset" {
                 i += 1;
-                match args.get(i) {
-                    Some(u) => spec.unsets.push(u.clone()),
+                match eff.get(i) {
+                    Some(u) => {
+                        if u.is_empty() || u.contains('=') {
+                            io.errf(format_args!("env: cannot unset '{}': Invalid argument\n", u));
+                            return Err(125);
+                        }
+                        spec.unsets.push(u.clone());
+                    }
                     None => {
                         io.err("env: option '--unset' requires an argument\n");
                         return Err(125);
                     }
                 }
             } else if let Some(u) = a.strip_prefix("--unset=") {
+                if u.is_empty() || u.contains('=') {
+                    io.errf(format_args!("env: cannot unset '{}': Invalid argument\n", u));
+                    return Err(125);
+                }
                 spec.unsets.push(u.to_string());
             } else if a == "--chdir" {
                 i += 1;
-                match args.get(i) {
+                match eff.get(i) {
                     Some(d) => spec.chdir = Some(d.clone()),
                     None => {
                         io.err("env: option '--chdir' requires an argument\n");
@@ -1481,8 +2057,23 @@ fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
                 }
             } else if let Some(d) = a.strip_prefix("--chdir=") {
                 spec.chdir = Some(d.to_string());
+            } else if a == "--split-string" {
+                i += 1;
+                let Some(s) = eff.get(i).cloned() else {
+                    io.err("env: option '--split-string' requires an argument\n");
+                    return Err(125);
+                };
+                match split_env_string(&s, lookup) {
+                    Ok(toks) => { eff.splice(i + 1..i + 1, toks); }
+                    Err(e) => { io.errf(format_args!("env: {}\n", e)); return Err(125); }
+                }
+            } else if let Some(s) = a.strip_prefix("--split-string=") {
+                match split_env_string(s, lookup) {
+                    Ok(toks) => { eff.splice(i + 1..i + 1, toks); }
+                    Err(e) => { io.errf(format_args!("env: {}\n", e)); return Err(125); }
+                }
             } else {
-                crate::applets::err_unrec_opt(io, "env", a);
+                crate::applets::err_unrec_opt(io, "env", &a);
                 return Err(125);
             }
             i += 1;
@@ -1496,18 +2087,23 @@ fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
                     '0' => spec.nul = true,
                     'u' => {
                         let rest = chars.as_str();
-                        if !rest.is_empty() {
-                            spec.unsets.push(rest.to_string());
+                        let u = if !rest.is_empty() {
+                            rest.to_string()
                         } else {
                             i += 1;
-                            match args.get(i) {
-                                Some(u) => spec.unsets.push(u.clone()),
+                            match eff.get(i) {
+                                Some(u) => u.clone(),
                                 None => {
                                     io.err("env: option requires an argument -- 'u'\n");
                                     return Err(125);
                                 }
                             }
+                        };
+                        if u.is_empty() || u.contains('=') {
+                            io.errf(format_args!("env: cannot unset '{}': Invalid argument\n", u));
+                            return Err(125);
                         }
+                        spec.unsets.push(u);
                         break;
                     }
                     'C' => {
@@ -1516,13 +2112,33 @@ fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
                             spec.chdir = Some(rest.to_string());
                         } else {
                             i += 1;
-                            match args.get(i) {
+                            match eff.get(i) {
                                 Some(d) => spec.chdir = Some(d.clone()),
                                 None => {
                                     io.err("env: option requires an argument -- 'C'\n");
                                     return Err(125);
                                 }
                             }
+                        }
+                        break;
+                    }
+                    'S' => {
+                        let rest = chars.as_str();
+                        let s = if !rest.is_empty() {
+                            rest.to_string()
+                        } else {
+                            i += 1;
+                            match eff.get(i).cloned() {
+                                Some(v) => v,
+                                None => {
+                                    io.err("env: option requires an argument -- 'S'\n");
+                                    return Err(125);
+                                }
+                            }
+                        };
+                        match split_env_string(&s, lookup) {
+                            Ok(toks) => { eff.splice(i + 1..i + 1, toks); }
+                            Err(e) => { io.errf(format_args!("env: {}\n", e)); return Err(125); }
                         }
                         break;
                     }
@@ -1543,14 +2159,14 @@ fn parse_env_args(args: &[String], io: &Io) -> Result<EnvSpec, i32> {
             i += 1;
             continue;
         }
-        spec.cmd_idx = i;
+        spec.cmd_args = eff[i..].to_vec();
         break;
     }
-    if spec.nul && spec.cmd_idx < args.len() {
+    if spec.nul && !spec.cmd_args.is_empty() {
         io.err("env: cannot specify --null (-0) with command\n");
         return Err(125);
     }
-    if spec.chdir.is_some() && spec.cmd_idx >= args.len() {
+    if spec.chdir.is_some() && spec.cmd_args.is_empty() {
         io.err("env: must specify command with --chdir (-C)\n");
         return Err(125);
     }
@@ -1585,11 +2201,16 @@ fn emit_env_list(map: Vec<(String, String)>, nul: bool, io: &Io) -> i32 {
 }
 
 pub fn env_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> Option<i32> {
-    let spec = match parse_env_args(args, io) {
+    let lookup = |k: &str| {
+        env.iter()
+            .find(|(ek, _)| if path::IS_WIN { ek.eq_ignore_ascii_case(k) } else { ek == k })
+            .map(|(_, v)| v.clone())
+    };
+    let spec = match parse_env_args(args, io, &lookup) {
         Ok(s) => s,
         Err(c) => return Some(c),
     };
-    if spec.cmd_idx < args.len() {
+    if !spec.cmd_args.is_empty() {
         return None;
     }
     let base = if spec.ignore { Vec::new() } else { env };
@@ -1630,31 +2251,48 @@ fn env_is_self_shell(prog: &str, env_list: &[(String, String)]) -> bool {
 }
 
 pub fn env_main(args: &[String], io: &Io) -> i32 {
-    let spec = match parse_env_args(args, io) {
+    let lookup = |k: &str| std::env::var(k).ok();
+    let spec = match parse_env_args(args, io, &lookup) {
         Ok(s) => s,
         Err(c) => return c,
     };
     let base = if spec.ignore { Vec::new() } else { std::env::vars().collect() };
     let env_list = build_env_list(base, &spec.unsets, spec.sets);
-    if spec.cmd_idx >= args.len() {
+    if spec.cmd_args.is_empty() {
         return emit_env_list(env_list, spec.nul, io);
     }
-    let prog = &args[spec.cmd_idx];
-    let rest = &args[spec.cmd_idx + 1..];
+    let prog = &spec.cmd_args[0];
+    let rest = &spec.cmd_args[1..];
     let cwd = if let Some(ref d) = spec.chdir {
-        path::resolve(&std::env::current_dir().unwrap_or_default(), d)
+        let p = path::resolve(&std::env::current_dir().unwrap_or_default(), d);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_dir() => p,
+            Ok(_) => {
+                io.errf(format_args!("env: cannot change directory to '{}': Not a directory\n", d));
+                return 125;
+            }
+            Err(e) => {
+                io.errf(format_args!("env: cannot change directory to '{}': {}\n", d, crate::shell::io_err_text(&e)));
+                return 125;
+            }
+        }
     } else {
         std::env::current_dir().unwrap_or_default()
     };
 
-    // Apply env changes to a Command; resolve flash-sh applets and sh/bash self-shell
+    // Apply env changes to a Command; resolve flash-sh applets, sh/bash self-shell, and Windows /bin/* fallbacks
     // using the effective child environment (`env_list`), not only inherited std::env.
-    let is_applet = env_allows_applet(prog, &env_list);
-    let is_self_shell = !is_applet && env_is_self_shell(prog, &env_list);
+    let eff_prog = crate::shell::win_unix_bin_cmd(prog)
+        .filter(|_| !path::resolve(&cwd, prog).exists())
+        .unwrap_or(prog.as_str());
+    let no_pathconv = path::IS_WIN && path::is_no_pathconv(env_list_get(&env_list, "MSYS_NO_PATHCONV"));
+    let arg_conv_excl = if path::IS_WIN { env_list_get(&env_list, "MSYS2_ARG_CONV_EXCL") } else { None };
+    let is_applet = env_allows_applet(eff_prog, &env_list);
+    let is_self_shell = !is_applet && env_is_self_shell(eff_prog, &env_list);
     let mut cmd = if is_applet {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
-        c.arg(prog).args(rest).env("FLASH_SH_APPLET", "1");
+        c.arg(eff_prog).args(rest).env("FLASH_SH_APPLET", "1");
         c
     } else if is_self_shell {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
@@ -1662,9 +2300,9 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         c.args(rest);
         c
     } else {
-        let mut c = std::process::Command::new(path::to_native(prog));
+        let mut c = std::process::Command::new(path::to_native(eff_prog));
         for a in rest {
-            c.arg(path::convert_arg(a));
+            c.arg(path::convert_arg_with_env(a, no_pathconv, arg_conv_excl));
         }
         c
     };
@@ -1673,8 +2311,11 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     cmd.env_clear();
     let pass_encoded_env = is_applet || is_self_shell;
     for (k, v) in &env_list {
-        if pass_encoded_env || !crate::shell::has_raw_tunnel(v) {
+        if pass_encoded_env {
             cmd.env(k, v);
+        } else if !crate::shell::has_raw_tunnel(v) {
+            let val = path::convert_env_val_with_env(k, v, no_pathconv, arg_conv_excl);
+            cmd.env(k, val);
         } else {
             #[cfg(unix)]
             {
@@ -1710,13 +2351,13 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         Ok(s) => s.code().unwrap_or(1),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
-                && !crate::applets::has(prog)
+                && !crate::applets::has(eff_prog)
                 && !is_self_shell
-                && matches!(prog.as_str(), "pwd" | "echo" | "printf" | "true" | "false" | "test" | "[") =>
+                && matches!(eff_prog, "pwd" | "echo" | "printf" | "true" | "false" | "test" | "[") =>
         {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
             let mut fb = std::process::Command::new(exe);
-            fb.arg("-c").arg(format!("{} \"$@\"", prog)).arg("_").args(rest);
+            fb.arg("-c").arg(format!("{} \"$@\"", eff_prog)).arg("_").args(rest);
             fb.current_dir(&cwd);
             crate::umask::apply_to_command(&mut fb);
             fb.env_clear();

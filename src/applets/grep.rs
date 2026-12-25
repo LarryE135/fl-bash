@@ -26,6 +26,10 @@ macro_rules! eprintln {
     ($($t:tt)*) => { err_fmt(format_args!($($t)*)) };
 }
 
+fn is_dev_stdin(p: &str) -> bool {
+    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
+}
+
 /// Resolve a path operand against the shell's current directory.
 fn rp(s: &str) -> std::path::PathBuf {
     CWD.with(|c| crate::path::resolve(&c.borrow(), s))
@@ -804,6 +808,197 @@ impl FixedWordFallback {
     }
 }
 
+struct PrefixClass {
+    prefix: Option<memchr::memmem::Finder<'static>>,
+    class: Box<[bool; 256]>,
+    suffix: Vec<u8>,
+}
+
+impl PrefixClass {
+    #[inline]
+    fn find_at(&self, buf: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+        let slen = self.suffix.len();
+        if let Some(ref finder) = self.prefix {
+            let plen = finder.needle().len();
+            while pos < buf.len() {
+                let rel = finder.find(&buf[pos..])?;
+                let hit = pos + rel;
+                let cls_s = hit + plen;
+                let mut end = cls_s;
+                while end < buf.len() && self.class[buf[end] as usize] {
+                    end += 1;
+                }
+                if end > cls_s && (slen == 0 || buf[end..].starts_with(&self.suffix)) {
+                    return Some((hit, end + slen));
+                }
+                pos = hit + 1;
+            }
+            None
+        } else {
+            let n = buf.len();
+            while pos < n && !self.class[buf[pos] as usize] {
+                pos += 1;
+            }
+            if pos >= n {
+                return None;
+            }
+            let s = pos;
+            pos += 1;
+            while pos < n && self.class[buf[pos] as usize] {
+                pos += 1;
+            }
+            Some((s, pos))
+        }
+    }
+}
+
+/// Recognize non-backtracking ASCII `PREFIX[class]+SUFFIX` or `[class]+` patterns for SIMD
+/// whole-buffer scanning in `grep -Eo` and `grep -E`.
+fn parse_grep_prefix_class(src: &str, word: bool, line_match: bool) -> Option<PrefixClass> {
+    if word || line_match || src.is_empty() || src.starts_with("(?") {
+        return None;
+    }
+    let bs = src.as_bytes();
+    let is_meta = |b: u8| b < 0x20 || b >= 0x80 || b"^$.[]|()*+?{}\\".contains(&b);
+    let mut i = 0usize;
+    let mut prefix = Vec::new();
+    while i < bs.len() && bs[i] != b'[' {
+        if is_meta(bs[i]) {
+            return None;
+        }
+        prefix.push(bs[i]);
+        i += 1;
+    }
+    if i >= bs.len() || bs[i] != b'[' {
+        return None;
+    }
+    i += 1;
+    let neg = if bs.get(i) == Some(&b'^') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut lut = [false; 256];
+    let body_start = i;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b']' && i > body_start {
+            break;
+        }
+        if b == b'\\' || b >= 0x80 || (b == b'[' && bs.get(i + 1) == Some(&b':')) {
+            return None;
+        }
+        if bs.get(i + 1) == Some(&b'-') && bs.get(i + 2).is_some_and(|&hi| hi != b']' && hi < 0x80 && hi != b'\\') {
+            let hi = bs[i + 2];
+            if b > hi {
+                return None;
+            }
+            for c in b..=hi {
+                lut[c as usize] = true;
+            }
+            i += 3;
+        } else {
+            lut[b as usize] = true;
+            i += 1;
+        }
+    }
+    if i >= bs.len() || bs[i] != b']' || bs.get(i + 1) != Some(&b'+') {
+        return None;
+    }
+    i += 2;
+    let mut suffix = Vec::new();
+    while i < bs.len() {
+        if is_meta(bs[i]) {
+            return None;
+        }
+        suffix.push(bs[i]);
+        i += 1;
+    }
+    if neg {
+        // Negated class matches high bytes / newlines in regex, so restrict to non-negated ASCII classes
+        // (guaranteed never to match `\n`, `\r`, or non-ASCII UTF-8 lead/continuation bytes).
+        return None;
+    }
+    if lut[b'\n' as usize] || lut[b'\r' as usize] || !lut.iter().any(|&v| v) {
+        return None;
+    }
+    if !suffix.is_empty() && lut[suffix[0] as usize] {
+        return None;
+    }
+    if prefix.is_empty() && !suffix.is_empty() {
+        return None;
+    }
+    let finder = if prefix.is_empty() {
+        None
+    } else {
+        Some(memchr::memmem::Finder::new(&prefix).into_owned())
+    };
+    Some(PrefixClass { prefix: finder, class: Box::new(lut), suffix })
+}
+
+struct MultiLit {
+    lits: Vec<Vec<u8>>,
+    firsts: [u8; 3],
+    n_first: u8,
+}
+
+impl MultiLit {
+    fn new(mut lits: Vec<Vec<u8>>) -> Option<Self> {
+        if lits.len() < 2 || lits.len() > 8 {
+            return None;
+        }
+        lits.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        lits.dedup();
+        if lits.len() < 2 {
+            return None;
+        }
+        let mut firsts = [0u8; 3];
+        let mut n_first = 0u8;
+        for lit in &lits {
+            if lit.is_empty() || !lit.is_ascii() || lit.contains(&b'\r') || lit.contains(&b'\n') {
+                return None;
+            }
+            let f = lit[0];
+            if !firsts[..n_first as usize].contains(&f) {
+                if n_first >= 3 {
+                    return None;
+                }
+                firsts[n_first as usize] = f;
+                n_first += 1;
+            }
+        }
+        Some(Self { lits, firsts, n_first })
+    }
+    #[inline]
+    fn find(&self, buf: &[u8], mut pos: usize, word: bool) -> Option<(usize, usize)> {
+        let n = buf.len();
+        let (b0, b1, b2) = (self.firsts[0], self.firsts[1], self.firsts[2]);
+        while pos < n {
+            let rel = match self.n_first {
+                1 => memchr::memchr(b0, &buf[pos..])?,
+                2 => memchr::memchr2(b0, b1, &buf[pos..])?,
+                _ => memchr::memchr3(b0, b1, b2, &buf[pos..])?,
+            };
+            let idx = pos + rel;
+            let fb = buf[idx];
+            if !word || !is_word_before(buf, idx) {
+                let tail = &buf[idx..];
+                for lit in &self.lits {
+                    if lit[0] == fb && tail.starts_with(lit) {
+                        let end = idx + lit.len();
+                        if !word || !is_word_after(buf, end) {
+                            return Some((idx, end));
+                        }
+                    }
+                }
+            }
+            pos = idx + 1;
+        }
+        None
+    }
+}
+
 struct GrepRegex {
     utf8: Regex,
     src: String,
@@ -813,7 +1008,9 @@ struct GrepRegex {
     bytes: std::sync::OnceLock<Option<Regex>>,
     utf8_ml: Option<Regex>,
     lit: Option<memchr::memmem::Finder<'static>>,
+    multi_lit: Option<MultiLit>,
     icase_lit: Option<IcaseLit>,
+    prefix_class: Option<PrefixClass>,
     exact_lit: bool,
     whole_buf_ok: bool,
     whole_only_ok: bool,
@@ -895,11 +1092,71 @@ fn split_simple_reset_k(p: &str) -> Option<(&str, &str)> {
 /// Returns `None` if there is no `|`, if any alternation is inside a repeating quantifier
 /// (`*`, `+`, `{`), or if the expansion exceeds `max`.
 pub(crate) fn expand_posix_alts(ere: &str, max: usize) -> Option<Vec<String>> {
+    let (_, branches) = expand_posix_alts_caps(ere, max)?;
+    Some(branches.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Expand top-level and non-repeating grouped `|` alternations into individual branches,
+/// preserving the original 1-based capture group numbers of the full ERE.
+/// Returns `(total_caps, Vec<(branch_ere, cap_map)>)` where `total_caps = 1 + total_groups`
+/// and `cap_map[local_idx]` is the original group index in `0..total_caps` (`cap_map[0] == 0`).
+pub(crate) fn expand_posix_alts_caps(ere: &str, max: usize) -> Option<(usize, Vec<(String, Vec<usize>)>)> {
     if !ere.contains('|') {
         return None;
     }
-    let expanded = expand_alts_rec(ere, max)?;
-    if expanded.len() <= 1 { None } else { Some(expanded) }
+    let mut next_g = 1usize;
+    let expanded = expand_alts_caps_rec(ere, max, &mut next_g)?;
+    if expanded.len() <= 1 {
+        return None;
+    }
+    let total_caps = next_g;
+    let mapped = expanded
+        .into_iter()
+        .map(|(p, mut m)| {
+            m.insert(0, 0);
+            (p, m)
+        })
+        .collect();
+    Some((total_caps, mapped))
+}
+
+fn count_ere_groups(s: &str) -> usize {
+    let bs = s.as_bytes();
+    let mut n = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b'[' && bs.get(i + 1) == Some(&b':') {
+                i += 2;
+                while i + 1 < bs.len() && !(bs[i] == b':' && bs[i + 1] == b']') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b']' {
+                in_class = false;
+            }
+        } else if b == b'[' {
+            in_class = true;
+            if bs.get(i + 1) == Some(&b'^') {
+                i += 1;
+            }
+            if bs.get(i + 1) == Some(&b']') {
+                i += 1;
+            }
+        } else if b == b'(' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
 }
 
 fn split_top_alts(s: &str) -> Vec<&str> {
@@ -953,12 +1210,12 @@ fn split_top_alts(s: &str) -> Vec<&str> {
     parts
 }
 
-fn expand_alts_rec(s: &str, max: usize) -> Option<Vec<String>> {
+fn expand_alts_caps_rec(s: &str, max: usize, next_g: &mut usize) -> Option<Vec<(String, Vec<usize>)>> {
     let top = split_top_alts(s);
     if top.len() > 1 {
         let mut out = Vec::new();
         for branch in top {
-            let sub = expand_alts_rec(branch, max)?;
+            let sub = expand_alts_caps_rec(branch, max, next_g)?;
             if out.len() + sub.len() > max {
                 return None;
             }
@@ -967,10 +1224,13 @@ fn expand_alts_rec(s: &str, max: usize) -> Option<Vec<String>> {
         return Some(out);
     }
     if !s.contains('|') {
-        return Some(vec![s.to_string()]);
+        let ng = count_ere_groups(s);
+        let start = *next_g;
+        *next_g += ng;
+        return Some(vec![(s.to_string(), (start..start + ng).collect())]);
     }
     let bs = s.as_bytes();
-    let mut acc: Vec<String> = vec![String::new()];
+    let mut acc: Vec<(String, Vec<usize>)> = vec![(String::new(), Vec::new())];
     let mut lit_start = 0usize;
     let mut in_class = false;
     let mut i = 0usize;
@@ -1061,20 +1321,30 @@ fn expand_alts_rec(s: &str, max: usize) -> Option<Vec<String>> {
                 let suffix = if has_opt { ")?" } else { ")" };
                 let end_pos = if has_opt { j + 1 } else { j };
                 let prefix = &s[lit_start..i];
-                let inner_alts = expand_alts_rec(inner, max)?;
+                let pn = count_ere_groups(prefix);
+                let pstart = *next_g;
+                *next_g += pn;
+                let outer_g = *next_g;
+                *next_g += 1;
+                let inner_alts = expand_alts_caps_rec(inner, max, next_g)?;
                 if acc.len().saturating_mul(inner_alts.len()) > max {
                     return None;
                 }
                 let mut next = Vec::with_capacity(acc.len() * inner_alts.len());
-                for base in &acc {
-                    for ia in &inner_alts {
+                for (base, bmap) in &acc {
+                    for (ia, imap) in &inner_alts {
                         let mut item = String::with_capacity(base.len() + prefix.len() + ia.len() + 3);
                         item.push_str(base);
                         item.push_str(prefix);
                         item.push('(');
                         item.push_str(ia);
                         item.push_str(suffix);
-                        next.push(item);
+                        let mut nmap = Vec::with_capacity(bmap.len() + pn + 1 + imap.len());
+                        nmap.extend_from_slice(bmap);
+                        nmap.extend(pstart..pstart + pn);
+                        nmap.push(outer_g);
+                        nmap.extend_from_slice(imap);
+                        next.push((item, nmap));
                     }
                 }
                 acc = next;
@@ -1089,8 +1359,12 @@ fn expand_alts_rec(s: &str, max: usize) -> Option<Vec<String>> {
     }
     if lit_start < s.len() {
         let tail = &s[lit_start..];
-        for item in &mut acc {
+        let tn = count_ere_groups(tail);
+        let tstart = *next_g;
+        *next_g += tn;
+        for (item, map) in &mut acc {
             item.push_str(tail);
+            map.extend(tstart..tstart + tn);
         }
     }
     Some(acc)
@@ -1163,6 +1437,7 @@ impl GrepRegex {
         bytes_only: bool,
         word: bool,
         lit: Option<memchr::memmem::Finder<'static>>,
+        multi_lit: Option<MultiLit>,
         icase_lit: Option<IcaseLit>,
         exact_lit: bool,
         all_fixed_no_nl: bool,
@@ -1184,7 +1459,12 @@ impl GrepRegex {
                 | b"\\A" | b"\\z" | b"\\x" | b"\\u" | b"\\p" | b"\\P" => true,
                 _ => false,
             });
-        let whole_buf_ok = allow_whole && (lit.is_some() || icase_lit.is_some() || all_fixed_no_nl || can_ml);
+        let prefix_class = if lit.is_none() && multi_lit.is_none() && icase_lit.is_none() && posix_alts.is_none() && !exact_lit {
+            parse_grep_prefix_class(&src, word, false)
+        } else {
+            None
+        };
+        let whole_buf_ok = allow_whole && (lit.is_some() || multi_lit.is_some() || icase_lit.is_some() || prefix_class.is_some() || all_fixed_no_nl || can_ml);
         let whole_only_ok = whole_buf_ok
             && !word
             && icase_lit.is_none()
@@ -1194,7 +1474,7 @@ impl GrepRegex {
             && !src.contains('$')
             && !utf8.is_match(b"\n")
             && !src.as_bytes().iter().any(|&b| b < 0x20);
-        let utf8_ml = if whole_buf_ok && lit.is_none() && icase_lit.is_none() && (src.contains('^') || src.contains('$')) {
+        let utf8_ml = if whole_buf_ok && lit.is_none() && multi_lit.is_none() && icase_lit.is_none() && prefix_class.is_none() && (src.contains('^') || src.contains('$')) {
             regex::bytes::RegexBuilder::new(&src)
                 .multi_line(true)
                 .unicode(!bytes_only)
@@ -1212,7 +1492,9 @@ impl GrepRegex {
             bytes: std::sync::OnceLock::new(),
             utf8_ml,
             lit,
+            multi_lit,
             icase_lit,
+            prefix_class,
             exact_lit,
             whole_buf_ok,
             whole_only_ok,
@@ -1236,7 +1518,9 @@ impl GrepRegex {
             bytes: std::sync::OnceLock::new(),
             utf8_ml: None,
             lit: None,
+            multi_lit: None,
             icase_lit: None,
+            prefix_class: None,
             exact_lit: false,
             whole_buf_ok,
             whole_only_ok,
@@ -1316,6 +1600,9 @@ impl GrepRegex {
                 pos = next_char_pos(line, s);
             }
             return false;
+        }
+        if let Some(ref ml) = self.multi_lit {
+            return ml.find(line, 0, true).is_some();
         }
         if let Some(ref alts) = self.posix_alts {
             for alt in alts {
@@ -1442,6 +1729,9 @@ impl GrepRegex {
         if let Some(ref f) = self.lit {
             return if self.exact_lit { line == f.needle() } else { f.find(line).is_some() };
         }
+        if let Some(ref ml) = self.multi_lit {
+            return ml.find(line, 0, false).is_some();
+        }
         if self.bytes_only || ascii_hint {
             self.utf8.is_match(line)
         } else {
@@ -1516,6 +1806,12 @@ impl GrepRegex {
             }
             return None;
         }
+        if let Some(ref ml) = self.multi_lit {
+            return ml.find(buf, pos, self.word);
+        }
+        if let Some(ref pc) = self.prefix_class {
+            return pc.find_at(buf, pos);
+        }
         let re = self.utf8_ml.as_ref().unwrap_or(&self.utf8);
         re.find_at(buf, pos).map(|m| (m.start(), m.end()))
     }
@@ -1533,10 +1829,12 @@ struct Opts {
     quiet: bool,
     nomsg: bool,
     recursive: bool,
+    dir_skip: bool,
     only: bool,
     word: bool,
     line: bool,
     with_name: Option<bool>,
+    label: Option<String>,
     after: usize,
     before: usize,
     has_context: bool,
@@ -1598,6 +1896,7 @@ thread_local! {
 
 fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut Vec<u8>)>) -> i32 {
     let mut o = Opts { mode: 'G', group_sep: Some("--".to_string()), ..Default::default() };
+    let mut mode_set: Option<char> = None;
     let mut patterns = Vec::new();
     let mut files = Vec::new();
     let mut explicit = false;
@@ -1649,6 +1948,14 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     o.group_sep = Some(v);
                     continue;
                 }
+                "label" => {
+                    let Some(v) = attached.map(str::to_owned).or_else(|| args.next()) else {
+                        eprintln!("grep: option requires an argument -- 'label'");
+                        return 2;
+                    };
+                    o.label = Some(v);
+                    continue;
+                }
                 "color" | "colour" => {
                     o.color = match attached {
                         None | Some("always" | "yes" | "force") => true,
@@ -1660,7 +1967,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     };
                     continue;
                 }
-                "binary-files" | "include" | "exclude" | "exclude-dir" => {
+                "binary-files" | "directories" | "include" | "exclude" | "exclude-dir" => {
                     let Some(v) = attached.map(str::to_owned).or_else(|| args.next()) else {
                         eprintln!("grep: option requires an argument -- '{}'", key);
                         return 2;
@@ -1669,6 +1976,15 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                         "include" => o.include.push(v),
                         "exclude" => o.exclude.push(v),
                         "exclude-dir" => o.exclude_dir.push(v),
+                        "directories" => match v.as_str() {
+                            "read" => { o.recursive = false; o.dir_skip = false; }
+                            "skip" => { o.recursive = false; o.dir_skip = true; }
+                            "recurse" => { o.recursive = true; o.dir_skip = false; }
+                            _ => {
+                                eprintln!("grep: invalid argument '{}' for '--directories'", v);
+                                return 2;
+                            }
+                        },
                         _ => o.bin_mode = match v.as_str() {
                             "binary" => BinMode::Binary,
                             "text" => BinMode::Text,
@@ -1711,12 +2027,38 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                 'l' | 'L' => { o.list = c == 'l'; o.list_non = !o.list; }
                 'q' => o.quiet = true,
                 's' => o.nomsg = true,
-                'r' | 'R' => o.recursive = true,
+                'r' | 'R' => { o.recursive = true; o.dir_skip = false; }
                 'o' => o.only = true,
                 'w' => o.word = true,
                 'x' => o.line = true,
                 'H' | 'h' => o.with_name = Some(c == 'H'),
-                'E' | 'F' | 'G' | 'P' => o.mode = c,
+                'E' | 'F' | 'G' | 'P' => {
+                    if let Some(prev) = mode_set {
+                        if prev != c {
+                            eprintln!("grep: conflicting matchers specified");
+                            return 2;
+                        }
+                    }
+                    mode_set = Some(c);
+                    o.mode = c;
+                }
+                'd' => {
+                    let Some(v) = attached.or_else(|| (!opts.is_empty()).then_some(opts))
+                        .map(str::to_owned).or_else(|| args.next()) else {
+                        eprintln!("grep: option requires an argument -- 'd'");
+                        return 2;
+                    };
+                    match v.as_str() {
+                        "read" => { o.recursive = false; o.dir_skip = false; }
+                        "skip" => { o.recursive = false; o.dir_skip = true; }
+                        "recurse" => { o.recursive = true; o.dir_skip = false; }
+                        _ => {
+                            eprintln!("grep: invalid argument '{}' for '--directories'", v);
+                            return 2;
+                        }
+                    }
+                    break;
+                }
                 'a' => o.bin_mode = BinMode::Text,
                 'I' => o.bin_mode = BinMode::WithoutMatch,
                 'b' => o.byte_offset = true,
@@ -1735,7 +2077,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                         'e' => { patterns.push(v); explicit = true; }
                         'f' => {
                             explicit = true;
-                            let read_res: std::io::Result<Vec<u8>> = if v == "-" {
+                            let read_res: std::io::Result<Vec<u8>> = if is_dev_stdin(&v) {
                                 if let Some(mut h) = io.fds[0].as_deref() {
                                     let mut buf = Vec::new();
                                     h.read_to_end(&mut buf).map(|_| buf)
@@ -1800,10 +2142,10 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         }
         patterns.push(files.remove(0));
     }
-    if mem.is_some() && (o.recursive || !(files.is_empty() || (files.len() == 1 && files[0] == "-"))) {
+    if mem.is_some() && (o.recursive || !(files.is_empty() || (files.len() == 1 && is_dev_stdin(&files[0])))) {
         return i32::MIN;
     }
-    if o.max == Some(0) { return 1; }
+    if o.max == Some(0) && !o.list_non { return 1; }
     if o.invert && !o.line && !o.word && !o.list_non && patterns.len() == 1 && patterns[0].is_empty() {
         return 1;
     }
@@ -1874,7 +2216,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                 let allow_whole = !o.zero && !o.invert && !o.line && !o.word && !o.icase && !o.initial_tab;
                 if is_fixed_lit {
                     let src = format!("{}{}", pre, suf);
-                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None, None).ok()?;
+                    let mut gr = GrepRegex::new(src, false, false, None, None, None, false, false, allow_whole, None, None).ok()?;
                     gr.reset_k_prefix_len = Some(pre.len());
                     Some(gr)
                 } else {
@@ -1886,7 +2228,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     src.push_str("(?P<__fl_k>");
                     src.push_str(suf);
                     src.push(')');
-                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None, None).ok()?;
+                    let mut gr = GrepRegex::new(src, false, false, None, None, None, false, false, allow_whole, None, None).ok()?;
                     let g_idx = gr
                         .utf8
                         .capture_names()
@@ -2034,6 +2376,45 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         } else {
             None
         };
+        let multi_lit = if !o.icase && !o.line && !o.zero && lit.is_none() && !active_pats.is_empty() {
+            let mut branches: Vec<Vec<u8>> = Vec::new();
+            let mut ok = true;
+            match o.mode {
+                'F' => {
+                    for &p in active_pats {
+                        let raw = crate::shell::decode_raw_bytes(p);
+                        if raw.is_empty() || !raw.is_ascii() || raw.contains(&b'\r') || raw.contains(&b'\n') {
+                            ok = false;
+                            break;
+                        }
+                        branches.push(raw.into_owned());
+                    }
+                }
+                'E' | 'P' => {
+                    for &p in active_pats {
+                        let inner = if p.starts_with('(') && p.ends_with(')') && !p[1..p.len() - 1].contains(['(', ')']) {
+                            &p[1..p.len() - 1]
+                        } else {
+                            p
+                        };
+                        for part in inner.split('|') {
+                            if !is_plain_lit(part) || !part.is_ascii() {
+                                ok = false;
+                                break;
+                            }
+                            branches.push(part.as_bytes().to_vec());
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                _ => ok = false,
+            }
+            if ok { MultiLit::new(branches) } else { None }
+        } else {
+            None
+        };
         let all_fixed_no_nl = o.mode == 'F'
             && !o.zero
             && !o.icase
@@ -2047,7 +2428,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         let allow_whole = !o.zero
             && !o.invert
             && (!o.line || exact_lit)
-            && (!o.word || lit.is_some() || icase_lit.is_some())
+            && (!o.word || lit.is_some() || multi_lit.is_some() || icase_lit.is_some())
             && (!o.icase || icase_lit.is_some())
             && !o.initial_tab
             && !first;
@@ -2102,7 +2483,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         } else {
             None
         };
-        match GrepRegex::new(src, bytes_only, o.word, lit, icase_lit, exact_lit, all_fixed_no_nl, allow_whole, posix_alts, fixed_word) {
+        match GrepRegex::new(src, bytes_only, o.word, lit, multi_lit, icase_lit, exact_lit, all_fixed_no_nl, allow_whole, posix_alts, fixed_word) {
             Ok(r) => {
                 let arc = std::sync::Arc::new(r);
                 if let Some(k) = cache_key {
@@ -2129,7 +2510,11 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         let mut any_printed = false;
         let mut err_sink = ErrSink(io.fds[2].as_deref());
         let mut inp = Input::Slice(std::io::Cursor::new(mem_in));
-        let m = match grep_stream(&re, &mut inp, "(standard input)", true, show_name, &o, &mut any_printed, mem_out, &mut err_sink) {
+        let stdin_label = match files.first().map(String::as_str) {
+            None | Some("-") => o.label.as_deref().unwrap_or("(standard input)"),
+            Some(f) => f,
+        };
+        let m = match grep_stream(&re, &mut inp, stdin_label, true, show_name, &o, &mut any_printed, mem_out, &mut err_sink) {
             Ok(m) => m,
             Err(()) => return 141,
         };
@@ -2139,7 +2524,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
     if files.is_empty() {
         files.push(if o.recursive { ".".into() } else { "-".into() });
     }
-    let single_regular_file = files.len() == 1 && !implicit_dot && files[0] != "-" && !rp(&files[0]).is_dir();
+    let single_regular_file = files.len() == 1 && !implicit_dot && !is_dev_stdin(&files[0]) && !rp(&files[0]).is_dir();
     let multi = files.len() > 1 || (o.recursive && !single_regular_file);
     let show_name = o.with_name.unwrap_or(multi);
     let out_fd = match io.fds[1].clone() {
@@ -2156,12 +2541,19 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         let exc_pats: Vec<crate::pattern::Pattern> = o.exclude.iter().map(|g| crate::pattern::compile_str(g)).collect();
         let exc_dir_pats: Vec<crate::pattern::Pattern> = o.exclude_dir.iter().map(|g| crate::pattern::compile_str(g)).collect();
         for f in files {
-            if f != "-" {
+            if !is_dev_stdin(&f) {
                 let p = rp(&f);
                 if p.is_dir() {
                     walk(&f, &p, implicit_dot, &o, &inc_pats, &exc_pats, &exc_dir_pats, &mut targets);
                     continue;
                 }
+            }
+            targets.push((f, None, None));
+        }
+    } else if o.dir_skip {
+        for f in files {
+            if !is_dev_stdin(&f) && rp(&f).is_dir() {
+                continue;
             }
             targets.push((f, None, None));
         }
@@ -2171,7 +2563,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
 
     // Parallel scan for large multi-file searches (e.g. `grep -rn`): splits targets into
     // contiguous chunks so stdout and stderr are flushed in exact deterministic order.
-    let nt = if targets.len() >= 16 && !o.quiet && !o.has_context && !targets.iter().any(|(f, _, _)| f == "-") {
+    let nt = if targets.len() >= 16 && !o.quiet && !o.has_context && !targets.iter().any(|(f, _, _)| is_dev_stdin(f)) {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(targets.len() / 8)
     } else {
         1
@@ -2239,11 +2631,16 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         for (f, p_opt, known_len) in targets {
             // r4: stream the input line by line instead of reading it all first, so
             // `producer | grep -q x` / `grep -m1` stop (and close the pipe) at the first match.
-            let stdin = f == "-";
+            let stdin = is_dev_stdin(&f);
             let res = if stdin {
                 let Some(fd) = io.fds[0].as_deref() else { continue };
                 let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, fd));
-                grep_stream(&re, &mut inp, "(standard input)", true, show_name, &o, &mut any_printed, &mut out, &mut err_sink)
+                let stdin_label = if f == "-" {
+                    o.label.as_deref().unwrap_or("(standard input)")
+                } else {
+                    f.as_str()
+                };
+                grep_stream(&re, &mut inp, stdin_label, true, show_name, &o, &mut any_printed, &mut out, &mut err_sink)
             } else {
                 let p = p_opt.unwrap_or_else(|| rp(&f));
                 let mut file = match open_grep_file(&p) {
@@ -2331,7 +2728,7 @@ fn walk(
             if exc_pats.iter().any(|g| g.matches(&name)) {
                 continue;
             }
-            out.push((full, Some(dir_path.join(&os_name)), None));
+            out.push((full, Some(dir_path.join(&os_name)), e.metadata().ok().map(|m| m.len())));
         }
     }
 }
@@ -2582,12 +2979,34 @@ fn scan_regular_file(
             }
             if read_ok {
                 small_buf.truncate(got);
-                // Fast whole-file rejection for non-matching small files (common in `grep -r`):
-                // skips binary check, StreamState setup, and line splitting when needle is absent.
+                // Fast whole-file rejection (and direct `-l` acceptance) for small files:
+                // skips binary check, StreamState setup, and line splitting when needle is
+                // absent, or emits filename immediately on exact single-line literal `-l` hit.
                 if !o.invert && !o.list_non && !o.count && !o.zero {
                     if let Some(ref finder) = re.lit {
                         if finder.find(small_buf).is_none() {
                             return Ok(false);
+                        }
+                        if o.list
+                            && re.exact_lit
+                            && !re.word
+                            && !re.line_match
+                            && !o.only
+                            && !o.quiet
+                            && o.max.is_none()
+                            && !small_buf.is_empty()
+                            && !finder.needle().is_empty()
+                            && !finder.needle().contains(&b'\n')
+                            && !finder.needle().contains(&b'\r')
+                        {
+                            if o.bin_mode == BinMode::WithoutMatch && memchr::memchr(0, small_buf).is_some() {
+                                return Ok(false);
+                            }
+                            let term = if o.null { b"\0".as_slice() } else { b"\n".as_slice() };
+                            if out.write_all(name.as_bytes()).is_err() || out.write_all(term).is_err() {
+                                return Err(());
+                            }
+                            return Ok(true);
                         }
                     } else if let Some(ref il) = re.icase_lit {
                         if small_buf.is_ascii() && il.find(small_buf, 0, false).is_none() {
@@ -2789,7 +3208,7 @@ fn grep_stream(
         offset: 0,
         stop_at: None,
     };
-    let skip_scan = binary && o.bin_mode == BinMode::WithoutMatch;
+    let skip_scan = (binary && o.bin_mode == BinMode::WithoutMatch) || o.max == Some(0);
     let fast_plain = !binary && !o.zero && !o.color && !o.only && !show_name && !o.number
         && !o.byte_offset && !o.has_context && !o.count && !o.list && !o.list_non
         && !o.quiet && o.max.is_none();
@@ -2812,7 +3231,7 @@ fn grep_stream(
                 Err(_) => break,
             };
             // Check ASCII once per buffer (skipped altogether for literal or byte-only patterns).
-            let chunk_ascii = re.lit.is_some() || re.bytes_only || avail.is_ascii();
+            let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail.is_ascii();
             let mut pos = 0usize;
             let mut stop: Option<Result<bool, ()>> = None;
 
@@ -2863,6 +3282,72 @@ fn grep_stream(
                                         }
                                         only_buf.clear();
                                         *any_printed = true;
+                                    }
+                                }
+                            } else if let Some(ref pc) = re.prefix_class.as_ref().filter(|_| re.reset_k_cap.is_none()) {
+                                let kpre = re.reset_k_prefix_len.unwrap_or(0);
+                                let slen = pc.suffix.len();
+                                if let Some(ref finder) = pc.prefix {
+                                    let plen = finder.needle().len();
+                                    let mut p = 0usize;
+                                    while p < complete.len() {
+                                        let Some(rel) = finder.find(&complete[p..]) else { break };
+                                        let hit = p + rel;
+                                        let cls_s = hit + plen;
+                                        let mut end = cls_s;
+                                        while end < complete.len() && pc.class[complete[end] as usize] {
+                                            end += 1;
+                                        }
+                                        if end > cls_s && (slen == 0 || complete[end..].starts_with(&pc.suffix)) {
+                                            let me = end + slen;
+                                            state.count += 1;
+                                            let ms = hit + kpre;
+                                            if ms < me {
+                                                only_buf.extend_from_slice(&complete[ms..me]);
+                                                only_buf.push(b'\n');
+                                                if only_buf.len() >= 64 * 1024 {
+                                                    if out.write_all(&only_buf).is_err() {
+                                                        stop = Some(Err(()));
+                                                        break;
+                                                    }
+                                                    only_buf.clear();
+                                                    *any_printed = true;
+                                                }
+                                            }
+                                            p = me;
+                                        } else {
+                                            p = hit + 1;
+                                        }
+                                    }
+                                } else {
+                                    let mut p = 0usize;
+                                    let n = complete.len();
+                                    while p < n {
+                                        while p < n && !pc.class[complete[p] as usize] {
+                                            p += 1;
+                                        }
+                                        if p >= n {
+                                            break;
+                                        }
+                                        let s = p;
+                                        p += 1;
+                                        while p < n && pc.class[complete[p] as usize] {
+                                            p += 1;
+                                        }
+                                        state.count += 1;
+                                        let ms = s + kpre;
+                                        if ms < p {
+                                            only_buf.extend_from_slice(&complete[ms..p]);
+                                            only_buf.push(b'\n');
+                                            if only_buf.len() >= 64 * 1024 {
+                                                if out.write_all(&only_buf).is_err() {
+                                                    stop = Some(Err(()));
+                                                    break;
+                                                }
+                                                only_buf.clear();
+                                                *any_printed = true;
+                                            }
+                                        }
                                     }
                                 }
                             } else if let Some(ref brs) = re.backref {
@@ -3007,6 +3492,7 @@ fn grep_stream(
                     let slice = &avail[pos..];
                     let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
                     if re.lit.is_some()
+                        || re.multi_lit.is_some()
                         || re.has_backref_prefilter()
                         || (re.icase_lit.is_some() && chunk_ascii)
                         || (re.icase_lit.is_none() && chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none()))
@@ -3184,6 +3670,7 @@ fn grep_stream(
                     let slice = &avail[pos..];
                     let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
                     if re.lit.is_some()
+                        || re.multi_lit.is_some()
                         || re.has_backref_prefilter()
                         || (re.icase_lit.is_some() && chunk_ascii)
                         || (re.icase_lit.is_none() && chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none()))
