@@ -59,7 +59,16 @@ fn console_attached() -> bool {
 #[cfg(windows)]
 pub fn hide_own_console_if_noninteractive() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
     if unsafe { GetConsoleWindow() }.is_null() || STD_HANDLES.into_iter().any(std_stream_is_console) {
+        return;
+    }
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    unsafe { GetStartupInfoW(&mut si) };
+    // Keep an explicitly hidden console (e.g. CREATE_NEW_CONSOLE + SW_HIDE): it is
+    // already invisible and callers rely on it for isolated Ctrl+C/Ctrl+Break delivery.
+    if (si.dwFlags & STARTF_USESHOWWINDOW) != 0 && si.wShowWindow == 0 {
         return;
     }
     let mut pids = [0u32; 64];
