@@ -116,6 +116,25 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                         'v' => s.push('\x0b'),
                         '&' => s.push('&'),
                         '\n' => {}
+                        'x' => {
+                            let mut v = 0u32;
+                            let mut k = 0;
+                            while k < 2 && i + 1 < c.len() {
+                                if let Some(d) = c[i + 1].to_digit(16) {
+                                    v = (v << 4) | d;
+                                    i += 1;
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if k > 0 {
+                                s.push(char::from_u32(v & 0xff).unwrap_or('?'));
+                            } else {
+                                s.push('\\');
+                                s.push('x');
+                            }
+                        }
                         '0'..='7' => {
                             let mut v = 0u32;
                             let mut k = 0;
@@ -125,7 +144,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                                 k += 1;
                             }
                             i -= 1;
-                            s.push(char::from_u32(v).unwrap_or('?'));
+                            s.push(char::from_u32(v & 0xff).unwrap_or('?'));
                         }
                         other => {
                             // gawk keeps the backslash for unknown escapes in strings used as regexps
@@ -2383,15 +2402,235 @@ fn alt_required_first_byte(alt: &str, icase: bool) -> Option<u8> {
     Some(b)
 }
 
+/// Expand AWK/gawk numeric regex escapes (`\xHH` 1-2 hex digits and `\OOO` 1-3 octal digits)
+/// before ERE parsing, preserving `\\` so `\\x27` / `\\047` stay escaped.
+fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains('\\') {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let cs: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < cs.len() {
+        if cs[i] == '\\' && i + 1 < cs.len() {
+            match cs[i + 1] {
+                '\\' => {
+                    out.push('\\');
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                'x' => {
+                    let mut j = i + 2;
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 2 && j < cs.len() {
+                        if let Some(d) = cs[j].to_digit(16) {
+                            v = (v << 4) | d;
+                            j += 1;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k > 0 {
+                        let ch = char::from((v & 0xff) as u8);
+                        if ch == '\\' {
+                            out.push('\\');
+                            out.push('\\');
+                        } else {
+                            out.push(ch);
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                '0'..='7' => {
+                    let mut j = i + 1;
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 3 && j < cs.len() {
+                        if let Some(d) = cs[j].to_digit(8) {
+                            v = (v << 3) | d;
+                            j += 1;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let ch = char::from((v & 0xff) as u8);
+                    if ch == '\\' {
+                        out.push('\\');
+                        out.push('\\');
+                    } else {
+                        out.push(ch);
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+            out.push('\\');
+            out.push(cs[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(cs[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Convert an AWK/gawk ERE (already passed through `awk_expand_num_escapes`) into Rust `regex`
+/// syntax. Unlike POSIX `grep`, AWK interprets C/gawk escapes both outside and inside `[...]`
+/// (`\a \b \f \n \r \t \v`, `\]`, `\-`, `\^`, `\\`, `\/`) and never treats `[!a]` as negation.
+fn awk_ere_to_rust_inner(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut o = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < c.len() {
+        match c[i] {
+            '\\' if i + 1 < c.len() => {
+                match c[i + 1] {
+                    '<' | '>' | 'y' => o.push_str("\\b"),
+                    'a' => o.push('\x07'),
+                    'b' => o.push('\x08'),
+                    'f' => o.push('\x0c'),
+                    'n' => o.push('\n'),
+                    'r' => o.push('\r'),
+                    't' => o.push('\t'),
+                    'v' => o.push('\x0b'),
+                    '/' => o.push('/'),
+                    'w' | 'W' | 's' | 'S' | 'd' | 'D' | 'B' | '.' | '^' | '$' | '*' | '+' | '?'
+                    | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
+                        o.push('\\');
+                        o.push(c[i + 1]);
+                    }
+                    x => o.push(x),
+                }
+                i += 2;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut cls = String::from("[");
+                if j < c.len() && c[j] == '^' {
+                    cls.push('^');
+                    j += 1;
+                }
+                if j < c.len() && c[j] == ']' {
+                    cls.push_str("\\]");
+                    j += 1;
+                }
+                let mut closed = false;
+                while j < c.len() {
+                    if c[j] == ']' {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    if c[j] == '\\' && j + 1 < c.len() {
+                        let esc = c[j + 1];
+                        match esc {
+                            'a' => cls.push('\x07'),
+                            'b' => cls.push('\x08'),
+                            'f' => cls.push('\x0c'),
+                            'n' => cls.push('\n'),
+                            'r' => cls.push('\r'),
+                            't' => cls.push('\t'),
+                            'v' => cls.push('\x0b'),
+                            ']' => cls.push_str("\\]"),
+                            '-' => cls.push_str("\\-"),
+                            '^' => cls.push_str("\\^"),
+                            '\\' => cls.push_str("\\\\"),
+                            '[' | '&' | '~' => {
+                                cls.push('\\');
+                                cls.push(esc);
+                            }
+                            other => cls.push(other),
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if c[j] == '[' && j + 1 < c.len() && matches!(c[j + 1], ':' | '.' | '=') {
+                        let kind = c[j + 1];
+                        let mut k = j + 2;
+                        while k + 1 < c.len() && !(c[k] == kind && c[k + 1] == ']') {
+                            k += 1;
+                        }
+                        let inner: String = c[j + 2..k.min(c.len())].iter().collect();
+                        if kind == ':' {
+                            cls.push_str(&format!("[:{}:]", inner));
+                        } else {
+                            cls.push_str(&regex::escape(&inner));
+                        }
+                        j = k + 2;
+                        continue;
+                    }
+                    match c[j] {
+                        '\\' | '[' | '&' | '~' => {
+                            cls.push('\\');
+                            cls.push(c[j]);
+                        }
+                        x => cls.push(x),
+                    }
+                    j += 1;
+                }
+                if closed {
+                    cls.push(']');
+                    o.push_str(&cls);
+                    i = j;
+                } else {
+                    o.push('[');
+                    i += 1;
+                }
+            }
+            '{' => {
+                let mut j = i + 1;
+                while j < c.len() && (c[j].is_ascii_digit() || c[j] == ',') {
+                    j += 1;
+                }
+                if j < c.len() && c[j] == '}' && j > i + 1 && c[i + 1].is_ascii_digit() && !o.is_empty() {
+                    o.extend(c[i..=j].iter());
+                    i = j + 1;
+                } else {
+                    o.push_str("\\{");
+                    i += 1;
+                }
+            }
+            '}' => {
+                o.push_str("\\}");
+                i += 1;
+            }
+            x => {
+                o.push(x);
+                i += 1;
+            }
+        }
+    }
+    o
+}
+
+fn awk_ere_to_rust(src: &str) -> String {
+    let pre = awk_expand_num_escapes(src);
+    awk_ere_to_rust_inner(&pre)
+}
+
 fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
-    let conv = crate::applets::grep::ere_to_rust(src);
+    let pre = awk_expand_num_escapes(src);
+    let conv = awk_ere_to_rust_inner(&pre);
     let re = regex::RegexBuilder::new(&conv)
         .case_insensitive(icase)
         .build()
         .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
-    let (posix_alts, anchored_alts) = if src.contains('|') {
-        if let Some(alt_strs) = crate::applets::grep::expand_posix_alts(src, 16) {
-            let compiled: Option<Vec<Regex>> = alt_strs.iter().map(|a| compile_re(a, icase).ok()).collect();
+    let (posix_alts, anchored_alts) = if pre.contains('|') {
+        if let Some(alt_strs) = crate::applets::grep::expand_posix_alts(&pre, 16) {
+            let compiled: Option<Vec<Regex>> = alt_strs
+                .iter()
+                .map(|a| {
+                    let rpat = awk_ere_to_rust_inner(a);
+                    regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()
+                })
+                .collect();
             if let Some(alts) = compiled {
                 let anc: Vec<(Option<u8>, Option<Regex>)> = alt_strs
                     .iter()
@@ -2400,9 +2639,10 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                             && !a.contains("\\b")
                             && !a.contains("\\B")
                             && !a.contains("\\<")
-                            && !a.contains("\\>");
+                            && !a.contains("\\>")
+                            && !a.contains("\\y");
                         let are = if safe {
-                            let rpat = format!(r"\A(?:{})", crate::applets::grep::ere_to_rust(a));
+                            let rpat = format!(r"\A(?:{})", awk_ere_to_rust_inner(a));
                             regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()
                         } else {
                             None
@@ -2432,12 +2672,12 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
         None
     };
     let ascii_class_plus = if posix_alts.is_none() {
-        parse_ascii_class_plus(src, icase)
+        parse_ascii_class_plus(&pre, icase)
     } else {
         None
     };
     let prefix_class_cap = if posix_alts.is_none() {
-        parse_awk_prefix_class_cap(src, icase).map(Box::new)
+        parse_awk_prefix_class_cap(&pre, icase).map(Box::new)
     } else {
         None
     };
@@ -2523,9 +2763,13 @@ fn parse_ascii_class_plus(pat: &str, icase: bool) -> Option<(Box<[bool; 256]>, b
             i += 1;
             let &esc = body.get(i)?;
             let mapped = match esc {
-                b't' => b'\t',
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b'f' => 0x0c,
                 b'n' => b'\n',
                 b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 0x0b,
                 b'\\' | b'-' | b']' | b'[' | b'^' | b'/' => esc,
                 _ => return None,
             };
@@ -9899,7 +10143,7 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
 }
 
 fn compile_re(src: &str, icase: bool) -> Result<Regex, String> {
-    let conv = crate::applets::grep::ere_to_rust(src);
+    let conv = awk_ere_to_rust(src);
     regex::RegexBuilder::new(&conv)
         .case_insensitive(icase)
         .build()
@@ -10701,25 +10945,66 @@ fn sort_awk_entries(items: &mut [(Rc<str>, Val)], how: &str, cf: &str) {
 
 fn unescape(s: &str) -> String {
     let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] != '\\' || i + 1 >= cs.len() {
+            out.push(cs[i]);
+            i += 1;
             continue;
         }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('/') => out.push('/'),
-            Some(o) => {
+        i += 1;
+        match cs[i] {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '/' => out.push('/'),
+            'x' => {
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < 2 && i + 1 < cs.len() {
+                    if let Some(d) = cs[i + 1].to_digit(16) {
+                        v = (v << 4) | d;
+                        i += 1;
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if k > 0 {
+                    out.push(char::from((v & 0xff) as u8));
+                } else {
+                    out.push('\\');
+                    out.push('x');
+                }
+            }
+            '0'..='7' => {
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < 3 && i < cs.len() {
+                    if let Some(d) = cs[i].to_digit(8) {
+                        v = (v << 3) | d;
+                        i += 1;
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i -= 1;
+                out.push(char::from((v & 0xff) as u8));
+            }
+            o => {
                 out.push('\\');
                 out.push(o);
             }
-            None => out.push('\\'),
         }
+        i += 1;
     }
     out
 }

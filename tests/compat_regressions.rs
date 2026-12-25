@@ -5094,3 +5094,124 @@ echo "g_bt=$(printf 'a\tb\natb\n' | grep '\t'):$(printf 'a\tb\natb\n' | grep -E 
         ),
     );
 }
+
+#[test]
+fn issue_17_regex_grep_awk_sed_regressions() {
+    let w = Work::new();
+    w.check(
+        &[
+            "-c",
+            r#"
+# 1. Regex [!a] and [!] match literal '!' (never negation), while shell glob [!a] keeps negating
+printf 'a\nb\n!\n' > bang.txt
+echo "g_bre=$(grep '[!a]' bang.txt | tr '\n' ',')"
+echo "g_ere=$(grep -E '[!a]' bang.txt | tr '\n' ',')"
+echo "g_one=$(grep '[!]' bang.txt),$(grep -E '[!]' bang.txt),$(grep -P '[!]' bang.txt)"
+echo "g_bkr=$(printf '!!\nbb\n' | grep -E '([!a])\1')"
+echo "sed_b=$(printf 'a!b?c\n' | sed 's/[!?]//g'):$(printf 'a!b?c\n' | sed -E 's/[!?]+/X/g'):$(printf 'a!b\n' | sed 's/[!]/_/g'):$(printf 'a!b\n' | sed -E 's/[!]/_/g')"
+echo "awk_b=$(awk '/[!a]/' bang.txt | tr '\n' ',')$(printf 'a!b\n' | awk '{gsub(/[!]/, "_"); print}')"
+[[ b =~ ^[!a]$ ]] && r_re=match || r_re=no
+[[ '!' =~ ^[!a]$ ]] && r_re2=match || r_re2=no
+case b in [!a]) r_gl=neg;; *) r_gl=lit;; esac
+echo "sh_b=$r_re:$r_re2:$r_gl"
+
+# 2. grep -F multi-pattern leftmost-longest & -wF shorter-prefix word-boundary fallback
+seq 100 > ids.txt
+echo "gf_seq=$(grep -cwF -f ids.txt ids.txt)"
+echo "gf_o1=$(printf 'select id_user\n' | grep -oF -e id -e id_user)"
+echo "gf_o2=$(printf 'abcdef\n' | grep -oF -e abc -e abcde -e ab)"
+echo "gf_o3=$(printf 'abc\n' | grep -oF -e ab -e bc)"
+echo "gf_ow=$(printf 'a-bc\n' | grep -owF -e a-b -e a)"
+echo "gf_iw=$(printf 'A-bc\n' | grep -iowF -e a-b -e a)"
+echo "gf_emp=$(printf 'abc\n' | grep -oF -e '' -e abc)"
+
+# 3. awk regex escapes inside/outside [...] (literal /.../ and dynamic string regex) + string \xHH
+printf 'first cut\nfirst\t \n' | awk '{sub(/[ \t]+$/, ""); print "<" $0 ">"}'
+printf "max isn't 5\n" | awk '{gsub(/[\x27]/, "_"); print}'
+printf "max isn't 5\n" | awk '{gsub(/[\047]/, "_"); print}'
+printf "max isn't 5\n" | awk '{gsub(/\047/, "_"); print}'
+printf 'a]b\\c\n' | awk '{gsub(/[a\]b]/, "_"); print}'
+printf 'a-bc\\d\n' | awk '{gsub(/[a\-c]/, "_"); print}'
+printf 'a^b\\c\n' | awk '{gsub(/[\^a]/, "_"); print}'
+printf 'a\tb\\tc\n' | awk '{gsub(/[\\t]/, "_"); print}'
+printf 'a\ab\bc\fd\ve\n' | awk '{gsub(/[\a\b\f\v]/, "_"); print}'
+printf 'first\t \n' | awk '{sub("[ \\t]+$", ""); print "<" $0 ">"}'
+printf "isn't\n" | awk '{gsub("[\\x27]", "_"); print}'
+printf "isn't\n" | awk '{gsub("[\\047]", "_"); print}'
+awk 'BEGIN{s="\x27"; printf "str_x=%s\n", s}'
+printf 'a\tb\n' | awk -F'\x09' '{print "fs=" $1 "|" $2}'
+
+# 4. sed GNU escapes inside/outside [...], addresses, replacement, y///, and [a\] bracket parsing
+printf "max isn't 5\n" | sed 's/[\x27]//g'
+printf "isn''t\n" | sed -E 's/[\x27]+/_/g'
+printf '%s\n' "a\\x27'" | sed 's/[\\x27]/_/g'
+printf 'a\tb\\tc\n' | sed 's/[\t]/_/g'
+printf 'a\tb\\tc\n' | sed 's/[\\t]/_/g'
+printf 'a\rb\ac\n' | sed 's/[\r\a]/_/g'
+printf 'a\fb\vc\n' | sed 's/[\f\v]/_/g'
+printf "a'b\\o047\n" | sed 's/[\o047]/_/g'
+printf "a'b\\d39\n" | sed 's/[\d39]/_/g'
+printf 'a\001b\n' | sed 's/[\cA]/_/g'
+printf "a'b\n" | sed 's/\o047/_/g'
+printf "a'b\n" | sed 's/\d39/_/g'
+printf "isn't\nok\n" | sed '/[\x27]/d'
+printf 'a\\b\n' | sed 's/[a\]/_/g'
+printf 'ab\n' | sed 's/a/\o047/; s/b/\d098/'
+printf "a'b\n" | sed 'y/\x27/_/'
+printf 'a\200b\n' | sed 's/[\x80]/_/g'
+# Keep POSIX grep [...] backslash literal!
+echo "g_brt=$(printf 'a\tb\natb\n' | grep '[\t]'):$(printf 'a\\b\n' | grep -E '[\t]')"
+"#,
+        ],
+        0,
+        concat!(
+            "g_bre=a,!,\n",
+            "g_ere=a,!,\n",
+            "g_one=!,!,!\n",
+            "g_bkr=!!\n",
+            "sed_b=abc:aXbXc:a_b:a_b\n",
+            "awk_b=a,!,a_b\n",
+            "sh_b=no:match:neg\n",
+            "gf_seq=100\n",
+            "gf_o1=id_user\n",
+            "gf_o2=abcde\n",
+            "gf_o3=ab\n",
+            "gf_ow=a\n",
+            "gf_iw=A\n",
+            "gf_emp=abc\n",
+            "<first cut>\n",
+            "<first>\n",
+            "max isn_t 5\n",
+            "max isn_t 5\n",
+            "max isn_t 5\n",
+            "___\\c\n",
+            "__b_\\d\n",
+            "__b\\c\n",
+            "a\tb__c\n",
+            "a_b_c_d_e\n",
+            "<first>\n",
+            "isn_t\n",
+            "isn_t\n",
+            "str_x='\n",
+            "fs=a|b\n",
+            "max isnt 5\n",
+            "isn_t\n",
+            "a____'\n",
+            "a_b\\tc\n",
+            "a\tb__c\n",
+            "a_b_c\n",
+            "a_b_c\n",
+            "a_b\\o047\n",
+            "a_b\\d39\n",
+            "a_b\n",
+            "a_b\n",
+            "a_b\n",
+            "ok\n",
+            "__b\n",
+            "'b\n",
+            "a_b\n",
+            "a_b\n",
+            "g_brt=atb:a\\b\n",
+        ),
+    );
+}

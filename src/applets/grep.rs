@@ -202,7 +202,7 @@ fn escape_fixed_raw(p: &str) -> String {
 
 /// Rewrite any PUA raw-byte tunnel sentinels (`U+10FF80..=U+10FFFF`) inside a Rust regex string
 /// into `regex::bytes` single-byte escapes `(?-u:\xHH)` (and byte-mode character classes).
-fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
+pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
     if !has_raw_tunnel(s) {
         return s.to_owned();
     }
@@ -349,7 +349,7 @@ fn grep_ere_to_rust(ere: &str) -> String {
         if ch == '[' {
             let st = i;
             let mut j = i + 1;
-            if j < cs.len() && (cs[j] == '^' || cs[j] == '!') {
+            if j < cs.len() && cs[j] == '^' {
                 j += 1;
             }
             if j < cs.len() && cs[j] == ']' {
@@ -400,7 +400,7 @@ pub fn ere_to_rust(s: &str) -> String {
                 // bracket expression
                 let mut j = i + 1;
                 let mut cls = String::from("[");
-                if j < c.len() && (c[j] == '^' || c[j] == '!') {
+                if j < c.len() && c[j] == '^' {
                     cls.push('^');
                     j += 1;
                 }
@@ -508,7 +508,7 @@ pub fn bre_to_ere(s: &str) -> String {
                 // copy bracket expression verbatim
                 let st = i;
                 let mut j = i + 1;
-                if j < c.len() && (c[j] == '^' || c[j] == '!') {
+                if j < c.len() && c[j] == '^' {
                     j += 1;
                 }
                 if j < c.len() && c[j] == ']' {
@@ -613,6 +613,85 @@ impl IcaseLit {
     }
 }
 
+/// Fallback lookup for multi-pattern `grep -wF`: when the longest fixed pattern matching at
+/// offset `s` fails the right word boundary (`is_word_after(line, e)`), any shorter fixed pattern
+/// matching at `s` must be a strict prefix of `line[s..e]` ending at a valid right word boundary.
+struct FixedWordFallback {
+    icase: bool,
+    set: rustc_hash::FxHashSet<Vec<u8>>,
+    min_len: usize,
+    unicode_icase: Vec<String>,
+}
+
+impl FixedWordFallback {
+    fn new(pats: &[&str], icase: bool) -> Self {
+        let mut set = rustc_hash::FxHashSet::default();
+        let mut min_len = usize::MAX;
+        let mut unicode_icase = Vec::new();
+        for &p in pats {
+            if icase {
+                if p.is_ascii() {
+                    let v = p.as_bytes().to_ascii_lowercase();
+                    min_len = min_len.min(v.len());
+                    set.insert(v);
+                } else {
+                    min_len = 0;
+                    unicode_icase.push(p.to_lowercase());
+                }
+            } else {
+                let raw = crate::shell::decode_raw_bytes(p).into_owned();
+                min_len = min_len.min(raw.len());
+                set.insert(raw);
+            }
+        }
+        Self { icase, set, min_len, unicode_icase }
+    }
+
+    fn find_shorter_word(&self, line: &[u8], s: usize, max_end: usize) -> Option<usize> {
+        if max_end <= s || s + self.min_len >= max_end {
+            return None;
+        }
+        let low = s + self.min_len;
+        if !self.icase {
+            for end in (low..max_end).rev() {
+                if !is_word_after(line, end) && self.set.contains(&line[s..end]) {
+                    return Some(end);
+                }
+            }
+            return None;
+        }
+        let slice = &line[s..max_end];
+        if slice.is_ascii() && self.unicode_icase.is_empty() {
+            let mut lower = Vec::with_capacity(slice.len());
+            lower.extend(slice.iter().map(|b| b.to_ascii_lowercase()));
+            for end in (low..max_end).rev() {
+                if !is_word_after(line, end) && self.set.contains(&lower[..end - s]) {
+                    return Some(end);
+                }
+            }
+            return None;
+        }
+        for end in (low..max_end).rev() {
+            if is_word_after(line, end) {
+                continue;
+            }
+            let cand = &line[s..end];
+            if cand.is_ascii() {
+                let lower: Vec<u8> = cand.iter().map(|b| b.to_ascii_lowercase()).collect();
+                if self.set.contains(&lower) {
+                    return Some(end);
+                }
+            } else if let Ok(st) = std::str::from_utf8(cand) {
+                let lc = st.to_lowercase();
+                if self.unicode_icase.iter().any(|u| u == &lc) {
+                    return Some(end);
+                }
+            }
+        }
+        None
+    }
+}
+
 struct GrepRegex {
     utf8: Regex,
     src: String,
@@ -627,6 +706,7 @@ struct GrepRegex {
     whole_buf_ok: bool,
     whole_only_ok: bool,
     posix_alts: Option<Vec<Regex>>,
+    fixed_word: Option<FixedWordFallback>,
     backref: Option<Vec<crate::applets::sed::BackrefRegex>>,
     /// Top-level PCRE `prefix\Ksuffix` fast path: fixed byte length of plain-literal `prefix`.
     reset_k_prefix_len: Option<usize>,
@@ -976,6 +1056,7 @@ impl GrepRegex {
         all_fixed_no_nl: bool,
         allow_whole: bool,
         posix_alts: Option<Vec<Regex>>,
+        fixed_word: Option<FixedWordFallback>,
     ) -> Result<Self, regex::Error> {
         let utf8 = regex::bytes::RegexBuilder::new(&src)
             .multi_line(false)
@@ -1024,6 +1105,7 @@ impl GrepRegex {
             whole_buf_ok,
             whole_only_ok,
             posix_alts,
+            fixed_word,
             backref: None,
             reset_k_prefix_len: None,
             reset_k_cap: None,
@@ -1047,6 +1129,7 @@ impl GrepRegex {
             whole_buf_ok,
             whole_only_ok,
             posix_alts: None,
+            fixed_word: None,
             backref: Some(brs),
             reset_k_prefix_len: None,
             reset_k_cap: None,
@@ -1140,8 +1223,15 @@ impl GrepRegex {
         while pos <= line.len() {
             let Some(m) = re.find_at(line, pos) else { return false };
             let (s, e) = (m.start(), m.end());
-            if !is_word_before(line, s) && !is_word_after(line, e) {
-                return true;
+            if !is_word_before(line, s) {
+                if !is_word_after(line, e) {
+                    return true;
+                }
+                if let Some(ref fw) = self.fixed_word {
+                    if fw.find_shorter_word(line, s, e).is_some() {
+                        return true;
+                    }
+                }
             }
             pos = next_char_pos(line, s);
         }
@@ -1206,12 +1296,21 @@ impl GrepRegex {
         while pos <= line.len() {
             let Some(m) = re.find_at(line, pos) else { break };
             let (s, e) = (m.start(), m.end());
-            if !is_word_before(line, s) && !is_word_after(line, e) {
-                spans.push((s, e));
-                pos = if e > s { e } else { next_char_pos(line, s) };
-            } else {
-                pos = next_char_pos(line, s);
+            if !is_word_before(line, s) {
+                if !is_word_after(line, e) {
+                    spans.push((s, e));
+                    pos = if e > s { e } else { next_char_pos(line, s) };
+                    continue;
+                }
+                if let Some(ref fw) = self.fixed_word {
+                    if let Some(se) = fw.find_shorter_word(line, s, e) {
+                        spans.push((s, se));
+                        pos = if se > s { se } else { next_char_pos(line, s) };
+                        continue;
+                    }
+                }
             }
+            pos = next_char_pos(line, s);
         }
         spans
     }
@@ -1663,7 +1762,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                 let allow_whole = !o.zero && !o.invert && !o.line && !o.word && !o.icase && !o.initial_tab;
                 if is_fixed_lit {
                     let src = format!("{}{}", pre, suf);
-                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None).ok()?;
+                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None, None).ok()?;
                     gr.reset_k_prefix_len = Some(pre.len());
                     Some(gr)
                 } else {
@@ -1675,7 +1774,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     src.push_str("(?P<__fl_k>");
                     src.push_str(suf);
                     src.push(')');
-                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None).ok()?;
+                    let mut gr = GrepRegex::new(src, false, false, None, None, false, false, allow_whole, None, None).ok()?;
                     let g_idx = gr
                         .utf8
                         .capture_names()
@@ -1744,8 +1843,26 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         if o.icase { src.push_str("(?i)"); }
         if o.line { src.push_str("^(?:"); }
         let multi = patterns.len() > 1 || patterns.first().is_some_and(|p| p.contains('\n'));
+        // GNU `grep -F` uses leftmost-longest matching across patterns: sort multi-pattern `-F`
+        // inputs by decoded raw byte length descending and deduplicate so Rust regex's
+        // leftmost-first alternation selects the longest match at each start offset.
+        let ordered_fixed: Vec<&str> = if o.mode == 'F' && multi {
+            let mut seen = rustc_hash::FxHashSet::default();
+            let mut dedup: Vec<(&str, usize)> = Vec::with_capacity(pat_lines.len());
+            for &p in &pat_lines {
+                if seen.insert(p) {
+                    let len = crate::shell::decode_raw_bytes(p).len();
+                    dedup.push((p, len));
+                }
+            }
+            dedup.sort_by(|a, b| b.1.cmp(&a.1));
+            dedup.into_iter().map(|(p, _)| p).collect()
+        } else {
+            Vec::new()
+        };
+        let active_pats: &[&str] = if o.mode == 'F' && multi { &ordered_fixed } else { &pat_lines };
         let mut first = true;
-        for p in &pat_lines {
+        for p in active_pats {
             if !first { src.push('|'); }
             first = false;
             if multi { src.push_str("(?:"); }
@@ -1868,7 +1985,12 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         } else {
             None
         };
-        match GrepRegex::new(src, bytes_only, o.word, lit, icase_lit, exact_lit, all_fixed_no_nl, allow_whole, posix_alts) {
+        let fixed_word = if o.mode == 'F' && o.word && multi && !o.line && active_pats.len() > 1 {
+            Some(FixedWordFallback::new(active_pats, o.icase))
+        } else {
+            None
+        };
+        match GrepRegex::new(src, bytes_only, o.word, lit, icase_lit, exact_lit, all_fixed_no_nl, allow_whole, posix_alts, fixed_word) {
             Ok(r) => {
                 let arc = std::sync::Arc::new(r);
                 if let Some(k) = cache_key {

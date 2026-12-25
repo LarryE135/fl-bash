@@ -201,7 +201,7 @@ pub(crate) fn has_backref(ere: &str) -> bool {
             if c == '[' {
                 in_br = true;
                 i += 1;
-                if i < cs.len() && (cs[i] == '^' || cs[i] == '!') {
+                if i < cs.len() && cs[i] == '^' {
                     i += 1;
                 }
                 if i < cs.len() && cs[i] == ']' {
@@ -1055,7 +1055,7 @@ impl BrParser {
 
     fn parse_bracket(&mut self) -> Result<BrNode, String> {
         let mut neg = false;
-        if self.pos < self.cs.len() && (self.cs[self.pos] == '^' || self.cs[self.pos] == '!') {
+        if self.pos < self.cs.len() && self.cs[self.pos] == '^' {
             neg = true;
             self.pos += 1;
         }
@@ -2098,12 +2098,12 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
         let br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
         return Ok(SedRegex::Backref(Arc::new(br)));
     }
-    let r = ere_to_rust(&e);
+    let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust(&e));
     let posix_alts = if e.contains('|') {
         crate::applets::grep::expand_posix_alts(&e, 16).and_then(|alts| {
             let mut v = Vec::with_capacity(alts.len());
             for a in alts {
-                let ar = ere_to_rust(&a);
+                let ar = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust(&a));
                 v.push(FastRegex::new(ar, icase, multiline).ok()?);
             }
             Some(v)
@@ -2121,35 +2121,106 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
     Ok(SedRegex::Fast(Arc::new(fast)))
 }
 
+/// Decode a GNU sed character escape starting at `chars[i]` (the character immediately after `\`).
+/// On match, advances `*i` past the escape and returns the decoded byte.
+fn decode_sed_char_escape(chars: &[char], i: &mut usize) -> Option<u8> {
+    let esc = *chars.get(*i)?;
+    match esc {
+        'a' => { *i += 1; Some(0x07) }
+        'f' => { *i += 1; Some(0x0c) }
+        'n' => { *i += 1; Some(b'\n') }
+        'r' => { *i += 1; Some(b'\r') }
+        't' => { *i += 1; Some(b'\t') }
+        'v' => { *i += 1; Some(0x0b) }
+        'x' => {
+            *i += 1;
+            let mut val = 0u32;
+            let mut digits = 0usize;
+            while digits < 2 && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(16) {
+                    val = (val << 4) | d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(if digits > 0 { val as u8 } else { b'x' })
+        }
+        'o' => {
+            *i += 1;
+            let mut val = 0u32;
+            let mut digits = 0usize;
+            while digits < 3 && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(8) {
+                    val = (val << 3) | d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(if digits > 0 { (val & 0xff) as u8 } else { b'o' })
+        }
+        'd' => {
+            *i += 1;
+            let mut val = 0u32;
+            let mut digits = 0usize;
+            while digits < 3 && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(10) {
+                    val = val * 10 + d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(if digits > 0 { (val & 0xff) as u8 } else { b'd' })
+        }
+        'c' => {
+            *i += 1;
+            if let Some(&ch) = chars.get(*i) {
+                *i += 1;
+                Some((ch as u32 as u8).to_ascii_uppercase() ^ 0x40)
+            } else {
+                Some(b'c')
+            }
+        }
+        _ => None,
+    }
+}
+
 fn unescape_sed_regex(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'n' => {
-                    out.push('\n');
-                    i += 2;
-                    continue;
-                }
-                'r' => {
-                    out.push('\r');
-                    i += 2;
-                    continue;
-                }
-                't' => {
-                    out.push('\t');
-                    i += 2;
-                    continue;
-                }
-                _ => {
-                    out.push('\\');
-                    out.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
+            if chars[i + 1] == '\\' {
+                out.push('\\');
+                out.push('\\');
+                i += 2;
+                continue;
             }
+            let mut j = i + 1;
+            if let Some(b) = decode_sed_char_escape(&chars, &mut j) {
+                if b == b'\\' {
+                    out.push('\\');
+                    out.push('\\');
+                } else if b >= 0x80 {
+                    // Tunnel raw non-ASCII bytes through PUA so `rewrite_raw_tunnel_in_regex`
+                    // turns them into exact `(?-u:\xHH)` byte matches.
+                    out.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+                } else {
+                    out.push(b as char);
+                }
+                i = j;
+                continue;
+            }
+            out.push('\\');
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
         }
         out.push(chars[i]);
         i += 1;
@@ -2168,6 +2239,19 @@ fn parse_delimited(chars: &[char], pos: &mut usize, delim: char) -> Result<Strin
         }
         if c == '\\' && *pos + 1 < chars.len() {
             let nxt = chars[*pos + 1];
+            if in_bracket {
+                // Inside `[...]`, GNU sed does not escape `]` or the delimiter with `\`;
+                // only pair `\\` so `[a\\]` closes cleanly at `]` and `[\\t]` stays literal.
+                if nxt == ']' {
+                    out.push('\\');
+                    *pos += 1;
+                    continue;
+                }
+                out.push('\\');
+                out.push(nxt);
+                *pos += 2;
+                continue;
+            }
             if nxt == delim {
                 out.push(delim);
             } else {
@@ -2181,7 +2265,7 @@ fn parse_delimited(chars: &[char], pos: &mut usize, delim: char) -> Result<Strin
             in_bracket = true;
             out.push(c);
             *pos += 1;
-            if *pos < chars.len() && (chars[*pos] == '^' || chars[*pos] == '!') {
+            if *pos < chars.len() && chars[*pos] == '^' {
                 out.push(chars[*pos]);
                 *pos += 1;
             }
@@ -2255,47 +2339,33 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
         }
         if c == '\\' && *pos + 1 < chars.len() {
             let n = chars[*pos + 1];
-            *pos += 2;
             match n {
                 '0'..='9' => {
+                    *pos += 2;
                     if !cur.is_empty() {
                         parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
                     }
                     parts.push(SubstRepl::Group((n as u8 - b'0') as usize));
                     simple = false;
                 }
-                'a' => cur.push(0x07),
-                'f' => cur.push(0x0c),
-                'n' => cur.push(b'\n'),
-                'r' => cur.push(b'\r'),
-                't' => cur.push(b'\t'),
-                'v' => cur.push(0x0b),
-                'x' => {
-                    let mut val: u8 = 0;
-                    let mut digits = 0usize;
-                    while digits < 2 && *pos < chars.len() {
-                        if let Some(d) = chars[*pos].to_digit(16) {
-                            val = (val << 4) | (d as u8);
-                            *pos += 1;
-                            digits += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if digits > 0 {
-                        cur.push(val);
-                    } else {
-                        cur.push(b'x');
-                    }
-                }
                 'u' | 'U' | 'l' | 'L' | 'E' => {
+                    *pos += 2;
                     if !cur.is_empty() {
                         parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
                     }
                     parts.push(SubstRepl::Case(n));
                     simple = false;
                 }
-                other => cur.extend_from_slice(other.encode_utf8(&mut cbuf).as_bytes()),
+                _ => {
+                    let mut j = *pos + 1;
+                    if let Some(b) = decode_sed_char_escape(chars, &mut j) {
+                        cur.push(b);
+                        *pos = j;
+                    } else {
+                        *pos += 2;
+                        cur.extend_from_slice(n.encode_utf8(&mut cbuf).as_bytes());
+                    }
+                }
             }
             continue;
         }
@@ -2704,13 +2774,14 @@ fn unescape_y(s: &str) -> Vec<char> {
     let mut i = 0;
     while i < cs.len() {
         if cs[i] == '\\' && i + 1 < cs.len() {
-            match cs[i + 1] {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                other => out.push(other),
+            let mut j = i + 1;
+            if let Some(b) = decode_sed_char_escape(&cs, &mut j) {
+                out.push(b as char);
+                i = j;
+            } else {
+                out.push(cs[i + 1]);
+                i += 2;
             }
-            i += 2;
         } else {
             out.push(cs[i]);
             i += 1;
