@@ -202,6 +202,7 @@ pub fn run(args: Vec<String>) -> i32 {
     }
     let rest = &args[1..];
     match name {
+        "sed" => sed::run_with_locale(rest.to_vec(), &io, cwd, tz.as_deref() == Some("C")),
         "awk" | "gawk" => awk::main(rest.to_vec()),
         "find" => find::main(rest.to_vec()),
         "xargs" => xargs::main(rest.to_vec()),

@@ -8058,8 +8058,14 @@ impl<'a> Interp<'a> {
             for (k, v) in ev {
                 c.env(k, v);
             }
+        } else if !crate::shell::INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed) {
+            c.env_clear();
+            for (k, v) in std::env::vars_os() {
+                c.env(k, crate::shell::encode_os_str(&v, false));
+            }
         }
         c.env_remove("FLASH_SH_APPLET");
+        c.env("FLASH_SH_ENCODED", "1");
         Ok(c)
     }
 
@@ -11336,8 +11342,10 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
                 env.borrow_mut().set(k.clone(), strnum(v));
             }
         } else {
+            let inherited_encoded = crate::shell::INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed);
             for (k, v) in std::env::vars_os() {
-                env.borrow_mut().set(k.to_string_lossy().into_owned(), strnum(&v.to_string_lossy()));
+                let val = crate::shell::encode_os_str(&v, inherited_encoded);
+                env.borrow_mut().set(k.to_string_lossy().into_owned(), strnum(&val));
             }
         }
     }

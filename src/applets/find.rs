@@ -1224,6 +1224,14 @@ fn run_cmd_in(argv: &[String], dir: Option<&Path>) -> i32 {
     if let Some(d) = dir {
         c.current_dir(d);
     }
+    if !crate::shell::INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed) {
+        c.env_clear();
+        for (k, v) in std::env::vars_os() {
+            c.env(k, crate::shell::encode_os_str(&v, false));
+        }
+    }
+    c.env_remove("FLASH_SH_APPLET");
+    c.env("FLASH_SH_ENCODED", "1");
     match crate::proc::status(&mut c) {
         Ok(s) => crate::proc::status_code(s),
         Err(e) => {

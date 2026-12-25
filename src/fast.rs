@@ -35,6 +35,78 @@ fn find_needs_subprocess(args: &[String]) -> bool {
         .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-newer"))
 }
 
+fn sed_needs_shell_env(args: &[String]) -> bool {
+    let mut has_explicit_script = false;
+    let mut first_non_opt: Option<&str> = None;
+    let mut opts_done = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !opts_done && a == "--" {
+            opts_done = true;
+            i += 1;
+            continue;
+        }
+        if !opts_done && a.starts_with('-') && a.len() > 1 {
+            if a == "--file" || a.starts_with("--file=") {
+                return true;
+            }
+            if a == "--expression" {
+                has_explicit_script = true;
+                i += 1;
+                if args.get(i).is_some_and(|s| s.contains('e')) {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(s) = a.strip_prefix("--expression=") {
+                has_explicit_script = true;
+                if s.contains('e') {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if !a.starts_with("--") {
+                let bytes = a.as_bytes();
+                let mut k = 1;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'f' => return true,
+                        b'e' => {
+                            has_explicit_script = true;
+                            if k + 1 < bytes.len() {
+                                if a[k + 1..].contains('e') {
+                                    return true;
+                                }
+                            } else {
+                                i += 1;
+                                if args.get(i).is_some_and(|s| s.contains('e')) {
+                                    return true;
+                                }
+                            }
+                            break;
+                        }
+                        b'i' => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if first_non_opt.is_none() {
+            first_non_opt = Some(a);
+        }
+        i += 1;
+    }
+    !has_explicit_script && first_non_opt.is_some_and(|s| s.contains('e'))
+}
+
 /// True if `argv[0]` with `args` can execute completely statelessly (needs only `cwd`, optional
 /// `TZ`, and `&Io` — no `&Shell` clone needed for pipeline stages).
 pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
@@ -42,9 +114,10 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
         "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "tac" | "paste"
         | "comm" | "nl" | "fold" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
         | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
-        | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami" | "sed"
+        | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami"
         | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
         | "sha256sum" | "nproc" | "cmp" => true,
+        "sed" => !sed_needs_shell_env(args),
         "awk" | "gawk" => !awk_needs_shell_env(args),
         "jq" => !jq_needs_shell_env(args),
         "find" => !find_needs_subprocess(args),
@@ -98,7 +171,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "uname" => Some(sys_ops::uname(args, io)),
         "whoami" => Some(sys_ops::whoami(args, io)),
         // Specialized applets
-        "sed" => Some(crate::applets::sed::run_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
+        "sed" if !sed_needs_shell_env(args) => Some(crate::applets::sed::run_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "grep" | "egrep" | "fgrep" => {
             let mut a: Vec<String> = args.to_vec();
             match argv[0].as_str() {
@@ -222,6 +295,15 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         "env" => {
             let ev = if temps.is_empty() { sh.export_env() } else { merged_env(sh, temps) };
             sys_ops::env_inproc(args, io, ev)
+        }
+        "sed" => {
+            let ctx = applet_ctx(sh, "sed", temps);
+            let ev = if sed_needs_shell_env(args) || !temps.is_empty() {
+                Some(merged_env(sh, temps))
+            } else {
+                None
+            };
+            Some(crate::applets::sed::run_with_env(args.to_vec(), io, sh.cwd.clone(), ctx.as_deref() == Some("C"), ev))
         }
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {
