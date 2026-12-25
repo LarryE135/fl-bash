@@ -5549,7 +5549,12 @@ fn r14_env_respects_effective_env_list_flags() {
     w.write("sample.txt", "from_applet\n");
 
     // Setting FLASH_SH_NO_APPLETS=1 in `env -i` must bypass builtin `cat` applet (empty PATH -> 127)
-    w.check(&["-c", "env -i FLASH_SH_NO_APPLETS=1 cat sample.txt"], 127, "");
+    w.check_env(
+        &["-c", "env -i PATH= FLASH_SH_NO_APPLETS=1 cat sample.txt"],
+        &[("PATH", "")],
+        127,
+        "",
+    );
 
     // Keeping inherited FLASH_SH_NO_APPLETS=1 in `env` with empty PATH also bypasses builtin `cat` (127)
     w.check_env(
@@ -5567,19 +5572,24 @@ fn r14_env_respects_effective_env_list_flags() {
         "from_applet\n",
     );
     w.check_env(
-        &["-c", "env -i cat sample.txt"],
+        &["-c", "env -i PATH= cat sample.txt"],
         &[("PATH", ""), ("FLASH_SH_NO_APPLETS", "1")],
         0,
         "from_applet\n",
     );
 
     // Setting FLASH_SH_SELF_SH=0 in `env -i` must disable self-shell `sh` (empty PATH -> 127)
-    w.check(&["-c", "env -i FLASH_SH_SELF_SH=0 sh -c 'echo ok'"], 127, "");
+    w.check_env(
+        &["-c", "env -i PATH= FLASH_SH_SELF_SH=0 sh -c 'echo ok'"],
+        &[("PATH", "")],
+        127,
+        "",
+    );
 
     // Setting FLASH_SH_SELF_SH=1 in `env` must enable self-shell `sh` even when inherited FLASH_SH_SELF_SH=0
     w.check_env(
-        &["-c", "env -i FLASH_SH_SELF_SH=1 sh -c 'echo ok'"],
-        &[("FLASH_SH_SELF_SH", "0")],
+        &["-c", "env -i PATH= FLASH_SH_SELF_SH=1 sh -c 'echo ok'"],
+        &[("PATH", ""), ("FLASH_SH_SELF_SH", "0")],
         0,
         "ok\n",
     );
