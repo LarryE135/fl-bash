@@ -5387,3 +5387,58 @@ test -f "$ft"; echo "tf_trunc=$?"
         }
     }
 }
+
+#[test]
+fn env_strips_flash_sh_applet_before_spawning_non_applets() {
+    let w = Work::new();
+    w.write("src", "secret-payload\n");
+    let exe = env!("CARGO_BIN_EXE_flash-sh");
+
+    // 1. is_self_shell branch: `env FLASH_SH_APPLET=1 bash -c 'echo ok'` must run as a shell, not applet mode.
+    w.check_env(
+        &["-c", "env FLASH_SH_APPLET=1 bash -c 'echo ok'"],
+        &[("FLASH_SH_SELF_SH", "1")],
+        0,
+        "ok\n",
+    );
+
+    // 2. is_self_shell branch: `env FLASH_SH_APPLET=1 bash cp src dst` must NOT execute the `cp` applet;
+    //    it must treat `cp` as a script path, fail with missing file (127), and leave `dst` untouched.
+    let o = w.check_env(
+        &["-c", "env FLASH_SH_APPLET=1 bash cp src dst"],
+        &[("FLASH_SH_SELF_SH", "1")],
+        127,
+        "",
+    );
+    assert!(
+        !w.0.join("dst").exists(),
+        "env FLASH_SH_APPLET=1 bash cp src dst must not copy src to dst: {o:?}"
+    );
+
+    // 3. else branch (direct executable path): `env FLASH_SH_APPLET=1 "$EXE" -c 'echo ok'` works
+    //    and `env FLASH_SH_APPLET=1 "$EXE" cp src dst` must NOT execute the `cp` applet.
+    w.check_env(
+        &["-c", r#"env FLASH_SH_APPLET=1 "$FLASH_SH_BIN" -c 'echo ok'"#],
+        &[("FLASH_SH_BIN", exe)],
+        0,
+        "ok\n",
+    );
+    let o2 = w.check_env(
+        &["-c", r#"env FLASH_SH_APPLET=1 "$FLASH_SH_BIN" cp src dst"#],
+        &[("FLASH_SH_BIN", exe)],
+        127,
+        "",
+    );
+    assert!(
+        !w.0.join("dst").exists(),
+        "env FLASH_SH_APPLET=1 <exe> cp src dst must not copy src to dst: {o2:?}"
+    );
+
+    // 4. Builtin-fallback branch (on Windows where `echo` is not a standalone binary): must also strip FLASH_SH_APPLET.
+    w.check_env(
+        &["-c", "env FLASH_SH_APPLET=1 echo ok"],
+        &[("FLASH_SH_SELF_SH", "1")],
+        0,
+        "ok\n",
+    );
+}
