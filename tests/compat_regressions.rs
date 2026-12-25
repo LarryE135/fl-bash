@@ -5442,3 +5442,145 @@ fn env_strips_flash_sh_applet_before_spawning_non_applets() {
         "ok\n",
     );
 }
+
+#[test]
+fn r14_sed_y_plain_delimiter_no_bracket_mode() {
+    let w = Work::new();
+    // P0-02: `y` transliterate sets are plain strings, NEVER regex `[...]` bracket expressions.
+    w.check(&["-c", r#"printf '[a]\n' | sed 'y/[/a/'"#], 0, "aa]\n");
+    w.check(&["-c", r#"printf '[x]\n' | sed 'y/[/A/;y/]/B/'"#], 0, "AxB\n");
+    w.check(&["-c", r#"printf '/[\\\n' | sed 'y/\/[\\/X]Y/'"#], 0, "X]Y\n");
+    w.check(&["-c", r#"printf 'a\nb\n' | sed 'N;y/\n/:/'"#], 0, "a:b\n");
+
+    // `y/[/a]/aaaa/` must NOT swallow `/` inside `[...]`: from="[" (len 1), to="a]" (len 2) -> error!
+    let o = w.check(&["-c", r#"printf '[a]\n' | sed 'y/[/a]/aaaa/'"#], 1, "");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("not the same length"),
+        "sed y/[/a]/aaaa/ must fail with mismatched length, not enter bracket mode: stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn r14_awk_find_xargs_raw_byte_and_pua_env_encoding() {
+    let w = Work::new();
+    w.write("f.txt", "hello\n");
+
+    let script = r#"
+v_raw=$(printf '\200')
+v_gbk=$(printf '\272\317')
+v_pua=$(printf '\364\217\276\200')
+v_esc=$(printf '\364\217\275\277')
+v_mix=$(printf '\364\217\276\200\200')
+export v_raw v_gbk v_pua v_esc v_mix
+
+# 1. awk system() must preserve raw bytes & U+10FF7F..U+10FFFF without leaking f4 8f be 80
+awk 'BEGIN { system("printf \"%s\" \"$v_raw\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_gbk\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_pua\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_esc\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_mix\" | base64 -w0; echo") }'
+
+# 2. User-exported FLASH_SH_ENCODED=0 or =1 must NOT mis-toggle awk child decoding
+FLASH_SH_ENCODED=0 awk 'BEGIN { system("printf \"%s\" \"$v_raw\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_pua\" | base64 -w0; echo") }'
+FLASH_SH_ENCODED=1 awk 'BEGIN { system("printf \"%s\" \"$v_raw\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_pua\" | base64 -w0; echo") }'
+
+# 3. awk command getline must also preserve raw bytes & PUA scalars
+awk 'BEGIN { cmd = "printf \"%s\" \"$v_raw\" | base64 -w0; printf \":\"; printf \"%s\" \"$v_pua\" | base64 -w0"; cmd | getline r; close(cmd); print r }'
+
+# 4. find -exec must strip FLASH_SH_APPLET and propagate FLASH_SH_ENCODED consistently
+find f.txt -exec bash -c 'printf "%s" "$v_raw" | base64 -w0; printf ":"; printf "%s" "$v_gbk" | base64 -w0; printf ":"; printf "%s" "$v_pua" | base64 -w0; printf ":"; printf "%s" "$v_mix" | base64 -w0; printf ":"; printf "%s" "$1" | base64 -w0; echo' _ "$v_pua" \;
+
+# 5. xargs must propagate FLASH_SH_ENCODED for both env vars and stdin items
+printf '%s\n' "$v_pua" | xargs -I{} bash -c 'printf "%s" "$v_raw" | base64 -w0; printf ":"; printf "%s" "$v_gbk" | base64 -w0; printf ":"; printf "%s" "$v_pua" | base64 -w0; printf ":"; printf "%s" "$1" | base64 -w0; echo' _ {}
+printf '%s\n' "$v_raw" | xargs -I{} bash -c 'printf "%s" "$1" | base64 -w0; echo' _ {}
+"#;
+    let expected = concat!(
+        "gA==:us8=:9I++gA==:9I+9vw==:9I++gIA=\n",
+        "gA==:9I++gA==\n",
+        "gA==:9I++gA==\n",
+        "gA==:9I++gA==\n",
+        "gA==:us8=:9I++gA==:9I++gIA=:9I++gA==\n",
+        "gA==:us8=:9I++gA==:9I++gA==\n",
+        "gA==\n",
+    );
+
+    // Default (in-process fast path for awk)
+    w.check_env(&["-c", script], &[("FLASH_SH_SELF_SH", "1")], 0, expected);
+    // Out-of-process applet path (`FLASH_SH_NO_INPROC=1`)
+    w.check_env(
+        &["-c", script],
+        &[("FLASH_SH_SELF_SH", "1"), ("FLASH_SH_NO_INPROC", "1")],
+        0,
+        expected,
+    );
+}
+
+#[test]
+fn r14_sed_exec_inherits_shell_exported_env() {
+    let w = Work::new();
+    w.write("script.sed", "s/a/echo \"$MYVAR\"/e\n");
+    w.write("in.txt", "a\n");
+
+    let script = r#"
+export MYVAR=hello_world
+printf 'a\n' | sed 's/a/echo "$MYVAR"/e'
+printf 'a\n' | sed -n '1e echo "$MYVAR"'
+printf 'a\n' | sed -f script.sed
+MYVAR=inline_temp sed 's/a/echo "$MYVAR"/e' in.txt
+v_raw=$(printf '\200')
+v_pua=$(printf '\364\217\276\200')
+export v_raw v_pua
+printf 'a\n' | sed 's/a/printf "%s" "$v_raw" | base64 -w0/e'
+printf 'a\n' | sed 's/a/printf "%s" "$v_pua" | base64 -w0/e'
+"#;
+    let expected = concat!(
+        "hello_world\n",
+        "hello_world\n",
+        "hello_world\n",
+        "inline_temp\n",
+        "gA==\n",
+        "9I++gA==\n",
+    );
+
+    w.check(&["-c", script], 0, expected);
+    w.check_env(&["-c", script], &[("FLASH_SH_NO_INPROC", "1")], 0, expected);
+}
+
+#[test]
+fn r14_env_respects_effective_env_list_flags() {
+    let w = Work::new();
+    w.write("sample.txt", "from_applet\n");
+
+    // Setting FLASH_SH_NO_APPLETS=1 in `env -i` must bypass builtin `cat` applet (empty PATH -> 127)
+    w.check(&["-c", "env -i FLASH_SH_NO_APPLETS=1 cat sample.txt"], 127, "");
+
+    // Keeping inherited FLASH_SH_NO_APPLETS=1 in `env` with empty PATH also bypasses builtin `cat` (127)
+    w.check_env(
+        &["-c", "env cat sample.txt"],
+        &[("PATH", ""), ("FLASH_SH_NO_APPLETS", "1")],
+        127,
+        "",
+    );
+
+    // Unsetting FLASH_SH_NO_APPLETS via `-u` or `-i` must re-enable builtin `cat` applet even when inherited
+    w.check_env(
+        &["-c", "env -u FLASH_SH_NO_APPLETS cat sample.txt"],
+        &[("PATH", ""), ("FLASH_SH_NO_APPLETS", "1")],
+        0,
+        "from_applet\n",
+    );
+    w.check_env(
+        &["-c", "env -i cat sample.txt"],
+        &[("PATH", ""), ("FLASH_SH_NO_APPLETS", "1")],
+        0,
+        "from_applet\n",
+    );
+
+    // Setting FLASH_SH_SELF_SH=0 in `env -i` must disable self-shell `sh` (empty PATH -> 127)
+    w.check(&["-c", "env -i FLASH_SH_SELF_SH=0 sh -c 'echo ok'"], 127, "");
+
+    // Setting FLASH_SH_SELF_SH=1 in `env` must enable self-shell `sh` even when inherited FLASH_SH_SELF_SH=0
+    w.check_env(
+        &["-c", "env -i FLASH_SH_SELF_SH=1 sh -c 'echo ok'"],
+        &[("FLASH_SH_SELF_SH", "0")],
+        0,
+        "ok\n",
+    );
+}

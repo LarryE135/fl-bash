@@ -1597,6 +1597,38 @@ pub fn env_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> Optio
     Some(emit_env_list(map, spec.nul, io))
 }
 
+fn env_list_get<'a>(env_list: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env_list
+        .iter()
+        .rev()
+        .find(|(k, _)| if path::IS_WIN { k.eq_ignore_ascii_case(key) } else { k == key })
+        .map(|(_, v)| v.as_str())
+}
+
+fn env_allows_applet(prog: &str, env_list: &[(String, String)]) -> bool {
+    if env_list_get(env_list, "FLASH_SH_NO_APPLETS").is_some() {
+        return false;
+    }
+    if !crate::applets::has(prog) {
+        return false;
+    }
+    if prog == "jq" {
+        return env_list_get(env_list, "FLASH_SH_JQ") == Some("builtin");
+    }
+    !crate::applets::path_first(prog)
+}
+
+fn env_is_self_shell(prog: &str, env_list: &[(String, String)]) -> bool {
+    if prog != "sh" && prog != "bash" {
+        return false;
+    }
+    match env_list_get(env_list, "FLASH_SH_SELF_SH") {
+        Some("0") => false,
+        Some("1") => true,
+        _ => path::IS_WIN,
+    }
+}
+
 pub fn env_main(args: &[String], io: &Io) -> i32 {
     let spec = match parse_env_args(args, io) {
         Ok(s) => s,
@@ -1615,9 +1647,10 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         std::env::current_dir().unwrap_or_default()
     };
 
-    // Apply env changes to a Command; resolve flash-sh applets and sh/bash self-shell too!
-    let is_applet = crate::applets::has(prog) && !crate::applets::path_first(prog);
-    let is_self_shell = !is_applet && crate::shell::self_shell(prog);
+    // Apply env changes to a Command; resolve flash-sh applets and sh/bash self-shell
+    // using the effective child environment (`env_list`), not only inherited std::env.
+    let is_applet = env_allows_applet(prog, &env_list);
+    let is_self_shell = !is_applet && env_is_self_shell(prog, &env_list);
     let mut cmd = if is_applet {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
@@ -1678,7 +1711,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 && !crate::applets::has(prog)
-                && !crate::shell::self_shell(prog)
+                && !is_self_shell
                 && matches!(prog.as_str(), "pwd" | "echo" | "printf" | "true" | "false" | "test" | "[") =>
         {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
@@ -1835,4 +1868,40 @@ pub fn whoami(args: &[String], io: &Io) -> i32 {
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".into());
     if io.outf(format_args!("{}\n", u)) { 0 } else { 141 }
+}
+
+#[cfg(test)]
+mod env_flag_tests {
+    use super::*;
+
+    #[test]
+    fn env_resolution_respects_effective_env_list() {
+        // Setting FLASH_SH_NO_APPLETS in env_list disables applet dispatch
+        let base = vec![("PATH".to_string(), "/usr/bin".to_string())];
+        let with_no_app = build_env_list(base.clone(), &[], vec![("FLASH_SH_NO_APPLETS".into(), "1".into())]);
+        assert!(env_allows_applet("cat", &base));
+        assert!(!env_allows_applet("cat", &with_no_app));
+
+        // Unsetting FLASH_SH_NO_APPLETS (via -u or -i) re-enables applet dispatch
+        let unset_no_app = build_env_list(with_no_app, &["FLASH_SH_NO_APPLETS".into()], vec![]);
+        assert!(env_allows_applet("cat", &unset_no_app));
+        let cleared = build_env_list(vec![], &[], vec![]);
+        assert!(env_allows_applet("cat", &cleared));
+
+        // Setting / unsetting FLASH_SH_SELF_SH in env_list overrides inherited/default behavior
+        let self_off = build_env_list(base.clone(), &[], vec![("FLASH_SH_SELF_SH".into(), "0".into())]);
+        assert!(!env_is_self_shell("sh", &self_off));
+        assert!(!env_is_self_shell("bash", &self_off));
+        let self_on = build_env_list(self_off.clone(), &[], vec![("FLASH_SH_SELF_SH".into(), "1".into())]);
+        assert!(env_is_self_shell("sh", &self_on));
+        assert!(env_is_self_shell("bash", &self_on));
+        let self_unset = build_env_list(self_off, &["FLASH_SH_SELF_SH".into()], vec![]);
+        assert_eq!(env_is_self_shell("sh", &self_unset), path::IS_WIN);
+        assert!(!env_is_self_shell("cat", &self_on));
+
+        // jq respects FLASH_SH_JQ in env_list
+        assert!(!env_allows_applet("jq", &base));
+        let jq_builtin = build_env_list(base, &[], vec![("FLASH_SH_JQ".into(), "builtin".into())]);
+        assert!(env_allows_applet("jq", &jq_builtin));
+    }
 }

@@ -2320,6 +2320,31 @@ fn unescape_sed_regex(s: &str) -> String {
     out
 }
 
+fn parse_delimited_plain(chars: &[char], pos: &mut usize, delim: char) -> Result<String, String> {
+    let mut out = String::new();
+    while *pos < chars.len() {
+        let c = chars[*pos];
+        if c == delim {
+            *pos += 1;
+            return Ok(out);
+        }
+        if c == '\\' && *pos + 1 < chars.len() {
+            let nxt = chars[*pos + 1];
+            if nxt == delim {
+                out.push(delim);
+            } else {
+                out.push('\\');
+                out.push(nxt);
+            }
+            *pos += 2;
+            continue;
+        }
+        out.push(c);
+        *pos += 1;
+    }
+    Err(format!("unterminated delimiter '{}'", delim))
+}
+
 fn parse_delimited(chars: &[char], pos: &mut usize, delim: char) -> Result<String, String> {
     let mut out = String::new();
     let mut in_bracket = false;
@@ -2785,8 +2810,8 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 }
                 let delim = chars[*pos];
                 *pos += 1;
-                let from = parse_delimited(chars, pos, delim)?;
-                let to = parse_delimited(chars, pos, delim)?;
+                let from = parse_delimited_plain(chars, pos, delim)?;
+                let to = parse_delimited_plain(chars, pos, delim)?;
                 let fc: Vec<char> = unescape_y(&from);
                 let tc: Vec<char> = unescape_y(&to);
                 if fc.len() != tc.len() {
@@ -3505,6 +3530,7 @@ struct ExecState<'a> {
     src: &'a mut LineSource<'a>,
     io: &'a Io,
     cwd: PathBuf,
+    env_override: Option<&'a [(String, String)]>,
 }
 
 impl<'a> ExecState<'a> {
@@ -3609,7 +3635,7 @@ impl<'a> ExecState<'a> {
                     if apply_subst(sc, &mut self.pat, &mut self.last_re)? {
                         self.subst_made = true;
                         if sc.exec {
-                            let cmd_str = String::from_utf8_lossy(&self.pat).into_owned();
+                            let cmd_str = crate::shell::encode_raw_bytes(&self.pat);
                             let mut out_b = self.run_sed_exec(&cmd_str)?;
                             if out_b.last() == Some(&self.sep) {
                                 out_b.pop();
@@ -3815,7 +3841,7 @@ impl<'a> ExecState<'a> {
                 Action::Exec(cmd_opt) => {
                     let cmd_str = match cmd_opt {
                         Some(s) => s.clone(),
-                        None => String::from_utf8_lossy(&self.pat).into_owned(),
+                        None => crate::shell::encode_raw_bytes(&self.pat),
                     };
                     let out_b = self.run_sed_exec(&cmd_str)?;
                     if cmd_opt.is_some() {
@@ -3885,8 +3911,20 @@ impl<'a> ExecState<'a> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut c = crate::proc::inherited_command(exe);
         c.arg("-c").arg(cmd_str).current_dir(&self.cwd);
-        c.env_remove("FLASH_SH_APPLET");
         crate::umask::apply_to_command(&mut c);
+        if let Some(ev) = self.env_override {
+            c.env_clear();
+            for (k, v) in ev {
+                c.env(k, v);
+            }
+        } else if !crate::shell::INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed) {
+            c.env_clear();
+            for (k, v) in std::env::vars_os() {
+                c.env(k, crate::shell::encode_os_str(&v, false));
+            }
+        }
+        c.env_remove("FLASH_SH_APPLET");
+        c.env("FLASH_SH_ENCODED", "1");
         let (mut child, mut pipe) =
             crate::shell::spawn_piped(&mut c, self.io, 1).map_err(|e| e.to_string())?;
         let mut output = Vec::new();
@@ -3910,9 +3948,10 @@ fn run_stream(
     io: &Io,
     abort_on_read_err: bool,
     unterminated_out: &mut bool,
+    env_override: Option<&[(String, String)]>,
 ) -> Result<i32, String> {
     let mut src = LineSource::new(files, sep, stdin, io, abort_on_read_err)?;
-    run_stream_src(cmds, quiet, sep, &mut src, out, cwd, io, unterminated_out)
+    run_stream_src(cmds, quiet, sep, &mut src, out, cwd, io, unterminated_out, env_override)
 }
 
 fn run_stream_src<'a>(
@@ -3924,6 +3963,7 @@ fn run_stream_src<'a>(
     cwd: PathBuf,
     io: &'a Io,
     unterminated_out: &mut bool,
+    env_override: Option<&'a [(String, String)]>,
 ) -> Result<i32, String> {
     let mut st = ExecState {
         pat: Vec::new(),
@@ -3945,6 +3985,7 @@ fn run_stream_src<'a>(
         src,
         io,
         cwd,
+        env_override,
     };
     while let Some((line, had_sep, is_last, fname)) = st.src.next_line()? {
         st.pat = line;
@@ -7289,7 +7330,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
             return None;
         }
     };
-    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated);
+    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None);
     return_cached_sed_cmds(full_script, ere, c_locale, cmds);
     match res {
         Ok(code) => Some((out_buf, code)),
@@ -7302,6 +7343,17 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
 
 #[inline(never)]
 pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
+    run_with_env(args, io, cwd, c_locale, None)
+}
+
+#[inline(never)]
+pub fn run_with_env(
+    args: Vec<String>,
+    io: &Io,
+    cwd: PathBuf,
+    c_locale: bool,
+    env_override: Option<Vec<(String, String)>>,
+) -> i32 {
     let mut quiet = false;
     let mut ere = false;
     let mut separate = false;
@@ -7478,7 +7530,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
                 .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
             {
                 Some(res) => res,
-                None => run_stream(&mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated),
+                None => run_stream(&mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated, env_override.as_deref()),
             };
             match r {
                 Ok(_) => {
@@ -7571,7 +7623,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
         for inp in inputs {
             reset_cmds(&mut cmds);
             let this_stdin = if inp.1.is_none() { stdin_opt.take() } else { None };
-            let r = run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false, &mut unterminated_out);
+            let r = run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false, &mut unterminated_out, env_override.as_deref());
             match r {
                 Ok(141) => return 141,
                 Ok(c) if c != 0 => exit_code = c,
@@ -7594,7 +7646,7 @@ pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool)
         .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
     {
         Some(res) => res,
-        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out),
+        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out, env_override.as_deref()),
     };
     let rc = match r {
         Ok(code) => code,

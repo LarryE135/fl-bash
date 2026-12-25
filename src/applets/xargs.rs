@@ -293,7 +293,7 @@ pub fn main(args: Vec<String>) -> i32 {
         let _ = std::io::stdin().read_to_end(&mut buf);
         buf
     };
-    let input = String::from_utf8_lossy(&raw).into_owned();
+    let input = crate::shell::encode_raw_vec(raw);
     let (os_byte_max, os_win_max) = os_arg_limits();
     let limit = maxs.map_or(os_byte_max, |m| m.min(os_byte_max));
     let mut st = 0;
