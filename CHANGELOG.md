@@ -2,6 +2,33 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.7] - 2026-12-25
+
+### Fixed
+- **Windows process tree isolation, handle whitelist, and console window suppression (`src/proc.rs`, `src/proc/win_spawn.rs`, `src/main.rs`, #13, PR #18)**:
+  - Unified all Windows child launches through `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `PROC_THREAD_ATTRIBUTE_JOB_LIST` (with `CREATE_SUSPENDED` atomic-assignment fallback for older Windows), preventing stray inherited pipe handles, reaping foreground descendant trees cleanly (with `FLASH_SH_KEEP_DESCENDANTS=1` opt-out), and preserving outer Job Object compatibility.
+  - Suppressed visible child console windows (`CREATE_NO_WINDOW`) when `flash-sh` has no attached console, and detached exclusively owned visible consoles via `kernel32::FreeConsole()` only when stdio is fully redirected and `GetStartupInfoW` does not specify `SW_HIDE` (keeping ConPTY, shared terminals, and isolated `CREATE_NEW_CONSOLE + SW_HIDE` `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` delivery intact; zero `user32.dll` imports).
+- **Reversible raw-byte tunneling & Windows CP936 path resolution (`src/shell.rs`, `src/path.rs`, `src/main.rs`, `src/parser.rs`, `src/expand.rs`, `src/builtins.rs`, `src/applets/{grep,sed,awk,text,fs_ops,sys_ops,xargs}.rs`, #15, #16, dsh-flash-presets #165/#166)**:
+  - Preserved arbitrary non-UTF-8 raw bytes end-to-end across command substitution `$(...)`, built-in `grep` (CLI, `-F`, `-E`, `-P`, `-f file`, `-f -`, backreferences), and GNU BRE/ERE `\t`/`\n`/`\r`/`\f`/`\v`/`\a` literal semantics.
+  - Made raw-byte tunneling strictly bijective using `RAW_BYTE_ESC` (`U+10FF7F`) prefix escaping for literal `U+10FF7F..=U+10FFFF` code points, eliminating collisions between valid Unicode `U+10FF80` (`f4 8f be 80`) and raw byte `0x80` across variables, `${#v}`/`${v:off:len}`, `read`/`mapfile`, `printf`/`$'...'`, `grep`/`sed`/`awk`/`expr`/`basename`, and child `flash-sh` inheritance (`FLASH_SH_ENCODED`).
+  - Added strict Windows filesystem-boundary codepage decoding (`MultiByteToWideChar` with `MB_ERR_INVALID_CHARS` via `windows-sys` `Win32_Globalization`, deduplicating active non-UTF-8 `GetConsoleOutputCP`/`GetOEMCP`/`GetACP`) for paths carrying unescaped raw bytes (e.g. CP936 `合并.txt` from fixed bytes or `cmd.exe /d /c dir /b`), while leaving valid UTF-8 paths, variables, and pipe bytes untouched and rejecting undecodable byte sequences without substitution.
+- **Regex `[!a]` negation leak, `grep -F` longest match, and `awk`/`sed` `[...]` escapes (`src/applets/{grep,sed,awk}.rs`, #17)**:
+  - Stopped treating `[!a]` / `[!]` as bracket negation in regex parsers (`grep`, `sed`, `awk`, `[[ =~ ]]`, `BackrefRegex`, and `sed` delimited parsing) while preserving `[!...]` for shell globs.
+  - Sorted and deduplicated multi-pattern `grep -F` patterns by decoded raw byte length descending for leftmost-longest matching (`-oF`, `-cwF -f`, `--color`), plus a shorter-prefix word-boundary fallback (`FixedWordFallback`) for `-wF`/`-iwF`.
+  - Added dedicated `awk_ere_to_rust` decoding gawk escapes outside and inside `[...]` (`\a \b \f \n \r \t \v`, `\xHH`, `\OOO`, `\]`, `\-`, `\^`, `\\`, `\/`) plus `\xHH` in string literals and `-F`/`-v` unescaping.
+  - Completed GNU `sed` escape decoding (`\a \f \n \r \t \v \xHH \oOOO \dDDD \cX`, including raw bytes `>= 0x80`) in regexes, `s///` replacements, and `y///`, and fixed `parse_delimited` so `\` inside `[...]` does not swallow closing `]`.
+- **Clustered `-l`/`-i` invocation flags (`src/main.rs`, PR #19)**:
+  - Accepted `-l` and `-i` inside clustered option flags (e.g. `flash-sh -lc '...'`, `-ilc`, `-cl`), matching Bash invocation conventions.
+
+### Performance
+- **AVX2 `base64` encode fast path (`src/applets/text.rs`, PR #19)**:
+  - Added runtime-detected `x86_64` AVX2 base64 encoding (24 input bytes → 32 output bytes per iteration, including aligned `-w` wrapping with in-place newlines and scalar fallback for tails and non-AVX2 CPUs).
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged; added `Win32_Globalization` feature to existing `windows-sys`); Windows x64 Dist (`BUILD_STD=1`): **2,546,176 B** (2.43 MiB).
+
+### Verification
+- Added `tests/windows/job_control.py` (**35/35**), `src/proc/win_spawn/tests.rs`, `src/shell.rs` raw-byte codec unit suite, `src/path.rs` CP936 path unit suite, and black-box integration suites `issues_13_15_16_regressions`, `issue_17_regex_grep_awk_sed_regressions`, `handoff_cp936_path_and_reversible_raw_bytes_regressions`, and `clustered_login_and_interactive_flags_are_accepted` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **112/112** Rust unit & black-box tests (`cargo test --release --locked`, 59 unit + 53 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **21/21** `engine-regress.mjs`, **9/9** `fl-bash-extra.mjs`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (0 regressions), and **38/38** unpacked `fl-bash-mcp-1.1.7` self-tests.
+
 ## [1.1.6] - 2026-12-24
 
 ### Fixed
