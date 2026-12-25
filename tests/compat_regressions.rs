@@ -6102,7 +6102,7 @@ echo "sort_cnt=$(wc -l < "$tmpd/sortbig.out"):$(head -n 1 "$tmpd/sortbig.out" | 
 #[test]
 fn v118_goal_r3_syntax_and_perf_regressions() {
     let w = Work::new();
-    w.check(
+    w.check_env(
         &[
             "-c",
             r##"
@@ -6188,6 +6188,7 @@ echo "grep_rlZ=$(grep -rlIZ TODO "$TMPD/gdir" | tr '\0' '|' | grep -o '|' | wc -
 grep -l '' "$TMPD/gdir/empty.txt"; echo "grep_empty=$?"
 "##,
         ],
+        &[("FLASH_SH_SELF_SH", "1")],
         0,
         concat!(
             "for_semi_live=2\n",
@@ -6248,14 +6249,14 @@ grep -l '' "$TMPD/gdir/empty.txt"; echo "grep_empty=$?"
 #[test]
 fn v118_goal_r4_syntax_and_perf_regressions() {
     let w = Work::new();
-    w.check(
+    w.check_env(
         &[
             "-c",
             r##"
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
-# 1. break / continue out-of-range loop counts unwind enclosing loops with status 1; too many args exits 2
+# 1. break / continue out-of-range loop counts unwind enclosing loops with status 1; too many args exits 1
 for i in 1 2; do break 0 2>/dev/null; echo "unreachable"; done; echo "brk0=$?"
 for i in 1 2; do break -1 2>/dev/null; echo "unreachable"; done; echo "brkneg=$?"
 for i in 1 2; do for j in a b; do break 0 2>/dev/null; echo "inner"; done; echo "outer"; done; echo "brknest=$?"
@@ -6265,7 +6266,7 @@ f_brk() { for i in 1 2; do break 0 2>/dev/null; echo "in"; done; echo "fn_after=
 f_brk; echo "fn_top=$?"
 bash -c 'for i in 1 2; do break 1 2; echo nope; done; echo after' 2>/dev/null; echo "brk2=$?"
 
-# 2. shift negative count (rc=1) and too many arguments (fatal rc=2)
+# 2. shift negative count (rc=1) and too many arguments (fatal rc=1)
 set -- a b
 shift -1 2>/dev/null; echo "shift_neg=$?:$#"
 shift 5 2>/dev/null; echo "shift_oob=$?:$#"
@@ -6308,6 +6309,7 @@ awk -F, 'NR==1{printf "%s=%s\n", $1, $3 > "'"$TMPD/pf.out"'"}' "$TMPD/p.csv"
 echo "awk_pf_redir=$(cat "$TMPD/pf.out")"
 "##,
         ],
+        &[("FLASH_SH_SELF_SH", "1")],
         0,
         concat!(
             "brk0=1\n",
@@ -6317,10 +6319,10 @@ echo "awk_pf_redir=$(cat "$TMPD/pf.out")"
             "cntnest=1\n",
             "fn_after=1\n",
             "fn_top=0\n",
-            "brk2=2\n",
+            "brk2=1\n",
             "shift_neg=1:2\n",
             "shift_oob=1:2\n",
-            "shift_2args=2\n",
+            "shift_2args=1\n",
             "eval_dd=hi\n",
             "eval_dd_empty=0\n",
             "eval_dd_dash=ok\n",
@@ -6753,9 +6755,9 @@ echo "jq_sl3=$(jq -sc 'group_by(.b) | map({b:.[0].b, n:length})' "$TMPD/sl.ndjso
             "go=b:|a:hi|\n",
             "shf=1:c\n",
             "ex1=7\n",
-            "ex2=2\n",
+            "ex2=1\n",
             "rt1=7\n",
-            "rt2=2\n",
+            "rt2=1\n",
             "cnt=1,3,\n",
             "src=src:ok\n",
             "let=5\n",

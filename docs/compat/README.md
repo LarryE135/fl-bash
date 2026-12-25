@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.1.8`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`2138b9998c295cb410e05a85666e6178ab24a948f75e6b1e63f2a2bb1231e65a`，`2,818,560 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
+> 当前最新版本：**`v1.1.8`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`166d7ccba418a963e9942ddb0a68c1766c65e225f8b7402aaf55666bdea0564a`，`2,818,560 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 

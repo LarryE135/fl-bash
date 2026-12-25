@@ -1963,7 +1963,7 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) -> Result<(), String>
                     match conv {
                         'f' | 'F' => format!("{:.*}", p, v.abs()),
                         'e' | 'E' => crate::builtins::c_exp(v.abs(), p, conv == 'E', (flags & F_HASH) != 0),
-                        'a' | 'A' => crate::builtins::c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', (flags & F_HASH) != 0),
+                        'a' | 'A' => crate::builtins::c_hex_float_f64(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', (flags & F_HASH) != 0),
                         _ => crate::builtins::c_general(v.abs(), p, conv == 'G', (flags & F_HASH) != 0),
                     }
                 };

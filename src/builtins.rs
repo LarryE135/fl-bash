@@ -75,13 +75,13 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         }
         "shift" => {
             let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
-            if args.len() > 1 {
-                sh.err_kv(io, "shift", "too many arguments");
-                return Err(Flow::Exit(2));
-            }
             let n: usize = match args.first() {
                 None => 1,
                 Some(a) => match a.trim().parse::<i64>() {
+                    Ok(_) if args.len() > 1 => {
+                        sh.err_kv(io, "shift", "too many arguments");
+                        return Err(Flow::Exit(1));
+                    }
                     Ok(k) if k < 0 => {
                         sh.err_kv2(io, "shift", a, "shift count out of range");
                         return Ok(1);
@@ -105,7 +105,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                     Ok(n) => {
                         if args.len() > 1 {
                             sh.err_kv(io, "exit", "too many arguments");
-                            return Err(Flow::Exit(2));
+                            return Err(Flow::Exit(1));
                         }
                         (n & 0xff) as i32
                     }
@@ -128,7 +128,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                     Ok(n) => {
                         if args.len() > 1 {
                             sh.err_kv(io, "return", "too many arguments");
-                            return Err(Flow::Exit(2));
+                            return Err(Flow::Exit(1));
                         }
                         (n & 0xff) as i32
                     }
@@ -146,13 +146,13 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         }
         "break" | "continue" => {
             let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
-            if args.len() > 1 {
-                sh.err_kv(io, name, "too many arguments");
-                return Err(Flow::Exit(2));
-            }
             let n: usize = match args.first() {
                 None => 1,
                 Some(a) => match a.trim().parse::<i64>() {
+                    Ok(_) if args.len() > 1 => {
+                        sh.err_kv(io, name, "too many arguments");
+                        return Err(Flow::Exit(1));
+                    }
                     Ok(k) if k >= 1 => k as usize,
                     Ok(_) => {
                         sh.err_kv2(io, name, a, "loop count out of range");
@@ -1955,6 +1955,18 @@ pub fn c_general(v: f64, prec: usize, upper: bool, alt: bool) -> String {
 #[cold]
 #[inline(never)]
 pub fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
+    c_hex_float_inner(v, prec, upper, alt, cfg!(all(target_os = "linux", target_arch = "x86_64")))
+}
+
+#[cold]
+#[inline(never)]
+pub fn c_hex_float_f64(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
+    c_hex_float_inner(v, prec, upper, alt, false)
+}
+
+#[cold]
+#[inline(never)]
+fn c_hex_float_inner(v: f64, prec: Option<usize>, upper: bool, alt: bool, x87_ld: bool) -> String {
     let hex_digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
     let px = if upper { "0X" } else { "0x" };
     let pp = if upper { 'P' } else { 'p' };
@@ -1976,7 +1988,6 @@ pub fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> Strin
     let bits = v.to_bits();
     let exp_bits = ((bits >> 52) & 0x7ff) as i32;
     let frac_bits = bits & ((1u64 << 52) - 1);
-    #[allow(unused_mut)]
     let (mut exp, mut sig) = if exp_bits == 0 {
         let mut s = frac_bits;
         let mut e = -1022i32;
@@ -1989,8 +2000,7 @@ pub fn c_hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool) -> Strin
         (exp_bits - 1023, (1u64 << 52) | frac_bits)
     };
     // On Linux x86_64, bash's printf uses 80-bit long double where the leading hex digit is 8..f.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
+    if x87_ld {
         sig <<= 3;
         exp -= 3;
     }
