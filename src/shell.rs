@@ -631,7 +631,6 @@ impl AMap {
     pub fn len(&self) -> usize {
         self.m.len()
     }
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.m.is_empty()
     }

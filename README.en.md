@@ -99,7 +99,7 @@ The DSH plugin wrapper (`fl-bash`, including the command approval classifier, `S
 # Native host build
 cargo build --release --locked
 
-# Windows x64 GNU build (~2.4 MB)
+# Windows x64 GNU build (~3.3 MB)
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
@@ -142,7 +142,7 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 
 ## Directory Layout
 
-- `src/` — Rust shell engine (`shell.rs`, `parser.rs`, `ast.rs`, `expand.rs`, `pattern.rs`, `builtins.rs`, `arith.rs`, `path.rs`, `proc.rs`, `fast.rs`, `jobs.rs`, `timeout.rs`, `main.rs`, `tests.rs`) and in-process built-in applets (`src/applets/`)
+- `src/` — Rust shell engine (`shell.rs`, `parser.rs`, `ast.rs`, `expand.rs`, `pattern.rs`, `builtins.rs`, `arith.rs`, `path.rs`, `proc.rs`, `proc/win_spawn.rs`, `fast.rs`, `jobs.rs`, `timeout.rs`, `umask.rs`, `main.rs`, `tests.rs`) and in-process built-in applets (`src/applets/`)
 - `tests/` — conformance, `jq`, Windows, `awk`, arithmetic, process-tree, and `read`-fuzz test suites
 - `winsuite/` & `winsuite-src/` — Windows differential test corpus and benchmark runner
 - `bench/` — startup, throughput, and binary-size profiling scripts
@@ -154,5 +154,5 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 ## License & Third-Party Notices
 
 - `flash-sh` is licensed under the [MIT License](./LICENSE).
-- See [NOTICE](./NOTICE), [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md), and [THIRD_PARTY_LICENSE_TEXTS.txt](./THIRD_PARTY_LICENSE_TEXTS.txt) for the complete list and license texts of all 18 statically linked crates in the Windows x64 binary.
+- See [NOTICE](./NOTICE), [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md), and [THIRD_PARTY_LICENSE_TEXTS.txt](./THIRD_PARTY_LICENSE_TEXTS.txt) for the complete list and license texts of all 17 third-party crates statically linked in the Windows x64 binary (18 total in `Cargo.lock`, including Unix-only `libc`).
 - See [SECURITY.md](./SECURITY.md) for the process-isolation model and vulnerability reporting, and [CHANGELOG.md](./CHANGELOG.md) for release history.

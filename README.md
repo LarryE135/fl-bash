@@ -99,7 +99,7 @@ DSH 插件封装层（`fl-bash`，包含安全审批分类器、`StandbyPool` �
 # 本机构建
 cargo build --release --locked
 
-# Windows x64 GNU 构建（约 2.4 MB）
+# Windows x64 GNU 构建（约 3.3 MB）
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
@@ -142,7 +142,7 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 
 ## 目录结构
 
-- `src/` — Rust Shell 引擎（`shell.rs`、`parser.rs`、`ast.rs`、`expand.rs`、`pattern.rs`、`builtins.rs`、`arith.rs`、`path.rs`、`proc.rs`、`fast.rs`、`jobs.rs`、`timeout.rs`、`main.rs`、`tests.rs`）与内置 Applet（`src/applets/`）
+- `src/` — Rust Shell 引擎（`shell.rs`、`parser.rs`、`ast.rs`、`expand.rs`、`pattern.rs`、`builtins.rs`、`arith.rs`、`path.rs`、`proc.rs`、`proc/win_spawn.rs`、`fast.rs`、`jobs.rs`、`timeout.rs`、`umask.rs`、`main.rs`、`tests.rs`）与内置 Applet（`src/applets/`）
 - `tests/` — 一致性、`jq`、Windows、`awk`、算术报错、进程树与 `read` 模糊测试集
 - `winsuite/` 与 `winsuite-src/` — Windows 差分用例库与基准脚本
 - `bench/` — 启动耗时、吞吐与二进制体积分析脚本
@@ -154,5 +154,5 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 ## 许可与声明
 
 - `flash-sh` 采用 [MIT License](./LICENSE) 开源。
-- Windows x64 静态产物包含的全部 18 个第三方 crate 清单与完整许可文本见 [NOTICE](./NOTICE)、[THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) 与 [THIRD_PARTY_LICENSE_TEXTS.txt](./THIRD_PARTY_LICENSE_TEXTS.txt)。
+- Windows x64 静态产物链接的全部 17 个第三方 crate（`Cargo.lock` 含 Unix 专属 `libc` 共 18 个）清单与完整许可文本见 [NOTICE](./NOTICE)、[THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) 与 [THIRD_PARTY_LICENSE_TEXTS.txt](./THIRD_PARTY_LICENSE_TEXTS.txt)。
 - 进程隔离边界与漏洞上报见 [SECURITY.md](./SECURITY.md)，版本演进记录见 [CHANGELOG.md](./CHANGELOG.md)。

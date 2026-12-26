@@ -7,7 +7,7 @@
 Built-in safety mechanisms provided by `flash-sh`:
 - **Process-tree cleanup (Windows Job Objects / Unix process groups)**: `--timeout`, Ctrl+C, or parent process termination cleans up the entire child/grandchild process tree so timed-out commands do not leave orphaned background processes.
 - **Per-command OS process isolation in `--standby` mode**: each `--standby` worker handles at most **one** command (`FSHR` handshake → single `FSH1` frame) and exits immediately upon completion; command stdin is redirected to `NUL` / `/dev/null` so executed scripts cannot read from the control pipe.
-- **Minimal binary attack surface**: the Windows x64 release links only 18 permissive Rust crates and standard Windows system DLLs (no network libraries, no MinGW runtime DLLs), and strips build-host paths via `--remap-path-prefix`.
+- **Minimal binary attack surface**: the Windows x64 release links only 17 permissive Rust crates (18 total in `Cargo.lock`, including Unix-only `libc`) and standard Windows system DLLs (no network libraries, no MinGW runtime DLLs), and strips build-host paths via `--remap-path-prefix`.
 
 Command approval classification (`approval: "sandboxed"` fail-closed rules, workspace boundary checks, and host tool integration) lives in the JS plugin layer at [LarryE135/dsh-flash-presets](https://github.com/LarryE135/dsh-flash-presets/blob/main/SECURITY.md).
 
