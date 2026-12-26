@@ -321,7 +321,7 @@ pub fn is_inproc_eligible(args: &[String]) -> bool {
         "grep" | "egrep" | "fgrep" | "wc" | "sed" | "cat" | "head" | "tail" | "cut" | "tr"
         | "sort" | "uniq" | "tee" | "tac" | "paste" | "comm" | "nl" | "fold" | "join" | "split"
         | "shuf" | "base64" | "od" | "seq" | "expr" | "basename" | "dirname" | "mkdir" | "rm"
-        | "rmdir" | "cp" | "mv" | "touch" | "ls" | "ln" | "realpath" | "mktemp" | "du" | "diff"
+        | "rmdir" | "cp" | "mv" | "touch" | "ls" | "ln" | "readlink" | "realpath" | "mktemp" | "du" | "diff"
         | "cygpath" | "md5sum" | "sha256sum" | "cmp" | "expand" => {
             crate::applets::has(cmd0) && !crate::applets::path_first(cmd0)
         }

@@ -23,6 +23,7 @@ pub struct Pattern {
     toks: Vec<P>,
     pub nocase: bool,
     pub c_locale: bool,
+    pub pathname: bool,
 }
 
 /// Input: characters with a "quoted" flag. Quoted characters always match literally.
@@ -32,7 +33,7 @@ pub fn compile(chars: &[(char, bool)]) -> Pattern {
 
 pub fn compile_ext(chars: &[(char, bool)], extglob: bool) -> Pattern {
     let (toks, _) = compile_toks(chars, 0, false, extglob);
-    Pattern { toks, nocase: false, c_locale: false }
+    Pattern { toks, nocase: false, c_locale: false, pathname: false }
 }
 
 /// Find the `)` closing an extglob group that opens at `open` (the `(`), or None.
@@ -258,8 +259,8 @@ impl Pattern {
                 let c = s[si] as char;
                 let ok = match &p[pi] {
                     P::Lit(x) => *x == c || (self.nocase && x.is_ascii() && x.eq_ignore_ascii_case(&c)),
-                    P::Any => true,
-                    P::Class(neg, items) => class_match(*neg, items, c, self.nocase, self.c_locale),
+                    P::Any => !self.pathname || c != '/',
+                    P::Class(neg, items) => (!self.pathname || c != '/') && class_match(*neg, items, c, self.nocase, self.c_locale),
                     P::Ext(..) => false,
                     P::Star => {
                         star = Some((pi, si));
@@ -274,6 +275,9 @@ impl Pattern {
                 }
             }
             if let Some((sp, ss)) = star {
+                if self.pathname && s[ss] == b'/' {
+                    return false;
+                }
                 pi = sp + 1;
                 si = ss + 1;
                 star = Some((sp, ss + 1));
@@ -337,7 +341,7 @@ impl Pattern {
 
     pub fn match_chars(&self, s: &[char]) -> bool {
         if self.has_ext() {
-            return rmatch(&self.toks, s, self.nocase, self.c_locale);
+            return rmatch(&self.toks, s, self.nocase, self.c_locale, self.pathname);
         }
         let p = &self.toks;
         let (mut pi, mut si) = (0usize, 0usize);
@@ -348,8 +352,8 @@ impl Pattern {
                     P::Lit(c) => {
                         *c == s[si] || (self.nocase && c.to_lowercase().eq(s[si].to_lowercase()))
                     }
-                    P::Any => true,
-                    P::Class(neg, items) => class_match(*neg, items, s[si], self.nocase, self.c_locale),
+                    P::Any => !self.pathname || s[si] != '/',
+                    P::Class(neg, items) => (!self.pathname || s[si] != '/') && class_match(*neg, items, s[si], self.nocase, self.c_locale),
                     P::Ext(..) => false,
                     P::Star => {
                         star = Some((pi, si));
@@ -364,6 +368,9 @@ impl Pattern {
                 }
             }
             if let Some((sp, ss)) = star {
+                if self.pathname && s[ss] == '/' {
+                    return false;
+                }
                 pi = sp + 1;
                 si = ss + 1;
                 star = Some((sp, ss + 1));
@@ -477,43 +484,54 @@ fn one(t: &P, c: char, nocase: bool, c_locale: bool) -> bool {
     }
 }
 
-fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool) -> bool {
-    alts.iter().any(|a| rmatch(a, s, nocase, c_locale))
+fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool, pathname: bool) -> bool {
+    alts.iter().any(|a| rmatch(a, s, nocase, c_locale, pathname))
 }
 
 /// Backtracking matcher used when the pattern has extglob groups.
-fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool) -> bool {
+fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool, pathname: bool) -> bool {
     match p.first() {
         None => s.is_empty(),
-        Some(P::Star) => (0..=s.len()).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale)),
+        Some(P::Star) => {
+            let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
+            (0..=lim).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale, pathname))
+        }
         Some(P::Ext(kind, alts)) => {
             let rest = &p[1..];
             match kind {
-                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale)),
+                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname)),
                 '?' => {
-                    rmatch(rest, s, nocase, c_locale)
-                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale))
+                    rmatch(rest, s, nocase, c_locale, pathname)
+                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname))
                 }
-                '!' => (0..=s.len()).any(|k| !any_alt(alts, &s[..k], nocase, c_locale) && rmatch(rest, &s[k..], nocase, c_locale)),
+                '!' => {
+                    let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
+                    (0..=lim).any(|k| !any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname))
+                }
                 _ => {
                     // '*' zero or more, '+' one or more
-                    if *kind == '*' && rmatch(rest, s, nocase, c_locale) {
+                    if *kind == '*' && rmatch(rest, s, nocase, c_locale, pathname) {
                         return true;
                     }
-                    if *kind == '+' && any_alt(alts, &[], nocase, c_locale) && rmatch(rest, s, nocase, c_locale) {
+                    if *kind == '+' && any_alt(alts, &[], nocase, c_locale, pathname) && rmatch(rest, s, nocase, c_locale, pathname) {
                         return true;
                     }
                     (1..=s.len()).any(|k| {
-                        any_alt(alts, &s[..k], nocase, c_locale) && {
+                        any_alt(alts, &s[..k], nocase, c_locale, pathname) && {
                             let mut again = vec![P::Ext('*', alts.clone())];
                             again.extend_from_slice(rest);
-                            rmatch(&again, &s[k..], nocase, c_locale)
+                            rmatch(&again, &s[k..], nocase, c_locale, pathname)
                         }
                     })
                 }
             }
         }
-        Some(t) => !s.is_empty() && one(t, s[0], nocase, c_locale) && rmatch(&p[1..], &s[1..], nocase, c_locale),
+        Some(t) => {
+            !s.is_empty()
+                && (!pathname || matches!(t, P::Lit('/')) || s[0] != '/')
+                && one(t, s[0], nocase, c_locale)
+                && rmatch(&p[1..], &s[1..], nocase, c_locale, pathname)
+        }
     }
 }
 

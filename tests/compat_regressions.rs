@@ -7660,3 +7660,910 @@ echo "pathconv=$p1|$p2|$p3|$p4|$p5|$p6"
         ),
     );
 }
+
+#[test]
+fn v119_goal_r1_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. process_subst under minimal env (no TEMP/TMP/TMPDIR/USERPROFILE -> cwd fallback).
+    let out_ps = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["-c", "cat <(printf 'a\\nb\\n'); sort <(printf 'z\\na\\n')"])
+        .env_clear()
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(out_ps.status.code(), Some(0), "stderr={:?}", String::from_utf8_lossy(&out_ps.stderr));
+    assert_eq!(String::from_utf8_lossy(&out_ps.stdout), "a\nb\na\nz\n");
+
+    // 2. GLOBIGNORE FNM_PATHNAME ('*' must not cross '/'), awk typeof untyped vs unassigned,
+    //    gawk CSV FPAT with repeating sub-alternation, and LC_ALL=C expand byte-column counting.
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p gi
+touch gi/a.txt gi/b.log gi/c.log
+GLOBIGNORE='*.log'; echo "g1=$(echo gi/*)"
+GLOBIGNORE='*/*.log'; echo "g2=$(echo gi/*)"
+GLOBIGNORE='gi/*.log'; echo "g3=$(echo gi/*)"
+shopt -s extglob
+GLOBIGNORE='gi/@(b|c).log'; echo "g4=$(echo gi/*)"
+unset GLOBIGNORE
+
+awk 'BEGIN {
+  u = u; a[1] = 1
+  print typeof(never_touched) "|" typeof(u) "|" typeof(a) "|" typeof(42) "|" typeof("hi")
+}'
+
+printf 'a,"b,c","d""e",f\n' | awk 'BEGIN { FPAT = "([^,]*)|(\"([^\"]|\"\")+\")" } { print NF "|" $1 "|" $2 "|" $3 "|" $4 }'
+printf 'a,"b,c"\n' | grep -Eo '([^,]*)|("([^"]|"")+")' | tr '\n' '|'
+printf '\n'
+
+printf '\xc3\xa9\tx\n' | LC_ALL=C expand -t 4 | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+printf '\xc3\xa9\tx\n' | expand -t 4 | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+"#,
+        ],
+        0,
+        concat!(
+            "g1=gi/a.txt gi/b.log gi/c.log\n",
+            "g2=gi/a.txt\n",
+            "g3=gi/a.txt\n",
+            "g4=gi/a.txt\n",
+            "untyped|unassigned|array|number|string\n",
+            "4|a|\"b,c\"|\"d\"\"e\"|f\n",
+            "a|\"b,c\"|\n",
+            "c3 a9 20 20 78 0a\n",
+            "c3 a9 20 20 20 78 0a\n",
+        ),
+    );
+
+    // 3. Perf fast-path parity: expand (-t 4, -t 3, -t 20, -t 3,8, -i, \b), tr -s translate+squeeze,
+    //    diff -i/-w/-b with insertions/deletions & UTF-8, sort -h/-hr/-hu/-hk with ties/negatives/bigints,
+    //    jq .+{...} update chain & jq -s unique_by|length / sort_by|[-K:] / [:K].
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# expand variants
+printf 'a\tb\tc\n' | expand -t 4
+printf 'a\tb\tc\n' | expand -t 3
+printf 'a\tb\n' | expand -t 20 | wc -c | tr -d ' '
+printf 'a\tb\tc\n' | expand -t 3,8
+printf '\ta\tb\n' | expand -i -t 4
+printf 'ab\x08\tc\n' | expand -t 4 | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+
+# tr -s translate + single-byte squeeze
+printf 'a\t\t\tb\t \tc\n' | tr -s '\t' ' '
+printf 'aaabbbccc\n' | tr -s 'a-c' 'x'
+
+# diff -i / -w / -b with shift (insert/delete) and UTF-8 case folding
+printf 'Alpha\nBeta\nGamma\nÄpfel\nDelta\n' > di1
+printf 'alpha\nINSERT\nbeta\ngamma\näpfel\ndelta\n' > di2
+diff -i -u di1 di2 | tail -n +3
+printf 'a   b\tc\nkeep\nx y\n' > dw1
+printf 'a b c\nEXTRA\nkeep\nxy\n' > dw2
+diff -w -u dw1 dw2 | tail -n +3
+diff -b -u dw1 dw2 | tail -n +3
+
+# sort -h / -hr / -hu / -hk (0K==0==-0M, negatives, ties, >15-digit fallback)
+printf '2M\n-10M\n1.5K\n0K\n-2K\n500\n1K\n0\n-0M\n10000000000000000002K\n10000000000000000001K\n' | sort -h | tr '\n' ','
+printf '\n'
+printf 'a,2K\nb,1M\nc,2K\nd,500\n' | sort -t, -k2,2hr | tr '\n' ';'
+printf '\n'
+printf '1K a\n1K b\n2K c\n0K d\n0 e\n' | sort -hu | tr '\n' ';'
+printf '\n'
+
+# jq .+{...} update chain & jq -s unique_by(.k)|length / sort_by(.k)|[-K:] / [:K]
+printf '{"id":1,"u":"a"}\n{"id":2,"u":"b","extra":9}\n' | jq -c '. + {extra: 1, tag: .u}'
+printf '42\n' | jq -c '. + {extra: 1}' 2>/dev/null; echo "jq_add_err=$?"
+printf '{"u":"b","m":20,"i":1}\n{"u":"a","m":10,"i":2}\n{"u":"b","m":10,"i":3}\n{"u":"c","m":30,"i":4}\n{"u":"a","m":20,"i":5}\n' > jq_s.jsonl
+jq -s 'unique_by(.u) | length' jq_s.jsonl
+jq -s 'map(.u) | unique | length' jq_s.jsonl
+jq -sc 'sort_by(.m) | .[-3:]' jq_s.jsonl
+jq -sc 'sort_by(.m) | .[:3]' jq_s.jsonl
+jq -sc 'sort_by(.m) | .[:10]' jq_s.jsonl | jq -c 'length'
+printf '' | jq -s 'unique_by(.u) | length'
+printf '' | jq -sc 'sort_by(.m) | .[-3:]'
+printf '{"m":null,"i":1}\n{"m":true,"i":2}\n{"m":false,"i":3}\n{"m":1,"i":4}\n{"m":"a","i":5}\n{"m":[],"i":6}\n{"m":{},"i":7}\n' | jq -sc 'sort_by(.m) | .[:7]' | jq -c 'map(.i)'
+printf '42\n' | jq -s 'unique_by(.u) | length' 2>/dev/null; echo "jq_ub_err=$?"
+printf '42\n' | jq -s 'sort_by(.m) | .[:2]' 2>/dev/null; echo "jq_sb_err=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "a   b   c\n",
+            "a  b  c\n",
+            "22\n",
+            "a  b    c\n",
+            "    a\tb\n",
+            "61 62 08 20 20 20 63 0a\n",
+            "a b c\n",
+            "x\n",
+            "@@ -1,4 +1,5 @@\n",
+            " Alpha\n",
+            "+INSERT\n",
+            " Beta\n",
+            " Gamma\n",
+            " Äpfel\n",
+            "@@ -1,3 +1,4 @@\n",
+            " a   b\tc\n",
+            "+EXTRA\n",
+            " keep\n",
+            " x y\n",
+            "@@ -1,3 +1,4 @@\n",
+            " a   b\tc\n",
+            "+EXTRA\n",
+            " keep\n",
+            "-x y\n",
+            "+xy\n",
+            "-10M,-2K,-0M,0,0K,500,1K,1.5K,10000000000000000001K,10000000000000000002K,2M,\n",
+            "b,1M;a,2K;c,2K;d,500;\n",
+            "0K d;1K a;2K c;\n",
+            "{\"id\":1,\"u\":\"a\",\"extra\":1,\"tag\":\"a\"}\n",
+            "{\"id\":2,\"u\":\"b\",\"extra\":1,\"tag\":\"b\"}\n",
+            "jq_add_err=5\n",
+            "3\n",
+            "3\n",
+            "[{\"u\":\"b\",\"m\":20,\"i\":1},{\"u\":\"a\",\"m\":20,\"i\":5},{\"u\":\"c\",\"m\":30,\"i\":4}]\n",
+            "[{\"u\":\"a\",\"m\":10,\"i\":2},{\"u\":\"b\",\"m\":10,\"i\":3},{\"u\":\"b\",\"m\":20,\"i\":1}]\n",
+            "5\n",
+            "0\n",
+            "[]\n",
+            "[1,3,2,4,5,6,7]\n",
+            "jq_ub_err=5\n",
+            "jq_sb_err=5\n",
+        ),
+    );
+}
+
+#[test]
+fn v119_goal_r2_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. awk isarray() (array, untyped without vivification, scalar, post-delete, expr)
+    w.check(
+        &[
+            "-c",
+            r#"
+awk 'BEGIN {
+  a[1,2] = "v"
+  print isarray(a), isarray(unseen), typeof(unseen), isarray(x = 5), isarray("hi")
+  delete a
+  print isarray(a), length(a)
+}'
+"#,
+        ],
+        0,
+        "1 0 untyped 0 0\n1 0\n",
+    );
+
+    // 2. jq new built-ins, regex family, paths/walk, stream combinators, try/catch, --indent/--tab.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+printf '{"a":1,"b":2}' | jq --indent 4 '.'
+printf '{"a":1}' | jq --tab '.'
+printf '{"a":1}' | jq --indent 0 '.'
+printf '1' | jq --indent 8 '.' 2>/dev/null; echo "bad_ind=$?"
+
+printf '123' | jq -c '[try error("boom") catch ., (try error({c:7}) catch .c), (try (.a.b) catch "err"), (try error("drop"))]'
+printf '{"x":[1,true,"hi"]}' | jq -c 'tojson | fromjson'
+printf '"bad json trailing" 1' | jq -c 'fromjson' 2>/dev/null; echo "fj_err=$?"
+
+printf '{"a":null}' | jq -c '[("a" | in({"a":null})), ("z" | in({"a":null})), (1 | in([10,20])), (5 | in([10,20]))]'
+printf '"aaa"' | jq -c '[index("aa"), rindex("aa"), indices("aa"), index(""), indices("")]'
+printf '"aé你éa"' | jq -c '[index("é"), rindex("é"), indices("é")]'
+printf '[0,1,2,1,2,3]' | jq -c '[index([1,2]), rindex([1,2]), indices([1,2]), index(2)]'
+
+printf '2.7' | jq -c '[floor, ceil, round, trunc, (-2.7 | fabs), (9 | sqrt), (1 | isfinite), (nan | isnan), (infinite | isinfinite)]'
+printf '"aé你"' | jq -c '[utf8bytelength, (explode | implode)]'
+printf '[[1,2],[3,4,5]]' | jq -c 'transpose'
+
+printf '{"a":[1,{"b":2}],"c":3}' | jq -c '[[paths(scalars)], [leaf_paths], getpath(["a",1,"b"])]'
+printf '{"x":1,"y":2}' | jq -c 'setpath(["a","b"]; 99) | delpaths([["x"]])'
+printf '{"a":1,"b":{"c":2,"d":[{"e":3}]}}' | jq -c 'walk(if type == "object" then with_entries(.key |= ascii_upcase) else . end)'
+
+printf 'null' | jq -c '[limit(3; range(0; 10; 2)), isempty(empty), isempty(1), first(range(5)), last(range(5)), nth(2; range(10; 20))]'
+printf '1' | jq -c '[[while(. < 10; . * 2)], until(. >= 10; . + 3)]'
+
+printf '"FOO x=42 y=99"' | jq -c '[test("foo"; "i"), capture("(?<k>[a-z]+)=(?<v>[0-9]+)"), (match("[0-9]+"; "g") | {offset, length, string})]'
+printf '"a1,a2; a3"' | jq -c '[sub("(?<d>[0-9]+)"; "[\(.d)]"), gsub("a";"X"), [scan("[0-9]+")], [splits("[,;]\\s*")], split("[,;]\\s*"; "")]'
+"#,
+        ],
+        0,
+        concat!(
+            "{\n    \"a\": 1,\n    \"b\": 2\n}\n",
+            "{\n\t\"a\": 1\n}\n",
+            "{\n\"a\": 1\n}\n",
+            "bad_ind=2\n",
+            "[\"boom\",7,\"err\"]\n",
+            "{\"x\":[1,true,\"hi\"]}\n",
+            "fj_err=5\n",
+            "[true,false,true,false]\n",
+            "[0,1,[0,1],null,[]]\n",
+            "[1,3,[1,3]]\n",
+            "[1,3,[1,3],2]\n",
+            "[2,3,3,2,2.7,3,true,true,true]\n",
+            "[6,\"aé你\"]\n",
+            "[[1,3],[2,4],[null,5]]\n",
+            "[[[\"a\",0],[\"a\",1,\"b\"],[\"c\"]],[[\"a\",0],[\"a\",1,\"b\"],[\"c\"]],2]\n",
+            "{\"y\":2,\"a\":{\"b\":99}}\n",
+            "{\"A\":1,\"B\":{\"C\":2,\"D\":[{\"E\":3}]}}\n",
+            "[0,2,4,true,false,0,4,12]\n",
+            "[[1,2,4,8],10]\n",
+            "[true,{\"k\":\"x\",\"v\":\"42\"},{\"offset\":6,\"length\":2,\"string\":\"42\"},{\"offset\":11,\"length\":2,\"string\":\"99\"}]\n",
+            "[\"a[1],a2; a3\",\"X1,X2; X3\",[\"1\",\"2\",\"3\"],[\"a1\",\"a2\",\"a3\"],[\"a1\",\"a2\",\"a3\"]]\n",
+        ),
+    );
+
+    // 3. Round 2 perf fast-path parity: sort -f/-m/-c, cut --complement & -fN-,
+    //    base64 -d AVX2+scalar+invalid, sed s///gi (ASCII+Unicode), diff -y,
+    //    jq to_entries / .field|map(op) / raw @csv & @tsv + error fallbacks.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# sort -f (SWAR fold8, ties, non-ASCII untouched), sort -m (2-way, 3-way, -r, -u), sort -c
+printf 'b_02\nB_01\na_03\nA_02\n\xc3\xa9\n\xc3\x89\n' | sort -f | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+printf '\n'
+printf 'a\nc\ne\n' > sm1; printf 'b\nc\nf\n' > sm2; printf 'd\n' > sm3
+sort -m sm1 sm2 | tr '\n' ','
+printf '\n'
+sort -m -u sm1 sm2 sm3 | tr '\n' ','
+printf '\n'
+printf 'z\nm\na\n' > smr1; printf 'y\na\n' > smr2
+sort -m -r smr1 smr2 | tr '\n' ','
+printf '\n'
+sort -c sm1; echo "sc_ok=$?"
+printf 'b\na\n' | sort -C; echo "sc_bad=$?"
+
+# cut --complement and open-ended -fN-
+printf 'a,b,c,d\nf1,f2\nonly1\n,x,y\na,b,\n' | cut -d, --complement -f2
+echo "---"
+printf 'a,b,c,d\nf1,f2\nonly1\n' | cut -d, -f3-
+echo "---"
+printf 'a,b,c,d\nf1,f2\nonly1\n' | cut -d, -s --complement -f2-3
+
+# base64 -d (multi-line >32B AVX2 blocks, padding, invalid char inside 32B block, -i)
+printf 'The quick brown fox jumps over the lazy dog 0123456789!@#$%%^&*()_+[]{}' | base64 -w 40 | base64 -d
+echo
+printf 'A!AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' | base64 -d 2>/dev/null; echo "b64_bad1=$?"
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!AAA\n' | base64 -d >/dev/null 2>/dev/null; echo "b64_bad2=$?"
+printf 'aGVsbG8=!\n' | base64 -d -i; echo
+
+# sed s///gi & s///i (ASCII fast path + non-ASCII fallback)
+printf 'Alpha beta ALPHA\nnohit\n' | sed 's/alpha/X/gi'
+printf 'Alpha beta ALPHA\n' | sed 's/alpha/X/i'
+printf 'café Alpha\n' | sed 's/alpha/X/gi'
+
+# diff -y with tabs & custom width
+printf 'a\tb\nsame\ndrop\n' > dy1
+printf 'a\tB\nsame\n' > dy2
+diff -y -W 24 dy1 dy2 | tr '\t' '_'
+
+# jq FastProg: to_entries, .tags|map(op), raw @csv/@tsv + error fallbacks
+printf '{"a":1,"a":2,"b":[3]}\n[10,20]\n' | jq -c 'to_entries'
+printf '{"tags":["a","B"]}\n{"tags":[]}\n' | jq -c '.tags | map(ascii_upcase)'
+printf '{"tags":["a","B"]}\n' | jq -c '.tags | map(ascii_downcase)'
+printf '{"tags":[1,true,"x"]}\n' | jq -c '.tags | map(tostring)'
+printf '{"tags":[1,"bad"]}\n' | jq -c '.tags | map(ascii_upcase)' 2>/dev/null; echo "fm_err=$?"
+printf '%s\n%s\n' '{"id":1,"s":"a\"b","n":null,"ok":true}' '{"id":2,"s":"x\ty","n":5,"ok":false}' | jq -r '[.id, .s, .n, .ok] | @csv'
+printf '%s\n%s\n' '{"id":1,"s":"a\"b","n":null,"ok":true}' '{"id":2,"s":"x\ty","n":5,"ok":false}' | jq -r '[.id, .s, .n, .ok] | @tsv'
+printf '{"id":[1]}\n' | jq -r '[.id] | @csv' 2>/dev/null; echo "csv_err=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "41 5f 30 32 0a 61 5f 30 33 0a 42 5f 30 31 0a 62 5f 30 32 0a c3 89 0a c3 a9 0a\n",
+            "a,b,c,c,e,f,\n",
+            "a,b,c,d,e,f,\n",
+            "z,y,m,a,a,\n",
+            "sc_ok=0\n",
+            "sc_bad=1\n",
+            "a,c,d\n",
+            "f1\n",
+            "only1\n",
+            ",y\n",
+            "a,\n",
+            "---\n",
+            "c,d\n",
+            "\n",
+            "only1\n",
+            "---\n",
+            "a,d\n",
+            "f1\n",
+            "The quick brown fox jumps over the lazy dog 0123456789!@#$%^&*()_+[]{}\n",
+            "b64_bad1=1\n",
+            "b64_bad2=1\n",
+            "hello\n",
+            "X beta X\n",
+            "nohit\n",
+            "X beta ALPHA\n",
+            "café X\n",
+            "a_b  |_a_B\n",
+            "same__same\n",
+            "drop_   <\n",
+            "[{\"key\":\"a\",\"value\":2},{\"key\":\"b\",\"value\":[3]}]\n",
+            "[{\"key\":0,\"value\":10},{\"key\":1,\"value\":20}]\n",
+            "[\"A\",\"B\"]\n",
+            "[]\n",
+            "[\"a\",\"b\"]\n",
+            "[\"1\",\"true\",\"x\"]\n",
+            "fm_err=5\n",
+            "1,\"a\"\"b\",,true\n",
+            "2,\"x\ty\",5,false\n",
+            "1\ta\"b\t\ttrue\n",
+            "2\tx\\ty\t5\tfalse\n",
+            "csv_err=5\n",
+        ),
+    );
+}
+
+#[test]
+fn v119_goal_r3_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. jq Round 3 additions: foreach (2 & 3 clauses), label/break (incl. through try),
+    //    bsearch, combinations (0 & 1 arg), repeat, skip, ltrim/rtrim/trim, abs.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+printf '[1,2,3]' | jq -c '[foreach .[] as $x (0; . + $x)]'
+printf '[1,2,3]' | jq -c '[foreach .[] as $x (0; . + $x; [., $x])]'
+printf 'null' | jq -c '[label $out | range(10) | if . == 3 then break $out else . end]'
+printf 'null' | jq -c '[label $out | range(5) | try (if . == 2 then break $out else . end) catch "caught"]'
+printf '[1,2,3,5,6]' | jq -c '[bsearch(1), bsearch(3), bsearch(4), bsearch(0), bsearch(9)]'
+printf '[[1,2],["a","b"]]' | jq -c '[combinations]'
+printf '[[1,2],[]]' | jq -c '[combinations]'
+printf '[0,1]' | jq -c '[combinations(2)]'
+printf '1' | jq -c '[limit(4; repeat(. * 2))]'
+printf '1' | jq -c '[repeat(if . < 8 then . * 2 else error("done") end)]'
+printf 'null' | jq -c '[skip(2; range(5))]'
+printf '%s\n' '"  hi\t\n "' | jq -c '[ltrim, rtrim, trim]'
+printf '[-3.5, 4]' | jq -c 'map(abs)'
+"#,
+        ],
+        0,
+        concat!(
+            "[1,3,6]\n",
+            "[[1,1],[3,2],[6,3]]\n",
+            "[0,1,2]\n",
+            "[0,1]\n",
+            "[0,2,-4,-1,-6]\n",
+            "[[1,\"a\"],[1,\"b\"],[2,\"a\"],[2,\"b\"]]\n",
+            "[]\n",
+            "[[0,0],[0,1],[1,0],[1,1]]\n",
+            "[2,4,8,16]\n",
+            "[2,4,8]\n",
+            "[2,3,4]\n",
+            "[\"hi\\t\\n \",\"  hi\",\"hi\"]\n",
+            "[3.5,4]\n",
+        ),
+    );
+
+    // 2. Round 3 perf fast-path parity: awk pattern-only filter, !seen[$0]/[$k]++ & fallbacks,
+    //    {s[$k]+=$v} / {s[$k]++} with END + NR/FNR/$0 + fallbacks, sort -f/-fr/-fu/-fs FoldRec,
+    //    uniq -c/-ic/-d/-u/-z, jq raw compact to_entries + fallbacks.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# awk pattern-only filter + bare {print}
+printf 'a,10\nb,95\nc,-5\nd,abc\ne,100\n' | awk -F, '$2 > 50'
+printf 'a,10\nb,95\nc,100\n' | awk -F, '$2 >= 95 { print }'
+printf 'a,err\nb,ok\nc,err\n' | awk -F, '$2 == "err"'
+
+# awk !seen[$0]++ & !seen[$2]++ + BEGIN pre-populated fallback
+printf 'x\ny\nx\nz\ny\n' | awk '!seen[$0]++' | tr '\n' ','
+printf '\n'
+printf '1,a\n2,b\n3,a\n4,c\n' | awk -F, '!seen[$2]++' | tr '\n' ';'
+printf '\n'
+printf 'x\ny\nz\n' | awk 'BEGIN{seen["x"]=1} !seen[$0]++' | tr '\n' ','
+printf '\n'
+
+# awk group agg {s[$2]+=$3} / {s[$2]++} / {s[$1]-=$2} + END NR/FNR/$0 + BEGIN scalar error fallback
+printf '1,g2,10\n2,g1,2.5\n3,g2,-3\n4,g1,7.5\n5,g2,abc\n' > agg1.csv
+printf '6,g3,4\n' > agg2.csv
+awk -F, '{s[$2]+=$3} END{for(k in s) printf "%s=%g,", k, s[k]; printf "NR=%d,FNR=%d,last=%s\n", NR, FNR, $0}' agg1.csv agg2.csv
+awk -F, '{c[$2]++} END{for(k in c) printf "%s:%d,", k, c[k]; print ""}' agg1.csv
+printf 'a,5\na,2\n' | awk -F, 'BEGIN{s["a"]=10} {s[$1]+=$2} END{print "pre=" s["a"]}'
+printf 'a,5\n' | awk -F, 'BEGIN{s=1} {s[$1]+=$2}' 2>/dev/null; echo "agg_scalar_err=$?"
+
+# sort -f/-fr/-fu/-fs (FoldRec 16B prefix, >16B shared prefix, multi-file no trailing nl)
+printf 'short_B\nshort_a\n0123456789abcdef_Z\n0123456789ABCDEF_a\n0123456789abcdef_A' > sf1
+printf '0123456789abcdef_b\n' > sf2
+sort -f sf1 sf2 | tr '\n' '|'
+printf '\n'
+sort -fu sf1 sf2 | tr '\n' '|'
+printf '\n'
+sort -fr sf1 sf2 | tr '\n' '|'
+printf '\n'
+
+# uniq -c/-ic/-d/-u/-z fast path
+printf 'Alpha_01234567\nalpha_01234567\nBETA_01234567\nGamma_01234567\ngamma_01234567' | uniq -ic | awk '{print $1 ":" $2}' | tr '\n' ','
+printf '\n'
+printf 'a\na\nb\nc\nc\n' | uniq -d | tr '\n' ','
+printf '\n'
+printf 'a\na\nb\nc\nc\n' | uniq -u | tr '\n' ','
+printf '\n'
+printf 'x\0X\0y\0' | uniq -izc | tr '\0' '|' | awk '{gsub(/^ +/,""); print}'
+
+# jq -c to_entries raw compact fast path + duplicate/escape/spaced/float fallbacks
+printf '%s\n%s\n%s\n%s\n' \
+  '{"id":1,"ok":true,"n":null,"tags":["t1","t2"]}' \
+  '{}' \
+  '{"a":1,"a":2,"s":"x\ny","arr":[1, 2],"f":1.5}' \
+  '{"z":-0}' | jq -c 'to_entries'
+"#,
+        ],
+        0,
+        concat!(
+            "b,95\n",
+            "d,abc\n",
+            "e,100\n",
+            "b,95\n",
+            "c,100\n",
+            "a,err\n",
+            "c,err\n",
+            "x,y,z,\n",
+            "1,a;2,b;4,c;\n",
+            "y,z,\n",
+            "g2=7,g1=10,g3=4,NR=6,FNR=1,last=6,g3,4\n",
+            "g2:3,g1:2,\n",
+            "pre=17\n",
+            "agg_scalar_err=2\n",
+            "0123456789ABCDEF_a|0123456789abcdef_A|0123456789abcdef_b|0123456789abcdef_Z|short_a|short_B|\n",
+            "0123456789ABCDEF_a|0123456789abcdef_b|0123456789abcdef_Z|short_a|short_B|\n",
+            "short_B|short_a|0123456789abcdef_Z|0123456789abcdef_b|0123456789abcdef_A|0123456789ABCDEF_a|\n",
+            "2:Alpha_01234567,1:BETA_01234567,2:Gamma_01234567,\n",
+            "a,c,\n",
+            "b,\n",
+            "2 x|      1 y|\n",
+            "[{\"key\":\"id\",\"value\":1},{\"key\":\"ok\",\"value\":true},{\"key\":\"n\",\"value\":null},{\"key\":\"tags\",\"value\":[\"t1\",\"t2\"]}]\n",
+            "[]\n",
+            "[{\"key\":\"a\",\"value\":2},{\"key\":\"s\",\"value\":\"x\\ny\"},{\"key\":\"arr\",\"value\":[1,2]},{\"key\":\"f\",\"value\":1.5}]\n",
+            "[{\"key\":\"z\",\"value\":-0}]\n",
+        ),
+    );
+}
+
+#[test]
+fn v119_goal_r4_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. jq Round 4 additions: any/2, all/2, add/1, recurse/0..2, pick/1, destructuring `as`,
+    //    date/time built-ins, halt / halt_error, --args / --jsonargs ($ARGS).
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+printf 'null' | jq -c '[any(range(5); . == 3), any(range(5); . == 9), all(range(5); . < 5), all(range(5); . < 3)]'
+printf 'null' | jq -c '[add(range(5)), add(empty), add("a","b")]'
+printf '1' | jq -c '[recurse(. * 2; . < 10)]'
+printf '{"a":{"a":{"b":1}}}' | jq -c '[recurse(.a? | values) | keys]'
+printf '{"a":1,"b":2,"c":{"d":3,"e":4}}' | jq -c 'pick(.a, .c.d, .z)'
+printf 'null' | jq -c '[10,20,30] as [$a, $b] | [$a, $b]'
+printf '{"x":1,"y":2}' | jq -c '. as {$x, $y} | [$x, $y]'
+printf '{"a":[7,8]}' | jq -c '. as {$a: [$b, $c]} | [$a, $b, $c]'
+printf 'null' | jq -c 'reduce (["k1",2],["k2",3]) as [$k,$v] ({}; .[$k]=$v)'
+printf 'null' | jq -c '[foreach ({"k":"a","n":1},{"k":"b","n":2}) as {$k,$n} (0; . + $n; [$k, .])]'
+printf 'null' | jq -c '[(0 | todate), ("1970-01-01T00:00:00Z" | fromdate), (1700000000 | strftime("%Y-%m-%d %H:%M:%S %Z"))]'
+printf 'null' | jq -c '[(0 | gmtime), ([2020,0,2,3,4,5,0,0] | mktime), ("2024-02-29 12:34:56" | strptime("%F %T") | mktime), (now | type)]'
+printf 'null' | jq -c '1, halt, 2'; echo "halt_rc=$?"
+printf '"boom"' | jq -c 'halt_error(7)' 2>herr.txt; echo "he_rc=$? msg=$(cat herr.txt)"
+printf 'null' | jq -c --arg k val --argjson n 5 '$ARGS' --args a b
+printf 'null' | jq -c '$ARGS.positional' --jsonargs 1 true '"hi"'
+"#,
+        ],
+        0,
+        concat!(
+            "[true,false,true,false]\n",
+            "[10,null,\"ab\"]\n",
+            "[1,2,4,8]\n",
+            "[[\"a\"],[\"a\"],[\"b\"]]\n",
+            "{\"a\":1,\"c\":{\"d\":3},\"z\":null}\n",
+            "[10,20]\n",
+            "[1,2]\n",
+            "[[7,8],7,8]\n",
+            "{\"k1\":2,\"k2\":3}\n",
+            "[[\"a\",1],[\"b\",3]]\n",
+            "[\"1970-01-01T00:00:00Z\",0,\"2023-11-14 22:13:20 UTC\"]\n",
+            "[[1970,0,1,0,0,0,4,0],1577934245,1709210096,\"number\"]\n",
+            "1\n",
+            "halt_rc=0\n",
+            "he_rc=7 msg=boom\n",
+            "{\"positional\":[\"a\",\"b\"],\"named\":{\"k\":\"val\",\"n\":5}}\n",
+            "[1,true,\"hi\"]\n",
+        ),
+    );
+
+    // 2. Round 4 perf fast-path parity: awk scalar agg + multi-array group agg,
+    //    sh try_fast_param_assign (Substr/Case/Length + UTF-8/error fallbacks),
+    //    paste 2-file & serial raw I/O, split -l raw I/O, jq FastRawPred / SelectField raw / regex cache.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# awk scalar agg & min/max + multi-array group agg
+printf 'a,10\nb,007\nc,95\nd,-5\n' > sa1.csv
+printf 'e,20\n' > sa2.csv
+awk -F, 'BEGIN{s=100} {s+=$2; n++} END{printf "s=%g,n=%d,NR=%d,FNR=%d,last=%s\n", s, n, NR, FNR, $0}' sa1.csv sa2.csv
+awk -F, '{if($2>mx) mx=$2; if(NR==1 || $2<mn) mn=$2} END{printf "mx=%s,mn=%s\n", mx, mn}' sa1.csv sa2.csv
+printf 'a,-10\nb,-3\n' | awk -F, '{if($2>mx) mx=$2} END{printf "neg_mx=<%s>\n", mx}'
+printf 'a,007\nb,2\n' | awk -F, '{if($2>mx) mx=$2} END{printf "lz_mx=<%s>\n", mx}'
+printf '1,g2,10\n2,g1,4\n3,g2,20\n4,g1,6\n' | awk -F, '{s[$2]+=$3; c[$2]++} END{for(k in s) printf "%s=%g/%d,", k, s[k], c[k]; print ""}'
+
+# sh try_fast_param_assign (Substr, Case, Length, UTF-8 & negative-len fallbacks)
+s='AbCdEfGhIj_0123'
+i=2; n=5
+x=${s:3:4}; y=${s:i:n}; z=${s: -4}; u=${s^^}; l=${s,,}; f1=${s^}; f0=${s,}; tg=${s~~}; len=${#s}; w="p_${s,,}_q"
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$x" "$y" "$z" "$u" "$l" "$f1" "$f0" "$tg" "$len" "$w"
+u8='αβγδε'
+u8s=${u8:1:3}; u8n=${#u8}
+printf '%s|%s\n' "$u8s" "$u8n"
+( bad=${s:3:-20} ) 2>/dev/null; echo "neg_slice_rc=$?"
+
+# paste 2-file parallel (unequal, no trailing nl, NUL delim) & serial (cycling, empty)
+printf 'a1\na2\na3' > p1.txt
+printf 'b1\nb2\n' > p2.txt
+paste -d: p1.txt p2.txt | tr '\n' '|'
+printf '\n'
+paste -d '\0' p1.txt p2.txt | tr '\n' '|'
+printf '\n'
+paste -s -d ',:' p1.txt
+: > empty.txt
+paste -s -d, empty.txt | wc -l
+
+# split -l raw path
+printf '1\n2\n3\n4\n5\n' | split -l 2 - sp_
+printf '%s:' sp_aa sp_ab sp_ac; echo ""
+cat sp_aa sp_ab sp_ac | tr '\n' ','
+printf '\n'
+
+# jq FastRawPred + extract_select_field_raw + SlurpFast SelectEqFieldAdd + regex cache
+printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+  '{"id":1,"grp":"grp_1","score":60,"ok":true}' \
+  '{"id":2,"grp":"grp_2","score":80,"ok":false}' \
+  '{"id":3,"grp":"grp_3","score":40,"ok":true}' \
+  '{"id":"hi","grp":"grp_1","score":90,"ok":true,"score":10}' \
+  '{"id":5,"grp":"grp_5","score":75,"ok":true,"id":55}' \
+  '{"grp":"grp_7","score":99,"ok":true}' > fq.jsonl
+jq -c 'select(.score > 50 and .ok) | .id' fq.jsonl | tr '\n' ','
+printf '\n'
+jq -r 'select(.score > 50 and .ok) | .grp' fq.jsonl | tr '\n' ','
+printf '\n'
+jq -s -c '[.[] | select(.score > 50 and .ok) | .id] | add' fq.jsonl
+jq -c 'select(.grp | test("^grp_[15]$")) | .id' fq.jsonl | tr '\n' ','
+printf '\n'
+jq -c '.grp |= gsub("grp_"; "G_") | .grp' fq.jsonl | tr '\n' ','
+printf '\n'
+"#,
+        ],
+        0,
+        concat!(
+            "s=227,n=5,NR=5,FNR=1,last=e,20\n",
+            "mx=95,mn=-5\n",
+            "neg_mx=<>\n",
+            "lz_mx=<007>\n",
+            "g2=30/2,g1=10/2,\n",
+            "dEfG|CdEfG|0123|ABCDEFGHIJ_0123|abcdefghij_0123|AbCdEfGhIj_0123|abCdEfGhIj_0123|aBcDeFgHiJ_0123|15|p_abcdefghij_0123_q\n",
+            "βγδ|5\n",
+            "neg_slice_rc=1\n",
+            "a1:b1|a2:b2|a3:|\n",
+            "a1b1|a2b2|a3|\n",
+            "a1,a2:a3\n",
+            "1\n",
+            "sp_aa:sp_ab:sp_ac:\n",
+            "1,2,3,4,5,\n",
+            "1,55,null,\n",
+            "grp_1,grp_5,grp_7,\n",
+            "56\n",
+            "1,\"hi\",55,\n",
+            "\"G_1\",\"G_2\",\"G_3\",\"G_1\",\"G_5\",\"G_7\",\n",
+        ),
+    );
+}
+
+#[test]
+fn v119_goal_r5_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. New `readlink` applet (-f/-e/-m/-n/-z/-v and non-symlink exit 1) + jq Round 5 built-ins:
+    //    map_values, IN/1..2, INDEX/1..2, JOIN/3..4, env, debug/stderr, input/inputs,
+    //    tostream/fromstream, builtins, math (pow/log2/log10/exp/sin/cos/hypot/fmin/fmax).
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+mkdir -p rl/sub
+touch rl/sub/file.txt
+readlink -f rl/sub/../sub/file.txt | sed 's|.*/rl/|rl/|'
+readlink -m rl/sub/../missing/new.txt | sed 's|.*/rl/|rl/|'
+readlink -e rl/no_such 2>/dev/null; echo "e_rc=$?"
+readlink rl/sub/file.txt; echo "plain_rc=$?"
+printf '<%s>\n' "$(readlink -fn rl/sub/file.txt | sed 's|.*/rl/|rl/|')"
+
+printf '{"a":1,"b":2,"c":3}' | jq -c 'map_values(. + 1)'
+printf '{"a":1,"b":2,"c":3}' | jq -c 'map_values(select(. > 1))'
+printf '[1,2,3]' | jq -c 'map_values(. * 2)'
+printf 'null' | jq -c '[(2 | IN(1,2,3)), (4 | IN(1,2,3)), IN(1,2; 2,3), IN(1,4; 2,3)]'
+printf '[{"id":"a","v":1},{"id":"b","v":2}]' | jq -c 'INDEX(.id)'
+printf '[{"id":"a","v":1},{"id":"b","v":2}]' | jq -c 'INDEX(.[]; .id)'
+printf 'null' | jq -c '[JOIN({"a":10,"b":20}; ["a","b","c"][]; .)]'
+printf 'null' | jq -c '[JOIN({"a":10,"b":20}; ["a","b"][]; .; {k:.[0], v:.[1]})]'
+JQ_R5_V=ok5 jq -n -c 'env.JQ_R5_V'
+printf '41' | jq -c 'debug | . + 1' 2>dbg.txt; cat dbg.txt
+printf '1\n2\n3\n' | jq -n -c '[inputs]'
+printf '10\n20\n30\n' | jq -n -c 'input as $h | [$h, [inputs]]'
+printf '{"a":[1,2]}' | jq -c '[tostream]'
+printf '{"a":[1,2]}' | jq -c 'fromstream(tostream)'
+printf 'null' | jq -c '[pow(2; 10), (8 | log2), (1000 | log10), hypot(3; 4), fmin(5; 2), fmax(5; 2)]'
+printf 'null' | jq -c 'builtins | index("map_values/1") | . >= 0'
+"#,
+        ],
+        0,
+        concat!(
+            "rl/sub/file.txt\n",
+            "rl/missing/new.txt\n",
+            "e_rc=1\n",
+            "plain_rc=1\n",
+            "<rl/sub/file.txt>\n",
+            "{\"a\":2,\"b\":3,\"c\":4}\n",
+            "{\"b\":2,\"c\":3}\n",
+            "[2,4,6]\n",
+            "[true,false,true,false]\n",
+            "{\"a\":{\"id\":\"a\",\"v\":1},\"b\":{\"id\":\"b\",\"v\":2}}\n",
+            "{\"a\":{\"id\":\"a\",\"v\":1},\"b\":{\"id\":\"b\",\"v\":2}}\n",
+            "[[\"a\",10],[\"b\",20],[\"c\",null]]\n",
+            "[{\"k\":\"a\",\"v\":10},{\"k\":\"b\",\"v\":20}]\n",
+            "\"ok5\"\n",
+            "42\n",
+            "[\"DEBUG:\",41]\n",
+            "[1,2,3]\n",
+            "[10,[20,30]]\n",
+            "[[[\"a\",0],1],[[\"a\",1],2],[[\"a\",1]],[[\"a\"]]]\n",
+            "{\"a\":[1,2]}\n",
+            "[1024,3,3,5,2,5]\n",
+            "true\n",
+        ),
+    );
+
+    // 2. Round 5 perf fast-path parity: default IFS fast path for `printf -v` & `[ $a -lt $b ]`
+    //    (plus custom IFS fallback), `sort -n` exact decimal floats + >14-digit ties,
+    //    jq `|=` UpdateChain (`ascii_upcase`, `ltrimstr`, `gsub`, non-string error),
+    //    `StrPred` (`startswith`/`endswith`/`contains` + missing-field error),
+    //    `FieldLen` (`.tags | length` on array/string/null/object/escaped/duplicate),
+    //    and `SlurpFast::GroupByAgg` (`group_by | map({g, n, sum, avg})`).
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# default IFS fast paths + custom IFS fallback
+i=0; while [ $i -lt 5 ]; do printf -v out '%s:%d' k $i; ((i++)); done; echo "$out:$i"
+IFS=:; x="a:b"; printf -v out '%s|%s' $x; unset IFS; echo "$out"
+
+# sort -n floats (<=14 digits exact fast path + >14 digits tie-break + negative zero)
+printf '1.5 a\n-2.25 b\n.5 c\n-0.0 d\n0.0 e\n1.000000000000002 f\n1.000000000000001 g\n' | sort -n | tr '\n' '|'
+printf '\n'
+
+# jq |= UpdateChain + StrPred + FieldLen + GroupByAgg
+printf '%s\n%s\n%s\n%s\n' \
+  '{"id":1,"grp":"grp_1","score":10,"tags":["a","b"]}' \
+  '{"id":2,"grp":"grp_2","score":20,"tags":"héllo"}' \
+  '{"id":3,"grp":"grp_1","score":30,"tags":[]}' \
+  '{"id":4,"grp":"grp_2","score":40}' > r5.jsonl
+jq -c '.grp |= ascii_upcase | .grp |= ltrimstr("GRP_")' r5.jsonl | tr '\n' '|'
+printf '\n'
+jq -c '.grp |= gsub("grp_"; "G_")' r5.jsonl | tr '\n' '|'
+printf '\n'
+printf '{"grp":123}' | jq -c '.grp |= ascii_upcase' 2>/dev/null; echo "up_err=$?"
+jq -c 'select(.grp | startswith("grp_1")) | .id' r5.jsonl | tr '\n' ','
+printf '\n'
+jq -c 'select(.grp | endswith("_2")) | .id' r5.jsonl | tr '\n' ','
+printf '\n'
+jq -c 'select(.grp | contains("p_2")) | .id' r5.jsonl | tr '\n' ','
+printf '\n'
+printf '{"id":1}' | jq -c 'select(.grp | startswith("x")) | .id' 2>/dev/null; echo "sw_err=$?"
+jq -c '.tags | length' r5.jsonl | tr '\n' ','
+printf '\n'
+printf '{"t":"a\\nb"}\n{"t":{"x":1,"y":2}}\n{"t":[1],"t":[1,2,3]}\n' | jq -c '.t | length' | tr '\n' ','
+printf '\n'
+jq -s -c 'group_by(.grp) | map({g:.[0].grp, n:length, sum:(map(.score)|add), avg:((map(.score)|add)/length)})' r5.jsonl
+"#,
+        ],
+        0,
+        concat!(
+            "k:4:5\n",
+            "a|b\n",
+            "-2.25 b|-0.0 d|0.0 e|.5 c|1.000000000000001 g|1.000000000000002 f|1.5 a|\n",
+            "{\"id\":1,\"grp\":\"1\",\"score\":10,\"tags\":[\"a\",\"b\"]}|{\"id\":2,\"grp\":\"2\",\"score\":20,\"tags\":\"héllo\"}|{\"id\":3,\"grp\":\"1\",\"score\":30,\"tags\":[]}|{\"id\":4,\"grp\":\"2\",\"score\":40}|\n",
+            "{\"id\":1,\"grp\":\"G_1\",\"score\":10,\"tags\":[\"a\",\"b\"]}|{\"id\":2,\"grp\":\"G_2\",\"score\":20,\"tags\":\"héllo\"}|{\"id\":3,\"grp\":\"G_1\",\"score\":30,\"tags\":[]}|{\"id\":4,\"grp\":\"G_2\",\"score\":40}|\n",
+            "up_err=5\n",
+            "1,3,\n",
+            "2,4,\n",
+            "2,4,\n",
+            "sw_err=5\n",
+            "2,5,0,0,\n",
+            "3,2,3,\n",
+            "[{\"g\":\"grp_1\",\"n\":2,\"sum\":40,\"avg\":20},{\"g\":\"grp_2\",\"n\":2,\"sum\":60,\"avg\":30}]\n",
+        ),
+    );
+}
+
+#[test]
+fn v119_goal_r6_compat_and_perf_regressions() {
+    let w = Work::new();
+
+    // 1. awk NR/FNR fast field-emit paths (single/multi-file, NR>1, NR range, FNR>1, BEGIN{NR=5}).
+    w.write("a1.csv", "h1,h2,h3\nx1,y1,z1\nx2,y2,z2\n");
+    w.write("a2.csv", "h1,h2,h3\np1,q1,r1\np2,q2,r2\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+awk -F, '{print NR, $2}' a1.csv
+awk -F, '{printf "%02d:%02d:%s\n", NR, FNR, $1}' a1.csv a2.csv
+awk -F, 'NR > 1 {print $2}' a1.csv
+awk -F, 'NR >= 2 && NR <= 4 {print NR ":" $0}' a1.csv a2.csv
+awk -F, 'FNR > 1 {print NR, FNR, $1}' a1.csv a2.csv
+awk -F, 'BEGIN{NR=5} {print NR, $1}' a1.csv
+"#,
+        ],
+        0,
+        concat!(
+            "1 h2\n2 y1\n3 y2\n",
+            "01:01:h1\n02:02:x1\n03:03:x2\n04:01:h1\n05:02:p1\n06:03:p2\n",
+            "y1\ny2\n",
+            "2:x1,y1,z1\n3:x2,y2,z2\n4:h1,h2,h3\n",
+            "2 2 x1\n3 3 x2\n5 2 p1\n6 3 p2\n",
+            "6 h1\n7 x1\n8 x2\n",
+        ),
+    );
+
+    // 2. sed anchored delimited capture fast path (ERE/BRE, empty fields, no-match, +, &, trailing $, UTF-8).
+    w.check(
+        &[
+            "-c",
+            r#"
+printf 'a,b,c\nno_delim\n,x,y\n,,\n你,好,世界\n' | sed -E 's/^([^,]*),([^,]*),.*/\2:\1/'
+printf 'k1:v1\nk2:v2:extra\n:v3\n' | sed -E 's/^([^:]*):([^:]*)$/\2=\1/'
+printf 'a,b,c\n,b,c\nx,,z\n' | sed -E 's/^([^,]+),([^,]+),.*/\2-\1/'
+printf 'u1,g1,rest\n' | sed -E 's/^([^,]*),([^,]*),.*/[\2|\1|&]/'
+printf 'a,b,c\n' | sed 's/^\([^,]*\),\([^,]*\),.*/\2:\1/'
+"#,
+        ],
+        0,
+        concat!(
+            "b:a\nno_delim\nx:\n:\n好:你\n",
+            "v1=k1\nk2:v2:extra\nv3=\n",
+            "b-a\n,b,c\nx,,z\n",
+            "[g1|u1|u1,g1,rest]\n",
+            "b:a\n",
+        ),
+    );
+
+    // 3. shell assoc & indexed array zero-alloc arithmetic set_key/set_var + empty-key / readonly guards.
+    w.check(
+        &[
+            "-c",
+            r#"
+declare -A m
+for k in a b a c a b; do ((m[$k]++)); done
+((m[a]+=10))
+echo "assoc=${m[a]}:${m[b]}:${m[c]}"
+a=(10 20)
+((a[1]++)); ((a[5]+=3))
+echo "arr=${a[0]}:${a[1]}:${a[5]}"
+(declare -A m2; e=""; ((m2[$e]++)) 2>/dev/null; echo "empty_rc=$?")
+(readonly -A ro=([a]=1); ((ro[a]++)) 2>/dev/null; echo "ro_rc=$?")
+"#,
+        ],
+        0,
+        concat!(
+            "assoc=13:2:1\n",
+            "arr=10:21:3\n",
+            "empty_rc=1\n",
+            "ro_rc=1\n",
+        ),
+    );
+
+    // 4. jq R6 fast paths & fallbacks: ObjProj raw, StrInterp raw, MapValuesNum raw+eval, SubLit memmem.
+    w.check(
+        &[
+            "-c",
+            r#"
+export FLASH_SH_JQ=builtin
+
+# ObjProj raw + edge fallbacks (missing key, escaped val/key, duplicate key, non-canon float, empty, -S, pretty)
+printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+  '{"id":1,"grp":"g1","score":42,"extra":[1,2]}' \
+  '{"id":2}' \
+  '{"id":3,"grp":"a\nb","score":1.0}' \
+  '{"\u0069d":4,"grp":"g4","score":9}' \
+  '{"id":1,"id":5,"grp":"g5","score":0}' \
+  '{}' | jq -c '{id,grp,score}'
+printf '{"b":2,"a":1}\n' | jq -c -S '{b,a}'
+
+# StrInterp raw + edge fallbacks (plain, missing, array, bool/null, escaped val, dup key, non-raw)
+printf '%s\n%s\n%s\n%s\n%s\n' \
+  '{"id":1,"grp":"g1","score":42}' \
+  '{"id":2,"grp":true,"score":null}' \
+  '{"id":3,"grp":["x","y"],"score":false}' \
+  '{"id":4,"grp":"hi\nthere","score":1.0}' \
+  '{"id":1,"id":5,"grp":"g5"}' | jq -r '"\(.id):\(.grp):\(.score)"'
+printf '{"id":7,"grp":"ok"}\n' | jq '"\(.id):\(.grp)"'
+
+# MapValuesNum raw + eval (add/mul/sub/div, -0, floats, empty, arrays, dup keys, null+1, errors, -S)
+printf '{"a":1,"b":-2,"c":0}\n{}\n{"a":1.5,"b":2.25}\n{"a":1,"a":10}\n{"a":null,"b":3}\n' | jq -c 'map_values(. + 1)'
+printf '{"a":0,"b":3}\n' | jq -c 'map_values(. * -1)'
+printf '{"a":10,"b":4}\n' | jq -c 'map_values(10 - .)'
+printf '{"a":5,"b":2}\n' | jq -c 'map_values(. / 2)'
+printf '[1,2,3]\n' | jq -c 'map_values(. * 2)'
+printf '{"b":1,"a":2}\n' | jq -c -S 'map_values(. + 1)'
+printf '{"a":"str"}\n' | jq -c 'map_values(. + 1)' 2>/dev/null; echo "mv_str_rc=$?"
+printf '{"a":1}\n' | jq -c 'map_values(. / 0)' 2>/dev/null; echo "mv_div0_rc=$?"
+
+# SubLit plain-literal memmem + regex meta fallback
+printf '{"g":"grp_1_grp_2"}\n{"g":"no_match"}\n{"g":"你好_世界_你好"}\n' | jq -c '.g |= gsub("grp_"; "G_") | .g |= gsub("你好"; "HI")'
+printf '{"g":"aaab"}\n' | jq -c '.g |= sub("a"; "X")'
+printf '{"g":"grp_123"}\n' | jq -c '.g |= gsub("grp_[0-9]+"; "G")'
+"#,
+        ],
+        0,
+        concat!(
+            "{\"id\":1,\"grp\":\"g1\",\"score\":42}\n",
+            "{\"id\":2,\"grp\":null,\"score\":null}\n",
+            "{\"id\":3,\"grp\":\"a\\nb\",\"score\":1.0}\n",
+            "{\"id\":4,\"grp\":\"g4\",\"score\":9}\n",
+            "{\"id\":5,\"grp\":\"g5\",\"score\":0}\n",
+            "{\"id\":null,\"grp\":null,\"score\":null}\n",
+            "{\"a\":1,\"b\":2}\n",
+            "1:g1:42\n",
+            "2:true:null\n",
+            "3:[\"x\",\"y\"]:false\n",
+            "4:hi\nthere:1.0\n",
+            "5:g5:null\n",
+            "\"7:ok\"\n",
+            "{\"a\":2,\"b\":-1,\"c\":1}\n",
+            "{}\n",
+            "{\"a\":2.5,\"b\":3.25}\n",
+            "{\"a\":11}\n",
+            "{\"a\":1,\"b\":4}\n",
+            "{\"a\":-0,\"b\":-3}\n",
+            "{\"a\":0,\"b\":6}\n",
+            "{\"a\":2.5,\"b\":1}\n",
+            "[2,4,6]\n",
+            "{\"a\":3,\"b\":2}\n",
+            "mv_str_rc=5\n",
+            "mv_div0_rc=5\n",
+            "{\"g\":\"G_1_G_2\"}\n",
+            "{\"g\":\"no_match\"}\n",
+            "{\"g\":\"HI_世界_HI\"}\n",
+            "{\"g\":\"Xaab\"}\n",
+            "{\"g\":\"G\"}\n",
+        ),
+    );
+}

@@ -4342,6 +4342,14 @@ fn is_plain_lit_pat(fast: &FastRegex) -> bool {
         && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
 }
 
+#[inline]
+fn is_plain_ascii_icase_lit_pat(fast: &FastRegex) -> bool {
+    fast.icase
+        && !fast.raw_pat.is_empty()
+        && fast.raw_pat.is_ascii()
+        && !fast.raw_pat.as_bytes().iter().any(|&b| b == b'\n' || b"^$.[]|()*+?{}\\".contains(&b))
+}
+
 /// If `fast` is case-sensitive and has the shape `PREFIX(INNER)SUFFIX` with plain literal
 /// `PREFIX` and `SUFFIX` (fixed byte lengths) and a single capturing group `(INNER)` containing
 /// no nested `(` or `(?:...)`, returns `Some((prefix_len, suffix_len))` so group 1 can be sliced
@@ -5528,11 +5536,126 @@ fn try_fast_subst(
                 let mut scratch: Vec<u8> = if direct_stream { Vec::with_capacity(256 * 1024) } else { Vec::with_capacity(4096) };
                 let mut unterminated_out = false;
 
+                struct AnchorDelimSpec {
+                    segs: Vec<(u8, bool, bool)>, // (delim_byte, plus_not_star, captured)
+                    end_seg: Option<(u8, bool, bool)>, // trailing `([^D]*)$` / `([^D]+)$`
+                    tail_kind: u8, // 0=none, 1=.*, 2=.+, 3=$
+                }
+                fn parse_sed_anchor_delim_cap(fast: &FastRegex, repl: &[SubstRepl]) -> Option<AnchorDelimSpec> {
+                    if fast.icase {
+                        return None;
+                    }
+                    let b = fast.raw_pat.as_bytes();
+                    if b.first() != Some(&b'^') {
+                        return None;
+                    }
+                    let mut i = 1usize;
+                    let mut segs: Vec<(u8, bool, bool)> = Vec::new();
+                    let mut end_seg: Option<(u8, bool, bool)> = None;
+                    let mut n_groups = 0usize;
+                    let parse_class_byte = |b: &[u8], pos: usize| -> Option<(u8, usize)> {
+                        let c = *b.get(pos)?;
+                        if c == b'\\' {
+                            let esc = *b.get(pos + 1)?;
+                            if esc < 0x80 && !esc.is_ascii_alphanumeric() && esc != b'\n' {
+                                Some((esc, pos + 2))
+                            } else {
+                                None
+                            }
+                        } else if c < 0x80 && !matches!(c, b'\n' | b']' | b'^' | b'-') {
+                            Some((c, pos + 1))
+                        } else {
+                            None
+                        }
+                    };
+                    let match_lit_delim = |b: &[u8], pos: usize, d: u8| -> Option<usize> {
+                        let c = *b.get(pos)?;
+                        if c == b'\\' {
+                            let esc = *b.get(pos + 1)?;
+                            if esc == d && !esc.is_ascii_alphanumeric() { Some(pos + 2) } else { None }
+                        } else if c == d && !matches!(c, b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|') {
+                            Some(pos + 1)
+                        } else {
+                            None
+                        }
+                    };
+                    while i < b.len() && segs.len() < 6 {
+                        let save = i;
+                        let captured = b.get(i) == Some(&b'(');
+                        if captured { i += 1; }
+                        if b.get(i) != Some(&b'[') || b.get(i + 1) != Some(&b'^') {
+                            i = save;
+                            break;
+                        }
+                        let Some((d, next_i)) = parse_class_byte(b, i + 2) else {
+                            i = save;
+                            break;
+                        };
+                        if b.get(next_i) != Some(&b']') {
+                            i = save;
+                            break;
+                        }
+                        let plus = match b.get(next_i + 1) {
+                            Some(&b'*') => false,
+                            Some(&b'+') => true,
+                            _ => {
+                                i = save;
+                                break;
+                            }
+                        };
+                        let mut after = next_i + 2;
+                        if captured {
+                            if b.get(after) != Some(&b')') {
+                                i = save;
+                                break;
+                            }
+                            after += 1;
+                        }
+                        if let Some(after_d) = match_lit_delim(b, after, d) {
+                            if captured { n_groups += 1; }
+                            segs.push((d, plus, captured));
+                            i = after_d;
+                        } else if b.get(after) == Some(&b'$') && after + 1 == b.len() {
+                            if captured { n_groups += 1; }
+                            end_seg = Some((d, plus, captured));
+                            i = after + 1;
+                            break;
+                        } else {
+                            i = save;
+                            break;
+                        }
+                    }
+                    if segs.is_empty() || n_groups > 6 {
+                        return None;
+                    }
+                    let tail_kind = if end_seg.is_some() {
+                        3u8
+                    } else {
+                        match &b[i..] {
+                            b"" => 0u8,
+                            b".*" | b".*$" => 1u8,
+                            b".+" | b".+$" => 2u8,
+                            b"$" => 3u8,
+                            _ => return None,
+                        }
+                    };
+                    if !repl.iter().all(|r| match r {
+                        SubstRepl::Lit(_) => true,
+                        SubstRepl::Group(g) => *g <= n_groups,
+                        _ => false,
+                    }) {
+                        return None;
+                    }
+                    Some(AnchorDelimSpec { segs, end_seg, tail_kind })
+                }
+
                 // Chunked 256 KiB streaming modes for direct_stream single-cmd s///
                 enum DirectMode<'a> {
                     AnchorPrefix(&'a [u8]),
                     AnchorSuffix(&'a [u8]),
+                    AnchorDelimCap(AnchorDelimSpec),
                     LitFirst(memchr::memmem::Finder<'a>, &'a [u8], &'a [u8]),
+                    LitIcase(&'a [u8], u8, u8, &'a [u8]),
                     ChunkAsciiClassPlus(Box<[bool; 256]>, &'a [u8]),
                     ChunkSimpleRegex(&'a [u8]),
                     ChunkPrefixClassCap(memchr::memmem::Finder<'a>, usize, Box<[bool; 256]>, &'a [u8]),
@@ -5553,6 +5676,14 @@ fn try_fast_subst(
                             Some(DirectMode::LitFirst(
                                 memchr::memmem::Finder::new(fast.raw_pat.as_bytes()),
                                 fast.raw_pat.as_bytes(),
+                                rep,
+                            ))
+                        } else if is_plain_ascii_icase_lit_pat(fast) {
+                            let pb = fast.raw_pat.as_bytes();
+                            Some(DirectMode::LitIcase(
+                                pb,
+                                pb[0].to_ascii_lowercase(),
+                                pb[0].to_ascii_uppercase(),
                                 rep,
                             ))
                         } else if is_re_chunk_safe(fast) {
@@ -5583,6 +5714,8 @@ fn try_fast_subst(
                         } else {
                             Some(DirectMode::ChunkCaptureRegex)
                         }
+                    } else if let Some(spec) = parse_sed_anchor_delim_cap(fast, &sc.repl) {
+                        Some(DirectMode::AnchorDelimCap(spec))
                     } else {
                         Some(DirectMode::LineCaptureRegex)
                     }
@@ -5781,6 +5914,77 @@ fn try_fast_subst(
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
+                                    }
+                                }
+                                DirectMode::LitIcase(pat, lo0, hi0, rep) if chunk.is_ascii() => {
+                                    if unterminated_out {
+                                        if let Err(e) = out.write_all(b"\n") {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                        unterminated_out = false;
+                                    }
+                                    scratch.clear();
+                                    let plen = pat.len();
+                                    let mut write_pos = 0usize;
+                                    let mut search_pos = 0usize;
+                                    while search_pos + plen <= chunk.len() {
+                                        let hit = if lo0 == hi0 {
+                                            memchr::memchr(*lo0, &chunk[search_pos..chunk.len() - plen + 1])
+                                        } else {
+                                            memchr::memchr2(*lo0, *hi0, &chunk[search_pos..chunk.len() - plen + 1])
+                                        };
+                                        let Some(rel) = hit else { break };
+                                        let ms = search_pos + rel;
+                                        if plen == 1 || chunk[ms + 1..ms + plen].eq_ignore_ascii_case(&pat[1..]) {
+                                            scratch.extend_from_slice(&chunk[write_pos..ms]);
+                                            scratch.extend_from_slice(rep);
+                                            let me = ms + plen;
+                                            write_pos = me;
+                                            if sc.global {
+                                                search_pos = me;
+                                            } else {
+                                                search_pos = match memchr::memchr(b'\n', &chunk[me..]) {
+                                                    Some(r) => me + r + 1,
+                                                    None => break,
+                                                };
+                                            }
+                                        } else {
+                                            search_pos = ms + 1;
+                                        }
+                                    }
+                                    let wr = if write_pos == 0 {
+                                        out.write_all(chunk)
+                                    } else {
+                                        scratch.extend_from_slice(&chunk[write_pos..]);
+                                        out.write_all(&scratch)
+                                    };
+                                    if let Err(e) = wr {
+                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    }
+                                    if eof && cut == valid {
+                                        unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
+                                    }
+                                }
+                                DirectMode::LitIcase(_, _, _, rep) => {
+                                    if unterminated_out {
+                                        if let Err(e) = out.write_all(b"\n") {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                        unterminated_out = false;
+                                    }
+                                    scratch.clear();
+                                    let mut pos = 0usize;
+                                    for nl in memchr::memchr_iter(b'\n', chunk) {
+                                        line_simple(&chunk[pos..nl], rep, &mut scratch);
+                                        scratch.push(b'\n');
+                                        pos = nl + 1;
+                                    }
+                                    if pos < chunk.len() {
+                                        line_simple(&chunk[pos..], rep, &mut scratch);
+                                        unterminated_out = true;
+                                    }
+                                    if let Err(e) = out.write_all(&scratch) {
+                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
                                     }
                                 }
                                 DirectMode::ChunkAsciiClassPlus(ref lut, rep)
@@ -6131,7 +6335,96 @@ fn try_fast_subst(
                                         }
                                     }
                                 }
+                                DirectMode::AnchorDelimCap(spec)
+                                    if chunk.is_ascii() || std::str::from_utf8(chunk).is_ok() =>
+                                {
+                                    scratch.clear();
+                                    if unterminated_out {
+                                        scratch.push(b'\n');
+                                        unterminated_out = false;
+                                    }
+                                    let emit_line = |line: &[u8], dst: &mut Vec<u8>| {
+                                        let mut groups = [(0usize, 0usize); 7];
+                                        let mut gi = 1usize;
+                                        let mut pos = 0usize;
+                                        for &(d, plus, cap) in &spec.segs {
+                                            let Some(rel) = memchr::memchr(d, &line[pos..]) else {
+                                                dst.extend_from_slice(line);
+                                                return;
+                                            };
+                                            if plus && rel == 0 {
+                                                dst.extend_from_slice(line);
+                                                return;
+                                            }
+                                            if cap {
+                                                groups[gi] = (pos, pos + rel);
+                                                gi += 1;
+                                            }
+                                            pos += rel + 1;
+                                        }
+                                        let match_end = if let Some((d, plus, cap)) = spec.end_seg {
+                                            let tail = &line[pos..];
+                                            if (plus && tail.is_empty()) || memchr::memchr(d, tail).is_some() {
+                                                dst.extend_from_slice(line);
+                                                return;
+                                            }
+                                            if cap {
+                                                groups[gi] = (pos, line.len());
+                                            }
+                                            line.len()
+                                        } else {
+                                            match spec.tail_kind {
+                                                0 => pos,
+                                                1 => line.len(),
+                                                2 => {
+                                                    if pos >= line.len() {
+                                                        dst.extend_from_slice(line);
+                                                        return;
+                                                    }
+                                                    line.len()
+                                                }
+                                                _ => {
+                                                    if pos != line.len() {
+                                                        dst.extend_from_slice(line);
+                                                        return;
+                                                    }
+                                                    pos
+                                                }
+                                            }
+                                        };
+                                        groups[0] = (0, match_end);
+                                        for r in &sc.repl {
+                                            match r {
+                                                SubstRepl::Lit(lit) => dst.extend_from_slice(lit),
+                                                SubstRepl::Group(g) => {
+                                                    let (s, e) = groups[*g];
+                                                    dst.extend_from_slice(&line[s..e]);
+                                                }
+                                                SubstRepl::Case(_) => {}
+                                            }
+                                        }
+                                        if match_end < line.len() {
+                                            dst.extend_from_slice(&line[match_end..]);
+                                        }
+                                    };
+                                    let mut start = 0usize;
+                                    for nl in memchr::memchr_iter(b'\n', chunk) {
+                                        emit_line(&chunk[start..nl], &mut scratch);
+                                        scratch.push(b'\n');
+                                        start = nl + 1;
+                                    }
+                                    if start < chunk.len() {
+                                        emit_line(&chunk[start..], &mut scratch);
+                                        unterminated_out = true;
+                                    }
+                                    if !scratch.is_empty() {
+                                        if let Err(e) = out.write_all(&scratch) {
+                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        }
+                                    }
+                                }
                                 DirectMode::LineCaptureRegex
+                                | DirectMode::AnchorDelimCap(_)
                                 | DirectMode::ChunkCaptureRegex
                                 | DirectMode::ChunkPrefixClassCap(_, _, _, _)
                                 | DirectMode::ChunkTwoClassDelimCap(_, _, _)

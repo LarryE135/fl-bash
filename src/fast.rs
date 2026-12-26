@@ -114,7 +114,7 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
         "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "tac" | "paste"
         | "comm" | "nl" | "fold" | "expand" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
         | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
-        | "ls" | "ln" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami"
+        | "ls" | "ln" | "readlink" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami"
         | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
         | "sha256sum" | "nproc" | "cmp" => true,
         "sed" => !sed_needs_shell_env(args),
@@ -145,7 +145,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "comm" => Some(text::comm_with_locale(args, io, cwd, tz)),
         "nl" => Some(text::nl_with_locale(args, io, cwd, tz == Some("C"))),
         "fold" => Some(text::fold(args, io, cwd)),
-        "expand" => Some(text::expand(args, io, cwd)),
+        "expand" => Some(text::expand_with_locale(args, io, cwd, tz == Some("C"))),
         "join" => Some(text::join_with_locale(args, io, cwd, tz == Some("C"))),
         "split" => Some(text::split(args, io, cwd)),
         "shuf" => Some(text::shuf(args, io, cwd)),
@@ -165,6 +165,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "touch" => Some(fs_ops::touch_with_tz(args, io, cwd, tz)),
         "ls" => Some(fs_ops::ls_with_ctx(args, io, cwd, tz)),
         "ln" => Some(fs_ops::ln(args, io, cwd)),
+        "readlink" => Some(fs_ops::readlink(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
         "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
         "du" => Some(fs_ops::du_with_block_env(args, io, cwd, tz)),
@@ -273,7 +274,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
                 (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
             }
         }
-        "sed" | "expr" | "cut" | "nl" | "join" | "cmp" => {
+        "sed" | "expr" | "cut" | "nl" | "expand" | "join" | "cmp" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "ls" => {

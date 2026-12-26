@@ -14,7 +14,7 @@ pub mod sys_ops;
 pub mod text;
 pub mod xargs;
 
-const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expand expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
+const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expand expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv readlink realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
 
 /// Applets that only stand in when the real program is not on PATH (a minimal jq must never
 /// shadow a real one). `FLASH_SH_JQ=builtin` forces flash-sh's own.
@@ -28,7 +28,7 @@ pub fn has(name: &str) -> bool {
         "awk" | "base64" | "basename" | "cat" | "cmp" | "comm" | "cp" | "cut" | "cygpath" | "date"
             | "diff" | "dirname" | "du" | "egrep" | "env" | "expand" | "expr" | "fgrep" | "find" | "fold"
             | "gawk" | "grep" | "head" | "join" | "jq" | "ln" | "ls" | "md5sum" | "mkdir"
-            | "mktemp" | "mv" | "nl" | "nproc" | "od" | "paste" | "printenv" | "realpath" | "rm"
+            | "mktemp" | "mv" | "nl" | "nproc" | "od" | "paste" | "printenv" | "readlink" | "realpath" | "rm"
             | "rmdir" | "sed" | "seq" | "sha256sum" | "shuf" | "sleep" | "sort" | "split" | "tac"
             | "tail" | "tee" | "timeout" | "touch" | "tr" | "uname" | "uniq" | "wc" | "whoami"
             | "xargs" | "yes"
@@ -178,7 +178,7 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
             (false, None) => None,
             (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
         }
-    } else if matches!(name, "sed" | "expr" | "cut" | "nl" | "join" | "cmp") && text::is_c_locale_env() {
+    } else if matches!(name, "sed" | "expr" | "cut" | "nl" | "expand" | "join" | "cmp") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if name == "ls" {
         let p = std::env::var_os("POSIXLY_CORRECT").is_some();

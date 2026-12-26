@@ -428,22 +428,52 @@ impl Shell {
     /// `<(cmd)`: run cmd to completion into a temp file and return its path (no /dev/fd on Windows).
     /// `>(cmd)`: return a temp file path; cmd is run on it with the file as stdin when the shell exits the command.
     fn process_subst(&mut self, prog: &std::sync::Arc<Program>, input: bool, io: &Io) -> R<String> {
-        let dir = std::env::temp_dir();
+        let mut dirs: Vec<std::path::PathBuf> = Vec::with_capacity(5);
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            if let Some(v) = self.get_str(key).filter(|s| !s.is_empty()) {
+                let p = path::resolve(&self.cwd, &v);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        let sys_tmp = std::env::temp_dir();
+        if !dirs.contains(&sys_tmp) {
+            dirs.push(sys_tmp);
+        }
+        if let Some(v) = self.get_str("HOME").filter(|s| !s.is_empty()) {
+            let p = path::resolve(&self.cwd, &v);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        if !dirs.contains(&self.cwd) {
+            dirs.push(self.cwd.clone());
+        }
         let n = PROCSUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut created = None;
-        for _ in 0..128 {
-            let tok = crate::shell::random_alnum(12);
-            let file = dir.join(format!("flash-sh-{}-{}-{}.ps", std::process::id(), n, tok));
-            match crate::shell::open_private_temp_file(&file) {
-                Ok(f) => {
-                    created = Some((file, f));
-                    break;
+        let mut last_err: Option<std::io::Error> = None;
+        'outer: for dir in &dirs {
+            for _ in 0..128 {
+                let tok = crate::shell::random_alnum(12);
+                let file = dir.join(format!("flash-sh-{}-{}-{}.ps", std::process::id(), n, tok));
+                match crate::shell::open_private_temp_file(&file) {
+                    Ok(f) => {
+                        created = Some((file, f));
+                        break 'outer;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Ok(String::new()),
             }
         }
         let Some((file, f)) = created else {
+            if let Some(e) = last_err {
+                self.errmsg(io, &format!("cannot create temp file for process substitution: {}", crate::shell::io_err_text(&e)));
+            }
             return Ok(String::new());
         };
         crate::shell::register_temp(file.clone());
@@ -570,7 +600,7 @@ impl Shell {
         let is_builtin_fast = matches!(cmd, "echo" | "printf" | "basename" | "dirname" | "pwd" | "cat");
         let is_small_applet = matches!(
             cmd,
-            "wc" | "md5sum" | "sha256sum" | "realpath" | "uname" | "whoami" | "nproc" | "date" | "expr"
+            "wc" | "md5sum" | "sha256sum" | "readlink" | "realpath" | "uname" | "whoami" | "nproc" | "date" | "expr"
         );
         if !is_builtin_fast && !is_small_applet {
             return Ok(None);
@@ -2492,6 +2522,7 @@ impl Shell {
                     let mut p = pattern::compile_str_ext(raw, extglob);
                     p.nocase = nocase;
                     p.c_locale = c_locale;
+                    p.pathname = true;
                     p
                 })
                 .collect();

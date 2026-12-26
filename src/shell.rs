@@ -4723,7 +4723,7 @@ impl Shell {
                         } else {
                             &sc.words[1..]
                         };
-                        let default_ifs = self.lookup_raw("IFS").is_none();
+                        let default_ifs = self.ifs_str() == " \t\n";
                         if targs.len() == 3 {
                             if let [WordPart::Lit(op)] = targs[1].parts.as_slice() {
                                 if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
@@ -4851,7 +4851,7 @@ impl Shell {
                         let mut is_stack = [false; 8];
                         let mut borrowed = [""; 8];
                         let nargs = sc.words.len() - 4;
-                        let default_ifs = self.lookup("IFS").is_none();
+                        let default_ifs = self.ifs_str() == " \t\n";
                         let mut ok = true;
                         for (idx, w) in sc.words[4..].iter().enumerate() {
                             let (simple_param, quoted): (Option<&str>, bool) = match w.parts.as_slice() {
@@ -6181,6 +6181,198 @@ impl Shell {
 
     // ------------------------------------------------------------ assignments
 
+    /// Zero-allocation fast path for simple single-param assignments (`y=${x##*/}`, `z=${y%.*}`,
+    /// `t=${s//pat/rep}`, `x=${s:3:8}`, `x=${s,,}`, `n=${#s}`). Outlined with a single 256-byte
+    /// stack buffer so `do_assign` stays compact for arithmetic/literal loops.
+    #[inline(never)]
+    fn try_fast_param_assign(&mut self, dst_name: &str, w: &Word) -> Option<Result<(), String>> {
+        let parts_slice: &[WordPart] = match w.parts.as_slice() {
+            [WordPart::DQ(inner)] => inner.as_slice(),
+            other => other,
+        };
+        let (pre_s, pe, suf_s): (&str, &ParamExp, &str) = match parts_slice {
+            [WordPart::Param(pe)] => ("", pe, ""),
+            [WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => ("", pe, suf.as_str()),
+            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe)] => (pre.as_str(), pe, ""),
+            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => {
+                (pre.as_str(), pe, suf.as_str())
+            }
+            _ => return None,
+        };
+        if !matches!(pe.sub, Subscript::None) || may_be_special_read(&pe.name) {
+            return None;
+        }
+        let pre_b = pre_s.as_bytes();
+        let suf_b = suf_s.as_bytes();
+        if pre_b.len() + suf_b.len() >= 256 {
+            return None;
+        }
+        let mut stack = [0u8; 256];
+        let total_len: usize = match &pe.op {
+            ParamOp::RemPrefix(..) | ParamOp::RemSuffix(..) if pre_b.is_empty() && suf_b.is_empty() => {
+                let Var { val: Value::Str(src), unset: false, .. } = self.lookup(&pe.name)? else {
+                    return None;
+                };
+                let (lo, hi) = crate::expand::try_fast_strip_bounds(src, &pe.op)?;
+                let len = hi - lo;
+                if len > stack.len() {
+                    return None;
+                }
+                stack[..len].copy_from_slice(&src.as_bytes()[lo..hi]);
+                len
+            }
+            ParamOp::Replace(..) if !self.opts.nocasematch => {
+                let Var { val: Value::Str(src), unset: false, .. } = self.lookup(&pe.name)? else {
+                    return None;
+                };
+                stack[..pre_b.len()].copy_from_slice(pre_b);
+                let avail = stack.len() - pre_b.len() - suf_b.len();
+                let mid = crate::expand::try_fast_replace_into(
+                    src,
+                    &pe.op,
+                    &mut stack[pre_b.len()..pre_b.len() + avail],
+                )?;
+                let end_mid = pre_b.len() + mid;
+                stack[end_mid..end_mid + suf_b.len()].copy_from_slice(suf_b);
+                end_mid + suf_b.len()
+            }
+            ParamOp::Substr(off_w, len_w) => {
+                let parse_non_octal_i64 = |raw: &str| -> Option<i64> {
+                    let ts = raw.trim();
+                    let digits = ts.strip_prefix('-').or_else(|| ts.strip_prefix('+')).unwrap_or(ts);
+                    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+                        return None;
+                    }
+                    ts.parse::<i64>().ok()
+                };
+                let eval_simple_i64 = |sh: &Shell, word: &Word| -> Option<i64> {
+                    match word.parts.as_slice() {
+                        [WordPart::Lit(t)] | [WordPart::SQ(t)] => {
+                            if let Some(v) = parse_non_octal_i64(t) {
+                                return Some(v);
+                            }
+                            let ts = t.trim();
+                            let b = ts.as_bytes();
+                            if !b.is_empty()
+                                && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+                                && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                                && !may_be_special_read(ts)
+                            {
+                                if let Some(Var { val: Value::Str(vs), unset: false, .. }) = sh.lookup(ts) {
+                                    return parse_non_octal_i64(vs);
+                                }
+                            }
+                            None
+                        }
+                        [WordPart::Param(vp)]
+                            if matches!(vp.sub, Subscript::None)
+                                && matches!(vp.op, ParamOp::Plain)
+                                && !may_be_special_read(&vp.name) =>
+                        {
+                            if let Some(Var { val: Value::Str(vs), unset: false, .. }) = sh.lookup(&vp.name) {
+                                parse_non_octal_i64(vs)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let o = eval_simple_i64(self, off_w)?;
+                let l_opt = match len_w {
+                    None => None,
+                    Some(lw) => Some(eval_simple_i64(self, lw)?),
+                };
+                let Var { val: Value::Str(src), unset: false, .. } = self.lookup(&pe.name)? else {
+                    return None;
+                };
+                if !src.is_ascii() {
+                    return None;
+                }
+                let n = src.len() as i64;
+                let (s0, e0) = if (o < 0 && n + o < 0) || o > n {
+                    (0usize, 0usize)
+                } else {
+                    let start = if o < 0 { n + o } else { o };
+                    match l_opt {
+                        None => (start as usize, n as usize),
+                        Some(l) if l >= 0 => (start as usize, (start + l).min(n) as usize),
+                        Some(l) if n + l >= start => (start as usize, (n + l) as usize),
+                        Some(_) => return None,
+                    }
+                };
+                let mid = e0 - s0;
+                let tot = pre_b.len() + mid + suf_b.len();
+                if tot > stack.len() {
+                    return None;
+                }
+                stack[..pre_b.len()].copy_from_slice(pre_b);
+                stack[pre_b.len()..pre_b.len() + mid].copy_from_slice(&src.as_bytes()[s0..e0]);
+                stack[pre_b.len() + mid..tot].copy_from_slice(suf_b);
+                tot
+            }
+            ParamOp::Case(all, mode, None) => {
+                let Var { val: Value::Str(src), unset: false, .. } = self.lookup(&pe.name)? else {
+                    return None;
+                };
+                let tot = pre_b.len() + src.len() + suf_b.len();
+                if !src.is_ascii() || tot > stack.len() {
+                    return None;
+                }
+                stack[..pre_b.len()].copy_from_slice(pre_b);
+                let mid_slice = &mut stack[pre_b.len()..pre_b.len() + src.len()];
+                mid_slice.copy_from_slice(src.as_bytes());
+                if *all {
+                    match mode {
+                        1 => mid_slice.make_ascii_uppercase(),
+                        0 => mid_slice.make_ascii_lowercase(),
+                        _ => {
+                            for b in mid_slice.iter_mut() {
+                                if b.is_ascii_uppercase() {
+                                    *b = b.to_ascii_lowercase();
+                                } else {
+                                    *b = b.to_ascii_uppercase();
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(b0) = mid_slice.first_mut() {
+                    match mode {
+                        1 => *b0 = b0.to_ascii_uppercase(),
+                        0 => *b0 = b0.to_ascii_lowercase(),
+                        _ => {
+                            *b0 = if b0.is_ascii_uppercase() {
+                                b0.to_ascii_lowercase()
+                            } else {
+                                b0.to_ascii_uppercase()
+                            };
+                        }
+                    }
+                }
+                stack[pre_b.len() + src.len()..tot].copy_from_slice(suf_b);
+                tot
+            }
+            ParamOp::Length if pre_b.len() + suf_b.len() + 24 <= stack.len() => {
+                let Var { val: Value::Str(src), unset: false, .. } = self.lookup(&pe.name)? else {
+                    return None;
+                };
+                if !src.is_ascii() {
+                    return None;
+                }
+                let mut nb = [0u8; 24];
+                let nlen = fmt_i64_bytes(src.len() as i64, &mut nb);
+                let tot = pre_b.len() + nlen + suf_b.len();
+                stack[..pre_b.len()].copy_from_slice(pre_b);
+                stack[pre_b.len()..pre_b.len() + nlen].copy_from_slice(&nb[..nlen]);
+                stack[pre_b.len() + nlen..tot].copy_from_slice(suf_b);
+                tot
+            }
+            _ => return None,
+        };
+        let s = std::str::from_utf8(&stack[..total_len]).unwrap();
+        Some(self.set_var_str(dst_name, s))
+    }
+
     /// Returns Ok(Err(msg)) for a non-fatal assignment error.
     pub fn do_assign(&mut self, a: &Assign, io: &Io, global: bool) -> R<Result<(), String>> {
         match &a.value {
@@ -6208,72 +6400,10 @@ impl Shell {
                         }
                     }
                     // Zero-allocation fast paths for `y=${x##*/}`, `z=${y%.*}`, `t=${s//pat/rep}`,
-                    // and `t=pre${s//pat/rep}suf` (unquoted or double-quoted).
+                    // `x=${s:3:8}`, `x=${s,,}`, `n=${#s}` (outlined to keep `do_assign` frame tiny).
                     if !global && !self.has_nref {
-                        let parts_slice: &[WordPart] = match w.parts.as_slice() {
-                            [WordPart::DQ(inner)] => inner.as_slice(),
-                            other => other,
-                        };
-                        let (pre_s, pe_opt, suf_s): (&str, Option<&ParamExp>, &str) = match parts_slice {
-                            [WordPart::Param(pe)] => ("", Some(pe), ""),
-                            [WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => ("", Some(pe), suf.as_str()),
-                            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe)] => (pre.as_str(), Some(pe), ""),
-                            [WordPart::Lit(pre) | WordPart::SQ(pre), WordPart::Param(pe), WordPart::Lit(suf) | WordPart::SQ(suf)] => {
-                                (pre.as_str(), Some(pe), suf.as_str())
-                            }
-                            _ => ("", None, ""),
-                        };
-                        if let Some(pe) = pe_opt {
-                            if matches!(pe.sub, Subscript::None) && !may_be_special_read(&pe.name) {
-                                if pre_s.is_empty() && suf_s.is_empty() && matches!(pe.op, ParamOp::RemPrefix(..) | ParamOp::RemSuffix(..)) {
-                                    let mut stack = [0u8; 128];
-                                    let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
-                                        self.lookup(&pe.name)
-                                    {
-                                        crate::expand::try_fast_strip_bounds(src, &pe.op).and_then(|(lo, hi)| {
-                                            let len = hi - lo;
-                                            if len <= stack.len() {
-                                                stack[..len].copy_from_slice(&src.as_bytes()[lo..hi]);
-                                                Some(len)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(len) = slice_len {
-                                        let s = std::str::from_utf8(&stack[..len]).unwrap();
-                                        return Ok(self.set_var_str(&a.name, s));
-                                    }
-                                } else if !self.opts.nocasematch
-                                    && matches!(pe.op, ParamOp::Replace(..))
-                                    && pre_s.len() + suf_s.len() < 256
-                                {
-                                    let mut stack = [0u8; 256];
-                                    let pre_b = pre_s.as_bytes();
-                                    let suf_b = suf_s.as_bytes();
-                                    stack[..pre_b.len()].copy_from_slice(pre_b);
-                                    let avail = stack.len() - pre_b.len() - suf_b.len();
-                                    let slice_len = if let Some(Var { val: Value::Str(src), unset: false, .. }) =
-                                        self.lookup(&pe.name)
-                                    {
-                                        crate::expand::try_fast_replace_into(
-                                            src,
-                                            &pe.op,
-                                            &mut stack[pre_b.len()..pre_b.len() + avail],
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(mid_len) = slice_len {
-                                        let end_mid = pre_b.len() + mid_len;
-                                        stack[end_mid..end_mid + suf_b.len()].copy_from_slice(suf_b);
-                                        let s = std::str::from_utf8(&stack[..end_mid + suf_b.len()]).unwrap();
-                                        return Ok(self.set_var_str(&a.name, s));
-                                    }
-                                }
-                            }
+                        if let Some(res) = self.try_fast_param_assign(&a.name, w) {
+                            return Ok(res);
                         }
                     }
                 }
@@ -7921,6 +8051,26 @@ impl crate::arith::ArithEnv for Shell {
         match idx {
             None => self.set_var_int(name, v),
             Some(i) => {
+                if !self.has_nref && i >= 0 && name != "PIPESTATUS" {
+                    if let Some(var) = self.lookup_mut_raw(name) {
+                        if !var.readonly && !var.integer && var.case == 0 {
+                            if let Value::Arr(m) = &mut var.val {
+                                let mut nb = [0u8; 24];
+                                let nlen = fmt_i64_bytes(v, &mut nb);
+                                let s = std::str::from_utf8(&nb[..nlen]).unwrap();
+                                let idx_u = i as usize;
+                                if let Some(slot) = m.get_mut(&idx_u) {
+                                    slot.clear();
+                                    slot.push_str(s);
+                                } else {
+                                    m.insert(idx_u, s.to_string());
+                                }
+                                var.unset = false;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 if self.has_nref {
                     let resolved = self.resolve_ref(name).into_owned();
                     if resolved.contains('[') {
@@ -7976,6 +8126,25 @@ impl crate::arith::ArithEnv for Shell {
     fn set_key(&mut self, name: &str, key: &str, v: i64) -> Result<(), String> {
         if self.arith_ro > 0 {
             return Err(crate::arith::RO_MSG.to_string());
+        }
+        if !self.has_nref && !key.is_empty() {
+            if let Some(var) = self.lookup_mut_raw(name) {
+                if !var.readonly && !var.integer && var.case == 0 {
+                    if let Value::Assoc(m) = &mut var.val {
+                        let mut nb = [0u8; 24];
+                        let nlen = fmt_i64_bytes(v, &mut nb);
+                        let s = std::str::from_utf8(&nb[..nlen]).unwrap();
+                        if let Some(slot) = m.get_mut(key) {
+                            slot.clear();
+                            slot.push_str(s);
+                        } else {
+                            m.insert(key.to_string(), s.to_string());
+                        }
+                        var.unset = false;
+                        return Ok(());
+                    }
+                }
+            }
         }
         self.set_elem(name, key, 0, v.to_string())
     }

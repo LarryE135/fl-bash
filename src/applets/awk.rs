@@ -45,7 +45,7 @@ const KEYWORDS: &[&str] = &[
     "return", "delete", "in", "getline", "print", "printf",
 ];
 const BUILTINS: &[&str] = &[
-    "length", "substr", "index", "split", "patsplit", "sub", "gsub", "gensub", "match", "sprintf", "tolower", "toupper", "strtonum", "asort", "asorti", "typeof",
+    "length", "substr", "index", "split", "patsplit", "sub", "gsub", "gensub", "match", "sprintf", "tolower", "toupper", "strtonum", "asort", "asorti", "typeof", "isarray",
     "int", "sqrt", "exp", "log", "sin", "cos", "atan2", "rand", "srand", "system", "close", "fflush",
     "systime", "strftime", "mktime", "and", "or", "xor", "compl", "lshift", "rshift",
 ];
@@ -7666,7 +7666,8 @@ impl<'a> Interp<'a> {
                         let raw = self.resolve_slot(n, slot);
                         match self.cell_at(raw) {
                             Cell::Array(_) => "array",
-                            Cell::Untyped | Cell::Scalar(Val::Uninit) => "untyped",
+                            Cell::Untyped => "untyped",
+                            Cell::Scalar(Val::Uninit) => "unassigned",
                             Cell::Scalar(Val::Num(_)) => "number",
                             Cell::Scalar(Val::StrNum(..)) => "strnum",
                             Cell::Scalar(Val::Str(_)) => "string",
@@ -7676,10 +7677,24 @@ impl<'a> Interp<'a> {
                         Val::Num(_) => "number",
                         Val::StrNum(..) => "strnum",
                         Val::Str(_) => "string",
-                        Val::Uninit => "untyped",
+                        Val::Uninit => "unassigned",
                     },
                 };
                 val_str_ref(kind)
+            }
+            "isarray" => {
+                let is_arr = match args.first() {
+                    None => false,
+                    Some(Expr::Var(n, slot)) => {
+                        let raw = self.resolve_slot(n, slot);
+                        matches!(self.cell_at(raw), Cell::Array(_))
+                    }
+                    Some(e) => {
+                        let _ = self.eval(e)?;
+                        false
+                    }
+                };
+                Val::Num(if is_arr { 1.0 } else { 0.0 })
             }
             "gensub" => {
                 if args.len() < 3 {
@@ -11159,70 +11174,119 @@ impl<'a> Interp<'a> {
             Always,
             StrEq(usize, &'a [u8], bool), // (field_idx_0based, lit, negate)
             NumCmp(usize, &'static str, f64, String, bool), // (field_idx_0based, op, y, y_str, swap)
+            NrCmp(&'static str, f64, bool, bool), // (op, y, swap, is_fnr)
+            NrRange(f64, f64, bool, bool),        // (lo, hi, lo_inclusive, hi_inclusive)
         }
         let mut max_k = 0usize;
+        let mut uses_nr_fnr = false;
         let convfmt = self.convfmt();
+        let parse_nr_cmp = |ce: &Expr| -> Option<(&'static str, f64, bool, bool)> {
+            let Expr::Cmp(op, a, b) = ce else { return None };
+            match (&**a, &**b) {
+                (Expr::Var(v, _), Expr::Num(y)) if v == "NR" || v == "FNR" => Some((op, *y, false, v == "FNR")),
+                (Expr::Num(y), Expr::Var(v, _)) if v == "NR" || v == "FNR" => Some((op, *y, true, v == "FNR")),
+                _ => None,
+            }
+        };
         let cond = match &prog.rules[0].0 {
             Pattern::All => FastCond::Always,
-            Pattern::Expr(Expr::Cmp(op, a, b)) => {
-                let parse_fld = |e: &Expr| -> Option<usize> {
-                    if let Expr::Field(fe) = e {
-                        if let Expr::Num(kf) = **fe {
-                            let ki = kf as usize;
-                            if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
-                                return Some(ki);
+            Pattern::Expr(e @ Expr::Cmp(op, a, b)) => {
+                if let Some((nop, y, swap, is_fnr)) = parse_nr_cmp(e) {
+                    uses_nr_fnr = true;
+                    FastCond::NrCmp(nop, y, swap, is_fnr)
+                } else {
+                    let parse_fld = |e: &Expr| -> Option<usize> {
+                        if let Expr::Field(fe) = e {
+                            if let Expr::Num(kf) = **fe {
+                                let ki = kf as usize;
+                                if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
+                                    return Some(ki);
+                                }
                             }
                         }
+                        None
+                    };
+                    match (parse_fld(a), &**b, parse_fld(b), &**a) {
+                        (Some(ki), Expr::Str(lit), _, _) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
+                            if ki > max_k { max_k = ki; }
+                            FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
+                        }
+                        (_, _, Some(ki), Expr::Str(lit)) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
+                            if ki > max_k { max_k = ki; }
+                            FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
+                        }
+                        (Some(ki), Expr::Num(y), _, _) => {
+                            if ki > max_k { max_k = ki; }
+                            FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), false)
+                        }
+                        (_, _, Some(ki), Expr::Num(y)) => {
+                            if ki > max_k { max_k = ki; }
+                            FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), true)
+                        }
+                        _ => return None,
                     }
-                    None
-                };
-                match (parse_fld(a), &**b, parse_fld(b), &**a) {
-                    (Some(ki), Expr::Str(lit), _, _) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
-                        if ki > max_k { max_k = ki; }
-                        FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
-                    }
-                    (_, _, Some(ki), Expr::Str(lit)) if (*op == "==" || *op == "!=") && looks_numeric(lit).is_none() => {
-                        if ki > max_k { max_k = ki; }
-                        FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
-                    }
-                    (Some(ki), Expr::Num(y), _, _) => {
-                        if ki > max_k { max_k = ki; }
-                        FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), false)
-                    }
-                    (_, _, Some(ki), Expr::Num(y)) => {
-                        if ki > max_k { max_k = ki; }
-                        FastCond::NumCmp(ki - 1, op, *y, fmt_num(*y, &convfmt), true)
-                    }
-                    _ => return None,
                 }
+            }
+            Pattern::Expr(Expr::And(lhs, rhs)) => {
+                let (Some((op1, y1, sw1, f1)), Some((op2, y2, sw2, f2))) = (parse_nr_cmp(lhs), parse_nr_cmp(rhs)) else {
+                    return None;
+                };
+                if f1 || f2 {
+                    return None;
+                }
+                fn norm(op: &str, sw: bool) -> &str {
+                    if !sw { op } else {
+                        match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", o => o }
+                    }
+                }
+                let (n1, n2) = (norm(op1, sw1), norm(op2, sw2));
+                let range = match (n1, n2) {
+                    (">" | ">=", "<" | "<=") => Some((y1, y2, n1 == ">=", n2 == "<=")),
+                    ("<" | "<=", ">" | ">=") => Some((y2, y1, n2 == ">=", n1 == "<=")),
+                    _ => None,
+                }?;
+                uses_nr_fnr = true;
+                FastCond::NrRange(range.0, range.1, range.2, range.3)
             }
             _ => return None,
         };
 
-        let single_stmt: &Stmt = match &prog.rules[0].1 {
-            Some(Stmt::Block(stmts)) if stmts.len() == 1 => &stmts[0],
-            Some(st) => st,
-            None => return None,
+        let single_stmt: Option<&Stmt> = match &prog.rules[0].1 {
+            Some(Stmt::Block(stmts)) if stmts.len() == 1 => Some(&stmts[0]),
+            Some(st) => Some(st),
+            None => None,
         };
 
         enum EmitOp<'a> {
             Lit(&'a [u8]),
             Field(usize), // 0 = $0, 1..=16 = $k
+            Nr,
+            Fnr,
             Substr(usize, usize, Option<usize>), // (k, skip0, len_opt)
             SubstrEmpty,
             Lower(usize),
             Upper(usize),
             Len(usize),
-            Int { k: usize, const_v: Option<f64>, conv: u8, flags: u8, width: Option<usize>, prec: Option<usize> },
+            Int { k: usize, const_v: Option<f64>, var_kind: u8, conv: u8, flags: u8, width: Option<usize>, prec: Option<usize> },
             Float { k: usize, const_v: Option<f64>, flags: u8, width: Option<usize>, prec: usize },
         }
 
-        fn push_atom_ops<'a>(e: &'a Expr, max_k: &mut usize, ops: &mut Vec<EmitOp<'a>>) -> bool {
+        fn push_atom_ops<'a>(e: &'a Expr, max_k: &mut usize, uses_nr_fnr: &mut bool, ops: &mut Vec<EmitOp<'a>>) -> bool {
             match e {
                 Expr::Str(s) => {
                     if !s.is_empty() {
                         ops.push(EmitOp::Lit(s.as_bytes()));
                     }
+                    true
+                }
+                Expr::Var(v, _) if v == "NR" => {
+                    *uses_nr_fnr = true;
+                    ops.push(EmitOp::Nr);
+                    true
+                }
+                Expr::Var(v, _) if v == "FNR" => {
+                    *uses_nr_fnr = true;
+                    ops.push(EmitOp::Fnr);
                     true
                 }
                 Expr::Field(fe) => {
@@ -11236,7 +11300,9 @@ impl<'a> Interp<'a> {
                     }
                     false
                 }
-                Expr::Concat(a, b) => push_atom_ops(a, max_k, ops) && push_atom_ops(b, max_k, ops),
+                Expr::Concat(a, b) => {
+                    push_atom_ops(a, max_k, uses_nr_fnr, ops) && push_atom_ops(b, max_k, uses_nr_fnr, ops)
+                }
                 Expr::Builtin(bname, bargs) => match bname.as_str() {
                     "substr" if matches!(bargs.len(), 2 | 3) => {
                         let Expr::Field(fe) = &bargs[0] else { return false };
@@ -11288,18 +11354,26 @@ impl<'a> Interp<'a> {
         let mut ops: Vec<EmitOp<'_>> = Vec::with_capacity(12);
         let append_nl: bool;
         match single_stmt {
-            Stmt::Print(args, None) if !args.is_empty() => {
+            None => {
+                ops.push(EmitOp::Field(0));
+                append_nl = true;
+            }
+            Some(Stmt::Print(args, None)) if args.is_empty() => {
+                ops.push(EmitOp::Field(0));
+                append_nl = true;
+            }
+            Some(Stmt::Print(args, None)) => {
                 for (idx, a) in args.iter().enumerate() {
                     if idx > 0 && !ofs_bytes.is_empty() {
                         ops.push(EmitOp::Lit(&ofs_bytes));
                     }
-                    if !push_atom_ops(a, &mut max_k, &mut ops) {
+                    if !push_atom_ops(a, &mut max_k, &mut uses_nr_fnr, &mut ops) {
                         return None;
                     }
                 }
                 append_nl = true;
             }
-            Stmt::Printf(pargs, None) => {
+            Some(Stmt::Printf(pargs, None)) => {
                 let Some(Expr::Str(fmt)) = pargs.first() else {
                     return None;
                 };
@@ -11323,24 +11397,32 @@ impl<'a> Interp<'a> {
                         }
                         PrintfPart::Pct => ops.push(EmitOp::Lit(b"%")),
                         PrintfPart::Str => {
-                            if !push_atom_ops(&args[ai], &mut max_k, &mut ops) {
+                            if !push_atom_ops(&args[ai], &mut max_k, &mut uses_nr_fnr, &mut ops) {
                                 return None;
                             }
                             ai += 1;
                         }
                         PrintfPart::Int { conv, flags, width, prec } => {
-                            let (k, const_v) = match &args[ai] {
+                            let (k, const_v, var_kind) = match &args[ai] {
                                 Expr::Field(fe) => {
                                     let Expr::Num(kf) = **fe else { return None };
                                     let ki = kf as usize;
                                     if !(kf >= 0.0 && ki <= 16 && (ki as f64) == kf) { return None; }
                                     if ki > max_k { max_k = ki; }
-                                    (ki, None)
+                                    (ki, None, 0u8)
                                 }
-                                Expr::Num(n) => (0, Some(*n)),
+                                Expr::Num(n) => (0, Some(*n), 0u8),
+                                Expr::Var(v, _) if v == "NR" => {
+                                    uses_nr_fnr = true;
+                                    (0, None, 1u8)
+                                }
+                                Expr::Var(v, _) if v == "FNR" => {
+                                    uses_nr_fnr = true;
+                                    (0, None, 2u8)
+                                }
                                 _ => return None,
                             };
-                            ops.push(EmitOp::Int { k, const_v, conv, flags, width, prec });
+                            ops.push(EmitOp::Int { k, const_v, var_kind, conv, flags, width, prec });
                             ai += 1;
                         }
                         PrintfPart::Float { flags, width, prec } => {
@@ -11364,17 +11446,46 @@ impl<'a> Interp<'a> {
             }
             _ => return None,
         }
-        if max_k == 0 {
+        if max_k == 0 && !uses_nr_fnr {
             return None;
         }
+        if uses_nr_fnr && (self.cur.is_some() || self.has_pending_argv_assign()) {
+            return None;
+        }
+        let init_nr = if uses_nr_fnr {
+            let n = match &self.globals.vals[self.sp.nr] {
+                Cell::Scalar(v) => num_of(v),
+                _ => return None,
+            };
+            if n != 0.0 { return None; }
+            0u64
+        } else {
+            0u64
+        };
 
         let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut num_tmp = String::with_capacity(64);
         let mut spans = [(0usize, 0usize); 16];
+        let mut total_nr: u64 = init_nr;
+        let mut cur_fnr: u64 = 0;
 
-        let mut process_line = |line: &[u8], out_buf: &mut Vec<u8>| {
+        let mut process_line = |line: &[u8], nr: u64, fnr: u64, out_buf: &mut Vec<u8>| {
+            match &cond {
+                FastCond::NrCmp(op, y, swap, is_fnr) => {
+                    let x = if *is_fnr { fnr as f64 } else { nr as f64 };
+                    let hit = if *swap { cmp_num(op, *y, x) } else { cmp_num(op, x, *y) };
+                    if !hit { return; }
+                }
+                FastCond::NrRange(lo, hi, lo_inc, hi_inc) => {
+                    let x = nr as f64;
+                    let ok_lo = if *lo_inc { x >= *lo } else { x > *lo };
+                    let ok_hi = if *hi_inc { x <= *hi } else { x < *hi };
+                    if !(ok_lo && ok_hi) { return; }
+                }
+                _ => {}
+            }
             let mut count = 0usize;
-            if !line.is_empty() {
+            if max_k > 0 && !line.is_empty() {
                 if fs_byte == b' ' {
                     let mut pos = 0usize;
                     while count < max_k && pos < line.len() {
@@ -11427,7 +11538,7 @@ impl<'a> Interp<'a> {
                 }
             };
             match &cond {
-                FastCond::Always => {}
+                FastCond::Always | FastCond::NrCmp(..) | FastCond::NrRange(..) => {}
                 FastCond::StrEq(fi, lit, neg) => {
                     let fb = if *fi < count {
                         let (s, e) = spans[*fi];
@@ -11469,6 +11580,14 @@ impl<'a> Interp<'a> {
                 match op {
                     EmitOp::Lit(b) => out_buf.extend_from_slice(b),
                     EmitOp::Field(k) => out_buf.extend_from_slice(get_f(*k)),
+                    EmitOp::Nr => {
+                        let mut nb = [0u8; 24];
+                        out_buf.extend_from_slice(fmt_u64_stack(nr, b'u', &mut nb).as_bytes());
+                    }
+                    EmitOp::Fnr => {
+                        let mut nb = [0u8; 24];
+                        out_buf.extend_from_slice(fmt_u64_stack(fnr, b'u', &mut nb).as_bytes());
+                    }
                     EmitOp::SubstrEmpty => {}
                     EmitOp::Substr(k, skip, len_opt) => {
                         let fb = get_f(*k);
@@ -11535,7 +11654,19 @@ impl<'a> Interp<'a> {
                         let mut nb = [0u8; 24];
                         out_buf.extend_from_slice(fmt_u64_stack(n as u64, b'u', &mut nb).as_bytes());
                     }
-                    EmitOp::Int { k, const_v, conv, flags, width, prec } => {
+                    EmitOp::Int { k, const_v, var_kind, conv, flags, width, prec } => {
+                        if *var_kind != 0 {
+                            let nv = if *var_kind == 1 { nr } else { fnr };
+                            if *flags == 0 && width.is_none() && prec.is_none() && matches!(*conv, b'd' | b'i' | b'u') {
+                                let mut nb = [0u8; 24];
+                                out_buf.extend_from_slice(fmt_u64_stack(nv, b'u', &mut nb).as_bytes());
+                                continue;
+                            }
+                            num_tmp.clear();
+                            push_int_formatted(&mut num_tmp, nv as f64, *conv, *flags, *width, *prec);
+                            out_buf.extend_from_slice(num_tmp.as_bytes());
+                            continue;
+                        }
                         if const_v.is_none()
                             && *flags == 0
                             && width.is_none()
@@ -11629,7 +11760,9 @@ impl<'a> Interp<'a> {
         loop {
             if self.cur.is_none() {
                 match self.open_next_file() {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        cur_fnr = 0;
+                    }
                     Ok(false) => break,
                     Err(Ctl::Exit(c)) => {
                         if !out_buf.is_empty() {
@@ -11659,6 +11792,10 @@ impl<'a> Interp<'a> {
                     || self.sget_slot(self.sp.fs).as_bytes() != [fs_byte]
                     || self.sget_slot(self.sp.ofs).as_bytes() != ofs_bytes.as_slice()
                 {
+                    if total_nr != init_nr {
+                        self.globals.vals[self.sp.nr] = Cell::Scalar(Val::Num(total_nr as f64));
+                        self.globals.vals[self.sp.fnr] = Cell::Scalar(Val::Num(cur_fnr as f64));
+                    }
                     if !out_buf.is_empty() {
                         if let Some(w) = self.out.as_mut() {
                             if w.write_all(&out_buf).is_err() {
@@ -11672,6 +11809,10 @@ impl<'a> Interp<'a> {
             }
             let cur = self.cur.as_mut().unwrap();
             if cur.pos < cur.pending.len() {
+                if total_nr != init_nr {
+                    self.globals.vals[self.sp.nr] = Cell::Scalar(Val::Num(total_nr as f64));
+                    self.globals.vals[self.sp.fnr] = Cell::Scalar(Val::Num(cur_fnr as f64));
+                }
                 if !out_buf.is_empty() {
                     if let Some(w) = self.out.as_mut() {
                         if w.write_all(&out_buf).is_err() {
@@ -11681,6 +11822,263 @@ impl<'a> Interp<'a> {
                     }
                 }
                 return None;
+            }
+            loop {
+                let consumed = {
+                    let rd = &mut self.cur.as_mut().unwrap().rd;
+                    match rd.fill_buf() {
+                        Ok([]) => None,
+                        Ok(avail) => {
+                            if let Some(last_nl) = memchr::memrchr(b'\n', avail) {
+                                let block = &avail[..last_nl + 1];
+                                let mut pos = 0usize;
+                                for nl in memchr::memchr_iter(b'\n', block) {
+                                    total_nr += 1;
+                                    cur_fnr += 1;
+                                    process_line(&block[pos..nl], total_nr, cur_fnr, &mut out_buf);
+                                    pos = nl + 1;
+                                }
+                                Some(last_nl + 1)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match consumed {
+                    None => {
+                        self.cur = None;
+                        break;
+                    }
+                    Some(n) if n > 0 => {
+                        self.cur.as_mut().unwrap().rd.consume(n);
+                    }
+                    Some(_) => {
+                        self.rec_buf.clear();
+                        let rd = &mut self.cur.as_mut().unwrap().rd;
+                        match rd.read_until(b'\n', &mut self.rec_buf) {
+                            Ok(0) | Err(_) => {
+                                self.cur = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                        let had_nl = self.rec_buf.last() == Some(&b'\n');
+                        let line = if had_nl {
+                            &self.rec_buf[..self.rec_buf.len() - 1]
+                        } else {
+                            &self.rec_buf[..]
+                        };
+                        total_nr += 1;
+                        cur_fnr += 1;
+                        process_line(line, total_nr, cur_fnr, &mut out_buf);
+                    }
+                }
+                if out_buf.len() >= 128 * 1024 {
+                    if let Some(w) = self.out.as_mut() {
+                        if w.write_all(&out_buf).is_err() {
+                            self.broken = true;
+                            return Some(141);
+                        }
+                    }
+                    out_buf.clear();
+                }
+            }
+        }
+        if !out_buf.is_empty() {
+            if let Some(w) = self.out.as_mut() {
+                if w.write_all(&out_buf).is_err() {
+                    self.broken = true;
+                    return Some(141);
+                }
+            }
+        }
+        let mut code = if self.open_err { 2 } else { 0 };
+        if self.flush_out_buf().is_err() && code == 0 {
+            code = 141;
+        }
+        Some(code)
+    }
+
+    fn has_pending_argv_assign(&mut self) -> bool {
+        let argc = num_of(&self.get_var("ARGC"));
+        let argc = if argc.is_finite() && argc > 0.0 { (argc as usize).min(1_000_000) } else { 0 };
+        if self.argv_idx >= argc {
+            return false;
+        }
+        let cf = self.convfmt();
+        let Some(Cell::Array(arr)) = self.globals.get("ARGV") else {
+            return false;
+        };
+        let b = arr.borrow();
+        for idx in self.argv_idx..argc {
+            let key = num_key_rc(idx);
+            if let Some(v) = b.get_val(&key) {
+                let s = str_of(&v, &cf);
+                if !s.is_empty() && is_assign_operand(&s) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Streaming 256 KiB chunked dedup fast path for `!seen[$0]++` / `!seen[$k]++`.
+    #[inline(never)]
+    fn try_fast_dedup(&mut self) -> Option<i32> {
+        let prog = self.prog;
+        if !prog.end.is_empty()
+            || !prog.beginfile.is_empty()
+            || !prog.endfile.is_empty()
+            || prog.rules.len() != 1
+            || self.cur.is_some()
+            || self.has_pending_argv_assign()
+        {
+            return None;
+        }
+        if self.field_mode != 0
+            || self.icase()
+            || self.sget_slot(self.sp.rs).as_str() != "\n"
+            || self.sget_slot(self.sp.ors).as_str() != "\n"
+        {
+            return None;
+        }
+        let fs_str = self.sget_slot(self.sp.fs);
+        if fs_str.len() != 1 || fs_str.as_bytes()[0] >= 0x80 {
+            return None;
+        }
+        let fs_byte = fs_str.as_bytes()[0];
+
+        // Match pattern `!arr[$k]++` with default or `{print}` / `{print $0}` action.
+        let Pattern::Expr(Expr::Not(inner)) = &prog.rules[0].0 else {
+            return None;
+        };
+        let Expr::Incr(false, 1, target) = &**inner else {
+            return None;
+        };
+        let Expr::Index(arr_name, idxs, _) = &**target else {
+            return None;
+        };
+        if idxs.len() != 1
+            || matches!(arr_name.as_str(), "ENVIRON" | "PROCINFO" | "ARGV" | "SYMTAB")
+            || !matches!(self.globals.get(arr_name), None | Some(Cell::Untyped))
+        {
+            return None;
+        }
+        let Expr::Field(fe) = &idxs[0] else {
+            return None;
+        };
+        let Expr::Num(kf) = **fe else {
+            return None;
+        };
+        let key_k = kf as usize;
+        if !(kf >= 0.0 && key_k <= 16 && (key_k as f64) == kf) {
+            return None;
+        }
+        let action_ok = match &prog.rules[0].1 {
+            None => true,
+            Some(Stmt::Print(args, None)) => {
+                args.is_empty()
+                    || (args.len() == 1
+                        && matches!(&args[0], Expr::Field(f) if matches!(&**f, Expr::Num(n) if *n == 0.0)))
+            }
+            Some(Stmt::Block(stmts)) if stmts.len() == 1 => match &stmts[0] {
+                Stmt::Print(args, None) => {
+                    args.is_empty()
+                        || (args.len() == 1
+                            && matches!(&args[0], Expr::Field(f) if matches!(&**f, Expr::Num(n) if *n == 0.0)))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !action_ok {
+            return None;
+        }
+
+        let mut seen: rustc_hash::FxHashSet<Box<[u8]>> = rustc_hash::FxHashSet::default();
+        let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut spans = [(0usize, 0usize); 16];
+
+        let mut process_line = |line: &[u8], out_buf: &mut Vec<u8>| {
+            let key: &[u8] = if key_k == 0 {
+                line
+            } else {
+                let mut count = 0usize;
+                if !line.is_empty() {
+                    if fs_byte == b' ' {
+                        let mut pos = 0usize;
+                        while count < key_k && pos < line.len() {
+                            while pos < line.len() && matches!(line[pos], b' ' | b'\t' | b'\n') {
+                                pos += 1;
+                            }
+                            if pos >= line.len() {
+                                break;
+                            }
+                            let s = pos;
+                            match memchr::memchr3(b' ', b'\t', b'\n', &line[s..]) {
+                                Some(rel) => {
+                                    spans[count] = (s, s + rel);
+                                    count += 1;
+                                    pos = s + rel + 1;
+                                }
+                                None => {
+                                    spans[count] = (s, line.len());
+                                    count += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut pos = 0usize;
+                        while count < key_k {
+                            match memchr::memchr(fs_byte, &line[pos..]) {
+                                Some(rel) => {
+                                    spans[count] = (pos, pos + rel);
+                                    count += 1;
+                                    pos += rel + 1;
+                                }
+                                None => {
+                                    spans[count] = (pos, line.len());
+                                    count += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if key_k <= count {
+                    let (s, e) = spans[key_k - 1];
+                    &line[s..e]
+                } else {
+                    b""
+                }
+            };
+            if !seen.contains(key) {
+                seen.insert(key.into());
+                out_buf.extend_from_slice(line);
+                out_buf.push(b'\n');
+            }
+        };
+
+        loop {
+            if self.cur.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(Ctl::Err(e)) => {
+                        if !out_buf.is_empty() {
+                            if let Some(w) = self.out.as_mut() {
+                                let _ = w.write_all(&out_buf);
+                            }
+                        }
+                        self.err(&e);
+                        let _ = self.flush_out_buf();
+                        return Some(2);
+                    }
+                    Err(_) => break,
+                }
             }
             loop {
                 let consumed = {
@@ -11756,6 +12154,761 @@ impl<'a> Interp<'a> {
         Some(code)
     }
 
+    /// Streaming 256 KiB chunked aggregation fast path for `{ s[$k] += $v }` / `{ s[$k]++ }`
+    /// (including `END { ... }` blocks): accumulates in insertion order with zero per-hit
+    /// Streaming 256 KiB chunked scalar aggregation fast path for single-rule awk programs
+    /// (`{s+=$3}`, `{s+=$3; n++}`, `{if($3>m) m=$3}`, `{if(NR==1 || $3<m) m=$3}`): avoids
+    /// per-line `String` copies, field splitting, and AST dispatch, populating scalar globals
+    /// and final `NR`/`FNR`/`$0` before `END` runs.
+    #[inline(never)]
+    fn try_fast_scalar_agg(&mut self) -> Result<bool, i32> {
+        let prog = self.prog;
+        if !prog.beginfile.is_empty()
+            || !prog.endfile.is_empty()
+            || prog.rules.len() != 1
+            || self.cur.is_some()
+            || self.has_pending_argv_assign()
+        {
+            return Ok(false);
+        }
+        if !matches!(prog.rules[0].0, Pattern::All)
+            || self.field_mode != 0
+            || self.icase()
+            || self.sget_slot(self.sp.rs).as_str() != "\n"
+        {
+            return Ok(false);
+        }
+        let fs_str = self.sget_slot(self.sp.fs);
+        if fs_str.len() != 1 || fs_str.as_bytes()[0] >= 0x80 {
+            return Ok(false);
+        }
+        let fs_byte = fs_str.as_bytes()[0];
+        let stmts: &[Stmt] = match &prog.rules[0].1 {
+            Some(Stmt::Block(v)) if (1..=4).contains(&v.len()) => v.as_slice(),
+            Some(st) => std::slice::from_ref(st),
+            None => return Ok(false),
+        };
+        let is_safe_scalar = |name: &str| -> bool {
+            !matches!(
+                name,
+                "NR" | "FNR" | "NF" | "FS" | "RS" | "OFS" | "ORS" | "OFMT" | "CONVFMT" | "SUBSEP"
+                    | "FILENAME" | "ARGIND" | "ARGC" | "ARGV" | "ENVIRON" | "PROCINFO" | "SYMTAB"
+                    | "RLENGTH" | "RSTART" | "IGNORECASE" | "BINMODE" | "FPAT" | "FIELDWIDTHS"
+                    | "RT" | "ERRNO"
+            ) && !matches!(self.globals.get(name), Some(Cell::Array(_)))
+        };
+        let parse_field_idx = |e: &Expr| -> Option<usize> {
+            let Expr::Field(fe) = e else { return None };
+            let Expr::Num(kf) = **fe else { return None };
+            let ki = kf as usize;
+            if kf >= 0.0 && ki <= 16 && (ki as f64) == kf {
+                Some(ki)
+            } else {
+                None
+            }
+        };
+        enum ScalarOp<'a> {
+            AddConst(&'a str, f64),
+            AddField(&'a str, usize, f64),
+            ExtField {
+                name: &'a str,
+                k: usize,
+                is_max: bool,
+                init_on_nr1: bool,
+            },
+        }
+        let mut ops: Vec<ScalarOp<'_>> = Vec::with_capacity(stmts.len());
+        let mut names_seen: Vec<&str> = Vec::with_capacity(stmts.len());
+        let mut max_k = 0usize;
+        for st in stmts {
+            let op = match st {
+                Stmt::Expr(Expr::Incr(_, dir, target)) => {
+                    let Expr::Var(name, _) = &**target else { return Ok(false) };
+                    ScalarOp::AddConst(name.as_str(), *dir as f64)
+                }
+                Stmt::Expr(Expr::Assign(op @ ("+=" | "-="), lhs, rhs)) => {
+                    let Expr::Var(name, _) = &**lhs else { return Ok(false) };
+                    let sign = if *op == "+=" { 1.0 } else { -1.0 };
+                    match &**rhs {
+                        Expr::Num(n) => ScalarOp::AddConst(name.as_str(), sign * *n),
+                        other => match parse_field_idx(other) {
+                            Some(vk) => {
+                                max_k = max_k.max(vk);
+                                ScalarOp::AddField(name.as_str(), vk, sign)
+                            }
+                            None => return Ok(false),
+                        },
+                    }
+                }
+                Stmt::If(cond, then_b, None) => {
+                    let then_stmt = match &**then_b {
+                        Stmt::Block(v) if v.len() == 1 => &v[0],
+                        other => other,
+                    };
+                    let Stmt::Expr(Expr::Assign("=", lhs, rhs)) = then_stmt else { return Ok(false) };
+                    let Expr::Var(mname, _) = &**lhs else { return Ok(false) };
+                    let Some(fk) = parse_field_idx(rhs) else { return Ok(false) };
+                    let parse_cmp = |ce: &Expr| -> Option<bool> {
+                        let Expr::Cmp(cop, a, b) = ce else { return None };
+                        if parse_field_idx(a) == Some(fk) && matches!(&**b, Expr::Var(v, _) if v == mname) {
+                            match *cop {
+                                ">" => Some(true),
+                                "<" => Some(false),
+                                _ => None,
+                            }
+                        } else if matches!(&**a, Expr::Var(v, _) if v == mname) && parse_field_idx(b) == Some(fk) {
+                            match *cop {
+                                "<" => Some(true),
+                                ">" => Some(false),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let is_nr_eq_1 = |ce: &Expr| -> bool {
+                        matches!(
+                            ce,
+                            Expr::Cmp("==", a, b)
+                                if (matches!(&**a, Expr::Var(v, _) if v == "NR") && matches!(&**b, Expr::Num(n) if *n == 1.0))
+                                    || (matches!(&**b, Expr::Var(v, _) if v == "NR") && matches!(&**a, Expr::Num(n) if *n == 1.0))
+                        )
+                    };
+                    let (is_max, init_on_nr1) = if let Some(im) = parse_cmp(cond) {
+                        (im, false)
+                    } else if let Expr::Or(a, b) = cond {
+                        if is_nr_eq_1(a) {
+                            let Some(im) = parse_cmp(b) else { return Ok(false) };
+                            (im, true)
+                        } else if is_nr_eq_1(b) {
+                            let Some(im) = parse_cmp(a) else { return Ok(false) };
+                            (im, true)
+                        } else {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    };
+                    max_k = max_k.max(fk);
+                    ScalarOp::ExtField { name: mname.as_str(), k: fk, is_max, init_on_nr1 }
+                }
+                _ => return Ok(false),
+            };
+            let tname = match &op {
+                ScalarOp::AddConst(n, _) | ScalarOp::AddField(n, _, _) | ScalarOp::ExtField { name: n, .. } => *n,
+            };
+            if !is_safe_scalar(tname) || names_seen.contains(&tname) {
+                return Ok(false);
+            }
+            names_seen.push(tname);
+            ops.push(op);
+        }
+
+        #[inline(always)]
+        fn parse_fast_int(fb: &[u8]) -> Option<f64> {
+            if !fb.is_empty() && fb.len() <= 15 {
+                let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
+                if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
+                    let mut n = 0u64;
+                    for &b in digs {
+                        n = n * 10 + (b - b'0') as u64;
+                    }
+                    let f = n as f64;
+                    return Some(if neg { -f } else { f });
+                }
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn fast_parse_num(fb: &[u8]) -> f64 {
+            if let Some(f) = parse_fast_int(fb) {
+                return f;
+            }
+            std::str::from_utf8(fb).map_or(0.0, str_to_num)
+        }
+
+        struct ExtState {
+            val: Val,
+            cur_num: f64,
+            is_num: bool,
+            best_raw: Vec<u8>,
+            raw_dirty: bool,
+            mutated: bool,
+        }
+
+        enum OpState {
+            Sum(f64),
+            Ext(ExtState),
+        }
+
+        let cf = self.convfmt();
+        let mut states: Vec<OpState> = Vec::with_capacity(ops.len());
+        for op in &ops {
+            match op {
+                ScalarOp::AddConst(name, _) | ScalarOp::AddField(name, _, _) => {
+                    let init = match self.globals.get(name) {
+                        Some(Cell::Scalar(v)) => num_of(v),
+                        _ => 0.0,
+                    };
+                    states.push(OpState::Sum(init));
+                }
+                ScalarOp::ExtField { name, .. } => {
+                    let init_val = match self.globals.get(name) {
+                        Some(Cell::Scalar(v)) => v.clone(),
+                        _ => Val::Uninit,
+                    };
+                    let is_num = matches!(init_val, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
+                    let cur_num = if is_num { num_of(&init_val) } else { 0.0 };
+                    states.push(OpState::Ext(ExtState {
+                        val: init_val,
+                        cur_num,
+                        is_num,
+                        best_raw: Vec::new(),
+                        raw_dirty: false,
+                        mutated: false,
+                    }));
+                }
+            }
+        }
+
+        let mut spans = [(0usize, 0usize); 16];
+        let mut total_nr: u64 = 0;
+        let mut cur_fnr: u64 = 0;
+        let mut last_line: Vec<u8> = Vec::new();
+        let need_last_rec = stmts_use_record(&prog.end);
+
+        let mut process_line = |line: &[u8], nr: u64| {
+            let mut count = 0usize;
+            if max_k > 0 && !line.is_empty() {
+                if fs_byte == b' ' {
+                    let mut pos = 0usize;
+                    while count < max_k && pos < line.len() {
+                        while pos < line.len() && matches!(line[pos], b' ' | b'\t' | b'\n') {
+                            pos += 1;
+                        }
+                        if pos >= line.len() {
+                            break;
+                        }
+                        let s = pos;
+                        match memchr::memchr3(b' ', b'\t', b'\n', &line[s..]) {
+                            Some(rel) => {
+                                spans[count] = (s, s + rel);
+                                count += 1;
+                                pos = s + rel + 1;
+                            }
+                            None => {
+                                spans[count] = (s, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let mut pos = 0usize;
+                    while count < max_k {
+                        match memchr::memchr(fs_byte, &line[pos..]) {
+                            Some(rel) => {
+                                spans[count] = (pos, pos + rel);
+                                count += 1;
+                                pos += rel + 1;
+                            }
+                            None => {
+                                spans[count] = (pos, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let get_f = |k: usize| -> &[u8] {
+                if k == 0 {
+                    line
+                } else if k <= count {
+                    let (s, e) = spans[k - 1];
+                    &line[s..e]
+                } else {
+                    b""
+                }
+            };
+            for (op, st) in ops.iter().zip(states.iter_mut()) {
+                match (op, st) {
+                    (ScalarOp::AddConst(_, d), OpState::Sum(acc)) => {
+                        *acc += *d;
+                    }
+                    (ScalarOp::AddField(_, k, sign), OpState::Sum(acc)) => {
+                        *acc += *sign * fast_parse_num(get_f(*k));
+                    }
+                    (ScalarOp::ExtField { k, is_max, init_on_nr1, .. }, OpState::Ext(es)) => {
+                        let fb = get_f(*k);
+                        if let Some(f) = parse_fast_int(fb) {
+                            if (*init_on_nr1 && nr == 1)
+                                || (es.is_num && if *is_max { f > es.cur_num } else { f < es.cur_num })
+                            {
+                                es.cur_num = f;
+                                es.is_num = true;
+                                es.best_raw.clear();
+                                es.best_raw.extend_from_slice(fb);
+                                es.raw_dirty = true;
+                                es.mutated = true;
+                                continue;
+                            }
+                            if es.is_num {
+                                continue;
+                            }
+                        }
+                        // Cold path: non-integer field or non-numeric current extremum
+                        if es.raw_dirty {
+                            let bs = std::mem::take(&mut es.best_raw);
+                            es.val = Val::StrNum(Rc::new(bytes_to_string(bs)), es.cur_num);
+                            es.raw_dirty = false;
+                        }
+                        let fs_owned = bytes_to_string(fb.to_vec());
+                        let fval = if let Some(x) = looks_numeric(&fs_owned) {
+                            Val::StrNum(Rc::new(fs_owned), x)
+                        } else {
+                            Val::Str(Rc::new(fs_owned))
+                        };
+                        let take = if *init_on_nr1 && nr == 1 {
+                            true
+                        } else {
+                            let f_num = matches!(fval, Val::StrNum(..));
+                            let ord = if f_num && es.is_num {
+                                num_of(&fval).partial_cmp(&es.cur_num).unwrap_or(std::cmp::Ordering::Equal)
+                            } else {
+                                str_of(&fval, &cf).cmp(&str_of(&es.val, &cf))
+                            };
+                            if *is_max {
+                                ord == std::cmp::Ordering::Greater
+                            } else {
+                                ord == std::cmp::Ordering::Less
+                            }
+                        };
+                        if take {
+                            es.is_num = matches!(fval, Val::StrNum(..));
+                            es.cur_num = if es.is_num { num_of(&fval) } else { 0.0 };
+                            es.val = fval;
+                            es.mutated = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        loop {
+            if self.cur.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {
+                        cur_fnr = 0;
+                    }
+                    Ok(false) => break,
+                    Err(Ctl::Err(e)) => {
+                        self.err(&e);
+                        let _ = self.flush_out_buf();
+                        return Err(2);
+                    }
+                    Err(_) => break,
+                }
+            }
+            loop {
+                let consumed = {
+                    let rd = &mut self.cur.as_mut().unwrap().rd;
+                    match rd.fill_buf() {
+                        Ok([]) => None,
+                        Ok(avail) => {
+                            if let Some(last_nl) = memchr::memrchr(b'\n', avail) {
+                                let block = &avail[..last_nl + 1];
+                                let mut pos = 0usize;
+                                let mut last_s = 0usize;
+                                let mut last_e = 0usize;
+                                for nl in memchr::memchr_iter(b'\n', block) {
+                                    total_nr += 1;
+                                    cur_fnr += 1;
+                                    process_line(&block[pos..nl], total_nr);
+                                    last_s = pos;
+                                    last_e = nl;
+                                    pos = nl + 1;
+                                }
+                                if need_last_rec && pos > 0 {
+                                    last_line.clear();
+                                    last_line.extend_from_slice(&block[last_s..last_e]);
+                                }
+                                Some(last_nl + 1)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match consumed {
+                    None => {
+                        self.cur = None;
+                        break;
+                    }
+                    Some(n) if n > 0 => {
+                        self.cur.as_mut().unwrap().rd.consume(n);
+                    }
+                    Some(_) => {
+                        self.rec_buf.clear();
+                        let rd = &mut self.cur.as_mut().unwrap().rd;
+                        match rd.read_until(b'\n', &mut self.rec_buf) {
+                            Ok(0) | Err(_) => {
+                                self.cur = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                        let had_nl = self.rec_buf.last() == Some(&b'\n');
+                        let line = if had_nl {
+                            &self.rec_buf[..self.rec_buf.len() - 1]
+                        } else {
+                            &self.rec_buf[..]
+                        };
+                        total_nr += 1;
+                        cur_fnr += 1;
+                        process_line(line, total_nr);
+                        if need_last_rec {
+                            last_line.clear();
+                            last_line.extend_from_slice(line);
+                        }
+                    }
+                }
+            }
+        }
+        if total_nr > 0 {
+            self.globals.vals[self.sp.nr] = Cell::Scalar(Val::Num(total_nr as f64));
+            self.globals.vals[self.sp.fnr] = Cell::Scalar(Val::Num(cur_fnr as f64));
+            for (op, st) in ops.iter().zip(states.into_iter()) {
+                match (op, st) {
+                    (ScalarOp::AddConst(name, _) | ScalarOp::AddField(name, _, _), OpState::Sum(acc)) => {
+                        self.set_var(name, Val::Num(acc));
+                    }
+                    (ScalarOp::ExtField { name, .. }, OpState::Ext(es)) => {
+                        if es.mutated {
+                            let v = if es.raw_dirty {
+                                Val::StrNum(Rc::new(bytes_to_string(es.best_raw)), es.cur_num)
+                            } else {
+                                es.val
+                            };
+                            self.set_var(name, v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if need_last_rec {
+                self.set_record(bytes_to_string(last_line));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Streaming 256 KiB chunked group-by aggregation fast path for single-rule awk programs
+    /// (`{s[$k]+=$v}`, `{s[$k]-=$v}`, `{s[$k]++}`, `{s[$k]+=CONST}`, and multi-array same-key
+    /// blocks like `{s[$k]+=$v; c[$k]++}`): avoids per-line `String` record/key/value
+    /// allocations, then populates the awk arrays and final `NR`/`FNR`/`$0` before `END` runs.
+    #[inline(never)]
+    fn try_fast_group_agg(&mut self) -> Result<bool, i32> {
+        let prog = self.prog;
+        if !prog.beginfile.is_empty()
+            || !prog.endfile.is_empty()
+            || prog.rules.len() != 1
+            || self.cur.is_some()
+            || self.has_pending_argv_assign()
+        {
+            return Ok(false);
+        }
+        if !matches!(prog.rules[0].0, Pattern::All)
+            || self.field_mode != 0
+            || self.icase()
+            || self.sget_slot(self.sp.rs).as_str() != "\n"
+        {
+            return Ok(false);
+        }
+        let fs_str = self.sget_slot(self.sp.fs);
+        if fs_str.len() != 1 || fs_str.as_bytes()[0] >= 0x80 {
+            return Ok(false);
+        }
+        let fs_byte = fs_str.as_bytes()[0];
+        let stmts: &[Stmt] = match &prog.rules[0].1 {
+            Some(Stmt::Block(v)) if (1..=3).contains(&v.len()) => v.as_slice(),
+            Some(st) => std::slice::from_ref(st),
+            None => return Ok(false),
+        };
+        let parse_field_idx = |e: &Expr| -> Option<usize> {
+            let Expr::Field(fe) = e else { return None };
+            let Expr::Num(kf) = **fe else { return None };
+            let ki = kf as usize;
+            if kf >= 0.0 && ki <= 16 && (ki as f64) == kf {
+                Some(ki)
+            } else {
+                None
+            }
+        };
+        #[derive(Clone, Copy)]
+        enum AggVal {
+            Const(f64),
+            Field(usize, f64), // (field_idx, sign: +1.0 or -1.0)
+        }
+        let mut key_k_opt: Option<usize> = None;
+        let mut arr_names: Vec<&str> = Vec::with_capacity(stmts.len());
+        let mut agg_vals: [AggVal; 3] = [AggVal::Const(0.0); 3];
+        let mut max_k = 0usize;
+        for (si, st) in stmts.iter().enumerate() {
+            let Stmt::Expr(expr) = st else { return Ok(false) };
+            let (arr_name, kk, av): (&str, usize, AggVal) = match expr {
+                Expr::Incr(_, dir, target) => {
+                    let Expr::Index(name, idxs, _) = &**target else { return Ok(false) };
+                    if idxs.len() != 1 { return Ok(false); }
+                    let Some(kk) = parse_field_idx(&idxs[0]) else { return Ok(false) };
+                    (name.as_str(), kk, AggVal::Const(*dir as f64))
+                }
+                Expr::Assign(op @ ("+=" | "-="), lhs, rhs) => {
+                    let Expr::Index(name, idxs, _) = &**lhs else { return Ok(false) };
+                    if idxs.len() != 1 { return Ok(false); }
+                    let Some(kk) = parse_field_idx(&idxs[0]) else { return Ok(false) };
+                    let sign = if *op == "+=" { 1.0 } else { -1.0 };
+                    let av = match &**rhs {
+                        Expr::Num(n) => AggVal::Const(sign * *n),
+                        other => match parse_field_idx(other) {
+                            Some(vk) => AggVal::Field(vk, sign),
+                            None => return Ok(false),
+                        },
+                    };
+                    (name.as_str(), kk, av)
+                }
+                _ => return Ok(false),
+            };
+            if let Some(prev_k) = key_k_opt {
+                if prev_k != kk {
+                    return Ok(false);
+                }
+            } else {
+                key_k_opt = Some(kk);
+            }
+            if matches!(arr_name, "ENVIRON" | "PROCINFO" | "ARGV" | "SYMTAB")
+                || !matches!(self.globals.get(arr_name), None | Some(Cell::Untyped))
+                || arr_names.contains(&arr_name)
+            {
+                return Ok(false);
+            }
+            arr_names.push(arr_name);
+            agg_vals[si] = av;
+            max_k = max_k.max(kk);
+            if let AggVal::Field(vk, _) = av {
+                max_k = max_k.max(vk);
+            }
+        }
+        let key_k = key_k_opt.unwrap();
+        let n_ops = arr_names.len();
+
+        #[inline(always)]
+        fn fast_parse_num(fb: &[u8]) -> f64 {
+            if !fb.is_empty() && fb.len() <= 15 {
+                let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
+                if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
+                    let mut n = 0u64;
+                    for &b in digs {
+                        n = n * 10 + (b - b'0') as u64;
+                    }
+                    let f = n as f64;
+                    return if neg { -f } else { f };
+                }
+            }
+            std::str::from_utf8(fb).map_or(0.0, str_to_num)
+        }
+
+        let mut entries: Vec<(Box<[u8]>, [f64; 3])> = Vec::new();
+        let mut idx_map: rustc_hash::FxHashMap<Box<[u8]>, usize> = rustc_hash::FxHashMap::default();
+        let mut spans = [(0usize, 0usize); 16];
+        let mut total_nr: u64 = 0;
+        let mut cur_fnr: u64 = 0;
+        let mut last_line: Vec<u8> = Vec::new();
+        let need_last_rec = stmts_use_record(&prog.end);
+
+        let mut process_line = |line: &[u8]| {
+            let mut count = 0usize;
+            if max_k > 0 && !line.is_empty() {
+                if fs_byte == b' ' {
+                    let mut pos = 0usize;
+                    while count < max_k && pos < line.len() {
+                        while pos < line.len() && matches!(line[pos], b' ' | b'\t' | b'\n') {
+                            pos += 1;
+                        }
+                        if pos >= line.len() {
+                            break;
+                        }
+                        let s = pos;
+                        match memchr::memchr3(b' ', b'\t', b'\n', &line[s..]) {
+                            Some(rel) => {
+                                spans[count] = (s, s + rel);
+                                count += 1;
+                                pos = s + rel + 1;
+                            }
+                            None => {
+                                spans[count] = (s, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let mut pos = 0usize;
+                    while count < max_k {
+                        match memchr::memchr(fs_byte, &line[pos..]) {
+                            Some(rel) => {
+                                spans[count] = (pos, pos + rel);
+                                count += 1;
+                                pos += rel + 1;
+                            }
+                            None => {
+                                spans[count] = (pos, line.len());
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let get_f = |k: usize| -> &[u8] {
+                if k == 0 {
+                    line
+                } else if k <= count {
+                    let (s, e) = spans[k - 1];
+                    &line[s..e]
+                } else {
+                    b""
+                }
+            };
+            let key = get_f(key_k);
+            let pos = if let Some(&p) = idx_map.get(key) {
+                p
+            } else {
+                let boxed: Box<[u8]> = key.into();
+                let p = entries.len();
+                idx_map.insert(boxed.clone(), p);
+                entries.push((boxed, [0.0; 3]));
+                p
+            };
+            let accs = &mut entries[pos].1;
+            for si in 0..n_ops {
+                let delta = match agg_vals[si] {
+                    AggVal::Const(c) => c,
+                    AggVal::Field(vk, sign) => sign * fast_parse_num(get_f(vk)),
+                };
+                accs[si] += delta;
+            }
+        };
+
+        loop {
+            if self.cur.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {
+                        cur_fnr = 0;
+                    }
+                    Ok(false) => break,
+                    Err(Ctl::Err(e)) => {
+                        self.err(&e);
+                        let _ = self.flush_out_buf();
+                        return Err(2);
+                    }
+                    Err(_) => break,
+                }
+            }
+            loop {
+                let consumed = {
+                    let rd = &mut self.cur.as_mut().unwrap().rd;
+                    match rd.fill_buf() {
+                        Ok([]) => None,
+                        Ok(avail) => {
+                            if let Some(last_nl) = memchr::memrchr(b'\n', avail) {
+                                let block = &avail[..last_nl + 1];
+                                let mut pos = 0usize;
+                                let mut last_s = 0usize;
+                                let mut last_e = 0usize;
+                                for nl in memchr::memchr_iter(b'\n', block) {
+                                    total_nr += 1;
+                                    cur_fnr += 1;
+                                    process_line(&block[pos..nl]);
+                                    last_s = pos;
+                                    last_e = nl;
+                                    pos = nl + 1;
+                                }
+                                if need_last_rec && pos > 0 {
+                                    last_line.clear();
+                                    last_line.extend_from_slice(&block[last_s..last_e]);
+                                }
+                                Some(last_nl + 1)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match consumed {
+                    None => {
+                        self.cur = None;
+                        break;
+                    }
+                    Some(n) if n > 0 => {
+                        self.cur.as_mut().unwrap().rd.consume(n);
+                    }
+                    Some(_) => {
+                        self.rec_buf.clear();
+                        let rd = &mut self.cur.as_mut().unwrap().rd;
+                        match rd.read_until(b'\n', &mut self.rec_buf) {
+                            Ok(0) | Err(_) => {
+                                self.cur = None;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                        let had_nl = self.rec_buf.last() == Some(&b'\n');
+                        let line = if had_nl {
+                            &self.rec_buf[..self.rec_buf.len() - 1]
+                        } else {
+                            &self.rec_buf[..]
+                        };
+                        total_nr += 1;
+                        cur_fnr += 1;
+                        process_line(line);
+                        if need_last_rec {
+                            last_line.clear();
+                            last_line.extend_from_slice(line);
+                        }
+                    }
+                }
+            }
+        }
+        if total_nr > 0 {
+            self.globals.vals[self.sp.nr] = Cell::Scalar(Val::Num(total_nr as f64));
+            self.globals.vals[self.sp.fnr] = Cell::Scalar(Val::Num(cur_fnr as f64));
+            let keys_rc: Vec<Rc<str>> = entries
+                .iter()
+                .map(|(kb, _)| match std::str::from_utf8(kb) {
+                    Ok(s) => Rc::from(s),
+                    Err(_) => Rc::from(bytes_to_string(kb.to_vec())),
+                })
+                .collect();
+            for (si, &aname) in arr_names.iter().enumerate() {
+                if let Ok(arr) = self.get_array(aname) {
+                    let mut m = arr.borrow_mut();
+                    for (ei, ks) in keys_rc.iter().enumerate() {
+                        m.set_rc(Rc::clone(ks), Val::Num(entries[ei].1[si]));
+                    }
+                }
+            }
+            if need_last_rec {
+                self.set_record(bytes_to_string(last_line));
+            }
+        }
+        Ok(true)
+    }
+
     fn run(&mut self) -> i32 {
         let prog = self.prog;
         let mut code = 0;
@@ -11782,8 +12935,26 @@ impl<'a> Interp<'a> {
             if let Some(fc) = self.try_fast_field_emit() {
                 return fc;
             }
+            if let Some(fc) = self.try_fast_dedup() {
+                return fc;
+            }
         }
-        if !exited && (!prog.rules.is_empty() || !prog.end.is_empty() || !prog.beginfile.is_empty() || !prog.endfile.is_empty()) {
+        let mut fast_agg_done = false;
+        if !exited {
+            match self.try_fast_scalar_agg() {
+                Ok(true) => fast_agg_done = true,
+                Ok(false) => {}
+                Err(rc) => return rc,
+            }
+        }
+        if !exited && !fast_agg_done {
+            match self.try_fast_group_agg() {
+                Ok(true) => fast_agg_done = true,
+                Ok(false) => {}
+                Err(rc) => return rc,
+            }
+        }
+        if !exited && !fast_agg_done && (!prog.rules.is_empty() || !prog.end.is_empty() || !prog.beginfile.is_empty() || !prog.endfile.is_empty()) {
             let chunk_filter: Option<(memchr::memmem::Finder<'_>, &[u8], u8)> = if prog.rules.len() == 1
                 && prog.beginfile.is_empty()
                 && prog.endfile.is_empty()

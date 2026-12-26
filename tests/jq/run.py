@@ -201,7 +201,7 @@ UNSUPPORTED = [
     (["-c", ".a ?// .b"], '{}'),
 ]
 OPT_UNSUPPORTED = [
-    (["--tab", "."], '1'),
+    (["--stream", "."], '1'),
 ]
 
 def run_flash(fsh, args, stdin):

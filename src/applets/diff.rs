@@ -1523,36 +1523,88 @@ fn hash_key(bytes: &[u8], no_nl: bool) -> u64 {
     h ^ (h >> 33)
 }
 
+#[inline]
+fn is_diff_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn eq_ignore_all_ws(a: &[u8], b: &[u8]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        while i < a.len() && is_diff_ws(a[i]) { i += 1; }
+        while j < b.len() && is_diff_ws(b[j]) { j += 1; }
+        if i == a.len() || j == b.len() {
+            return i == a.len() && j == b.len();
+        }
+        if a[i] != b[j] {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+#[inline]
+fn eq_ignore_ws_amount(a: &[u8], b: &[u8]) -> bool {
+    let (mut aend, mut bend) = (a.len(), b.len());
+    while aend > 0 && is_diff_ws(a[aend - 1]) { aend -= 1; }
+    while bend > 0 && is_diff_ws(b[bend - 1]) { bend -= 1; }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < aend && j < bend {
+        let aw = is_diff_ws(a[i]);
+        let bw = is_diff_ws(b[j]);
+        if aw != bw {
+            return false;
+        }
+        if aw {
+            while i < aend && is_diff_ws(a[i]) { i += 1; }
+            while j < bend && is_diff_ws(b[j]) { j += 1; }
+        } else {
+            if a[i] != b[j] {
+                return false;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    i == aend && j == bend
+}
+
 fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
-    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c);
     dst.clear();
     if o.ignore_all_ws {
-        for &b in text {
-            if !is_ws(b) {
-                dst.push(b);
+        dst.reserve(text.len());
+        let mut i = 0usize;
+        while i < text.len() {
+            while i < text.len() && is_diff_ws(text[i]) { i += 1; }
+            let start = i;
+            while i < text.len() && !is_diff_ws(text[i]) { i += 1; }
+            if i > start {
+                dst.extend_from_slice(&text[start..i]);
             }
         }
     } else if o.ignore_ws_amount {
         let mut end = text.len();
-        while end > 0 && is_ws(text[end - 1]) {
+        while end > 0 && is_diff_ws(text[end - 1]) {
             end -= 1;
         }
-        let mut ws = false;
-        for &b in &text[..end] {
-            if is_ws(b) {
-                ws = true;
+        dst.reserve(end);
+        let mut i = 0usize;
+        while i < end {
+            if is_diff_ws(text[i]) {
+                dst.push(b' ');
+                while i < end && is_diff_ws(text[i]) { i += 1; }
             } else {
-                if ws {
-                    dst.push(b' ');
-                }
-                ws = false;
-                dst.push(b);
+                let start = i;
+                while i < end && !is_diff_ws(text[i]) { i += 1; }
+                dst.extend_from_slice(&text[start..i]);
             }
         }
     } else if o.ignore_tab_expansion || o.ignore_trailing_space {
         let mut end = text.len();
         if o.ignore_trailing_space {
-            while end > 0 && is_ws(text[end - 1]) {
+            while end > 0 && is_diff_ws(text[end - 1]) {
                 end -= 1;
             }
         }
@@ -1577,14 +1629,12 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
         dst.extend_from_slice(text);
     }
     if o.ignore_case {
-        if let Ok(utf8) = std::str::from_utf8(dst) {
-            if utf8.is_ascii() {
-                dst.make_ascii_lowercase();
-            } else {
-                let low = utf8.to_lowercase();
-                dst.clear();
-                dst.extend_from_slice(low.as_bytes());
-            }
+        if dst.is_ascii() {
+            dst.make_ascii_lowercase();
+        } else if let Ok(utf8) = std::str::from_utf8(dst) {
+            let low = utf8.to_lowercase();
+            dst.clear();
+            dst.extend_from_slice(low.as_bytes());
         } else {
             dst.make_ascii_lowercase();
         }
@@ -1595,21 +1645,43 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
 #[inline(never)]
 fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u32>, usize) {
     let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || o.ignore_tab_expansion || o.ignore_case;
-    let total = la.len() + lb.len();
-    let cap = (total.saturating_mul(2)).max(16).next_power_of_two();
-    let mask = cap - 1;
+    let pure_icase = o.ignore_case && !o.ignore_all_ws && !o.ignore_ws_amount && !o.ignore_trailing_space && !o.ignore_tab_expansion;
+    let pure_all_ws = o.ignore_all_ws && !o.ignore_case;
+    let pure_ws_amt = o.ignore_ws_amount && !o.ignore_all_ws && !o.ignore_case;
+    let cap = (la.len().max(lb.len()).saturating_mul(2)).max(16).next_power_of_two();
+    let mut mask = cap - 1;
     let mut buckets = vec![u32::MAX; cap];
     // (hash, start, len, no_nl, side) -- when !transform, side=0 => la[start], side=1 => lb[start];
-    // when transform, bytes live in `pool[start..start+len]`.
-    let mut entries: Vec<(u64, usize, usize, bool, u8)> = Vec::with_capacity(total.min(65536));
-    let mut pool: Vec<u8> = Vec::new();
+    // when transform, bytes live in `pool[start..start+len]` (side=2 => first seen in A, side=3 => only in B).
+    let mut entries: Vec<(u64, usize, usize, bool, u8)> = Vec::with_capacity(la.len().min(1 << 20));
+    let mut entry_first_a: Vec<u32> = if transform { Vec::with_capacity(la.len().min(1 << 20)) } else { Vec::new() };
+    let pool_est = if transform && !la.is_empty() {
+        let sample: usize = la.iter().take(64).map(|l| l.text.len()).sum();
+        let avg = (sample / la.len().min(64)).max(8);
+        la.len().saturating_mul(avg).min(32 << 20)
+    } else {
+        0
+    };
+    let mut pool: Vec<u8> = Vec::with_capacity(pool_est);
     let mut scratch: Vec<u8> = Vec::new();
     let mut ids_a = Vec::with_capacity(la.len());
     let mut ids_b = Vec::with_capacity(lb.len());
+    let rehash = |buckets: &mut Vec<u32>, mask: &mut usize, entries: &[(u64, usize, usize, bool, u8)]| {
+        let new_cap = buckets.len() * 2;
+        *mask = new_cap - 1;
+        *buckets = vec![u32::MAX; new_cap];
+        for (id, &(eh, _, _, _, _)) in entries.iter().enumerate() {
+            let mut s = (eh as usize) & *mask;
+            while buckets[s] != u32::MAX {
+                s = (s + 1) & *mask;
+            }
+            buckets[s] = id as u32;
+        }
+    };
 
-    // Intern side A first; when interning side B without text normalization, check the aligned
-    // line in A (tracking any insertion/deletion offset) to skip hashing and L3 hash probes on
-    // identical lines (returns the exact same interned ID).
+    // Intern side A first; when interning side B, check the aligned line in A (tracking any
+    // insertion/deletion offset) to skip hashing and L3 hash probes on identical lines (returns
+    // the exact same interned ID).
     for (idx, l) in la.iter().enumerate() {
         let bytes: &[u8] = if transform {
             normalize_into(l.text, o, &mut scratch);
@@ -1627,11 +1699,15 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                     let start = pool.len();
                     pool.extend_from_slice(bytes);
                     entries.push((h, start, bytes.len(), l.no_nl, 2));
+                    entry_first_a.push(idx as u32);
                 } else {
                     entries.push((h, idx, 0, l.no_nl, 0));
                 }
                 buckets[slot] = id;
                 ids_a.push(id);
+                if entries.len() * 3 >= buckets.len() * 2 {
+                    rehash(&mut buckets, &mut mask, &entries);
+                }
                 break;
             }
             let (eh, es, el, eno, eside) = entries[cur as usize];
@@ -1647,18 +1723,39 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     }
     let mut shift: isize = 0;
     for (idx, l) in lb.iter().enumerate() {
-        if !transform {
-            let ai = idx as isize + shift;
-            if ai >= 0 && (ai as usize) < la.len() {
-                let al = &la[ai as usize];
-                if al.no_nl == l.no_nl && al.text == l.text {
-                    ids_b.push(ids_a[ai as usize]);
+        let ai = idx as isize + shift;
+        let aligned_a = if ai >= 0 && (ai as usize) < la.len() { Some(ai as usize) } else { None };
+        if let Some(aidx) = aligned_a {
+            let al = &la[aidx];
+            if al.no_nl == l.no_nl {
+                if al.text == l.text {
+                    ids_b.push(ids_a[aidx]);
+                    continue;
+                }
+                if pure_icase && al.text.len() == l.text.len() && al.text.is_ascii() && l.text.is_ascii() && al.text.eq_ignore_ascii_case(l.text) {
+                    ids_b.push(ids_a[aidx]);
+                    continue;
+                }
+                if pure_all_ws && eq_ignore_all_ws(al.text, l.text) {
+                    ids_b.push(ids_a[aidx]);
+                    continue;
+                }
+                if pure_ws_amt && eq_ignore_ws_amount(al.text, l.text) {
+                    ids_b.push(ids_a[aidx]);
                     continue;
                 }
             }
         }
         let bytes: &[u8] = if transform {
             normalize_into(l.text, o, &mut scratch);
+            if let Some(aidx) = aligned_a {
+                let aid = ids_a[aidx];
+                let (_, es, el, eno, _) = entries[aid as usize];
+                if eno == l.no_nl && &pool[es..es + el] == scratch.as_slice() {
+                    ids_b.push(aid);
+                    continue;
+                }
+            }
             &scratch
         } else {
             l.text
@@ -1672,12 +1769,16 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                 if transform {
                     let start = pool.len();
                     pool.extend_from_slice(bytes);
-                    entries.push((h, start, bytes.len(), l.no_nl, 2));
+                    entries.push((h, start, bytes.len(), l.no_nl, 3));
+                    entry_first_a.push(u32::MAX);
                 } else {
                     entries.push((h, idx, 0, l.no_nl, 1));
                 }
                 buckets[slot] = id;
                 ids_b.push(id);
+                if entries.len() * 3 >= buckets.len() * 2 {
+                    rehash(&mut buckets, &mut mask, &entries);
+                }
                 break;
             }
             let (eh, es, el, eno, eside) = entries[cur as usize];
@@ -1691,6 +1792,11 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                     ids_b.push(cur);
                     if !transform && eside == 0 {
                         shift = es as isize - idx as isize;
+                    } else if transform && eside == 2 {
+                        let fa = entry_first_a[cur as usize];
+                        if fa != u32::MAX {
+                            shift = fa as isize - idx as isize;
+                        }
                     }
                     break;
                 }
@@ -1974,11 +2080,33 @@ fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize) -> Vec<Edit> {
 
     let mut matches: Vec<(usize, usize)> = Vec::new();
     if !fa_ids.is_empty() && !fb_ids.is_empty() {
-        let max_d = (fa_ids.len() + fb_ids.len() + 1) / 2;
-        let vlen = 2 * max_d + 3;
-        let mut vf = vec![0isize; vlen];
-        let mut vb = vec![0isize; vlen];
-        lcs_rec(&fa_ids, &fb_ids, 0, 0, &mut vf, &mut vb, &mut matches);
+        // Trim common prefix/suffix of filtered sequences before sizing vf/vb so
+        // mostly-in-place edits skip allocating megabytes of frontier buffers.
+        let mut fpre = 0usize;
+        let flim = fa_ids.len().min(fb_ids.len());
+        while fpre < flim && fa_ids[fpre] == fb_ids[fpre] {
+            matches.push((fpre, fpre));
+            fpre += 1;
+        }
+        let mut fsuf = 0usize;
+        let flim2 = (fa_ids.len() - fpre).min(fb_ids.len() - fpre);
+        while fsuf < flim2 && fa_ids[fa_ids.len() - 1 - fsuf] == fb_ids[fb_ids.len() - 1 - fsuf] {
+            fsuf += 1;
+        }
+        let fa_mid = &fa_ids[fpre..fa_ids.len() - fsuf];
+        let fb_mid = &fb_ids[fpre..fb_ids.len() - fsuf];
+        if !fa_mid.is_empty() && !fb_mid.is_empty() {
+            let max_d = (fa_mid.len() + fb_mid.len() + 1) / 2;
+            let vlen = 2 * max_d + 3;
+            let mut vf = vec![0isize; vlen];
+            let mut vb = vec![0isize; vlen];
+            lcs_rec(fa_mid, fb_mid, fpre, fpre, &mut vf, &mut vb, &mut matches);
+        }
+        let a_s0 = fa_ids.len() - fsuf;
+        let b_s0 = fb_ids.len() - fsuf;
+        for t in 0..fsuf {
+            matches.push((a_s0 + t, b_s0 + t));
+        }
     }
 
     // GNU diffutils shift_boundaries post-pass: coalesce adjacent runs and align boundaries cleanly.
@@ -2496,37 +2624,69 @@ fn ed_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ou
 fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], width: usize, suppress_common: bool, left_column: bool, out: &mut Vec<u8>) {
     // Exact GNU diffutils column layout (tabsize = 8, expand_tabs = false).
     const T: usize = 8;
+    const TABS32: [u8; 32] = [b'\t'; 32];
+    const SPACES8: [u8; 8] = [b' '; 8];
     let col2 = ((width + T + 3) / 2) / T * T;
     let half = (width.saturating_sub(3) / 2).min(col2.saturating_sub(3));
     let gutter = half + 1;
-    let tab_from_to = |out: &mut Vec<u8>, mut from: usize, to: usize| {
-        while from < to {
-            let next_tab = (from / T + 1) * T;
-            if next_tab <= to {
-                out.push(b'\t');
-                from = next_tab;
-            } else {
-                out.push(b' ');
-                from += 1;
+    if !suppress_common {
+        out.reserve(script.len().saturating_mul((width + 2).min(160)).min(16 << 20));
+    }
+    let tab_from_to = |out: &mut Vec<u8>, from: usize, to: usize| {
+        if from >= to {
+            return;
+        }
+        let target_tab = to / T;
+        let cur_tab = from / T;
+        if target_tab > cur_tab {
+            let mut ntabs = target_tab - cur_tab;
+            while ntabs > 0 {
+                let k = ntabs.min(TABS32.len());
+                out.extend_from_slice(&TABS32[..k]);
+                ntabs -= k;
             }
+            let rem = to & (T - 1);
+            if rem > 0 {
+                out.extend_from_slice(&SPACES8[..rem]);
+            }
+        } else {
+            out.extend_from_slice(&SPACES8[..to - from]);
         }
     };
     let write_col = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
+        if memchr::memchr(b'\t', text).is_none() {
+            let take = text.len().min(limit);
+            out.extend_from_slice(&text[..take]);
+            return take;
+        }
         let mut col = 0usize;
-        for &ch in text {
-            if ch == b'\t' {
-                let next_col = (col / T + 1) * T;
-                if next_col > limit {
+        let mut pos = 0usize;
+        while pos < text.len() && col < limit {
+            match memchr::memchr(b'\t', &text[pos..]) {
+                Some(rel) => {
+                    let take = rel.min(limit - col);
+                    if take > 0 {
+                        out.extend_from_slice(&text[pos..pos + take]);
+                        col += take;
+                    }
+                    if take < rel {
+                        break;
+                    }
+                    pos += rel;
+                    let next_col = (col / T + 1) * T;
+                    if next_col > limit {
+                        break;
+                    }
+                    out.push(b'\t');
+                    col = next_col;
+                    pos += 1;
+                }
+                None => {
+                    let take = (text.len() - pos).min(limit - col);
+                    out.extend_from_slice(&text[pos..pos + take]);
+                    col += take;
                     break;
                 }
-                out.push(b'\t');
-                col = next_col;
-            } else {
-                if col + 1 > limit {
-                    break;
-                }
-                out.push(ch);
-                col += 1;
             }
         }
         col

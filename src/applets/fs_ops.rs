@@ -3695,6 +3695,97 @@ pub fn realpath(args: &[String], io: &Io, cwd: &Path) -> i32 {
     st
 }
 
+// ========================================================================= readlink
+
+#[inline(never)]
+pub fn readlink(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    let mut canon: Option<CanonMode> = None;
+    let (mut no_newline, mut verbose, mut zero) = (false, false, false);
+    let mut paths = Vec::new();
+    let mut done = false;
+    for a in args {
+        let s = a.as_str();
+        if !done && s == "--" {
+            done = true;
+        } else if !done && s.starts_with('-') && s.len() > 1 {
+            if s == "-f" || s == "--canonicalize" {
+                canon = Some(CanonMode::AllButLast);
+            } else if s == "-e" || s == "--canonicalize-existing" {
+                canon = Some(CanonMode::Existing);
+            } else if s == "-m" || s == "--canonicalize-missing" {
+                canon = Some(CanonMode::Missing);
+            } else if s == "-n" || s == "--no-newline" {
+                no_newline = true;
+            } else if s == "-q" || s == "--quiet" || s == "-s" || s == "--silent" {
+                verbose = false;
+            } else if s == "-v" || s == "--verbose" {
+                verbose = true;
+            } else if s == "-z" || s == "--zero" {
+                zero = true;
+            } else if !s.starts_with("--") {
+                for c in s[1..].chars() {
+                    match c {
+                        'f' => canon = Some(CanonMode::AllButLast),
+                        'e' => canon = Some(CanonMode::Existing),
+                        'm' => canon = Some(CanonMode::Missing),
+                        'n' => no_newline = true,
+                        'q' | 's' => verbose = false,
+                        'v' => verbose = true,
+                        'z' => zero = true,
+                        _ => {
+                            crate::applets::err_invalid_opt(io, "readlink", c);
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                crate::applets::err_unrec_opt(io, "readlink", s);
+                return 1;
+            }
+        } else {
+            paths.push(a.clone());
+        }
+    }
+    if paths.is_empty() {
+        io.err("readlink: missing operand\n");
+        return 1;
+    }
+    let sep = if zero { '\0' } else { '\n' };
+    let suppress_nl = no_newline && paths.len() == 1;
+    let mut out = String::new();
+    let mut st = 0;
+    for p in &paths {
+        let res: std::io::Result<String> = match canon {
+            Some(mode) => realpath_resolve(p, cwd, mode, false, false).map(|pb| path::to_posix(&pb)),
+            None => {
+                let full = path::resolve(cwd, p);
+                std::fs::read_link(&full).map(|t| {
+                    let s = t.to_string_lossy();
+                    if path::IS_WIN { s.replace('\\', "/") } else { s.into_owned() }
+                })
+            }
+        };
+        match res {
+            Ok(s) => {
+                out.push_str(&s);
+                if !suppress_nl {
+                    out.push(sep);
+                }
+            }
+            Err(e) => {
+                if verbose {
+                    crate::applets::err_io(io, "readlink", p, &e);
+                }
+                st = 1;
+            }
+        }
+    }
+    if !out.is_empty() && !io.out(&out) {
+        return 141;
+    }
+    st
+}
+
 // ========================================================================= mktemp
 
 #[inline(never)]

@@ -1309,13 +1309,15 @@ fn expand_alts_caps_rec(s: &str, max: usize, next_g: &mut usize) -> Option<Vec<(
             let close = j - 1;
             let inner = &s[i + 1..close];
             if inner.contains('|') {
-                // Reject (?...) special groups or repeating quantifiers (*, +, {) on alternating groups.
+                // Reject (?...) special groups; keep repeating alternating sub-groups intact
+                // so outer alternations (e.g. gawk CSV FPAT `([^,]*)|("([^"]|"")+")`) still expand.
                 if inner.starts_with('?') {
                     return None;
                 }
                 let q = bs.get(j).copied();
                 if matches!(q, Some(b'*' | b'+' | b'{')) {
-                    return None;
+                    i = j;
+                    continue;
                 }
                 let has_opt = q == Some(b'?');
                 let suffix = if has_opt { ")?" } else { ")" };
