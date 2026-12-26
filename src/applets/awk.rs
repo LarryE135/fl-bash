@@ -4632,19 +4632,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// `sget` for per-record lookups (RS, FS): a string value is shared, not copied.
-    #[allow(dead_code)]
-    fn sget_rc(&mut self, name: &str) -> Rc<String> {
-        match self.get_var(name) {
-            Val::Str(s) | Val::StrNum(s, _) => s,
-            Val::Uninit => Rc::new(String::new()),
-            v => {
-                let cf = self.convfmt();
-                Rc::new(str_of(&v, &cf))
-            }
-        }
-    }
-
     /// CONVFMT, shared (no copy per use)
     fn convfmt(&self) -> Rc<String> {
         self.fmt_slot(self.sp.convfmt)
@@ -8867,16 +8854,6 @@ impl<'a> Interp<'a> {
             Cell::Untyped | Cell::Array(_) => 0.0,
         };
         *c = Cell::Scalar(Val::Num(n + d));
-    }
-
-    #[allow(dead_code)]
-    fn set_global_num(&mut self, name: &str, n: f64) {
-        match self.globals.get_mut(name) {
-            Some(c) => *c = Cell::Scalar(Val::Num(n)),
-            None => {
-                self.globals.insert(name.to_string(), Cell::Scalar(Val::Num(n)));
-            }
-        }
     }
 
     // ---------------------------------------------------------------- statements

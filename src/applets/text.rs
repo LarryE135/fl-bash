@@ -4055,12 +4055,6 @@ pub fn sort_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
     sort_limit_with_ctx(args, None, io, cwd, ctx)
 }
 
-#[allow(dead_code)]
-#[inline(never)]
-pub fn sort(args: &[String], io: &Io, cwd: &Path) -> i32 {
-    sort_limit_with_ctx(args, None, io, cwd, None)
-}
-
 pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
     let num_loc = parse_sort_num_loc(ctx);
     let mut gflags = SortFlags::default();

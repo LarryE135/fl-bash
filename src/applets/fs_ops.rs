@@ -4539,10 +4539,6 @@ fn read_du_exclude_file(f: &str, cwd: &Path, io: &Io, out: &mut Vec<String>) -> 
     Ok(())
 }
 
-// Keep File import used cleanly if needed
-#[allow(dead_code)]
-fn _touch_file_type_check(_: File) {}
-
 #[cfg(test)]
 mod audit_tests {
     use super::*;

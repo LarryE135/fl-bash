@@ -23,11 +23,6 @@ impl Word {
         }
         Some(s)
     }
-    /// True if any part of the word was quoted (used for heredoc delimiters, empty-field rules).
-    #[allow(dead_code)]
-    pub fn has_quotes(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p, WordPart::SQ(_) | WordPart::DQ(_) | WordPart::ExtQuote(..)))
-    }
 }
 
 #[derive(Debug, Clone)]

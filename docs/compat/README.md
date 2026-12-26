@@ -1,8 +1,8 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.1.8`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`166d7ccba418a963e9942ddb0a68c1766c65e225f8b7402aaf55666bdea0564a`，`2,818,560 B`）；历史基线 **`v1.0.5`** 日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)，当前 `main` 脱敏日志归档于 [logs/main/](logs/main/)。
+> 当前最新版本：**`v1.1.8`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`166d7ccba418a963e9942ddb0a68c1766c65e225f8b7402aaf55666bdea0564a`，`2,818,560 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
 >
-> 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏日志用于记录已完成的兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
+> 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
 **续测与修复更新**：
 1. 在 `v1.0.5` 发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)，`--suite all` 固定为 **908 项 / 2,680 次比较**。`v1.0.5` 正式版上检出的 **61 条**双参照确认行为差异（[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json)）已在 `4e11255` 全部清零（`61 → 0`）。
@@ -135,7 +135,7 @@ $ref = 'C:/Program Files/Git/bin/bash.exe'
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --modes c --no-inproc --json target/edge-new-noinproc.json
 
-# 3. 与当前 main 908 项基线直接对比（也可与 v1.0.5 历史基线对比）
+# 3. 与历史基线快照直接对比（logs/main/ 为 v1.0.6 908 项快照，也可与 v1.0.5 历史基线对比）
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite extended --only deep- --json target/edge-deep.json
@@ -158,7 +158,7 @@ cargo build --release --locked
 cargo test --release --locked
 exe=./target/release/flash-sh
 
-# 2. 跑 908 项边界差分并与当前 Windows main 基线对照（关注跨平台/参照差异）
+# 2. 跑 908 项边界差分并与历史 Windows 基线快照对照（logs/main/ 为 v1.0.6 快照，关注跨平台/参照差异）
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite all --json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-linux.json
@@ -191,23 +191,12 @@ python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-increme
 
 ## 4. 下一阶段建议测试与排查方向
 
-按优先级整理，方便在另一台设备直接切入：
+> 注：早期 `v1.0.5` 阶段列出的 Linux/WSL 全量跑分（Linux Conformance 已达 490/490 = 100.0%）以及 7 项非 Windows 基础行为差异（`grammar/parse-incremental`、`scope/alias-parse`、`io/read-timeout-subst`、`test/regex-longest`、`tools/grep-leftmost`、`cli/stdin-read` 等）均已在 `v1.0.6`–`v1.1.8` 闭环解决。以下仅保留尚未关闭的已知边界与持续演进方向：
 
-1. **Linux / WSL 原生 `v1.0.5` 全量跑分（尚未在本地完成）**
-   - 跑完 `compat-edge --suite all`（908 项）+ `--no-inproc` + `conformance` + `process` + `awk-gawk` + `read-fuzz` + `arith-errors`，核对 v1.0.5 相对 v1.0.3 Linux 档案的改进，并把 Linux 脱敏基线补入 `docs/compat/logs/v1.0.5/`。
-2. **MCP 适配层冷启动超长命令限制**
-   - 详见 [remaining-diffs.md#5-mcp-层已知边界](remaining-diffs.md#5-mcp-层已知边界)：未命中 standby 预热进程时，>32 KiB 命令因走 Windows `-c` 命令行触发 `spawn ENAMETOOLONG`。可排查在冷启动/并发耗尽待命池时改用 stdin `-s` 或临时脚本文件传递。
-3. **剩余 8 项基础差异中的可评估项**
-   - `grammar/parse-incremental`（多行脚本后续语法错误前已完整命令的增量执行）
-   - `scope/alias-parse`（`shopt -s expand_aliases` 解析期展开）
-   - `io/read-timeout-subst`（进程替换 `< <(...)` 与 `read -t` 返回 142 而非 1）
-   - `test/regex-longest` 与 `tools/grep-leftmost`（POSIX ERE 最左最长匹配，当前 `regex` crate 为 NFA 首分支优先）
-   - `io/read-raw-crlf`（Windows 文本换行 CR 剥离策略的取舍）
-   - `cli/stdin-read`（`-s` 从 stdin 读脚本时与内部 `read` 共享输入流）
-4. **偏门语法与内置工具组合（部分已覆盖，先查 [deep- 续测记录](deep-v1.0.5.md)）**
-   - **Trap 与调试钩子**：`DEBUG` / `RETURN` trap、`set -T`（`functrace`）、`set -E` 叠加管道/子 shell/命令替换时的 trap 继承与复位。
-   - **高级参数展开与引用变换**：`${var@A}` / `${var@Q}` / `${var@P}` / `${var@K}` / `${var@k}` 在标量、稀疏数组、关联数组上的输出；`${var//pat/rep}` 中 `&`、`\`、换行与 `shopt -s patsub_replacement` / `extglob` 交互；`${!prefix@}` 与 `${!arr[@]}` 边界。
-   - **算术溢出与进制边界**：`base#num`（2–64 进制）、八进制前导零（`08` 报错）、`i64::MIN / -1` 与 `i64::MIN % -1`、逗号运算符、嵌套三元表达式、动态数组下标的副作用求值。
-   - **动态 FD 与并发进程控制**：`exec {fd}>file` 跨函数/子 shell/管道继承、`exec {fd}<&3`、只读变量作 `{fd}` 目标、重复关闭动态 FD、`coproc`（WinSuite `scope/coproc-basic` 当前不支持）。
-   - **内置工具复杂组合**：`sed` 多行模式空间（`N`/`P`/`D`）与保持空间（`h`/`H`/`g`/`G`/`x`）+ 分支标签循环；`awk` 多维数组、`getline var < file`、`close()`、自定义函数递归与 `ORS`/`OFS`/`SUBSEP`；`find -exec ... +` / `-prune` / `-depth`；`xargs -0 -P -I -n -L`；`sort -z` / 多键混合修饰符（`-k1,1nr -k2,2V`）；`diff -u -r -w -B`；`cut --complement` / `--output-delimiter`。
-   - **长时/高并发 MCP 压力**：多路并发 standby 进程池、大输出溢写清理、非 UTF-8（GBK/二进制）输出穿透、含空格与特殊符号的 Windows/UNC/中文路径。
+1. **已知边界与设计取舍**
+   - **`io/read-raw-crlf`**（Windows 文本换行 CR 剥离策略取舍）：`compat-edge` 908 项中唯一保留的 Windows 专属行为差异（非 Windows 行为差异已清零）。
+   - **未实现语法 `coproc`**：WinSuite `scope/coproc-basic` 当前不支持协进程语法（返回 2），如未来需补齐可作为独立特性评估。
+   - **MCP 适配层冷启动超长命令限制**：详见 [remaining-diffs.md#5-mcp-层已知边界](remaining-diffs.md#5-mcp-层已知边界)；未命中 standby 预热进程时，>32 KiB 命令因走 Windows `-c` 命令行触发 `spawn ENAMETOOLONG`，需在 JS 适配层侧评估冷启动改走 `-s` / 临时脚本文件。
+2. **持续压力与跨平台深化测试**
+   - **长时/高并发 `--standby` 与 MCP 压力**：多路并发 standby 进程池、大输出溢写清理、非 UTF-8（GBK/CP936/二进制）穿透与含空格/特殊符号的 Windows/UNC/中文路径回归。
+   - **Bash 5.3 与 GNU 工具新边界扩充**：在现有 908 项 `compat-edge` 与 136 项 Rust 回归之外，持续沉淀真实 Agent 场景触发的新组合边界用例（如多维关联数组与 nameref 交互、复杂 trap/子 shell 继承、Windows 进程树与信号隔离等）。

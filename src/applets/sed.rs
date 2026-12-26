@@ -7659,11 +7659,6 @@ fn try_fast_regex_filter(
     })
 }
 
-#[allow(dead_code)]
-pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
-    run_with_locale(args, io, cwd, false)
-}
-
 thread_local! {
     static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, bool, bool), Vec<Cmd>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
