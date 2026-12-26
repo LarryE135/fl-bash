@@ -2,6 +2,35 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.1.9] - 2026-12-26
+
+### Added & Fixed
+- **Built-in GNU `readlink` applet (`src/applets/fs_ops.rs`, `src/applets/mod.rs`, `src/fast.rs`, `src/expand.rs`, `src/applets/xargs.rs`)**:
+  - Added full GNU `readlink` (`-f`/`--canonicalize`, `-e`/`--canonicalize-existing`, `-m`/`--canonicalize-missing`, `-n`/`--no-newline`, `-q`/`-s`, `-v`, `-z`/`--zero`) with in-process stateless dispatch, `xargs` in-process support, and zero-spawn `$(readlink ...)` command substitution.
+- **Built-in `jq` 1.7 language, CLI, and stdlib expansion (`src/applets/jq.rs`, `tests/jq/run.py`)**:
+  - **Language & CLI**: Added `--indent N` (`0..=7`), `--tab`, `--args` / `--jsonargs` (`$ARGS`), `try EXPR [catch HANDLER]`, `error` / `error(msg)` (preserving arbitrary JSON error values), `foreach expr as $var (init; update [; extract])`, `label $name | body` + `break $name` (propagating untouched through `try`), destructuring `as` patterns (`as [$a,$b]`, `as {$a,$b}`, `as {k:$v}`, nested) across `Bind`/`Reduce`/`Foreach`, and `halt` / `halt_error` / `halt_error(code)`.
+  - **Regex, Path, Stream, Date & Math built-ins**: Added `test`, `match`, `capture`, `sub`, `gsub`, `scan`, `splits`, 2-arg `split(re; flags)`; `paths`, `paths(f)`, `leaf_paths`, `getpath`, `setpath`, `delpaths`, `walk`, `pick`; `map_values`, `IN/1..2`, `INDEX/1..2`, `JOIN/3..4`, `env`, `debug`/`stderr`, `input`/`inputs`, `tostream`/`fromstream`, `builtins`, `tojson`/`fromjson`, `in`, `index`/`rindex`/`indices`, `utf8bytelength`, `explode`/`implode`, `transpose`, `bsearch`, `combinations`, `repeat`, `skip`, `limit`, `isempty`, `first`/`last`/`nth`, `range(1..=3)`, `while`/`until`, `any/2`, `all/2`, `add/1`, `recurse/0..2`, `ltrim`/`rtrim`/`trim`; pure-Rust UTC `now`/`gmtime`/`mktime`/`todate`/`todateiso8601`/`fromdate`/`fromdateiso8601`/`strftime`/`strptime`; and math built-ins (`abs`, `floor`, `ceil`, `round`, `sqrt`, `fabs`, `trunc`, `nan`, `infinite`, `isnan`, `isinfinite`, `isfinite`, `isnormal`, `pow`, `log`, `log2`, `log10`, `exp`, `exp2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `fmin`, `fmax`, `fmod`, `remainder`, `cbrt`).
+  - Fixed a latent rewind bug in `extract_top_fields_eq` via `ExtractEqRes::{Matched, Skipped, Fallback}` so missing/duplicate key rewinds always re-evaluate predicates through `RunMode::Normal`.
+- **Shell, `awk`, `grep`, and `expand` compatibility fixes (`src/expand.rs`, `src/pattern.rs`, `src/applets/{awk,grep,text,mod}.rs`, `src/fast.rs`)**:
+  - Added writable temp-dir fallback chain (`TMPDIR`/`TEMP`/`TMP`/`temp_dir()`/`HOME`/`cwd`) and diagnostic reporting in `process_subst` (`<(cmd)` no longer silently expands to `""` under `env -i` / unwritable system temp dirs).
+  - Enforced `FNM_PATHNAME` (`Pattern.pathname`) on `GLOBIGNORE` patterns so `*`/`?`/`[...]`/`!(...)` never cross `/` (matching Bash 5.3).
+  - Added gawk `isarray(x)` (without vivifying untyped vars) and separated `typeof()` `"untyped"` vs `"unassigned"` (matching gawk 5.4).
+  - Kept repeating alternating subgroups `(...|...)*`/`+`/`{...}` intact in `expand_alts_caps_rec`, fixing gawk CSV `FPAT="([^,]*)|(\"([^\"]|\"\")+\")"` on quoted commas and outer POSIX ERE leftmost-longest alternations.
+  - Wired `LC_ALL=C` byte-column counting into `expand_with_locale`.
+
+### Performance
+- **6 rounds of targeted common-workload optimizations across `awk`, `sed`, `shell`, `jq`, `sort`, `uniq`, `cut`, `base64`, `expand`, `tr`, `paste`, `split`, and `diff` (all A/B verified on official GNU Dist vs `v1.1.8` Dist with 100% SHA-256 parity and zero guard regressions; per-round target geomeans 1.21×–1.65×)**:
+  - **`awk`**: 256 KiB streaming fast paths for pattern-only default prints, `!seen[$k]++` dedup (`FxHashSet`), 1..=3 same-key group aggregations (`{ s[$2]+=$3; c[$2]++ }`), 1..=4 scalar aggregations (`sum`/`count`/`min`/`max`), and `NR`/`FNR` output/filtering/range (`{print NR, $2}`, `NR > 1`, `NR >= A && NR <= B`, `FNR > 1`, `printf`) — **1.24×–2.38×** faster vs `v1.1.8`.
+  - **`sed`**: `DirectMode::AnchorDelimCap` 256 KiB streaming `memchr` delimited-prefix capture fast path (`sed -E 's/^([^,]*),([^,]*),.*/\2:\1/'`, **3.37×** faster) and `DirectMode::LitIcase` ASCII case-insensitive literal replacement.
+  - **`shell`**: Fixed dead default-`IFS` checks waking up zero-alloc `[ $i -lt N ]` (**1.98×**) and `printf -v` (**1.64×**); added outlined zero-alloc stack-buffer parameter expansion (`${s:off:len}`, `${s,,}`/`${s^^}`, `${#s}`, **1.12×–1.19×**); and zero-alloc in-place associative/indexed array arithmetic writes in `ArithEnv::set_key` / `set_var` (**1.04×–1.09×**).
+  - **`jq`**: Bounded thread-local regex compilation cache (**11.96×** on `test(re)`), literal `jq_sub_str` & `StrUpdateOp::SubLit` `memchr` fast paths, raw-slice streaming emitters for `to_entries` (**2.18×**), `. + {...}` (**2.15×**), `unique_by|length` & `sort_by|[:K]`/`[-K:]` (**2.50×–2.58×**), `map_values(. + 1)` (**1.75×** vs R5), `.f |= upcase/ltrimstr/gsub` (**1.68×–1.71×**), `.tags | map(...)` (**1.69×**), `group_by | map({g,n,sum,avg})` (**1.24×–1.28×**), `{id,grp,score}` with precomputed `ObjProjPlan` (**1.27×**), `select(startswith/contains/and)` (**1.09×–1.25×**), `@csv`/`@tsv` (**1.19×**), `.tags | length` (**1.17×**), and `-r` string interpolation with `StrInterpPlan` (**1.13×**).
+  - **`text` & `diff`**: `sort -f` 24-byte SWAR `FoldRec` parallel sort (**1.54×–1.83×**), `sort -m`/`-c`/`-h`/`-u` & 14-digit exact decimal `sort -n` (**1.03×–1.11×**), `uniq`/`uniq -ic`/`uniq -c` 256 KiB raw SWAR (**1.39×–1.70×**), `tr -s` translating SIMD squeeze (**1.40×**), `expand` direct raw `&File` + pow2 bitmask (**1.29×**), `cut -f N-` / `--complement` (**1.20×–1.21×**), AVX2 `base64 -d` (**1.15×**), `diff -y` / `-i` / `-w` (**1.03×–1.14×**), and 256 KiB raw `paste` / `split -l` (**1.01×–1.04×**).
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **3,047,936 B** (2.91 MiB).
+
+### Verification
+- Added 6 black-box regression suites (`v119_goal_r1`..`r6`) in [tests/compat_regressions.rs](tests/compat_regressions.rs) plus exhaustive AVX2 `base64 -d` and SWAR `fold8_ascii_upper` unit tests.
+- **144/144** Rust unit & black-box tests (`cargo test --release --locked`, 62 unit + 82 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (2,680 checks, 0 regressions vs `v1.1.8`) & `--no-inproc` (886 checks, 0 regressions), and **38/38** unpacked `fl-bash-mcp-1.1.9` self-tests.
+
 ## [1.1.8] - 2026-12-26
 
 ### Added & Fixed
