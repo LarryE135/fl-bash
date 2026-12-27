@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.2.1`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`8889dbb66091b24d2398c179d9781d330646db05813345420264fc50b4876ef2`，`3,270,144 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
+> 当前最新版本：**`v1.2.2`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`34099dec58bd4591045fd0d1506b9b084bbe9ac77796dc91d41db075bfea359c`，`3,271,168 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -67,6 +67,9 @@
     - **Issue #27 & #28 闭环**：`cp`/`mv`/`ln` 引入同级临时暂存与失败回滚机制（消除 `ln -f`、Windows 锁文件覆盖、`cp -b`/`mv -b` 备份冲突、跨设备误回退及 `cp -b -T` 覆盖目录等全部 P0 丢文件风险），补齐 `dir/.` 路径语义与 Windows `ls /dev/null`；Shell 以版本化 `Shell::exec_ver` + `RareShell::exec_ops` 替代 TLS `EXEC_IO`，完整修复 `exec` 重定向跨作用域丢失与单语句函数临时重定向泄漏；补齐自调用子进程 `fd >= 3` 继承（Windows `HANDLE_LIST` + Unix 异步信号安全纯栈 `pre_exec`）、`ERR` trap 去重与作用域保护、`${!#}`、`source /dev/stdin` / `/dev/fd/N`、重定向按序写当前 fd 2 与实时管道输出进程替换 `N> >(cmd)` + `wait $!`；补齐 `grep`/`sed` `{,n}`、`sort -k1,1.3`、`sed '$a\'`、`awk` `printf` 千分位 `'`、`tail -f`/`-F` 管道行为及 `date -d` 12 小时制 `am`/`pm`。
     - **Issue #25 静态只读分析（`src/check.rs`）**：新增 `--check=read-only [--json]`（`0` 允许 / `1` 拒绝 / `2` 语法或参数错误）与 `--inspect`（结构化 JSON AST 摘要），复用真实 `flash-sh` 解析器、零执行且不加载 `BASH_ENV`；明确拒绝 `--check=workspace-write`（退出码 `2`）并在 `SECURITY.md` 标明其为建议性静态分类器而非 OS 沙箱。
     - **全套验证**：零新增外部 crate，Rust 回归增至 **155/155**（64 单元 + 91 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项（2,680 次比较）相对 `v1.2.0` 基线 **0 回归**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,270,144 B`（3.12 MiB）**。
+20. **`v1.2.2`**（正式版）修复公开 Issue **#29**（Windows 下 `ln -s` 相对路径与 `ln -sr` 将 `/` 原样写入 NTFS reparse point 导致符号链接不可读）：
+    - **Issue #29 修复**：在 Windows `make_symlink` 中以 UTF-16 无损将 `/` 转为 `\`，修正 `ln -s`/`ln -sr` 目标路径计算与跨盘符 `ln -sr` 原生绝对路径回退，并在 `cp -P`/`-a` 与 `ln -s` 中保留悬空目录符号链接类型提示；`-v` 展示与 `readlink` 输出仍保持 POSIX `/` 语义不变。
+    - **全套验证**：零新增外部 crate，Rust 回归增至 **157/157**（65 单元 + 92 黑盒，0 Rust 告警，Windows CI 真机校验 NTFS reparse point 读取），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,271,168 B`（3.12 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 

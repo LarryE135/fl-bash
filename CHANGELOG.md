@@ -2,6 +2,19 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.2.2] - 2026-12-27
+
+### Fixed
+- **Issue #29 — Windows NTFS symlink target slash normalization (`src/applets/fs_ops.rs`)**:
+  - Normalized `/` → `\` losslessly in UTF-16 inside `make_symlink` on Windows and updated `ln -s` / `ln -sr` (`--relative`) target computation so relative POSIX targets (`./target.txt`, `../target.txt`, `sub/file.txt`, `ln -sr target.txt sub/link`) and forward-slash Windows paths (`C:/...`, `//server/share/...`) write valid `\`-separated NTFS reparse points readable by `flash-sh` (`cat`, `realpath`) and native Windows programs (PowerShell, Node.js, Win32) alike, while keeping POSIX `/` display for `ln -v` and `readlink`.
+  - Fixed cross-drive `ln -sr` fallback on Windows to emit the resolved native absolute target (e.g. `D:\...`) instead of an unconverted POSIX `/d/...` string.
+  - Preserved Windows directory-symlink type hints (`is_symlink_dir()` and trailing-slash targets) when copying or creating dangling directory symlinks via `cp -P`/`cp -a` and `ln -s`.
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **3,271,168 B** (3.12 MiB).
+
+### Verification
+- Added `applets::fs_ops::audit_tests::issue_29_ln_symlink_target_normalization` in [src/applets/fs_ops.rs](src/applets/fs_ops.rs) and `issue_29_relative_and_slash_symlinks` in [tests/compat_regressions.rs](tests/compat_regressions.rs) (verifying live NTFS reparse points & native OS reads on Windows CI).
+- **157/157** Rust unit & black-box tests (`cargo test --release --locked`, 65 unit + 92 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), and **38/38** unpacked `fl-bash-mcp-1.2.2` self-tests.
+
 ## [1.2.1] - 2026-12-27
 
 ### Added & Fixed
