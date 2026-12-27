@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.2.2`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`34099dec58bd4591045fd0d1506b9b084bbe9ac77796dc91d41db075bfea359c`，`3,271,168 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
+> 当前最新版本：**`v1.2.3`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`13aa7bfd90e2f5c25567abcd6f8551caf0a350bfcda29f73a4ddab45795fad10`，`3,276,800 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -70,6 +70,9 @@
 20. **`v1.2.2`**（正式版）修复公开 Issue **#29**（Windows 下 `ln -s` 相对路径与 `ln -sr` 将 `/` 原样写入 NTFS reparse point 导致符号链接不可读）：
     - **Issue #29 修复**：在 Windows `make_symlink` 中以 UTF-16 无损将 `/` 转为 `\`，修正 `ln -s`/`ln -sr` 目标路径计算与跨盘符 `ln -sr` 原生绝对路径回退，并在 `cp -P`/`-a` 与 `ln -s` 中保留悬空目录符号链接类型提示；`-v` 展示与 `readlink` 输出仍保持 POSIX `/` 语义不变。
     - **全套验证**：零新增外部 crate，Rust 回归增至 **157/157**（65 单元 + 92 黑盒，0 Rust 告警，Windows CI 真机校验 NTFS reparse point 读取），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,271,168 B`（3.12 MiB）**。
+21. **`v1.2.3`**（正式版）集中修复公开 Issue **#30** 全部 10 项（含评论补充项）与 6 项同类延伸审计问题：
+    - **Issue #30 与同类审计修复**：`path::resolve("")` 按 POSIX 4.13 返回空路径并护卫单参 `ln`（彻底消除 `rm -rf ""` 误删当前目录风险，且空路径在 `mkdir`/`cat`/`ls`/`cp`/`mv`/`ln` 均正确报错）；`cp -b`/`mv -b` 拒绝递归删除非空已有备份目录、`-S`/`--suffix` 隐含开启备份（除非显式 `--backup=none`）并补齐 `cp --remove-destination`、`SIMPLE_BACKUP_SUFFIX` 与 `VERSION_CONTROL`；`cat` 与 `grep`（普通/格式化/stdin/递归/并行）检测输入输出自追加环路；Shell 执行层重构为单所有权 `&mut Io` + `temp_saved` 临时重定向回滚，完整修复作用域 `exec` 重定向、函数/`EXIT` trap 内 `exec > >(cmd)` 等待死锁、`command exec` 持久性及 `set -o posix` 特殊内建临时赋值/重定向语义；修复 Windows `cp /dev/null`、`test`/`[[` 对 `/dev/*` 与 `/dev/fd/N` 及 `-t N`、Windows 仅大小写目录重命名（`mv foo FOO`）、`ls -l` 正斜杠符号链接展示以及全链路（`resolve`/`rm`/`find`/`cp -r`/`ls`/`du`/`grep -r`/`diff -r`）的 `\\?\` 尾随空格/点文件名保留；修复 `tail -F` 单/多文件含 `-` 前置拒绝与 `tail -n0/-c0 -f` 管道 EOF、`date -d` ASCII 字节 `am`/`pm` 判别防止 UTF-8 边界 panic，以及 `type -a`/`which -a` 在被遮蔽的 `PATH` 命中前列出激活的内置 Applet 与自解释器。
+    - **全套验证**：零新增外部 crate，Rust 回归增至 **159/159**（65 单元 + 94 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项（2,680 次比较）**0 回归**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,276,800 B`（3.12 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 

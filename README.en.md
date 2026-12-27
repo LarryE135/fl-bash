@@ -16,7 +16,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 - **Single static binary (~3.12 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
   - Standard stable release build (`cargo build --release`): ~3.7 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.12 MiB** (`3,271,168 B` in `v1.2.2`)
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.12 MiB** (`3,276,800 B` in `v1.2.3`)
 - **Bash-compatible subset**: incremental line-by-line parsing, pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `alias` / `unalias` / `BASH_ALIASES`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`, and streaming `-s` stdin.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines, including in-process fast paths for `xargs` / `find -exec`):
   - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, `\u`/`\U`/`\l`/`\L`/`\E`, `\xHH`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind, `\K`/`\Q..\E`/`\xHH` & SIMD prefiltering), `jq` (1.7 subset with `-f`/`--from-file`/`-M`/`-a`/`--raw-output0`/`--unbuffered`/`-R`/`-S`/`--indent`/`--tab`/`--args`/`--jsonargs`/`--slurpfile`/`--rawfile`, `try`/`catch`/`error`, `foreach`/`label`/`break`, destructuring `as`, regex `test`/`match`/`capture`/`sub`/`gsub`/`scan`/`splits`, path ops `path`/`paths`/`getpath`/`setpath`/`delpaths`/`walk`/`pick`, `@urid`/`trimstr`/`toboolean`/`map_values`/`IN`/`INDEX`/`JOIN`/`tostream`/`fromstream`/`input`/`inputs`, UTC date & math built-ins, streaming aggregations, and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, parallel `-rq`, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail` (including `-f`/`-F`), `tac`, `paste`, `comm`, `nl`, `fold`, `expand`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
@@ -32,7 +32,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Performance (Windows x64)
 
-Measured on Windows 11 x64 (Intel Core Ultra 5 125H / 24 GB RAM) using the official **`v1.2.1`** size-optimized Dist binary (`3,270,144 B`; `v1.2.2` only fixes Windows `ln -s` slash normalization with identical engine performance) against `cmd.exe`, `Git Bash 5.3.9` (`-c` & `-lc`), and `PowerShell 7.6.4` (`-NoProfile`). Every workload verifies byte-for-byte output parity across shells; reproduce with [bench/readme_bench.py](./bench/readme_bench.py) and re-render charts with [bench/render_readme_charts.py](./bench/render_readme_charts.py).
+Measured on Windows 11 x64 (Intel Core Ultra 5 125H / 24 GB RAM) using the official **`v1.2.1`** size-optimized Dist binary (`3,270,144 B`; `v1.2.2`–`v1.2.3` only add compatibility and safety fixes with identical engine performance) against `cmd.exe`, `Git Bash 5.3.9` (`-c` & `-lc`), and `PowerShell 7.6.4` (`-NoProfile`). Every workload verifies byte-for-byte output parity across shells; reproduce with [bench/readme_bench.py](./bench/readme_bench.py) and re-render charts with [bench/render_readme_charts.py](./bench/render_readme_charts.py).
 
 ### Startup Latency & Process-Tree Peak Memory
 
@@ -109,9 +109,9 @@ End-to-end round-trip over the `FSHR` + `FSH1` pipe frame protocol (same per-com
 
 ### Download Prebuilt Binary (Windows x64)
 
-For MCP clients, download `fl-bash-mcp-1.2.2-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
+For MCP clients, download `fl-bash-mcp-1.2.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
 
-Download `flash-sh.exe` or `flash-sh-1.2.2-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.2.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -151,7 +151,7 @@ See [build-dist.sh](./build-dist.sh) and [env.sh.example](./env.sh.example) for 
 
 ## Testing
 
-See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.2.2` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
+See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.2.3` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
 
 ```bash
 # Rust unit & regression tests

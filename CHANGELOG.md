@@ -2,6 +2,22 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.2.3] - 2026-12-27
+
+### Fixed
+- **Issue #30 — Empty-path safety, `cp`/`mv` backup protection, self-append loop guards, `exec` scoping, Windows paths, `tail`/`date`/`type -a`, and 6 sibling audits**:
+  - **POSIX 4.13 empty-path handling (`src/path.rs`, `src/applets/fs_ops.rs`)**: Made `path::resolve("")` return an empty `PathBuf` rather than resolving to the current directory and guarded single-arg `ln`, so `rm -rf ""` no longer deletes cwd (exiting `0` silently like GNU coreutils while `rm ""` and `rm -r ""` fail with `ENOENT`), and `mkdir ""`, `cat ""`, `ls ""`, `cp "" dst`, `mv "" dst`, and `ln ""` fail cleanly.
+  - **`cp`/`mv` backup safety & GNU options (`src/applets/fs_ops.rs`)**: Prevented `cp -b`/`mv -b` from recursively deleting non-empty existing backup directories, implied backup creation when `-S`/`--suffix` is given unless `--backup=none` was explicitly passed, and added `cp --remove-destination` plus `SIMPLE_BACKUP_SUFFIX` and `VERSION_CONTROL` support across `cp` and `mv`.
+  - **Self-output append loop detection (`src/applets/text.rs`, `src/applets/grep.rs`)**: Detected input/output file identity (including through symlinks and `>>` stdout redirections) in `cat` and `grep` (plain, formatted, stdin, recursive, and parallel modes) to abort before infinite file growth.
+  - **Single-owner `&mut Io` execution & `exec` scoping (`src/shell.rs`, `src/builtins.rs`, `src/expand.rs`, `src/fast.rs`, `src/main.rs`)**: Refactored shell execution from cloned `Io` snapshots to single-owner `&mut Io` with `temp_saved` rollback, fixing scoped `exec` redirections in functions/blocks/subshells, eliminating `exec > >(cmd)` deadlocks in functions and `EXIT` traps, preserving `command exec` redirections, and tightening `set -o posix` special-builtin temporary assignment and redirection semantics.
+  - **Windows `/dev/*`, case-only directory `mv`, `ls -l`, and trailing-space/dot filenames (`src/path.rs`, `src/builtins.rs`, `src/applets/{fs_ops,find,grep,diff}.rs`)**: Fixed Windows `cp /dev/null`, `test`/`[[` on `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, and `-t N`, Windows case-only directory renames (`mv foo FOO`), `ls -l` forward-slash symlink display, and Windows trailing-space/dot filenames via `\\?\` verbatim paths across `resolve`, `rm`, `find`, `cp -r`, `ls`, `du`, `grep -r`, and `diff -r`.
+  - **`tail`, `date`, and `type -a` / `which -a` (`src/applets/{text,sys_ops}.rs`, `src/builtins.rs`)**: Rejected `tail -F` upfront when `-` (stdin) appears in single- or multi-file operands, fixed `tail -n0 -f` / `tail -c0 -f` pipe EOF handling, guarded `date -d` `am`/`pm` suffix checks with ASCII byte comparisons to prevent UTF-8 boundary panics on multi-byte inputs, and updated `type -a` / `which -a` to list active built-in applets and self-shell entries before shadowed `PATH` hits.
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **3,276,800 B** (3.12 MiB).
+
+### Verification
+- Added `issue_30_regressions` and `issue_30_windows_regressions` in [tests/compat_regressions.rs](tests/compat_regressions.rs) covering all 10 items in Issue #30 plus 6 audited sibling issues.
+- **159/159** Rust unit & black-box tests (`cargo test --release --locked`, 65 unit + 94 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (2,680 checks, 0 regressions), and **38/38** unpacked `fl-bash-mcp-1.2.3` self-tests.
+
 ## [1.2.2] - 2026-12-27
 
 ### Fixed
