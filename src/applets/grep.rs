@@ -2673,6 +2673,11 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         Some(f) => f,
         None => return 2,
     };
+    let out_id = if !o.quiet && !o.count && !o.list && !o.list_non {
+        grep_file_id(&out_fd)
+    } else {
+        None
+    };
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, &*out_fd);
     let mut any = false;
     let mut any_printed = false;
@@ -2743,6 +2748,13 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                                 continue;
                             }
                         };
+                        if out_id.is_some() && grep_file_id(&file) == out_id {
+                            if !o.nomsg {
+                                let _ = writeln!(loc_err, "grep: input file '{}' is also the output", f);
+                            }
+                            loc_err_flag = true;
+                            continue;
+                        }
                         let m = scan_regular_file(
                             re, &mut file, p, *known_len, f, show_name, o, &mut loc_printed,
                             &mut loc_out, &mut loc_err, &mut small_buf,
@@ -2776,12 +2788,20 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             let stdin = is_dev_stdin(&f);
             let res = if stdin {
                 let Some(fd) = io.fds[0].as_deref() else { continue };
-                let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, fd));
                 let stdin_label = if f == "-" {
                     o.label.as_deref().unwrap_or("(standard input)")
                 } else {
                     f.as_str()
                 };
+                if out_id.is_some() && grep_file_id(fd) == out_id {
+                    let _ = out.flush();
+                    if !o.nomsg {
+                        let _ = writeln!(err_sink, "grep: input file '{}' is also the output", stdin_label);
+                    }
+                    err = true;
+                    continue;
+                }
+                let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, fd));
                 grep_stream(&re, &mut inp, stdin_label, true, show_name, &o, &mut any_printed, &mut out, &mut err_sink)
             } else {
                 let p = p_opt.unwrap_or_else(|| rp(&f));
@@ -2793,6 +2813,14 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                         continue;
                     }
                 };
+                if out_id.is_some() && grep_file_id(&file) == out_id {
+                    let _ = out.flush();
+                    if !o.nomsg {
+                        let _ = writeln!(err_sink, "grep: input file '{}' is also the output", f);
+                    }
+                    err = true;
+                    continue;
+                }
                 scan_regular_file(&re, &mut file, &p, known_len, &f, show_name, &o, &mut any_printed, &mut out, &mut err_sink, &mut small_buf)
             };
             let m = match res {
@@ -2861,7 +2889,7 @@ fn walk(
             if exc_dir_pats.iter().any(|g| g.matches(&name)) {
                 continue;
             }
-            let sub_path = dir_path.join(&os_name);
+            let sub_path = crate::path::win_verbatim_if_trailing(dir_path.join(&os_name));
             walk(&full, &sub_path, false, o, inc_pats, exc_pats, exc_dir_pats, out);
         } else if ft.is_file() {
             if !inc_pats.is_empty() && !inc_pats.iter().any(|g| g.matches(&name)) {
@@ -2870,7 +2898,7 @@ fn walk(
             if exc_pats.iter().any(|g| g.matches(&name)) {
                 continue;
             }
-            out.push((full, Some(dir_path.join(&os_name)), e.metadata().ok().map(|m| m.len())));
+            out.push((full, Some(crate::path::win_verbatim_if_trailing(dir_path.join(&os_name))), e.metadata().ok().map(|m| m.len())));
         }
     }
 }
@@ -2883,6 +2911,39 @@ impl Write for ErrSink<'_> {
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[inline]
+fn grep_file_id(f: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata().ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION};
+        let h = f.as_raw_handle() as _;
+        if unsafe { GetFileType(h) } != 1 /* FILE_TYPE_DISK */ {
+            return None;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return None;
+        }
+        let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber as u64, idx))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = f;
+        None
+    }
 }
 
 #[inline(never)]

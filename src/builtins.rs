@@ -47,7 +47,7 @@ fn usage_opt(sh: &Shell, io: &Io, cmd: &str, c: char) -> i32 {
     2
 }
 
-pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
+pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
     let name = argv[0].as_str();
     let args = &argv[1..];
     Ok(match name {
@@ -116,8 +116,10 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
                 },
             };
             sh.status = code;
-            let tio = crate::shell::TOP_IO.with(|t| t.borrow().clone()).unwrap_or_else(|| io.clone());
-            let code = sh.run_exit_trap(&tio).unwrap_or(code);
+            if sh.func_depth == 0 {
+                sh.restore_temp_redirs(0, io);
+            }
+            let code = sh.run_exit_trap(io).unwrap_or(code);
             return Err(Flow::Exit(code));
         }
         "return" => {
@@ -307,7 +309,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "dirs" => dirs_builtin(sh, args, io),
         "mapfile" | "readarray" => return mapfile(sh, args, io),
         "kill" => kill(sh, args, io),
-        "exec" => return sh.exec_builtin(argv, vec![], io, &[]),
+        "exec" => return sh.exec_builtin(argv, vec![], io, None),
         _ => 127,
     })
 }
@@ -4077,7 +4079,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 // --------------------------------------------------------------- source
 
 #[inline(never)]
-fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
     let file = match args.first() {
         Some(f) => f,
@@ -4168,13 +4170,44 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 
 // ----------------------------------------------------------------- test
 
-pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
+pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
     match op {
         "-n" => return !a.is_empty(),
         "-z" => return a.is_empty(),
         "-t" | "-o" | "-v" | "-R" => {}
         _ if a.is_empty() => return false,
         _ => {}
+    }
+    #[cfg(windows)]
+    {
+        if matches!(a, "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random") {
+            return matches!(op, "-e" | "-a" | "-c" | "-r" | "-w");
+        }
+        let dev_fd = match a {
+            "/dev/stdin" => Some(0usize),
+            "/dev/stdout" => Some(1usize),
+            "/dev/stderr" => Some(2usize),
+            _ => a.strip_prefix("/dev/fd/").and_then(|n| n.parse::<usize>().ok()),
+        };
+        if let Some(fd_num) = dev_fd {
+            let Some(f) = io.get_fd(fd_num) else {
+                return false;
+            };
+            use std::os::windows::io::AsRawHandle;
+            let ftype = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetFileType(f.as_raw_handle() as _)
+            };
+            return match op {
+                "-e" | "-a" => true,
+                "-f" => ftype == 1 /* FILE_TYPE_DISK */,
+                "-c" => ftype == 2 /* FILE_TYPE_CHAR */,
+                "-p" => ftype == 3 /* FILE_TYPE_PIPE */,
+                "-s" => ftype == 1 && f.metadata().map(|m| m.len() > 0).unwrap_or(false),
+                "-r" => fd_num == 0 || (fd_num >= 3 && (ftype == 1 || ftype == 3)),
+                "-w" => fd_num == 1 || fd_num == 2 || (fd_num >= 3 && f.metadata().map(|m| !m.permissions().readonly()).unwrap_or(true)),
+                _ => false,
+            };
+        }
     }
     let p = || path::resolve(&sh.cwd, a);
     match op {
@@ -4277,10 +4310,8 @@ pub fn test_unary(sh: &Shell, op: &str, a: &str) -> bool {
         }
         "-t" => {
             use std::io::IsTerminal;
-            match a.parse::<i32>() {
-                Ok(0) => std::io::stdin().is_terminal(),
-                Ok(1) => std::io::stdout().is_terminal(),
-                Ok(2) => std::io::stderr().is_terminal(),
+            match a.parse::<usize>() {
+                Ok(n) => io.get_fd(n).is_some_and(|f| f.is_terminal()),
                 _ => false,
             }
         }
@@ -4385,7 +4416,7 @@ struct TestP<'a> {
 }
 
 fn test_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    let r = test_eval(sh, args);
+    let r = test_eval(sh, io, args);
     match r {
         Ok(true) => 0,
         Ok(false) => 1,
@@ -4396,7 +4427,7 @@ fn test_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
 }
 
-fn test_eval(sh: &Shell, a: &[String]) -> Result<bool, String> {
+fn test_eval(sh: &Shell, io: &Io, a: &[String]) -> Result<bool, String> {
     let s = |i: usize| a[i].as_str();
     match a.len() {
         0 => return Ok(false),
@@ -4406,7 +4437,7 @@ fn test_eval(sh: &Shell, a: &[String]) -> Result<bool, String> {
                 return Ok(a[1].is_empty());
             }
             if UNARY.contains(&s(0)) {
-                return Ok(test_unary(sh, s(0), s(1)));
+                return Ok(test_unary(sh, io, s(0), s(1)));
             }
             return Err(format!("{}: unary operator expected", s(0)));
         }
@@ -4419,19 +4450,19 @@ fn test_eval(sh: &Shell, a: &[String]) -> Result<bool, String> {
                 return Ok(if s(1) == "-a" { l && r } else { l || r });
             }
             if s(0) == "!" {
-                return test_eval(sh, &a[1..]).map(|b| !b);
+                return test_eval(sh, io, &a[1..]).map(|b| !b);
             }
             if s(0) == "(" && s(2) == ")" {
                 return Ok(!a[1].is_empty());
             }
             return Err(format!("{}: binary operator expected", s(1)));
         }
-        4 if s(0) == "!" => return test_eval(sh, &a[1..]).map(|b| !b),
-        4 if s(0) == "(" && s(3) == ")" => return test_eval(sh, &a[1..3]),
+        4 if s(0) == "!" => return test_eval(sh, io, &a[1..]).map(|b| !b),
+        4 if s(0) == "(" && s(3) == ")" => return test_eval(sh, io, &a[1..3]),
         _ => {}
     }
     let mut p = TestP { a, i: 0, err: None };
-    let v = test_or(sh, &mut p);
+    let v = test_or(sh, io, &mut p);
     if let Some(e) = p.err {
         return Err(e);
     }
@@ -4441,32 +4472,32 @@ fn test_eval(sh: &Shell, a: &[String]) -> Result<bool, String> {
     Ok(v)
 }
 
-fn test_or(sh: &Shell, p: &mut TestP) -> bool {
-    let mut v = test_and(sh, p);
+fn test_or(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
+    let mut v = test_and(sh, io, p);
     while p.i < p.a.len() && p.a[p.i] == "-o" {
         p.i += 1;
-        let r = test_and(sh, p);
+        let r = test_and(sh, io, p);
         v = v || r;
     }
     v
 }
-fn test_and(sh: &Shell, p: &mut TestP) -> bool {
-    let mut v = test_not(sh, p);
+fn test_and(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
+    let mut v = test_not(sh, io, p);
     while p.i < p.a.len() && p.a[p.i] == "-a" {
         p.i += 1;
-        let r = test_not(sh, p);
+        let r = test_not(sh, io, p);
         v = v && r;
     }
     v
 }
-fn test_not(sh: &Shell, p: &mut TestP) -> bool {
+fn test_not(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
     if p.i < p.a.len() && p.a[p.i] == "!" {
         p.i += 1;
-        return !test_not(sh, p);
+        return !test_not(sh, io, p);
     }
-    test_prim(sh, p)
+    test_prim(sh, io, p)
 }
-fn test_prim(sh: &Shell, p: &mut TestP) -> bool {
+fn test_prim(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
     let a = p.a;
     if p.i >= a.len() {
         p.err = Some("argument expected".into());
@@ -4474,7 +4505,7 @@ fn test_prim(sh: &Shell, p: &mut TestP) -> bool {
     }
     if a[p.i] == "(" {
         p.i += 1;
-        let v = test_or(sh, p);
+        let v = test_or(sh, io, p);
         if p.i < a.len() && a[p.i] == ")" {
             p.i += 1;
         } else {
@@ -4494,7 +4525,7 @@ fn test_prim(sh: &Shell, p: &mut TestP) -> bool {
         };
     }
     if UNARY.contains(&a[p.i].as_str()) && p.i + 1 < a.len() {
-        let v = test_unary(sh, &a[p.i], &a[p.i + 1]);
+        let v = test_unary(sh, io, &a[p.i], &a[p.i + 1]);
         p.i += 2;
         return v;
     }
@@ -6766,7 +6797,7 @@ fn unset_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 }
 
 #[inline(never)]
-fn mapfile(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     let (mut trim, mut delim) = (false, b'\n');
     let (mut count, mut skip, mut origin, mut fd) = (0, 0, None, 0);
     let (mut callback, mut quantum) = (None, 5000);
@@ -7299,24 +7330,24 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             if sh.is_builtin_enabled(a) {
                 all.push(("builtin".into(), a.clone()));
             }
-            if !a.contains('/') {
-                let path_hits = sh.all_path_hits(a);
-                if path_hits.is_empty() {
-                    match sh.resolve_command(a) {
-                        crate::shell::Resolved::Applet => all.push(("applet".into(), a.clone())),
-                        crate::shell::Resolved::SelfShell => {
-                            if let Ok(p) = std::env::current_exe() {
-                                all.push(("file".into(), path::to_posix(&p)));
-                            }
+            let has_sep = a.contains('/') || (path::IS_WIN && a.contains('\\'));
+            if !has_sep {
+                match sh.resolve_command(a) {
+                    crate::shell::Resolved::Applet => all.push(("applet".into(), a.clone())),
+                    crate::shell::Resolved::SelfShell => {
+                        if let Ok(p) = std::env::current_exe() {
+                            all.push(("file".into(), path::to_posix(&p)));
                         }
-                        _ => {}
                     }
-                } else {
-                    for p in path_hits {
-                        let p = path::to_posix(&p);
-                        if !all.iter().any(|(_, q)| *q == p) {
-                            all.push(("file".into(), p));
-                        }
+                    _ => {}
+                }
+                for p in sh.all_path_hits(a) {
+                    let p = path::to_posix(&p);
+                    let dup = all.iter().any(|(k, q)| {
+                        k == "file" && if path::IS_WIN { q.eq_ignore_ascii_case(&p) } else { *q == p }
+                    });
+                    if !dup {
+                        all.push(("file".into(), p));
                     }
                 }
             } else if let Some(d) = describe_cmd_ex(sh, a, fflag, false) {
@@ -7350,7 +7381,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
 }
 
 #[inline(never)]
-fn command_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+fn command_builtin(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     let mut i = 0;
     let mut v = false;
     let mut vv = false;
@@ -7724,7 +7755,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 }
 
 #[inline(never)]
-fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> R<i32> {
+fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
     crate::shell::flush_out();
     let (mut any, mut dest) = (false, None);
     while let Some((arg, rest)) = args.split_first() {

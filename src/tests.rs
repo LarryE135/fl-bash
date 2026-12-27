@@ -24,14 +24,15 @@ fn run(src: &str) -> (String, i32) {
     io.fds[2] = Some(Arc::new(ew));
     let mut sh = Shell::new("flash-sh", vec![]);
     sh.cwd = std::env::temp_dir();
-    let code = match sh.run_source(src, &io) {
+    let code = match sh.run_source(src, &mut io) {
         Ok(s) => s,
         Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
         Err(_) => 0,
     };
     sh.status = code;
-    sh.run_exit_trap(&io);
+    sh.run_exit_trap(&mut io);
     crate::shell::flush_out(); // r4 output buffer holds a clone of the pipe until flushed
+    sh.finish_procsub_jobs(&mut io);
     drop(io);
     drop(sh);
     let _ = ereader.join();
@@ -334,14 +335,15 @@ fn run_with_err(src: &str, cwd: &std::path::Path) -> (Vec<u8>, String, i32) {
     io.fds[2] = Some(Arc::new(ew));
     let mut sh = Shell::new("flash-sh", vec![]);
     sh.cwd = cwd.to_path_buf();
-    let code = match sh.run_source(src, &io) {
+    let code = match sh.run_source(src, &mut io) {
         Ok(s) => s,
         Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::IntArith(s)) => s,
         Err(_) => 0,
     };
     sh.status = code;
-    sh.run_exit_trap(&io);
+    sh.run_exit_trap(&mut io);
     crate::shell::flush_out();
+    sh.finish_procsub_jobs(&mut io);
     drop(io);
     drop(sh);
     (reader.join().unwrap(), ereader.join().unwrap(), code)

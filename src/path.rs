@@ -285,9 +285,81 @@ pub fn to_posix(p: &Path) -> String {
     native_to_posix_w(&p.to_string_lossy(), IS_WIN)
 }
 
+#[cfg(windows)]
+fn has_win_trailing_space_or_dot(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    p.components().any(|c| match c {
+        std::path::Component::Normal(s) => s
+            .encode_wide()
+            .last()
+            .is_some_and(|u| u == b' ' as u16 || u == b'.' as u16),
+        _ => false,
+    })
+}
+
+/// On Windows, normal Win32 APIs silently strip trailing spaces and dots from path components
+/// (so `rm 'a '` or `rm a.` would delete `a`, and `rm -rf d.` would delete `d`).
+/// When any normal component ends with `' '` or `'.'` (excluding `.` and `..`), switch to an
+/// exact `\\?\` verbatim path after lexically normalizing `.` / `..` so NTFS addresses the exact name.
+#[cfg(windows)]
+pub fn win_verbatim_if_trailing(p: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+    if !has_win_trailing_space_or_dot(&p) {
+        return p;
+    }
+    let norm = normalize(&p);
+    let mut comps = norm.components();
+    let Some(Component::Prefix(pr)) = comps.next() else {
+        return p;
+    };
+    let mut out = OsString::new();
+    match pr.kind() {
+        Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+            return norm;
+        }
+        Prefix::Disk(d) => {
+            if !matches!(comps.next(), Some(Component::RootDir)) {
+                return p;
+            }
+            out.push(r"\\?\");
+            out.push(format!("{}:\\", d as char));
+        }
+        Prefix::UNC(server, share) => {
+            let _ = matches!(comps.next(), Some(Component::RootDir));
+            out.push(r"\\?\UNC\");
+            out.push(server);
+            out.push(r"\");
+            out.push(share);
+        }
+    }
+    let mut first = true;
+    for c in comps {
+        if let Component::Normal(seg) = c {
+            if !first || !out.to_string_lossy().ends_with('\\') {
+                out.push(r"\");
+            }
+            out.push(seg);
+            first = false;
+        }
+    }
+    PathBuf::from(out)
+}
+
+#[cfg(not(windows))]
+#[inline]
+pub fn win_verbatim_if_trailing(p: PathBuf) -> PathBuf {
+    p
+}
+
 fn resolve_native(cwd: &Path, n: &str) -> PathBuf {
+    // POSIX 4.13: an empty pathname shall never resolve to `cwd`; return an empty PathBuf
+    // so filesystem syscalls consistently fail with ENOENT (`No such file or directory`).
+    if n.is_empty() {
+        return PathBuf::new();
+    }
     let p = Path::new(n);
-    if p.is_absolute() || n == "NUL" {
+    let out = if p.is_absolute() || n == "NUL" {
         p.to_path_buf()
     } else if IS_WIN && (n.starts_with('/') || n.starts_with('\\')) {
         // rooted but no drive: use the cwd's drive prefix if present
@@ -298,7 +370,8 @@ fn resolve_native(cwd: &Path, n: &str) -> PathBuf {
         PathBuf::from(format!("{}{}", prefix, n))
     } else {
         cwd.join(p)
-    }
+    };
+    win_verbatim_if_trailing(out)
 }
 
 #[cfg(windows)]

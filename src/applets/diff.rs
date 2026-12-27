@@ -739,7 +739,7 @@ fn read_dir_typed(p: &Path) -> Vec<(String, bool, Option<u64>)> {
                         Ok(ft) if ft.is_dir() => (true, None),
                         Ok(ft) if ft.is_file() => (false, e.metadata().ok().map(|m| m.len())),
                         _ => {
-                            let md = e.path().metadata().ok();
+                            let md = crate::path::win_verbatim_if_trailing(e.path()).metadata().ok();
                             let d = md.as_ref().is_some_and(|m| m.is_dir());
                             let l = md.filter(|m| m.is_file()).map(|m| m.len());
                             (d, l)
@@ -763,7 +763,7 @@ fn collect_dir_one_side(a: &str, b: &str, dir_path: &Path, a_exists: bool, o: &O
         }
         let sa = join_slash(a, &n);
         let sb = join_slash(b, &n);
-        let sub = dir_path.join(&n);
+        let sub = crate::path::win_verbatim_if_trailing(dir_path.join(&n));
         if is_dir {
             if o.recursive {
                 collect_dir_one_side(&sa, &sb, &sub, a_exists, o, tasks);
@@ -804,7 +804,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                 if o.new_file {
                     let sa = join_slash(a, n);
                     let sb = join_slash(b, n);
-                    let sub = pa.join(n);
+                    let sub = crate::path::win_verbatim_if_trailing(pa.join(n));
                     if is_dir {
                         if o.recursive {
                             collect_dir_one_side(&sa, &sb, &sub, true, o, tasks);
@@ -812,7 +812,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                             tasks.push(DirTask::Emit(1, format!("Only in {}: {}", a.trim_end_matches('/'), n)));
                         }
                     } else {
-                        tasks.push(DirTask::CompareFiles { sa, sb, pa: sub, pb: pb.join(n), size_a: len, size_b: Some(0) });
+                        tasks.push(DirTask::CompareFiles { sa, sb, pa: sub, pb: crate::path::win_verbatim_if_trailing(pb.join(n)), size_a: len, size_b: Some(0) });
                     }
                 } else {
                     tasks.push(DirTask::Emit(1, format!("Only in {}: {}", a.trim_end_matches('/'), n)));
@@ -827,7 +827,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                 if o.new_file {
                     let sa = join_slash(a, n);
                     let sb = join_slash(b, n);
-                    let sub = pb.join(n);
+                    let sub = crate::path::win_verbatim_if_trailing(pb.join(n));
                     if is_dir {
                         if o.recursive {
                             collect_dir_one_side(&sa, &sb, &sub, false, o, tasks);
@@ -835,7 +835,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                             tasks.push(DirTask::Emit(1, format!("Only in {}: {}", b.trim_end_matches('/'), n)));
                         }
                     } else {
-                        tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: sub, size_a: Some(0), size_b: len });
+                        tasks.push(DirTask::CompareFiles { sa, sb, pa: crate::path::win_verbatim_if_trailing(pa.join(n)), pb: sub, size_a: Some(0), size_b: len });
                     }
                 } else {
                     tasks.push(DirTask::Emit(1, format!("Only in {}: {}", b.trim_end_matches('/'), n)));
@@ -851,9 +851,11 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                 }
                 let sa = join_slash(a, n);
                 let sb = join_slash(b, n);
+                let sub_a = crate::path::win_verbatim_if_trailing(pa.join(n));
+                let sub_b = crate::path::win_verbatim_if_trailing(pb.join(n));
                 if xa && xb {
                     if o.recursive {
-                        collect_dir_tasks(&sa, &sb, &pa.join(n), &pb.join(n), o, false, tasks);
+                        collect_dir_tasks(&sa, &sb, &sub_a, &sub_b, o, false, tasks);
                     } else {
                         tasks.push(DirTask::Emit(0, format!("Common subdirectories: {} and {}", sa, sb)));
                     }
@@ -869,7 +871,7 @@ fn collect_dir_tasks(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level
                         ),
                     ));
                 } else {
-                    tasks.push(DirTask::CompareFiles { sa, sb, pa: pa.join(n), pb: pb.join(n), size_a: la, size_b: lb });
+                    tasks.push(DirTask::CompareFiles { sa, sb, pa: sub_a, pb: sub_b, size_a: la, size_b: lb });
                 }
             }
         }

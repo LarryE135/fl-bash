@@ -745,9 +745,11 @@ fn parse_time_toks(toks: &[String], idx: usize) -> Option<(i64, i64, i64, u32, O
         })
     };
     // Case 1: attached suffix `3pm`, `12am`, `3:15pm`, `3:15:30pm`
-    let attached_ampm = if tok.len() > 2 && tok[tok.len() - 2..].eq_ignore_ascii_case("am") {
+    // Check raw bytes first so multi-byte UTF-8 tokens (e.g. `2024年`) never panic on char boundary.
+    let tb = tok.as_bytes();
+    let attached_ampm = if tb.len() > 2 && tb[tb.len() - 2..].eq_ignore_ascii_case(b"am") {
         Some((&tok[..tok.len() - 2], false))
-    } else if tok.len() > 2 && tok[tok.len() - 2..].eq_ignore_ascii_case("pm") {
+    } else if tb.len() > 2 && tb[tb.len() - 2..].eq_ignore_ascii_case(b"pm") {
         Some((&tok[..tok.len() - 2], true))
     } else {
         None

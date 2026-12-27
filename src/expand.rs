@@ -483,7 +483,9 @@ impl Shell {
             let _um = crate::umask::scope(sub.umask);
             let mut io2 = io.clone();
             io2.fds[1] = Some(std::sync::Arc::new(f));
-            let _ = sub.run_program(prog, &io2);
+            let _ = sub.run_program(prog, &mut io2);
+            crate::shell::flush_out();
+            sub.finish_procsub_jobs(&mut io2);
         } else {
             drop(f);
             crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.clone(), io.clone());
@@ -544,21 +546,21 @@ impl Shell {
         let _um = crate::umask::scope(sub.umask);
         let mut io2 = io.clone();
         io2.fds[1] = Some(std::sync::Arc::new(w));
-        let saved_top = crate::shell::TOP_IO.with(|t| t.borrow_mut().replace(io2.clone()));
         let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
         let mark = crate::shell::outsub_mark();
-        let st = match sub.run_program(prog, &io2) {
+        let st = match sub.run_program(prog, &mut io2) {
             Ok(s) => s,
             Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
             Err(_) => 0,
         };
         sub.status = st;
-        let st = sub.run_exit_trap(&io2).unwrap_or(st);
+        let st = sub.run_exit_trap(&mut io2).unwrap_or(st);
+        crate::shell::flush_out();
+        sub.finish_procsub_jobs(&mut io2);
         // `>(cmd)` consumers still waiting (an `exec >(…)` inside, or one the program left when
         // it exited early) write into this substitution: run them before reading its end
         crate::shell::run_outsubs_since(mark, true);
         crate::shell::flush_out();
-        crate::shell::TOP_IO.with(|t| *t.borrow_mut() = saved_top);
         crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
         drop(io2);
         drop(sub);

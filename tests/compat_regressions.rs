@@ -9499,7 +9499,8 @@ exec 5>&-
             "outer:[] x3:[from3]\n",
             "after_fn2_stdout\n",
             "outer2:[in_fn2] x3b:[from3b]\n",
-            "outer3:[] inner3:[a3,b3,]\n",
+            "b3\n",
+            "outer3:[] inner3:[a3,]\n",
             "closed_rc=1\n",
             "w:w1\n",
             "u:u1\n",
@@ -9917,5 +9918,632 @@ cat rel_dot.txt
         assert!(ctrl.status.success(), "stderr: {}", String::from_utf8_lossy(&ctrl.stderr));
         assert_eq!(String::from_utf8_lossy(&ctrl.stdout), "HELLO_SYMLINK\nHELLO_SYMLINK\n");
         assert!(!fs::read_link(w.0.join("abs_slash.txt")).unwrap().to_string_lossy().contains('/'));
+    }
+}
+
+#[test]
+fn issue_30_regressions() {
+    let w = Work::new();
+
+    // 1. Empty path "" must never resolve to cwd across rm, rmdir, find, cp, mv, ln, ls, touch, test, redirs
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p empty_test && cd empty_test
+echo keep > keep
+echo victim > victim
+rm -rf "" 2>/dev/null; echo "rm_rf=$?"
+rm -r "" 2>/dev/null; echo "rm_r=$?"
+rm "" 2>/dev/null; echo "rm=$?"
+rm -rf "" victim 2>/dev/null; echo "rm_mix=$?"
+rmdir "" 2>/dev/null; echo "rmdir=$?"
+find "" -delete 2>/dev/null; echo "find=$?"
+cp "" dst 2>/dev/null; echo "cp=$?"
+mv "" dst 2>/dev/null; echo "mv=$?"
+ln "" 2>/dev/null; echo "ln=$?"
+ls "" 2>/dev/null; echo "ls=$?"
+touch "" 2>/dev/null; echo "touch=$?"
+[ "" -ef . ]; echo "ef=$?"
+[ -d "" ]; echo "isdir=$?"
+[ -e "" ]; echo "exists=$?"
+cat < "" 2>/dev/null; echo "redir=$?"
+echo "keep=$(cat keep) victim_exists=$([ -e victim ] && echo y || echo n)"
+"#,
+        ],
+        0,
+        concat!(
+            "rm_rf=0\n",
+            "rm_r=1\n",
+            "rm=1\n",
+            "rm_mix=0\n",
+            "rmdir=1\n",
+            "find=1\n",
+            "cp=1\n",
+            "mv=1\n",
+            "ln=1\n",
+            "ls=2\n",
+            "touch=1\n",
+            "ef=1\n",
+            "isdir=1\n",
+            "exists=1\n",
+            "redir=1\n",
+            "keep=keep victim_exists=n\n",
+        ),
+    );
+
+    // 2. cp -b / mv -b must never recursively delete a non-empty backup directory
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p bak_test && cd bak_test
+mkdir -p 'dst~'; echo important > 'dst~/keep'
+echo orig > dst; echo new > src
+cp -b src dst 2>/dev/null; echo "cp_rc=$?"
+echo "cp_after:$(cat dst):$(cat 'dst~/keep'):$(cat src)"
+
+mv -b src dst 2>/dev/null; echo "mv_rc=$?"
+echo "mv_after:$(cat dst):$(cat 'dst~/keep'):$(cat src)"
+
+mkdir -p sdir ddir 'ddir~'
+echo s > sdir/f; echo d > ddir/f; echo k > 'ddir~/keep'
+mv -bT sdir ddir 2>/dev/null; echo "mv_dir_rc=$?"
+echo "mv_dir_after:$(cat sdir/f):$(cat ddir/f):$(cat 'ddir~/keep')"
+
+# Regular file backup target still succeeds normally
+echo old_bak > 'f~'; echo old_dst > f; echo new_src > s
+cp -b s f; echo "cp_ok=$?:$(cat f):$(cat 'f~')"
+"#,
+        ],
+        0,
+        concat!(
+            "cp_rc=1\n",
+            "cp_after:orig:important:new\n",
+            "mv_rc=1\n",
+            "mv_after:orig:important:new\n",
+            "mv_dir_rc=1\n",
+            "mv_dir_after:s:d:k\n",
+            "cp_ok=0:new_src:old_dst\n",
+        ),
+    );
+
+    // 3. -S / --suffix implies backup unless --backup=none was explicitly passed
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p suf_test && cd suf_test
+echo old > d; echo new > s; cp -S .bak s d
+echo "cp_S:$(cat d):$(cat d.bak)"
+
+echo old2 > d2; echo new2 > s2; mv -S .bak s2 d2
+echo "mv_S:$(cat d2):$(cat d2.bak):$([ -e s2 ] && echo y || echo n)"
+
+echo old3 > d3; echo new3 > s3; cp --suffix=.old s3 d3
+echo "cp_long:$(cat d3):$(cat d3.old)"
+
+echo old4 > d4; echo new4 > s4; cp --backup=none -S .bak s4 d4
+echo "cp_none1:$(cat d4):$([ -e d4.bak ] && echo y || echo n)"
+
+echo old5 > d5; echo new5 > s5; cp -S .bak --backup=none s5 d5
+echo "cp_none2:$(cat d5):$([ -e d5.bak ] && echo y || echo n)"
+
+echo old6 > d6; echo new6 > s6; mv --backup=none -S .bak s6 d6
+echo "mv_none:$(cat d6):$([ -e d6.bak ] && echo y || echo n)"
+
+echo old7 > d7; echo new7 > s7; mv -S .bak -n s7 d7 2>/dev/null; echo "mv_conflict=$?"
+
+# Sibling audit: SIMPLE_BACKUP_SUFFIX, VERSION_CONTROL, and cp --remove-destination
+echo old8 > d8; echo new8 > s8
+SIMPLE_BACKUP_SUFFIX=.envbak cp -b s8 d8
+echo "cp_env_suf:$(cat d8):$(cat d8.envbak):$([ -e 'd8~' ] && echo y || echo n)"
+
+echo old9 > d9; echo new9 > s9
+VERSION_CONTROL=numbered cp -b s9 d9
+echo "cp_vc_num:$(cat d9):$(cat 'd9.~1~')"
+
+echo old10 > d10; echo new10 > s10
+SIMPLE_BACKUP_SUFFIX=.mvbak mv -b s10 d10
+echo "mv_env_suf:$(cat d10):$(cat d10.mvbak)"
+
+mkdir -p rmd_dir && echo k > rmd_dir/k && echo f > rmd_f
+cp --remove-destination rmd_f rmd_dir
+echo "cp_rmdst_into=$?:$(cat rmd_dir/rmd_f):$(cat rmd_dir/k)"
+cp -T --remove-destination rmd_f rmd_dir 2>/dev/null
+echo "cp_T_rmdst_dir=$?:$(cat rmd_dir/k)"
+"#,
+        ],
+        0,
+        concat!(
+            "cp_S:new:old\n",
+            "mv_S:new2:old2:n\n",
+            "cp_long:new3:old3\n",
+            "cp_none1:new4:n\n",
+            "cp_none2:new5:n\n",
+            "mv_none:new6:n\n",
+            "mv_conflict=1\n",
+            "cp_env_suf:new8:old8:n\n",
+            "cp_vc_num:new9:old9\n",
+            "mv_env_suf:new10:old10\n",
+            "cp_rmdst_into=0:f:k\n",
+            "cp_T_rmdst_dir=1:k\n",
+        ),
+    );
+
+    // 4. cat self-append / self-output detection (plain, formatted, stdin, multi-file, and > truncation)
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p cat_test && cd cat_test
+echo line > log
+cat log >> log 2>err1; echo "rc1=$? err1=$(grep -c 'input file is output file' err1) log=$(cat log)"
+cat -n log >> log 2>err2; echo "rc2=$? err2=$(grep -c 'input file is output file' err2) log=$(cat log)"
+cat - < log >> log 2>err3; echo "rc3=$? err3=$(grep -c 'input file is output file' err3) log=$(cat log)"
+echo alpha > a; echo beta > b
+cat a b > b 2>err4; echo "rc4=$? err4=$(grep -c 'input file is output file' err4) b=$(cat b)"
+echo trunc > t
+cat t > t 2>err5; echo "rc5=$? tsize=$(wc -c < t)"
+cat /dev/null > /dev/null; echo "rc6=$?"
+
+# Sibling audit: grep self-append / self-output detection (file, stdin, recursive, and -q/-c/-l exemptions)
+echo line > glog
+grep line glog >> glog 2>gerr1; echo "g1=$? err=$(grep -c 'also the output' gerr1) lines=$(wc -l < glog | tr -d ' ')"
+grep line < glog >> glog 2>gerr2; echo "g2=$? err=$(grep -c 'also the output' gerr2) lines=$(wc -l < glog | tr -d ' ')"
+grep -q line glog >> glog 2>gerr3; echo "gq=$? lines=$(wc -l < glog | tr -d ' ')"
+grep -c line glog >> glog 2>gerr4; echo "gc=$? lines=$(wc -l < glog | tr -d ' ')"
+mkdir -p grepr && echo needle > grepr/a.txt
+grep -r needle grepr > grepr/out.txt 2>gerr5; echo "gr=$? err=$(grep -c 'also the output' gerr5) hit=$(grep -c 'a.txt:needle' grepr/out.txt)"
+"#,
+        ],
+        0,
+        concat!(
+            "rc1=1 err1=1 log=line\n",
+            "rc2=1 err2=1 log=line\n",
+            "rc3=1 err3=1 log=line\n",
+            "rc4=1 err4=1 b=alpha\n",
+            "rc5=0 tsize=0\n",
+            "rc6=0\n",
+            "g1=2 err=1 lines=1\n",
+            "g2=2 err=1 lines=1\n",
+            "gq=0 lines=1\n",
+            "gc=0 lines=2\n",
+            "gr=2 err=1 hit=1\n",
+        ),
+    );
+
+    // 5. exec regressions: 5A scoped temp redirs, 5B process-sub close+wait inside function/trap, 5C command exec
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p exec_test && cd exec_test
+
+# 5A: exec >inner inside f >outer, brace >outer, eval >outer, and unshadowed fd 4 persisting
+f() { exec > inner; echo inside; }
+f > outer
+echo after
+echo "5a_fn:outer=[$(cat outer)] inner=[$(cat inner)]"
+
+{ exec > b_inner; echo b_in; } > b_outer
+echo b_after
+echo "5a_brace:outer=[$(cat b_outer)] inner=[$(cat b_inner)]"
+
+eval 'exec > e_inner; echo e_in' > e_outer
+echo e_after
+echo "5a_eval:outer=[$(cat e_outer)] inner=[$(cat e_inner)]"
+
+f4() { exec > f4_in 4> f4_extra; echo in4; }
+f4 > f4_out
+echo after4
+echo x4 >&4
+exec 4>&-
+echo "5a_fd4:out=[$(cat f4_out)] in=[$(cat f4_in)] extra=[$(cat f4_extra)]"
+
+# 5B: closing exec > >(cat) inside a function must not deadlock on wait
+(
+  exec 3>&1 > >(cat)
+  p=$!
+  echo logged
+  finish() { exec >&3 3>&-; wait $p; }
+  finish
+  echo end
+)
+
+# 5B variant: closing exec > >(cat) inside EXIT trap on explicit exit
+(
+  exec 3>&1 > >(cat)
+  p=$!
+  echo logged_trap
+  trap 'exec >&3 3>&-; wait $p; echo trap_end' EXIT
+  exit 0
+)
+
+# 5B handle-close variant: exec 4>&- inside function releases file immediately
+exec 4> closable.txt
+echo hi >&4
+close_and_rm() { exec 4>&-; rm closable.txt; }
+close_and_rm
+echo "closed_rm=$([ -e closable.txt ] && echo y || echo n)"
+
+# 5C: command exec, command -p exec, command -- exec, command command exec, function bypass, procsub, builtin exec, error rollback
+command exec 4> cmd1; echo t1 >&4; exec 4>&-; echo "c1=$(cat cmd1)"
+command -p exec 4> cmd2; echo t2 >&4; exec 4>&-; echo "c2=$(cat cmd2)"
+command -p -- exec 4> cmd3; echo t3 >&4; exec 4>&-; echo "c3=$(cat cmd3)"
+command command exec 4> cmd4; echo t4 >&4; exec 4>&-; echo "c4=$(cat cmd4)"
+(
+  exec() { echo func_exec; }
+  exec > fn_out
+  command exec 4> cmd5
+  echo t5 >&4
+  command exec 4>&-
+  echo "fn_out=$(cat fn_out) c5=$(cat cmd5)"
+)
+(
+  command exec 4> >(cat)
+  p=$!
+  echo via_cmd_exec >&4
+  exec 4>&-
+  wait $p
+)
+(
+  c=exec
+  $c 4> >(cat)
+  p=$!
+  echo via_var_exec >&4
+  exec 4>&-
+  wait $p
+)
+builtin exec 4> bcmd
+echo nope >&4 2>/dev/null; echo "builtin_exec_rc=$?"
+exec -z 4> badopt 2>/dev/null; r1=$?
+echo nope >&4 2>/dev/null; r2=$?
+echo "badopt=$r1:$r2"
+exec 4> partial < nonexistent_redir_file 2>/dev/null; r3=$?
+echo nope >&4 2>/dev/null; r4=$?
+echo "partial=$r3:$r4"
+
+# Sibling audit: POSIX mode special builtin assignment persistence & redir errors vs command prefix
+(set -o posix; FOO=orig; FOO=temp exec 4> px1; echo "px_exec_var=$FOO"; exec 4>&-)
+(set -o posix; FOO=orig; FOO=temp command exec 4> px2; echo "px_cmdexec_var=$FOO"; exec 4>&-)
+(set -o posix; exec < nonexistent_posix_file 2>/dev/null; echo "BAD_EXEC")
+echo "px_exec_redir_rc=$?"
+(set -o posix; command exec < nonexistent_posix_file 2>/dev/null; echo "px_cmdexec_survived=$?")
+(set -o posix; : < nonexistent_posix_file 2>/dev/null; echo "BAD_COLON")
+echo "px_colon_redir_rc=$?"
+(set -o posix; command : < nonexistent_posix_file 2>/dev/null; echo "px_cmdcolon_survived=$?")
+"#,
+        ],
+        0,
+        concat!(
+            "after\n",
+            "5a_fn:outer=[] inner=[inside]\n",
+            "b_after\n",
+            "5a_brace:outer=[] inner=[b_in]\n",
+            "e_after\n",
+            "5a_eval:outer=[] inner=[e_in]\n",
+            "after4\n",
+            "5a_fd4:out=[] in=[in4] extra=[x4]\n",
+            "logged\n",
+            "end\n",
+            "logged_trap\n",
+            "trap_end\n",
+            "closed_rm=n\n",
+            "c1=t1\n",
+            "c2=t2\n",
+            "c3=t3\n",
+            "c4=t4\n",
+            "fn_out=func_exec c5=t5\n",
+            "via_cmd_exec\n",
+            "via_var_exec\n",
+            "builtin_exec_rc=1\n",
+            "badopt=2:1\n",
+            "partial=1:1\n",
+            "px_exec_var=temp\n",
+            "px_cmdexec_var=orig\n",
+            "px_exec_redir_rc=1\n",
+            "px_cmdexec_survived=1\n",
+            "px_colon_redir_rc=1\n",
+            "px_cmdcolon_survived=1\n",
+        ),
+    );
+
+    // 7. tail -F on stdin (pipe & redirected file) and tail -n0/-c0 -f on stdin pipe
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p tail_test && cd tail_test
+echo one > tf
+out1=$(echo one | tail -F 2>te1); rc1=$?
+echo "tF_pipe:rc=$rc1 out=[$out1] err=$(grep -c 'cannot follow' te1)"
+
+out2=$(tail -F < tf 2>te2); rc2=$?
+echo "tF_file:rc=$rc2 out=[$out2] err=$(grep -c 'cannot follow' te2)"
+
+out3=$(echo two | tail -n0 -f 2>te3); rc3=$?
+echo "tn0f:rc=$rc3 out=[$out3]"
+
+out4=$(echo two | tail -c0 -f 2>te4); rc4=$?
+echo "tc0f:rc=$rc4 out=[$out4]"
+
+# Sibling audit: tail -F with multiple files including '-' must fail upfront without printing or hanging
+out5=$(tail -F tf - < tf 2>te5); rc5=$?
+echo "tF_multi1:rc=$rc5 out=[$out5] err=$(grep -c 'cannot follow' te5)"
+out6=$(tail -F - tf < tf 2>te6); rc6=$?
+echo "tF_multi2:rc=$rc6 out=[$out6] err=$(grep -c 'cannot follow' te6)"
+"#,
+        ],
+        0,
+        concat!(
+            "tF_pipe:rc=1 out=[] err=1\n",
+            "tF_file:rc=1 out=[] err=1\n",
+            "tn0f:rc=0 out=[]\n",
+            "tc0f:rc=0 out=[]\n",
+            "tF_multi1:rc=1 out=[] err=1\n",
+            "tF_multi2:rc=1 out=[] err=1\n",
+        ),
+    );
+
+    // 9. date -d non-ASCII UTF-8 strings must return status 1 (never panic)
+    w.check(
+        &[
+            "-c",
+            r#"
+date -u -d '2024年' +%F 2>d1; echo "d1=$? msg=$(grep -c 'invalid date' d1)"
+date -u -d '12:00年' +%F 2>d2; echo "d2=$? msg=$(grep -c 'invalid date' d2)"
+date -u -d '年am' +%F 2>d3; echo "d3=$? msg=$(grep -c 'invalid date' d3)"
+date -u -d '2024-01-01 +年' +%F 2>d4; echo "d4=$? msg=$(grep -c 'invalid date' d4)"
+"#,
+        ],
+        0,
+        concat!(
+            "d1=1 msg=1\n",
+            "d2=1 msg=1\n",
+            "d3=1 msg=1\n",
+            "d4=1 msg=1\n",
+        ),
+    );
+
+    // 10. type -a and which -a list active applets and self-shell before shadowed PATH entries
+    {
+        let fb = w.0.join("fakebin");
+        fs::create_dir_all(&fb).unwrap();
+        for name in ["awk", "bash", "jq"] {
+            let p = fb.join(name);
+            fs::write(&p, "#!/bin/sh\necho fake\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+            }
+            #[cfg(windows)]
+            fs::write(fb.join(format!("{name}.cmd")), "@echo fake\r\n").unwrap();
+        }
+        let path_sep = if cfg!(windows) { ";" } else { ":" };
+        let path_env = format!("{}{path_sep}{}", fb.to_string_lossy(), std::env::var("PATH").unwrap_or_default());
+        let run_env = |script: &str, extra: &[(&str, Option<&str>)]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_flash-sh"));
+            cmd.args(["-c", script])
+                .current_dir(&w.0)
+                .env_remove("FLASH_SH_APPLET")
+                .env_remove("FLASH_SH_NO_APPLETS")
+                .env_remove("FLASH_SH_SELF_SH")
+                .env_remove("FLASH_SH_JQ")
+                .env("PATH", &path_env);
+            for (k, v) in extra {
+                match v {
+                    Some(val) => { cmd.env(k, val); }
+                    None => { cmd.env_remove(k); }
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "script failed: {}\nstderr: {}", script, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Default: awk applet listed before PATH awk; jq PATH listed first (path_first)
+        let s1 = run_env(
+            r#"
+ta_awk=$(type -a awk)
+echo "awk_first=$(printf '%s\n' "$ta_awk" | head -n1)"
+echo "awk_has_path=$(printf '%s\n' "$ta_awk" | grep -c fakebin/awk)"
+wa_awk=$(which -a awk)
+echo "wawk_first=$(printf '%s\n' "$wa_awk" | head -n1)"
+echo "wawk_has_path=$(printf '%s\n' "$wa_awk" | grep -c fakebin/awk)"
+ta_jq=$(type -a jq)
+echo "jq_def_first_is_path=$(printf '%s\n' "$ta_jq" | head -n1 | grep -c fakebin/jq)"
+"#,
+            &[],
+        );
+        assert_eq!(
+            s1,
+            concat!(
+                "awk_first=awk is a flash-sh applet (built-in coreutils)\n",
+                "awk_has_path=1\n",
+                "wawk_first=awk\n",
+                "wawk_has_path=1\n",
+                "jq_def_first_is_path=1\n",
+            )
+        );
+
+        // FLASH_SH_SELF_SH=1: self-shell listed before PATH bash
+        let s2 = run_env(
+            r#"
+ta_bash=$(type -a bash)
+echo "bash_first_is_self=$(printf '%s\n' "$ta_bash" | head -n1 | grep -ci flash-sh)"
+echo "bash_has_path=$(printf '%s\n' "$ta_bash" | grep -c fakebin/bash)"
+"#,
+            &[("FLASH_SH_SELF_SH", Some("1"))],
+        );
+        assert_eq!(s2, "bash_first_is_self=1\nbash_has_path=1\n");
+
+        // FLASH_SH_SELF_SH=0: PATH bash listed first (no self-shell)
+        let s3 = run_env(
+            r#"type -a bash | head -n1 | grep -c fakebin/bash"#,
+            &[("FLASH_SH_SELF_SH", Some("0"))],
+        );
+        assert_eq!(s3, "1\n");
+
+        // FLASH_SH_JQ=builtin: jq applet listed before PATH jq
+        let s4 = run_env(
+            r#"
+ta_jq=$(type -a jq)
+echo "jq_bi_first=$(printf '%s\n' "$ta_jq" | head -n1)"
+echo "jq_bi_has_path=$(printf '%s\n' "$ta_jq" | grep -c fakebin/jq)"
+"#,
+            &[("FLASH_SH_JQ", Some("builtin"))],
+        );
+        assert_eq!(s4, "jq_bi_first=jq is a flash-sh applet (built-in coreutils)\njq_bi_has_path=1\n");
+
+        // FLASH_SH_NO_APPLETS=1: PATH awk listed first (no applet)
+        let s5 = run_env(
+            r#"type -a awk | head -n1 | grep -c fakebin/awk"#,
+            &[("FLASH_SH_NO_APPLETS", Some("1"))],
+        );
+        assert_eq!(s5, "1\n");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn issue_30_windows_regressions() {
+    let w = Work::new();
+
+    // 6A. cp /dev/null, cp file /dev/null, and test / [[ on /dev/null, /dev/zero, /dev/urandom, /dev/fd/N
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p devnull_test && cd devnull_test
+cp /dev/null empty_dst; echo "cp_from_null=$? size=$(wc -c < empty_dst)"
+echo hello > src
+cp src /dev/null; echo "cp_to_null=$?"
+cp missing_file /dev/null 2>/dev/null; echo "cp_missing_null=$?"
+
+# Sibling audit: test / [[ unary predicates on /dev/* and /dev/fd/N on Windows
+for dev in /dev/null /dev/zero /dev/urandom; do
+  [ -e "$dev" ] && [ -c "$dev" ] && [ -r "$dev" ] && [ -w "$dev" ] && [ ! -f "$dev" ] && [ ! -d "$dev" ]
+  echo "test_${dev##*/}=$?"
+  [[ -e "$dev" && -c "$dev" && -r "$dev" && -w "$dev" && ! -f "$dev" ]]
+  echo "cond_${dev##*/}=$?"
+done
+[ -e /dev/stdin ] && [ -r /dev/stdin ]; echo "stdin_ok=$?"
+[ -e /dev/stdout ] && [ -w /dev/stdout ]; echo "stdout_ok=$?"
+[ -e /dev/stderr ] && [ -w /dev/stderr ]; echo "stderr_ok=$?"
+exec 3< src
+[ -e /dev/fd/3 ] && [ -f /dev/fd/3 ] && [ -r /dev/fd/3 ] && [ -s /dev/fd/3 ]; echo "fd3_open=$?"
+exec 3<&-
+[ -e /dev/fd/3 ]; echo "fd3_closed=$?"
+"#,
+        ],
+        0,
+        concat!(
+            "cp_from_null=0 size=0\n",
+            "cp_to_null=0\n",
+            "cp_missing_null=1\n",
+            "test_null=0\n",
+            "cond_null=0\n",
+            "test_zero=0\n",
+            "cond_zero=0\n",
+            "test_urandom=0\n",
+            "cond_urandom=0\n",
+            "stdin_ok=0\n",
+            "stdout_ok=0\n",
+            "stderr_ok=0\n",
+            "fd3_open=0\n",
+            "fd3_closed=1\n",
+        ),
+    );
+
+    // 6B. Case-only directory rename (empty and non-empty) on Windows
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p case_test && cd case_test
+mkdir readme
+mv readme README; echo "mv_empty=$?"
+ls -1
+mkdir -p nonemp && echo hello > nonemp/f
+mv nonemp NONEMP; echo "mv_nonemp=$?"
+ls -1
+cat NONEMP/f
+"#,
+        ],
+        0,
+        concat!(
+            "mv_empty=0\n",
+            "README\n",
+            "mv_nonemp=0\n",
+            "NONEMP\n",
+            "README\n",
+            "hello\n",
+        ),
+    );
+
+    // 8. Windows trailing space / trailing dot filenames must never alias or clobber stripped names
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir -p trail_test && cd trail_test
+echo keep > a
+rm 'a ' 2>/dev/null; echo "rm_sp_missing=$?"
+rm a. 2>/dev/null; echo "rm_dot_missing=$?"
+echo "a_after_missing=$(cat a)"
+
+echo spaced > 'a '
+echo dotted > 'a.'
+echo "distinct:$(cat a):$(cat 'a '):$(cat 'a.')"
+rm 'a '; echo "rm_sp_ok=$? a=$(cat a)"
+rm 'a.'; echo "rm_dot_ok=$? a=$(cat a)"
+
+mkdir -p d && echo in_d > d/f
+rm -rf d. 2>/dev/null; echo "rm_rf_ddot=$? df=$(cat d/f)"
+
+# Recursive cp -r, grep -r, and rm -rf on dirs containing trailing-space/dot files
+mkdir -p srcd
+echo keep_src > srcd/a
+echo space_src > 'srcd/a '
+cp -r srcd dstd; echo "cpr=$? da=$(cat dstd/a) dasp=$(cat 'dstd/a ')"
+grep -r space_src dstd >/dev/null; echo "grepr=$?"
+rm -rf srcd dstd; echo "rm_rf_dirs=$? exists=$([ -e srcd ] || [ -e dstd ] && echo y || echo n)"
+"#,
+        ],
+        0,
+        concat!(
+            "rm_sp_missing=1\n",
+            "rm_dot_missing=1\n",
+            "a_after_missing=keep\n",
+            "distinct:keep:spaced:dotted\n",
+            "rm_sp_ok=0 a=keep\n",
+            "rm_dot_ok=0 a=keep\n",
+            "rm_rf_ddot=0 df=in_d\n",
+            "cpr=0 da=keep_src dasp=space_src\n",
+            "grepr=0\n",
+            "rm_rf_dirs=0 exists=n\n",
+        ),
+    );
+
+    // 7C. ls -l displays forward-slash symlink targets on Windows (when symlink privilege is held)
+    let probe = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["-c", "mkdir -p lsl_test/sub && echo hi > lsl_test/file && ln -s ../file lsl_test/sub/link"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    if probe.status.success() {
+        let out = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+            .args(["-c", "ls -l lsl_test/sub/link"])
+            .env_remove("FLASH_SH_APPLET")
+            .current_dir(&w.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("-> ../file"), "expected forward-slash symlink target in ls -l, got: {s}");
+        assert!(!s.contains("..\\file"), "unexpected backslash in ls -l symlink target: {s}");
     }
 }

@@ -1021,6 +1021,16 @@ fn visit(
                 }
                 nat_buf.push_str(&ch.name);
                 let mut child_info = EntryMeta { ft: ch.ft, meta: ch.meta };
+                #[cfg(windows)]
+                if ch.name != "." && ch.name != ".." && ch.name.ends_with([' ', '.']) && !nat_buf.starts_with(r"\\?\") {
+                    let mut vbuf = crate::path::win_verbatim_if_trailing(PathBuf::from(nat_buf.as_str()))
+                        .to_string_lossy()
+                        .into_owned();
+                    visit(root, disp_buf, &mut vbuf, depth + 1, &mut child_info, e, p, ctx);
+                } else {
+                    visit(root, disp_buf, nat_buf, depth + 1, &mut child_info, e, p, ctx);
+                }
+                #[cfg(not(windows))]
                 visit(root, disp_buf, nat_buf, depth + 1, &mut child_info, e, p, ctx);
                 disp_buf.truncate(dlen);
                 nat_buf.truncate(nlen);

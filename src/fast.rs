@@ -160,8 +160,8 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "mkdir" => Some(fs_ops::mkdir(args, io, cwd)),
         "rm" => Some(fs_ops::rm(args, io, cwd)),
         "rmdir" => Some(fs_ops::rmdir(args, io, cwd)),
-        "cp" => Some(fs_ops::cp(args, io, cwd)),
-        "mv" => Some(fs_ops::mv(args, io, cwd)),
+        "cp" => Some(fs_ops::cp_with_ctx(args, io, cwd, tz)),
+        "mv" => Some(fs_ops::mv_with_ctx(args, io, cwd, tz)),
         "touch" => Some(fs_ops::touch_with_tz(args, io, cwd, tz)),
         "ls" => Some(fs_ops::ls_with_ctx(args, io, cwd, tz)),
         "ln" => Some(fs_ops::ln(args, io, cwd)),
@@ -288,6 +288,11 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
         "basename" | "dirname" => {
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
             if posix { Some("P".to_string()) } else { None }
+        }
+        "cp" | "mv" => {
+            let vc = sh.get_exported("VERSION_CONTROL", temps).unwrap_or_default();
+            let suf = sh.get_exported("SIMPLE_BACKUP_SUFFIX", temps).unwrap_or_default();
+            Some(format!("{}\0{}", vc, suf))
         }
         "nproc" => {
             let num = sh.get_exported("OMP_NUM_THREADS", temps).unwrap_or_default();

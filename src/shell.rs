@@ -897,8 +897,7 @@ impl CallFrame {
 #[derive(Clone, Default)]
 pub struct RareShell {
     pub bash_command: String,
-    pub persist_fds: Vec<(usize, Fd)>,
-    pub exec_ops: Vec<(u32, usize, Option<Fd>)>,
+    pub temp_saved: Vec<(usize, Option<Fd>)>,
     pub pipe_outsubs: Vec<u32>,
     pub dir_stack: Vec<PathBuf>,
     pub subshell_traps: HashMap<String, String>,
@@ -963,16 +962,9 @@ pub struct Shell {
     pub pos_replaced: bool,
     /// True if the current function frame declared a local `OPTIND` (to restore `getopts_sub`).
     pub optind_local: bool,
-    /// Bitmask of fds (0..63) closed by `m>&n-` / `m<&n-` moves that must stay closed.
-    pub moved_closed: u64,
     /// Bumped whenever `trap` sets or clears DEBUG (so functions know whether DEBUG was modified).
     pub trap_debug_gen: u32,
     pub trap_err_gen: u32,
-    pub persist_ver: u32,
-    pub exec_ver: u32,
-    /// Fast-path dirty bits checked once per statement in `run_program`:
-    /// bit 1 = persist_fds active, bit 2 = moved_closed != 0.
-    pub io_dirty: u8,
     /// Recursion guard for subscripted nameref resolution (separate from `${!x}` read-only `arith_ro`).
     pub nref_depth: u8,
     /// True while top of `self.locals` is a temporary prefix-assignment frame (`K=v cmd`).
@@ -985,7 +977,9 @@ pub struct Shell {
     pub has_funcnest: bool,
     /// Cached flag: true when global `PIPESTATUS` is a plain `[0]` array (skips HashMap+BTreeMap checks per command).
     pub pipestatus_zero: bool,
-    /// Infrequently used state ($BASH_COMMAND, persisted `{var}` fds), boxed so `Shell::clone()` stays small & fast.
+    /// Set by `exec_builtin` when a bare `exec` / `command exec` commits persistent redirections.
+    pub bare_exec_persisted: bool,
+    /// Infrequently used state ($BASH_COMMAND, saved temp fds), boxed so `Shell::clone()` stays small & fast.
     pub rare: Option<Box<RareShell>>,
 }
 
@@ -1006,11 +1000,6 @@ fn dev_std_fd(target: &str) -> Option<usize> {
         "/dev/stderr" => Some(2),
         _ => target.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
     }
-}
-
-/// `exec` with only redirections (`exec >(tee log)`, `exec 3> >(cat)`): they stay in force.
-fn is_bare_exec(sc: &SimpleCmd) -> bool {
-    sc.words.len() == 1 && matches!(sc.words[0].parts.as_slice(), [WordPart::Lit(t)] if t == "exec")
 }
 
 /// `sh` and `bash` run this flash-sh. Always on Windows (there is no sh there, and `bash` on
@@ -1092,18 +1081,15 @@ impl Shell {
             umask: crate::umask::process_umask(),
             pos_replaced: false,
             optind_local: false,
-            moved_closed: 0,
             trap_debug_gen: 0,
             trap_err_gen: 0,
-            persist_ver: 0,
-            exec_ver: 0,
-            io_dirty: 0,
             nref_depth: 0,
             temp_frame: false,
             exit_trap_done: false,
             in_file_top: false,
             has_funcnest: false,
             pipestatus_zero: false,
+            bare_exec_persisted: false,
             rare: None,
         };
         let inherited_encoded = INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed);
@@ -2022,138 +2008,40 @@ impl Shell {
 
     // ------------------------------------------------------------ execution
 
-    #[cold]
-    #[inline(never)]
-    fn apply_moved_closed(&mut self, cur: &mut Option<Io>, io: &Io, clear: bool, update_top: bool) {
-        let mut mask = if clear { std::mem::replace(&mut self.moved_closed, 0) } else { self.moved_closed };
-        let io_mut = cur.get_or_insert_with(|| io.clone());
-        while mask != 0 {
-            let fd = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            io_mut.set_fd(fd, None);
-        }
-        if update_top {
-            TOP_IO.with(|t| {
-                if let Some(top) = t.borrow_mut().as_mut() {
-                    *top = io_mut.clone();
-                }
-            });
-        }
+    #[inline]
+    pub fn temp_saved_mark(&self) -> usize {
+        self.rare.as_deref().map_or(0, |r| r.temp_saved.len())
     }
 
-    #[cold]
-    #[inline(never)]
-    fn persist_fd(&mut self, fd: usize, f: Fd) {
-        let fds = &mut self.rare.get_or_insert_with(Default::default).persist_fds;
-        if let Some((_, slot)) = fds.iter_mut().find(|(k, _)| *k == fd) {
-            *slot = f;
-        } else {
-            fds.push((fd, f));
+    #[inline]
+    pub fn apply_temp_redirs(&mut self, redirs: &[Redir], io: &mut Io) -> Result<usize, RedirErr> {
+        let mark = self.temp_saved_mark();
+        if !redirs.is_empty() {
+            self.apply_redirs_in_place(redirs, io, Some(mark))?;
         }
-        self.persist_ver = self.persist_ver.wrapping_add(1);
-        self.io_dirty |= 2;
+        Ok(mark)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn record_exec_fd(&mut self, fd: usize, val: Option<Fd>) {
-        // Flush thread-local OUT_BUF before mutating/closing an exec fd so buffered data is
-        // written to the old descriptor and OUT_BUF releases its Arc<File> reference.
+    pub fn restore_temp_redirs(&mut self, mark: usize, io: &mut Io) {
+        let Some(r) = self.rare.as_deref_mut() else { return };
+        if r.temp_saved.len() <= mark {
+            return;
+        }
         flush_out();
-        self.exec_ver = self.exec_ver.wrapping_add(1);
-        let seq = self.exec_ver;
-        let r = self.rare.get_or_insert_with(Default::default);
-        r.exec_ops.retain(|(_, k, _)| *k != fd);
-        r.exec_ops.push((seq, fd, val.clone()));
-        if val.is_none() {
-            r.persist_fds.retain(|(k, _)| *k != fd);
-            if r.persist_fds.is_empty() {
-                self.io_dirty &= !2;
-            }
-        } else if let Some(ref f) = val {
-            if let Some((_, slot)) = r.persist_fds.iter_mut().find(|(k, _)| *k == fd) {
-                *slot = f.clone();
-            }
-        }
-        TOP_IO.with(|t| {
-            if let Some(top) = t.borrow_mut().as_mut() {
-                top.set_fd(fd, val);
-            }
-        });
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn apply_exec_ops(&self, cur: &mut Option<Io>, io: &Io, ever: &mut u32) {
-        if self.exec_ver == *ever {
-            return;
-        }
-        let Some(r) = self.rare.as_deref() else {
-            *ever = self.exec_ver;
-            return;
-        };
-        let prev = *ever;
-        for (seq, fd, val) in &r.exec_ops {
-            let diff = seq.wrapping_sub(prev);
-            if diff > 0 && diff < (u32::MAX / 2) {
-                let io_mut = cur.get_or_insert_with(|| io.clone());
-                io_mut.set_fd(*fd, val.clone());
-            }
-        }
-        *ever = self.exec_ver;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sync_program_io(&mut self, cur: &mut Option<Io>, io: &Io, pver: &mut u32, ever: &mut u32) {
-        if self.exec_ver != *ever {
-            self.apply_exec_ops(cur, io, ever);
-        }
-        if self.persist_ver != *pver {
-            self.apply_persist_fds(cur, io, true);
-            *pver = self.persist_ver;
-        }
-        if self.moved_closed != 0 {
-            self.apply_moved_closed(cur, io, true, true);
-            self.io_dirty &= !4;
+        for (fd, prev) in r.temp_saved.drain(mark..).rev() {
+            io.set_fd(fd, prev);
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn apply_persist_fds(&self, cur: &mut Option<Io>, io: &Io, update_top: bool) {
-        let Some(r) = self.rare.as_deref() else { return };
-        let io_mut = cur.get_or_insert_with(|| io.clone());
-        for (fd, f) in &r.persist_fds {
-            io_mut.set_fd(*fd, Some(f.clone()));
-        }
-        if update_top {
-            TOP_IO.with(|t| {
-                if let Some(top) = t.borrow_mut().as_mut() {
-                    for (fd, f) in &r.persist_fds {
-                        top.set_fd(*fd, Some(f.clone()));
-                    }
-                }
-            });
-        }
-    }
-
-    pub fn run_program(&mut self, prog: &Program, io: &Io) -> R<i32> {
+    pub fn run_program(&mut self, prog: &Program, io: &mut Io) -> R<i32> {
         let mut st = self.status;
-        let mut cur: Option<Io> = None;
-        let mut pver = self.persist_ver;
-        let mut ever = self.exec_ver;
         for item in &prog.items {
-            let io_now = cur.as_ref().unwrap_or(io);
             if item.background {
-                st = self.run_background(&item.cmd, io_now);
+                st = self.run_background(&item.cmd, io);
             } else {
-                st = self.run_andor(&item.cmd, io_now)?;
+                st = self.run_andor(&item.cmd, io)?;
             }
             self.status = st;
-            if self.exec_ver != ever || self.io_dirty != 0 {
-                self.sync_program_io(&mut cur, io, &mut pver, &mut ever);
-            }
         }
         Ok(st)
     }
@@ -2173,10 +2061,7 @@ impl Shell {
     fn run_top_line(
         &mut self,
         items: &[ListItem],
-        io: &Io,
-        cur: &mut Option<Io>,
-        pver: &mut u32,
-        ever: &mut u32,
+        io: &mut Io,
         file_top: bool,
         st: &mut i32,
     ) -> R<()> {
@@ -2184,19 +2069,15 @@ impl Shell {
             if self.opts.noexec {
                 break;
             }
-            let io_now = cur.as_ref().unwrap_or(io);
             let res = if item.background {
-                Ok(self.run_background(&item.cmd, io_now))
+                Ok(self.run_background(&item.cmd, io))
             } else {
-                self.run_andor(&item.cmd, io_now)
+                self.run_andor(&item.cmd, io)
             };
             match res {
                 Ok(s) => {
                     *st = s;
                     self.status = s;
-                    if self.exec_ver != *ever || self.io_dirty != 0 {
-                        self.sync_program_io(cur, io, pver, ever);
-                    }
                 }
                 Err(Flow::CmdAbort(s)) => {
                     *st = s;
@@ -2240,7 +2121,7 @@ impl Shell {
     pub fn run_source_incremental(
         &mut self,
         src: &str,
-        io: &Io,
+        io: &mut Io,
         file_top: bool,
         exit_on_syntax: bool,
         err_prefix: Option<&str>,
@@ -2270,9 +2151,6 @@ impl Shell {
         }
         let mut st = self.status;
         let mut ran_any = false;
-        let mut cur: Option<Io> = None;
-        let mut pver = self.persist_ver;
-        let mut ever = self.exec_ver;
         let mut parser = crate::parser::Parser::new(src);
         let out: R<i32> = (|| {
             loop {
@@ -2281,40 +2159,37 @@ impl Shell {
                     Ok(Some(items)) => {
                         let warns = parser.take_warnings();
                         if !warns.is_empty() {
-                            let io_now = cur.as_ref().unwrap_or(io);
-                            self.emit_parse_warnings(warns, io_now);
+                            self.emit_parse_warnings(warns, io);
                         }
                         if !self.opts.noexec {
                             if !items.is_empty() {
                                 ran_any = true;
                             }
-                            self.run_top_line(&items, io, &mut cur, &mut pver, &mut ever, file_top, &mut st)?;
+                            self.run_top_line(&items, io, file_top, &mut st)?;
                         }
                     }
                     Ok(None) => {
                         let warns = parser.take_warnings();
                         if !warns.is_empty() {
-                            let io_now = cur.as_ref().unwrap_or(io);
-                            self.emit_parse_warnings(warns, io_now);
+                            self.emit_parse_warnings(warns, io);
                         }
                         break;
                     }
                     Err(e) => {
                         let warns = parser.take_warnings();
-                        let io_now = cur.as_ref().unwrap_or(io);
                         if !warns.is_empty() {
-                            self.emit_parse_warnings(warns, io_now);
+                            self.emit_parse_warnings(warns, io);
                         }
                         if let Some(pref) = err_prefix {
                             if pref == "eval" {
-                                self.err_kv(io_now, "eval", &e.msg);
+                                self.err_kv(io, "eval", &e.msg);
                             } else {
-                                self.errf(io_now, format_args!("{}: line {}: {}", pref, e.line, e.msg));
+                                self.errf(io, format_args!("{}: line {}: {}", pref, e.line, e.msg));
                             }
                         } else {
                             let saved = self.line;
                             self.line = e.line;
-                            self.errmsg(io_now, &e.msg);
+                            self.errmsg(io, &e.msg);
                             self.line = saved;
                         }
                         return if exit_on_syntax { Err(Flow::Exit(2)) } else { Ok(2) };
@@ -2334,21 +2209,17 @@ impl Shell {
 
     /// Read and execute commands line-by-line from stdin (`-s` / bare `flash-sh`), leaving
     /// unread stdin lines available to commands like `read` executed by the script.
-    pub fn run_stdin_stream(&mut self, io: &Io) -> R<i32> {
+    pub fn run_stdin_stream(&mut self, io: &mut Io) -> R<i32> {
         let prev_file_top = self.in_file_top;
         self.in_file_top = true;
         let mut st = self.status;
-        let mut cur: Option<Io> = None;
-        let mut pver = self.persist_ver;
-        let mut ever = self.exec_ver;
         let mut pending = String::new();
         let mut start_line = 1usize;
         let mut first_line = true;
         let out: R<i32> = (|| {
             loop {
                 crate::builtins::note_other_reader();
-                let io_now = cur.as_ref().unwrap_or(io);
-                let line_opt = read_one_stdin_line(io_now);
+                let line_opt = read_one_stdin_line(io);
                 let eof = match line_opt {
                     Some(raw) => {
                         let mut s = encode_raw_vec(raw);
@@ -2389,26 +2260,24 @@ impl Shell {
                         continue;
                     }
                     let warns = parser.take_warnings();
-                    let io_w = cur.as_ref().unwrap_or(io);
                     if !warns.is_empty() {
-                        self.emit_parse_warnings(warns, io_w);
+                        self.emit_parse_warnings(warns, io);
                     }
                     let saved = self.line;
                     self.line = e.line;
-                    self.errmsg(io_w, &e.msg);
+                    self.errmsg(io, &e.msg);
                     self.line = saved;
                     return Err(Flow::Exit(2));
                 }
                 let warns = parser.take_warnings();
                 if !warns.is_empty() {
-                    let io_w = cur.as_ref().unwrap_or(io);
-                    self.emit_parse_warnings(warns, io_w);
+                    self.emit_parse_warnings(warns, io);
                 }
                 start_line += pending.bytes().filter(|&b| b == b'\n').count();
                 pending.clear();
                 if !self.opts.noexec {
                     for items in &parsed_items {
-                        self.run_top_line(items, io, &mut cur, &mut pver, &mut ever, true, &mut st)?;
+                        self.run_top_line(items, io, true, &mut st)?;
                     }
                 }
                 if eof {
@@ -2422,12 +2291,12 @@ impl Shell {
     }
 
     /// Run a script source string (used by -c, stdin, traps, tests).
-    pub fn run_source(&mut self, src: &str, io: &Io) -> R<i32> {
+    pub fn run_source(&mut self, src: &str, io: &mut Io) -> R<i32> {
         self.run_source_mode(src, io, false)
     }
 
     /// Run a script source string, optionally with script-file top-level recovery semantics.
-    pub fn run_source_mode(&mut self, src: &str, io: &Io, file_top: bool) -> R<i32> {
+    pub fn run_source_mode(&mut self, src: &str, io: &mut Io, file_top: bool) -> R<i32> {
         self.run_source_incremental(src, io, file_top, true, None)
     }
 
@@ -2441,7 +2310,7 @@ impl Shell {
         let mut sub = self.subshell_clone();
         let id = sub.bashpid;
         let ao = Arc::clone(ao);
-        let io2 = io.clone();
+        let mut io2 = io.clone();
         let ctl = Arc::new(crate::jobs::JobCtl::default());
         let ctl2 = ctl.clone();
         // runs alongside this shell: never defer `read`'s hand-back on what it can reach; and
@@ -2451,14 +2320,15 @@ impl Shell {
         let h = std::thread::spawn(move || {
             crate::jobs::set_current(Some(ctl2));
             let _um = crate::umask::scope(sub.umask);
-            TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
-            let st = match sub.run_andor(&ao, &io2) {
+            let st = match sub.run_andor(&ao, &mut io2) {
                 Ok(s) => s,
                 Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                 Err(_) => 0,
             };
             sub.status = st;
-            let st = sub.run_exit_trap(&io2).unwrap_or(st);
+            let st = sub.run_exit_trap(&mut io2).unwrap_or(st);
+            crate::shell::flush_out();
+            sub.finish_procsub_jobs(&mut io2);
             // the job is a subshell: `>(cmd)` it still holds (an `exec >(…)`) end with it
             crate::shell::run_outsubs_since(0, true);
             crate::builtins::settle_read_window();
@@ -2524,37 +2394,23 @@ impl Shell {
         }
     }
 
-    pub fn run_andor(&mut self, ao: &AndOr, io: &Io) -> R<i32> {
+    pub fn run_andor(&mut self, ao: &AndOr, io: &mut Io) -> R<i32> {
         if ao.rest.is_empty() {
             return self.run_pipeline(&ao.first, io);
         }
         self.run_andor_chain(ao, io)
     }
 
-    fn run_andor_chain(&mut self, ao: &AndOr, io: &Io) -> R<i32> {
+    fn run_andor_chain(&mut self, ao: &AndOr, io: &mut Io) -> R<i32> {
         let n = ao.rest.len();
-        let mut pver = self.persist_ver;
-        let mut ever = self.exec_ver;
         let mut st = self.in_cond(|s| s.run_pipeline(&ao.first, io))?;
-        let mut cur: Option<Io> = None;
         for (i, (op, pl)) in ao.rest.iter().enumerate() {
-            if self.exec_ver != ever {
-                self.apply_exec_ops(&mut cur, io, &mut ever);
-            }
-            if self.persist_ver != pver {
-                self.apply_persist_fds(&mut cur, io, false);
-                pver = self.persist_ver;
-            }
-            if self.moved_closed != 0 {
-                self.apply_moved_closed(&mut cur, io, false, false);
-            }
             let go = match op {
                 AndOrOp::And => st == 0,
                 AndOrOp::Or => st != 0,
             };
             if go {
-                let io_now = cur.as_ref().unwrap_or(io);
-                st = if i == n - 1 { self.run_pipeline(pl, io_now)? } else { self.in_cond(|s| s.run_pipeline(pl, io_now))? };
+                st = if i == n - 1 { self.run_pipeline(pl, io)? } else { self.in_cond(|s| s.run_pipeline(pl, io))? };
             }
             self.status = st;
         }
@@ -2570,7 +2426,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn run_timed_pipeline(&mut self, pl: &Pipeline, posix: bool, io: &Io) -> R<i32> {
+    fn run_timed_pipeline(&mut self, pl: &Pipeline, posix: bool, io: &mut Io) -> R<i32> {
         let t0 = std::time::Instant::now();
         let c0 = cpu_times();
         let r = self.run_pipeline_body(pl.negate, &pl.cmds, io);
@@ -2589,7 +2445,7 @@ impl Shell {
         r
     }
 
-    pub fn run_pipeline(&mut self, pl: &Pipeline, io: &Io) -> R<i32> {
+    pub fn run_pipeline(&mut self, pl: &Pipeline, io: &mut Io) -> R<i32> {
         if let Some(posix) = pl.time {
             return self.run_timed_pipeline(pl, posix, io);
         }
@@ -2597,7 +2453,7 @@ impl Shell {
     }
 
     #[inline(always)]
-    fn run_pipeline_body(&mut self, negate: bool, cmds: &[Arc<Command>], io: &Io) -> R<i32> {
+    fn run_pipeline_body(&mut self, negate: bool, cmds: &[Arc<Command>], io: &mut Io) -> R<i32> {
         if cmds.is_empty() {
             self.set_pipestatus(&[0]);
             let st = if negate { 1 } else { 0 };
@@ -2928,7 +2784,7 @@ impl Shell {
         None
     }
 
-    fn run_multi_pipeline(&mut self, negate: bool, cmds: &[Arc<Command>], io: &Io) -> (i32, Vec<i32>, Option<Flow>) {
+    fn run_multi_pipeline(&mut self, negate: bool, cmds: &[Arc<Command>], io: &mut Io) -> (i32, Vec<i32>, Option<Flow>) {
         enum StageWait {
             Thread(std::thread::JoinHandle<i32>),
             Done(i32),
@@ -2948,6 +2804,33 @@ impl Shell {
         let mut last_flow: Option<Flow> = None;
         let mut next_in: Option<Fd> = io.fds[0].clone();
         for (i, cmd) in cmds.iter().enumerate() {
+            if i == n - 1 && lastpipe {
+                // shopt -s lastpipe: the last command runs in this shell (`... | read x` keeps x)
+                // as a full single-stage command (sets PIPESTATUS=(st), runs ERR trap, honors set -e).
+                // Under `set -e` with a negated pipeline (`! ... | cmd`), GNU bash suppresses ERR/errexit in the last stage.
+                // Replace only fd 0 in place so `exec >file` inside lastpipe persists directly in `io`.
+                let lp_mark = self.temp_saved_mark();
+                let prev_in = std::mem::replace(&mut io.fds[0], next_in.take());
+                self.rare.get_or_insert_with(Default::default).temp_saved.push((0, prev_in));
+                let r = if negate && self.opts.errexit {
+                    self.in_cond(|s| s.run_pipeline_body(false, std::slice::from_ref(cmd), io))
+                } else {
+                    self.run_pipeline_body(false, std::slice::from_ref(cmd), io)
+                };
+                self.restore_temp_redirs(lp_mark, io);
+                last_here = Some(match r {
+                    Ok(s) => s,
+                    Err(f) => {
+                        let s = match f {
+                            Flow::Exit(s) | Flow::Return(s) | Flow::CmdAbort(s) | Flow::ArithAbort(s) | Flow::IntArith(s) => s,
+                            _ => 0,
+                        };
+                        last_flow = Some(f);
+                        s
+                    }
+                });
+                break;
+            }
             let mut io2 = io.clone();
             io2.fds[0] = next_in.take();
             if i < n - 1 {
@@ -2963,30 +2846,6 @@ impl Shell {
                         return (1, vec![1], None);
                     }
                 }
-            }
-            if i == n - 1 && lastpipe {
-                // shopt -s lastpipe: the last command runs in this shell (`... | read x` keeps x)
-                // as a full single-stage command (sets PIPESTATUS=(st), runs ERR trap, honors set -e).
-                // Under `set -e` with a negated pipeline (`! ... | cmd`), GNU bash suppresses ERR/errexit in the last stage.
-                let r = if negate && self.opts.errexit {
-                    self.in_cond(|s| s.run_pipeline_body(false, std::slice::from_ref(cmd), &io2))
-                } else {
-                    self.run_pipeline_body(false, std::slice::from_ref(cmd), &io2)
-                };
-                flush_out();
-                drop(io2);
-                last_here = Some(match r {
-                    Ok(s) => s,
-                    Err(f) => {
-                        let s = match f {
-                            Flow::Exit(s) | Flow::Return(s) | Flow::CmdAbort(s) | Flow::ArithAbort(s) | Flow::IntArith(s) => s,
-                            _ => 0,
-                        };
-                        last_flow = Some(f);
-                        s
-                    }
-                });
-                break;
             }
             // Fast path: pure stateless in-process applet stages skip cloning `Shell` (env/funcs/traps).
             // The final stage also runs directly on the current thread (avoiding an extra OS thread).
@@ -3032,20 +2891,15 @@ impl Shell {
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
                 let _um = crate::umask::scope(sub.umask);
-                TOP_IO.with(|t| *t.borrow_mut() = Some(io2.clone()));
                 // A `( ... )` stage is already inside the pipeline subshell; do not double-increment BASH_SUBSHELL.
                 let r = if let Command::Compound(Compound::Subshell(p), redirs) = &*cmd {
                     sub.paren_sub = true;
-                    match sub.apply_redirs_cow(redirs, &io2) {
-                        Ok(io3) => {
-                            let r = sub.run_program(p, &io3);
-                            drop(io3);
-                            r
-                        }
+                    match sub.apply_redirs_in_place(redirs, &mut io2, None) {
+                        Ok(()) => sub.run_program(p, &mut io2),
                         Err(e) => sub.redir_errmsg(&io2, e),
                     }
                 } else {
-                    sub.run_command(&cmd, &io2)
+                    sub.run_command(&cmd, &mut io2)
                 };
                 let st = match r {
                     Ok(s) => s,
@@ -3054,7 +2908,9 @@ impl Shell {
                 };
                 // the stage is a subshell: an EXIT trap set inside it runs when it ends
                 sub.status = st;
-                let st = sub.run_exit_trap(&io2).unwrap_or(st);
+                let st = sub.run_exit_trap(&mut io2).unwrap_or(st);
+                crate::shell::flush_out();
+                sub.finish_procsub_jobs(&mut io2);
                 // and so do the `>(cmd)` it still has (an `exec >(…)` in it)
                 crate::shell::run_outsubs_since(0, true);
                 crate::builtins::settle_read_window();
@@ -3082,13 +2938,13 @@ impl Shell {
         (st, statuses, last_flow)
     }
 
-    fn run_command(&mut self, cmd: &Command, io: &Io) -> R<i32> {
+    fn run_command(&mut self, cmd: &Command, io: &mut Io) -> R<i32> {
         self.run_stage(cmd, io).map(|(st, _)| st)
     }
 
     /// A group forwards the status of its last list, whose ERR / -e rules have
     /// already run. A failure opening the group's redirects is a new error.
-    fn run_stage(&mut self, cmd: &Command, io: &Io) -> R<(i32, bool)> {
+    fn run_stage(&mut self, cmd: &Command, io: &mut Io) -> R<(i32, bool)> {
         if let Some(sig) = crate::jobs::cancelled() {
             return Err(Flow::Exit(128 + sig));
         }
@@ -3103,7 +2959,23 @@ impl Shell {
         let pipe_outsub_mark = self.rare.as_deref().map_or(0, |r| r.pipe_outsubs.len());
         let mut handled = false;
         let r = match cmd {
-            Command::Simple(sc) => self.run_simple(sc, io),
+            Command::Simple(sc) => {
+                let prev_bep = std::mem::replace(&mut self.bare_exec_persisted, false);
+                let res = self.run_simple(sc, io);
+                let persisted = std::mem::replace(&mut self.bare_exec_persisted, prev_bep);
+                if persisted {
+                    persist_outsubs_since(mark);
+                    if let Some(rare) = self.rare.as_deref_mut() {
+                        if rare.pipe_outsubs.len() > pipe_outsub_mark {
+                            rare.pipe_outsubs.truncate(pipe_outsub_mark);
+                        }
+                    }
+                } else {
+                    run_outsubs_since(mark, false);
+                    self.reap_pipe_outsubs_since(pipe_outsub_mark);
+                }
+                res
+            }
             Command::FuncDef(name, body, src) => {
                 if self.funcs.get(name).is_some_and(|e| e.readonly) {
                     self.errf(io, format_args!("{}: readonly function", name));
@@ -3124,23 +2996,40 @@ impl Shell {
                 );
                 Ok(0)
             }
-            Command::Compound(c, redirs) => {
-                let saved_moved = self.moved_closed;
-                self.moved_closed = 0;
-                self.io_dirty &= !4;
-                let io2 = match self.apply_redirs_cow(redirs, io) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        self.moved_closed = saved_moved;
-                        if saved_moved != 0 { self.io_dirty |= 4; }
-                        return self.redir_errmsg(io, e).map(|s| (s, false));
+            Command::Compound(Compound::Subshell(p), redirs) => {
+                let mut sub = self.subshell_clone();
+                sub.paren_sub = true;
+                let mut sub_io = io.clone();
+                let res = match sub.apply_redirs_in_place(redirs, &mut sub_io, None) {
+                    Ok(()) => {
+                        let _um = crate::umask::scope(sub.umask);
+                        let r = sub.run_program(p, &mut sub_io);
+                        let st = match r {
+                            Ok(s) => s,
+                            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
+                            Err(_) => 0,
+                        };
+                        sub.status = st;
+                        let st = sub.run_exit_trap(&mut sub_io).unwrap_or(st);
+                        flush_out();
+                        sub.finish_procsub_jobs(&mut sub_io);
+                        Ok(st)
                     }
+                    Err(e) => self.redir_errmsg(io, e),
                 };
-                let my_moved = std::mem::replace(&mut self.moved_closed, 0);
-                self.io_dirty &= !4;
+                // a subshell's own `exec >(…)` ends with it
+                run_outsubs_since(mark, true);
+                self.reap_pipe_outsubs_since(pipe_outsub_mark);
+                res
+            }
+            Command::Compound(c, redirs) => {
+                let redir_mark = match self.apply_temp_redirs(redirs, io) {
+                    Ok(m) => m,
+                    Err(e) => return self.redir_errmsg(io, e).map(|s| (s, false)),
+                };
                 handled = matches!(c, Compound::Brace(_) | Compound::If(..) | Compound::While(..)
                     | Compound::For(..) | Compound::ArithFor(..) | Compound::Case(..));
-                let mut r = self.run_compound(c, &io2);
+                let mut r = self.run_compound(c, io);
                 if !redirs.is_empty()
                     && self.in_file_top
                     && self.subshell == 0
@@ -3150,42 +3039,17 @@ impl Shell {
                 {
                     if let Err(Flow::Exit(s)) = r {
                         self.status = s;
-                        if let Some(code) = self.run_exit_trap(&io2) {
+                        if let Some(code) = self.run_exit_trap(io) {
                             r = Err(Flow::Exit(code));
                         }
                     }
                 }
-                drop(io2);
-                let inner_moved = self.moved_closed;
-                self.moved_closed = if matches!(c, Compound::Subshell(_)) {
-                    saved_moved
-                } else {
-                    saved_moved | my_moved | inner_moved
-                };
-                if self.moved_closed != 0 {
-                    self.io_dirty |= 4;
-                } else {
-                    self.io_dirty &= !4;
-                }
-                // a subshell's own `exec >(…)` ends with it
-                run_outsubs_since(mark, matches!(c, Compound::Subshell(_)));
+                self.restore_temp_redirs(redir_mark, io);
+                run_outsubs_since(mark, false);
                 self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 r
             }
         };
-        if let Command::Simple(sc) = cmd {
-            if is_bare_exec(sc) {
-                persist_outsubs_since(mark);
-                if let Some(rare) = self.rare.as_deref_mut() {
-                    if rare.pipe_outsubs.len() > pipe_outsub_mark {
-                        rare.pipe_outsubs.truncate(pipe_outsub_mark);
-                    }
-                }
-            } else {
-                run_outsubs_since(mark, false);
-                self.reap_pipe_outsubs_since(pipe_outsub_mark);
-            }
-        }
         r.map(|st| (st, handled))
     }
 
@@ -3206,16 +3070,15 @@ impl Shell {
         }
     }
 
-    /// Close shell-owned exec/persist fds and wait for any pending process-substitution jobs
-    /// before process exit so `exec > >(cmd)` drains completely.
-    pub fn finish_procsub_jobs(&mut self) {
+    /// Close shell-owned descriptors and wait for any pending process-substitution jobs
+    /// before shell/subshell exit so `exec > >(cmd)` drains completely.
+    pub fn finish_procsub_jobs(&mut self, io: &mut Io) {
         flush_out();
+        *io = Io::default();
         if let Some(r) = self.rare.as_deref_mut() {
-            r.exec_ops.clear();
-            r.persist_fds.clear();
+            r.temp_saved.clear();
             r.pipe_outsubs.clear();
         }
-        TOP_IO.with(|t| *t.borrow_mut() = None);
         loop {
             let Some(idx) = self.jobs.list.iter().position(|e| e.procsub) else {
                 break;
@@ -3224,45 +3087,35 @@ impl Shell {
         }
     }
 
-    fn run_compound(&mut self, c: &Compound, io: &Io) -> R<i32> {
+    fn run_compound(&mut self, c: &Compound, io: &mut Io) -> R<i32> {
         match c {
             Compound::Brace(p) => self.run_program(p, io),
             Compound::Subshell(p) => {
                 let mut sub = self.subshell_clone();
                 sub.paren_sub = true;
-                let saved_top = TOP_IO.with(|t| t.borrow_mut().replace(io.clone()));
+                let mut sub_io = io.clone();
                 let _um = crate::umask::scope(sub.umask);
-                let r = sub.run_program(p, io);
-                TOP_IO.with(|t| *t.borrow_mut() = saved_top);
+                let r = sub.run_program(p, &mut sub_io);
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                     Err(_) => 0,
                 };
                 sub.status = st;
-                let st = sub.run_exit_trap(io).unwrap_or(st);
+                let st = sub.run_exit_trap(&mut sub_io).unwrap_or(st);
                 flush_out();
+                sub.finish_procsub_jobs(&mut sub_io);
                 Ok(st)
             }
             Compound::If(arms, els) => {
-                let mut cur: Option<Io> = None;
-                let mut ever = self.exec_ver;
                 for (cond, body) in arms {
-                    let io_now = cur.as_ref().unwrap_or(io);
-                    let st = self.in_cond(|s| s.run_program(cond, io_now))?;
-                    if self.exec_ver != ever {
-                        self.apply_exec_ops(&mut cur, io, &mut ever);
-                    }
+                    let st = self.in_cond(|s| s.run_program(cond, io))?;
                     if st == 0 {
-                        let io_body = cur.as_ref().unwrap_or(io);
-                        return self.run_program(body, io_body);
+                        return self.run_program(body, io);
                     }
                 }
                 match els {
-                    Some(b) => {
-                        let io_els = cur.as_ref().unwrap_or(io);
-                        self.run_program(b, io_els)
-                    }
+                    Some(b) => self.run_program(b, io),
                     None => Ok(0),
                 }
             }
@@ -3272,32 +3125,20 @@ impl Shell {
                     && !self.opts.xtrace
                     && !self.opts.errexit
                     && !self.has_nref
-                    && self.io_dirty == 0
                 {
                     if let Some(res) = self.try_eval_while_read(cond, body, io) {
                         return res;
                     }
                 }
                 let mut st = 0;
-                let mut cur: Option<Io> = None;
-                let mut ever = self.exec_ver;
                 self.loop_depth += 1;
                 let r = (|| -> R<i32> {
                     loop {
-                        let io_c = cur.as_ref().unwrap_or(io);
-                        let c = self.in_cond(|s| s.run_program(cond, io_c))?;
-                        if self.exec_ver != ever {
-                            self.apply_exec_ops(&mut cur, io, &mut ever);
-                        }
+                        let c = self.in_cond(|s| s.run_program(cond, io))?;
                         if (c == 0) == *until {
                             break;
                         }
-                        let io_b = cur.as_ref().unwrap_or(io);
-                        let br = self.run_program(body, io_b);
-                        if self.exec_ver != ever {
-                            self.apply_exec_ops(&mut cur, io, &mut ever);
-                        }
-                        match br {
+                        match self.run_program(body, io) {
                             Ok(s) => st = s,
                             Err(Flow::Break(n)) => {
                                 if n > 1 {
@@ -3370,7 +3211,7 @@ impl Shell {
     /// draining complete `\n`-terminated lines directly from `READ_WIN` chunks with
     /// zero per-line AST dispatch, zero TLS/atomic overhead, and register-file arithmetic.
     #[inline(never)]
-    fn try_eval_while_read(&mut self, cond: &Program, body: &Program, io: &Io) -> Option<R<i32>> {
+    fn try_eval_while_read(&mut self, cond: &Program, body: &Program, io: &mut Io) -> Option<R<i32>> {
         if cond.items.len() != 1 || cond.items[0].background || !cond.items[0].cmd.rest.is_empty() {
             return None;
         }
@@ -3533,8 +3374,7 @@ impl Shell {
                     && !self.has_nref
                     && self.traps.is_empty()
                     && !self.opts.xtrace
-                    && !self.opts.errexit
-                    && self.io_dirty == 0;
+                    && !self.opts.errexit;
                 if reload_ok {
                     for (ri, vname) in rl.vars.iter().enumerate().skip(1) {
                         if reg_is_rvar[ri] {
@@ -3956,7 +3796,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn run_for(&mut self, var: &str, items: &Option<Vec<Word>>, body: &Program, io: &Io) -> R<i32> {
+    fn run_for(&mut self, var: &str, items: &Option<Vec<Word>>, body: &Program, io: &mut Io) -> R<i32> {
         // Bash validates the `for` variable name at execution time (not parse time),
         // before expanding the word list.
         let valid_ident = {
@@ -4087,16 +3927,13 @@ impl Shell {
                 }
                 return Ok(st);
             }
-            let mut cur: Option<Io> = None;
-            let mut ever = self.exec_ver;
             for it in list {
-                let io_now = cur.as_ref().unwrap_or(io);
                 if let Err(e) = self.set_var(var, it) {
-                    self.errmsg(io_now, &e);
+                    self.errmsg(io, &e);
                     return Ok(1);
                 }
                 if !self.traps.is_empty() {
-                    match self.maybe_debug_cmd(|| format!("for {} in ...", var), io_now)? {
+                    match self.maybe_debug_cmd(|| format!("for {} in ...", var), io)? {
                         Some(Ok(true)) => continue,
                         Some(Err(Flow::Break(n))) => {
                             if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4111,11 +3948,7 @@ impl Shell {
                         _ => {}
                     }
                 }
-                let br = self.run_program(body, io_now);
-                if self.exec_ver != ever {
-                    self.apply_exec_ops(&mut cur, io, &mut ever);
-                }
-                match br {
+                match self.run_program(body, io) {
                     Ok(s) => st = s,
                     Err(Flow::Break(n)) => {
                         if n > 1 {
@@ -4153,7 +3986,6 @@ impl Shell {
             || self.opts.allexport
             || self.has_nref
             || !self.traps.is_empty()
-            || self.io_dirty != 0
         {
             return None;
         }
@@ -4335,7 +4167,6 @@ impl Shell {
             || self.opts.allexport
             || self.has_nref
             || !self.traps.is_empty()
-            || self.io_dirty != 0
         {
             return None;
         }
@@ -4491,12 +4322,11 @@ impl Shell {
         cond: &Word,
         step: &Word,
         body: &Program,
-        io: &Io,
+        io: &mut Io,
     ) -> Option<R<i32>> {
         if self.opts.errexit
             || self.opts.xtrace
             || !self.traps.is_empty()
-            || self.io_dirty != 0
         {
             return None;
         }
@@ -4520,16 +4350,13 @@ impl Shell {
             }
         }
         let mut st = 0i32;
-        let mut cur: Option<Io> = None;
-        let mut ever = self.exec_ver;
         self.loop_depth += 1;
         let res: R<i32> = (|| {
             loop {
-                let io_now = cur.as_ref().unwrap_or(io);
                 let empty = cond.parts.is_empty() || matches!(cond_static, Some((_, None)));
                 if !empty {
                     if !self.traps.is_empty() {
-                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io_now)? {
+                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
                             Some(Ok(true)) => {}
                             Some(Err(Flow::Break(n))) => {
                                 if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4544,15 +4371,15 @@ impl Shell {
                         Some((_, None)) => Some(1),
                         Some((src, Some(e))) => {
                             let r = crate::arith::eval_compiled_cmd(e, src, self);
-                            self.arith_eval_result(r, io_now)?
+                            self.arith_eval_result(r, io)?
                         }
                         None => {
-                            let s = self.expand_nosplit(cond, io_now)?;
+                            let s = self.expand_nosplit(cond, io)?;
                             if s.trim().is_empty() {
                                 Some(1)
                             } else {
                                 let r = crate::arith::eval_cmd(&s, self);
-                                self.arith_eval_result(r, io_now)?
+                                self.arith_eval_result(r, io)?
                             }
                         }
                     };
@@ -4562,12 +4389,12 @@ impl Shell {
                         None => return Ok(1),
                     }
                 }
-                let iter_res = if self.traps.is_empty() && !self.opts.errexit && !self.opts.xtrace && self.io_dirty == 0 {
+                let iter_res = if self.traps.is_empty() && !self.opts.errexit && !self.opts.xtrace {
                     if let Some(sig) = crate::jobs::cancelled() {
                         return Err(Flow::Exit(128 + sig));
                     }
                     if crate::proc::has_pending_signal() {
-                        self.check_pending_signals(io_now)?;
+                        self.check_pending_signals(io)?;
                     }
                     if PIPE_BROKEN.with(|b| b.get()) {
                         return Err(Flow::Exit(141));
@@ -4575,12 +4402,9 @@ impl Shell {
                     let mark = outsub_mark();
                     let pipe_outsub_mark = self.rare.as_deref().map_or(0, |r| r.pipe_outsubs.len());
                     self.line = sc.line;
-                    let r = self.run_simple_inner(sc, io_now);
+                    let r = self.run_simple_inner(sc, io);
                     run_outsubs_since(mark, false);
                     self.reap_pipe_outsubs_since(pipe_outsub_mark);
-                    if self.exec_ver != ever {
-                        self.apply_exec_ops(&mut cur, io, &mut ever);
-                    }
                     match r {
                         Ok(s) => {
                             self.set_pipestatus(&[s]);
@@ -4595,11 +4419,7 @@ impl Shell {
                         Err(e) => Err(e),
                     }
                 } else {
-                    let br = self.run_program(body, io_now);
-                    if self.exec_ver != ever {
-                        self.apply_exec_ops(&mut cur, io, &mut ever);
-                    }
-                    br
+                    self.run_program(body, io)
                 };
                 match iter_res {
                     Ok(s) => st = s,
@@ -4655,7 +4475,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn run_arith_for(&mut self, init: &Word, cond: &Word, step: &Word, body: &Program, line: usize, io: &Io) -> R<i32> {
+    fn run_arith_for(&mut self, init: &Word, cond: &Word, step: &Word, body: &Program, line: usize, io: &mut Io) -> R<i32> {
         self.line = line;
         let mut st = 0;
         if !self.traps.is_empty() && !init.parts.is_empty() {
@@ -4856,14 +4676,11 @@ impl Shell {
                 }
                 return Ok(st);
             }
-            let mut cur: Option<Io> = None;
-            let mut ever = self.exec_ver;
             loop {
-                let io_c = cur.as_ref().unwrap_or(io);
                 let empty = cond.parts.is_empty() || matches!(cond_static, Some((_, None)));
                 if !empty {
                     if !self.traps.is_empty() {
-                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io_c)? {
+                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
                             Some(Ok(true)) => {}
                             Some(Err(Flow::Break(n))) => {
                                 if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4878,15 +4695,15 @@ impl Shell {
                         Some((_, None)) => Some(1),
                         Some((src, Some(e))) => {
                             let r = crate::arith::eval_compiled_cmd(e, src, self);
-                            self.arith_eval_result(r, io_c)?
+                            self.arith_eval_result(r, io)?
                         }
                         None => {
-                            let s = self.expand_nosplit(cond, io_c)?;
+                            let s = self.expand_nosplit(cond, io)?;
                             if s.trim().is_empty() {
                                 Some(1)
                             } else {
                                 let r = crate::arith::eval_cmd(&s, self);
-                                self.arith_eval_result(r, io_c)?
+                                self.arith_eval_result(r, io)?
                             }
                         }
                     };
@@ -4896,15 +4713,7 @@ impl Shell {
                         None => return Ok(1),
                     }
                 }
-                if self.exec_ver != ever {
-                    self.apply_exec_ops(&mut cur, io, &mut ever);
-                }
-                let io_b = cur.as_ref().unwrap_or(io);
-                let br = self.run_program(body, io_b);
-                if self.exec_ver != ever {
-                    self.apply_exec_ops(&mut cur, io, &mut ever);
-                }
-                match br {
+                match self.run_program(body, io) {
                     Ok(s) => st = s,
                     Err(Flow::Break(n)) => {
                         if n > 1 {
@@ -4958,7 +4767,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn run_case(&mut self, word: &Word, arms: &[(Vec<Word>, Program, CaseTerm)], io: &Io) -> R<i32> {
+    fn run_case(&mut self, word: &Word, arms: &[(Vec<Word>, Program, CaseTerm)], io: &mut Io) -> R<i32> {
         if !self.traps.is_empty() {
             match self.maybe_debug_cmd(|| "case ...".to_string(), io)? {
                 Some(Ok(true)) => return Ok(0),
@@ -5035,8 +4844,6 @@ impl Shell {
         let mut i = 0;
         let mut fall = false;
         let mut st = 0;
-        let mut cur: Option<Io> = None;
-        let mut ever = self.exec_ver;
         while i < arms.len() {
             let (pats, body, term) = &arms[i];
             let mut hit = fall;
@@ -5070,7 +4877,6 @@ impl Shell {
                 } else if !self.opts.errexit
                     && !self.opts.xtrace
                     && self.traps.is_empty()
-                    && self.io_dirty == 0
                     && body.items.len() == 1
                     && !body.items[0].background
                     && body.items[0].cmd.rest.is_empty()
@@ -5078,28 +4884,23 @@ impl Shell {
                     && body.items[0].cmd.first.time.is_none()
                     && body.items[0].cmd.first.cmds.len() == 1
                 {
-                    let io_arm = cur.as_ref().unwrap_or(io);
                     if let Command::Compound(Compound::Arith(bw, bline), redirs) = &*body.items[0].cmd.first.cmds[0] {
                         if redirs.is_empty() {
                             self.line = *bline;
-                            st = match self.arith_cmd(bw, io_arm)? {
+                            st = match self.arith_cmd(bw, io)? {
                                 Some(v) if v != 0 => 0,
                                 _ => 1,
                             };
                             self.status = st;
                             self.set_pipestatus(&[st]);
                         } else {
-                            st = self.run_program(body, io_arm)?;
+                            st = self.run_program(body, io)?;
                         }
                     } else {
-                        st = self.run_program(body, io_arm)?;
+                        st = self.run_program(body, io)?;
                     }
                 } else {
-                    let io_arm = cur.as_ref().unwrap_or(io);
-                    st = self.run_program(body, io_arm)?;
-                }
-                if self.exec_ver != ever {
-                    self.apply_exec_ops(&mut cur, io, &mut ever);
+                    st = self.run_program(body, io)?;
                 }
                 match term {
                     CaseTerm::Break => return Ok(st),
@@ -5667,7 +5468,7 @@ impl Shell {
                 if op == "-v" {
                     return Ok(Some(self.var_test_set(&v, io)?));
                 }
-                builtins::test_unary(self, op, &v)
+                builtins::test_unary(self, io, op, &v)
             }
             CondExpr::Binary(op, a, b) => {
                 if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") && !self.has_nref {
@@ -5950,7 +5751,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn maybe_debug_cmd(&mut self, cmd_src: impl FnOnce() -> String, io: &Io) -> R<Option<Result<bool, Flow>>> {
+    fn maybe_debug_cmd(&mut self, cmd_src: impl FnOnce() -> String, io: &mut Io) -> R<Option<Result<bool, Flow>>> {
         if !self.in_trap && self.traps.contains_key("DEBUG") {
             self.rare.get_or_insert_with(Default::default).bash_command = cmd_src();
             match self.run_trap("DEBUG", io) {
@@ -5973,11 +5774,11 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn maybe_debug_simple(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<Result<bool, Flow>>> {
+    fn maybe_debug_simple(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<Option<Result<bool, Flow>>> {
         self.maybe_debug_cmd(|| crate::jobs::simple_cmd_src(sc), io)
     }
 
-    fn run_simple(&mut self, sc: &SimpleCmd, io: &Io) -> R<i32> {
+    fn run_simple(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
         self.line = sc.line;
         let defer_flow = if !self.traps.is_empty() {
             match self.maybe_debug_simple(sc, io)? {
@@ -5997,7 +5798,7 @@ impl Shell {
         r
     }
 
-    fn run_assign_only(&mut self, sc: &SimpleCmd, io: &Io) -> R<i32> {
+    fn run_assign_only(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
         // assignments only (+ redirections). `$?` inside still reads the previous status.
         if !sc.assigns.is_empty() {
             self.last_arg.clear();
@@ -6023,10 +5824,11 @@ impl Shell {
             st = self.status;
         }
         if !sc.redirs.is_empty() {
-            match self.apply_redirs(&sc.redirs, io) {
-                Ok(_) => {}
+            let redir_mark = match self.apply_temp_redirs(&sc.redirs, io) {
+                Ok(m) => m,
                 Err(e) => return self.redir_errmsg(io, e),
-            }
+            };
+            self.restore_temp_redirs(redir_mark, io);
         }
         if self.opts.xtrace && !sc.assigns.is_empty() {
             let mut t = String::new();
@@ -6046,7 +5848,7 @@ impl Shell {
     /// Outlined zero-allocation fast path for `printf -v VAR [--] FMT args...` with plain literals,
     /// scalar variables, `"pre$var"`, and pure `$((...))` expressions.
     #[inline(never)]
-    fn try_fast_printf_v(&mut self, sc: &SimpleCmd, io: &Io) -> R<Option<i32>> {
+    fn try_fast_printf_v(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<Option<i32>> {
         let vname = match sc.words[2].parts.as_slice() {
             [WordPart::SQ(v)] => v.as_str(),
             [WordPart::Lit(v)] if v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => v.as_str(),
@@ -6244,7 +6046,7 @@ impl Shell {
         Ok(None)
     }
 
-    fn run_simple_inner(&mut self, sc: &SimpleCmd, io: &Io) -> R<i32> {
+    fn run_simple_inner(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
         if sc.words.is_empty() {
             return self.run_assign_only(sc, io);
         }
@@ -6325,10 +6127,6 @@ impl Shell {
             let first = self.expand_words(&sc.words[..1], io)?;
             if let Some(name) = first.first().cloned() {
                 if matches!(name.as_str(), "local" | "declare" | "typeset" | "export" | "readonly") && !self.funcs.contains_key(&name) {
-                    let io2 = match self.apply_redirs_cow(&sc.redirs, io) {
-                        Ok(x) => x,
-                        Err(e) => return self.redir_errmsg(io, e),
-                    };
                     let mut dargs = vec![];
                     for (i, w) in sc.words.iter().enumerate().skip(1) {
                         if let Some((_, a)) = sc.decl_assigns.iter().find(|(j, _)| *j == i) {
@@ -6343,16 +6141,35 @@ impl Shell {
                         self.trace(io, &format!("{} ...", name));
                     }
                     let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
-                    if self.opts.posix && builtins::is_special_builtin(&name) {
+                    let redir_mark = match self.apply_temp_redirs(&sc.redirs, io) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let st = self.redir_errmsg(io, e)?;
+                            return if self.opts.posix && builtins::is_special_builtin(&name) {
+                                Err(Flow::Exit(st))
+                            } else {
+                                Ok(st)
+                            };
+                        }
+                    };
+                    let r = if self.opts.posix && builtins::is_special_builtin(&name) {
+                        let mut err_res = None;
                         for (k, v) in temps {
                             if let Err(e) = self.set_var(&k, v) {
-                                self.errmsg(&io2, &e);
-                                return Err(Flow::Exit(1));
+                                self.errmsg(io, &e);
+                                err_res = Some(Err(Flow::Exit(1)));
+                                break;
                             }
                         }
-                        return builtins::declare(self, &name, dargs, &io2);
-                    }
-                    return self.with_temps(temps, |s| builtins::declare(s, &name, dargs, &io2));
+                        match err_res {
+                            Some(e) => e,
+                            None => builtins::declare(self, &name, dargs, io),
+                        }
+                    } else {
+                        self.with_temps(temps, |s| builtins::declare(s, &name, dargs, io))
+                    };
+                    self.restore_temp_redirs(redir_mark, io);
+                    return r;
                 }
             }
         }
@@ -6656,21 +6473,28 @@ impl Shell {
             self.after_builtin(io)?;
             return res;
         }
-        let mut exec_touched: Vec<usize> = Vec::new();
-        let is_exec_bi = is_bi && func_entry.is_none() && (name == "exec" || unix_bin_bi.as_deref() == Some("exec"));
-        let redir_res = if is_exec_bi && !sc.redirs.is_empty() {
-            self.apply_redirs_tracked(&sc.redirs, io, Some(&mut exec_touched)).map(std::borrow::Cow::Owned)
-        } else if func_entry.is_none() && !is_bi && !sc.redirs.is_empty() && redirs_may_mutate(&sc.redirs) {
-            self.subshell_clone().apply_redirs(&sc.redirs, io).map(std::borrow::Cow::Owned)
-        } else {
-            self.apply_redirs_cow(&sc.redirs, io)
-        };
-        let mut io2 = match redir_res {
-            Ok(x) => x,
-            Err(e) => return self.redir_errmsg(io, e),
+        let exec_idx = self.exec_invocation_index(&argv, unix_bin_bi.as_deref());
+        let is_posix_special = self.opts.posix
+            && is_bi
+            && builtins::is_special_builtin(unix_bin_bi.as_deref().unwrap_or(name));
+        if func_entry.is_none() && !is_bi && !sc.redirs.is_empty() && redirs_may_mutate(&sc.redirs) {
+            let mut io2 = match self.subshell_clone().apply_redirs(&sc.redirs, io) {
+                Ok(x) => x,
+                Err(e) => return self.redir_errmsg(io, e),
+            };
+            return self.run_applet_or_external(&mut argv, &temps, &mut io2);
+        }
+        let redir_mark = match self.apply_temp_redirs(&sc.redirs, io) {
+            Ok(m) => m,
+            Err(e) => {
+                let st = self.redir_errmsg(io, e)?;
+                return if is_posix_special { Err(Flow::Exit(st)) } else { Ok(st) };
+            }
         };
         if let Some(entry) = func_entry {
-            return self.with_temps(temps, |s| s.call_function(name, entry, &argv, &io2));
+            let r = self.with_temps(temps, |s| s.call_function(name, entry, &argv, io));
+            self.restore_temp_redirs(redir_mark, io);
+            return r;
         }
         if is_bi {
             if let Some(bi_name) = unix_bin_bi {
@@ -6680,23 +6504,47 @@ impl Shell {
             if !builtins::keeps_read_window(name) {
                 builtins::note_other_reader();
             }
-            if name == "exec" {
-                return self.exec_builtin(&argv, temps, &io2, &exec_touched);
-            }
-            let r = if self.opts.posix && builtins::is_special_builtin(name) {
-                for (k, v) in temps {
-                    if let Err(e) = self.set_var(&k, v) {
-                        self.errmsg(&io2, &e);
-                        return Err(Flow::Exit(1));
+            if let Some(eidx) = exec_idx {
+                if eidx == 0 && self.opts.posix {
+                    for (k, v) in &temps {
+                        if let Err(e) = self.set_var(k, v.clone()) {
+                            self.errmsg(io, &e);
+                            self.restore_temp_redirs(redir_mark, io);
+                            return Err(Flow::Exit(1));
+                        }
                     }
                 }
-                builtins::run(self, &argv, &io2)
+                let r = self.exec_builtin(&argv[eidx..], temps, io, Some(redir_mark));
+                self.restore_temp_redirs(redir_mark, io);
+                return r;
+            }
+            let r = if self.opts.posix && builtins::is_special_builtin(name) {
+                let mut err_res = None;
+                for (k, v) in temps {
+                    if let Err(e) = self.set_var(&k, v) {
+                        self.errmsg(io, &e);
+                        err_res = Some(Err(Flow::Exit(1)));
+                        break;
+                    }
+                }
+                match err_res {
+                    Some(e) => e,
+                    None => builtins::run(self, &argv, io),
+                }
             } else {
-                self.with_temps(temps, |s| builtins::run(s, &argv, &io2))
+                self.with_temps(temps, |s| builtins::run(s, &argv, io))
             };
-            self.after_builtin(&io2)?;
+            self.restore_temp_redirs(redir_mark, io);
+            self.after_builtin(io)?;
             return r;
         }
+        let r = self.run_applet_or_external(&mut argv, &temps, io);
+        self.restore_temp_redirs(redir_mark, io);
+        r
+    }
+
+    fn run_applet_or_external(&mut self, argv: &mut [String], temps: &[(String, String)], io: &mut Io) -> R<i32> {
+        let name = argv[0].as_str();
         // anything from here on (applets, child processes) may read our files: `read`'s window goes
         builtins::note_other_reader();
         // `head -c 16 /dev/urandom` with an applet on Windows (no /dev there): the device file
@@ -6709,7 +6557,7 @@ impl Shell {
                 win_unix_bin_cmd(&name_dec).filter(|c| applets::has(c))
             };
             if let Some(c) = cand {
-                if matches!(self.resolve_command_with_path(name, temp_path(&temps)), Resolved::Applet) {
+                if matches!(self.resolve_command_with_path(name, temp_path(temps)), Resolved::Applet) {
                     Some(c.to_string())
                 } else {
                     None
@@ -6724,6 +6572,7 @@ impl Shell {
                 argv[0] = an.clone();
             }
         }
+        let mut saved_dev0: Option<Option<Fd>> = None;
         if applet && dev_special_enabled() {
             // Only a single device with no explicit stdin operand can use the pipe.
             let mut devices = argv.iter().enumerate().skip(1)
@@ -6731,31 +6580,77 @@ impl Shell {
             if let Some((i, random)) = devices.next() {
                 if devices.next().is_none() && !argv[1..].iter().any(|a| a == "-") {
                     if let Some(f) = dev_pipe(random) {
-                        io2.to_mut().fds[0] = Some(f);
+                        saved_dev0 = Some(io.fds[0].replace(f));
                         argv[i] = "-".into();
                     }
                 }
             }
         }
         let name = argv[0].as_str();
-        if applet && name == "timeout" {
-            return Ok(crate::timeout::run(self, &argv, &temps, &io2));
-        }
-        if applet && crate::fast::enabled()
+        let res = if applet && name == "timeout" {
+            Ok(crate::timeout::run(self, argv, temps, io))
+        } else if applet && crate::fast::enabled()
             && temps.iter().all(|(k, _)| {
                 k.starts_with("LC_")
                     || k == "LANG"
                     || (matches!(name, "date" | "touch" | "ls") && k == "TZ")
                     || (name == "du" && matches!(k.as_str(), "DU_BLOCK_SIZE" | "BLOCK_SIZE" | "BLOCKSIZE"))
+                    || (matches!(name, "cp" | "mv") && matches!(k.as_str(), "SIMPLE_BACKUP_SUFFIX" | "VERSION_CONTROL"))
                     || (matches!(name, "ls" | "basename" | "dirname") && k == "POSIXLY_CORRECT")
             })
         {
             flush_out();
-            if let Some(st) = crate::fast::try_run(self, &argv, &temps, &io2) {
-                return Ok(st);
+            match crate::fast::try_run(self, argv, temps, io) {
+                Some(st) => Ok(st),
+                None => self.run_external(argv, temps, io),
+            }
+        } else {
+            self.run_external(argv, temps, io)
+        };
+        if let Some(orig0) = saved_dev0 {
+            io.fds[0] = orig0;
+        }
+        res
+    }
+
+    /// If `argv` invokes the `exec` builtin directly or through `command [-p]* [--] ...`,
+    /// returns the index of `"exec"` in `argv`. Returns `None` if shadowed by a function,
+    /// disabled, or called via `command -v`/`-V` or invalid options.
+    fn exec_invocation_index(&self, argv: &[String], unix_bin_bi: Option<&str>) -> Option<usize> {
+        if argv.is_empty() {
+            return None;
+        }
+        let name0 = unix_bin_bi.unwrap_or(argv[0].as_str());
+        if name0 == "exec" {
+            return if !self.funcs.contains_key("exec") && self.is_builtin_enabled("exec") {
+                Some(0)
+            } else {
+                None
+            };
+        }
+        if name0 != "command" || self.funcs.contains_key("command") || !self.is_builtin_enabled("command") {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < argv.len() && argv[i] == "command" && self.is_builtin_enabled("command") {
+            i += 1;
+            while i < argv.len() && argv[i].starts_with('-') && argv[i].len() > 1 {
+                let a = argv[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if !a[1..].bytes().all(|b| b == b'p') {
+                    return None;
+                }
+                i += 1;
             }
         }
-        self.run_external(&argv, &temps, &io2)
+        if i < argv.len() && argv[i] == "exec" && self.is_builtin_enabled("exec") {
+            Some(i)
+        } else {
+            None
+        }
     }
 
     fn eval_prefix_assigns(&mut self, assigns: &[Assign], io: &Io) -> R<Vec<(String, String)>> {
@@ -6793,7 +6688,7 @@ impl Shell {
         Ok(temps)
     }
 
-    pub fn exec_builtin(&mut self, argv: &[String], temps: Vec<(String, String)>, io2: &Io, touched_fds: &[usize]) -> R<i32> {
+    pub fn exec_builtin(&mut self, argv: &[String], temps: Vec<(String, String)>, io: &mut Io, persist_mark: Option<usize>) -> R<i32> {
         let mut clear_env = false;
         let mut login_dash = false;
         let mut arg0_override: Option<String> = None;
@@ -6821,7 +6716,7 @@ impl Shell {
                             match argv.get(idx) {
                                 Some(s) => s.clone(),
                                 None => {
-                                    self.errmsg(io2, "exec: -a: option requires an argument");
+                                    self.errmsg(io, "exec: -a: option requires an argument");
                                     return Ok(2);
                                 }
                             }
@@ -6830,7 +6725,7 @@ impl Shell {
                         break;
                     }
                     c => {
-                        self.errf(io2, format_args!("exec: -{}: invalid option", c as char));
+                        self.errf(io, format_args!("exec: -{}: invalid option", c as char));
                         return Ok(2);
                     }
                 }
@@ -6840,17 +6735,22 @@ impl Shell {
         }
         let rest = &argv[idx..];
         if rest.is_empty() {
-            // `exec >file` : record only the descriptors actually mutated by this `exec`'s own
-            // redirections so enclosing temporary redirects (`fn >outer`) never leak out.
-            for &fd in touched_fds {
-                self.record_exec_fd(fd, io2.get_fd(fd).cloned());
+            // Bare `exec` / `command exec`: commit the redirections already applied to `io` by
+            // discarding the rollback entries from `persist_mark`, immediately dropping replaced
+            // `Arc<File>` handles (so pipes/files close before the next command such as `wait`).
+            if let Some(mark) = persist_mark {
+                flush_out();
+                if let Some(r) = self.rare.as_deref_mut() {
+                    r.temp_saved.truncate(mark);
+                }
+                self.bare_exec_persisted = true;
             }
             return Ok(0);
         }
         if !clear_env && arg0_override.is_none() && !login_dash
             && self.is_builtin_enabled(&rest[0]) && matches!(self.resolve_command(&rest[0]), Resolved::NotFound)
         {
-            let st = self.with_temps(temps, |s| builtins::run(s, rest, io2))?;
+            let st = self.with_temps(temps, |s| builtins::run(s, rest, io))?;
             return Err(Flow::Exit(st));
         }
         let eff_arg0 = match (arg0_override, login_dash) {
@@ -6859,7 +6759,7 @@ impl Shell {
             (None, true) => Some(format!("-{}", rest[0])),
             (None, false) => None,
         };
-        let st = self.run_external_opts(rest, &temps, io2, clear_env, eff_arg0.as_deref())?;
+        let st = self.run_external_opts(rest, &temps, io, clear_env, eff_arg0.as_deref())?;
         Err(Flow::Exit(st))
     }
 
@@ -6895,7 +6795,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn finish_func_traps(&mut self, entry_functrace: bool, r: &mut R<i32>, io: &Io) {
+    fn finish_func_traps(&mut self, entry_functrace: bool, r: &mut R<i32>, io: &mut Io) {
         if !self.in_trap
             && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_)))
             && self.traps.contains_key("RETURN")
@@ -6914,7 +6814,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn run_func_with_traps(&mut self, body: &Command, io: &Io) -> R<i32> {
+    fn run_func_with_traps(&mut self, body: &Command, io: &mut Io) -> R<i32> {
         let entry_functrace = self.opts.functrace;
         let entry_errtrace = self.opts.errtrace;
         let (saved_debug, saved_return) = if !entry_functrace {
@@ -6960,7 +6860,7 @@ impl Shell {
         r
     }
 
-    pub fn call_function(&mut self, name: &str, entry: Arc<FuncEntry>, argv: &[String], io: &Io) -> R<i32> {
+    pub fn call_function(&mut self, name: &str, entry: Arc<FuncEntry>, argv: &[String], io: &mut Io) -> R<i32> {
         let mut pos = POS_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
         let src = &argv[1..];
         let reuse = pos.len().min(src.len());
@@ -6976,7 +6876,7 @@ impl Shell {
         self.call_function_owned(name, entry, pos, io)
     }
 
-    pub fn call_function_owned(&mut self, name: &str, entry: Arc<FuncEntry>, pos: Vec<String>, io: &Io) -> R<i32> {
+    pub fn call_function_owned(&mut self, name: &str, entry: Arc<FuncEntry>, pos: Vec<String>, io: &mut Io) -> R<i32> {
         let user_limit = if self.has_funcnest {
             self.lookup("FUNCNEST").and_then(|v| match &v.val {
                 Value::Int(n) if !v.unset => Some(*n as usize).filter(|_| *n > 0),
@@ -7005,8 +6905,8 @@ impl Shell {
         let outer_opts = self.local_opts.take();
         let r = if self.traps.is_empty() {
             let entry_ft = self.opts.functrace;
-            // Fast path for single-statement `{ cmd; }` function bodies when no traps/errexit/xtrace/io_dirty.
-            let mut r = if !self.opts.errexit && !self.opts.xtrace && self.io_dirty == 0 {
+            // Fast path for single-statement `{ cmd; }` function bodies when no traps/errexit/xtrace.
+            let mut r = if !self.opts.errexit && !self.opts.xtrace {
                 if let Command::Compound(Compound::Brace(prog), redirs) = &*entry.body {
                     if redirs.is_empty()
                         && prog.items.len() == 1
@@ -7348,7 +7248,7 @@ impl Shell {
         Ok(cmd)
     }
 
-    pub fn run_external(&mut self, argv: &[String], temps: &[(String, String)], io: &Io) -> R<i32> {
+    pub fn run_external(&mut self, argv: &[String], temps: &[(String, String)], io: &mut Io) -> R<i32> {
         self.run_external_opts(argv, temps, io, false, None)
     }
 
@@ -7356,7 +7256,7 @@ impl Shell {
         &mut self,
         argv: &[String],
         temps: &[(String, String)],
-        io: &Io,
+        io: &mut Io,
         clear_env: bool,
         arg0_override: Option<&str>,
     ) -> R<i32> {
@@ -7440,36 +7340,32 @@ impl Shell {
 
     // ---------------------------------------------------------- redirections
 
-    /// Like apply_redirs, but without redirections hands back the caller's Io itself: cloning
-    /// it costs an atomic increment + decrement per open fd, on every command.
-    pub fn apply_redirs_cow<'a>(&mut self, redirs: &[Redir], io: &'a Io) -> Result<std::borrow::Cow<'a, Io>, RedirErr> {
-        if redirs.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(io));
-        }
-        self.apply_redirs(redirs, io).map(std::borrow::Cow::Owned)
-    }
-
     pub fn apply_redirs(&mut self, redirs: &[Redir], io: &Io) -> Result<Io, RedirErr> {
-        self.apply_redirs_tracked(redirs, io, None)
+        let mut out = io.clone();
+        self.apply_redirs_in_place(redirs, &mut out, None)?;
+        Ok(out)
     }
 
-    pub fn apply_redirs_tracked(&mut self, redirs: &[Redir], io: &Io, mut touched: Option<&mut Vec<usize>>) -> Result<Io, RedirErr> {
-        if redirs.is_empty() {
-            return Ok(io.clone());
+    #[inline]
+    fn save_fd_once(&mut self, mark: Option<usize>, io: &Io, fd: usize) {
+        let Some(m) = mark else { return };
+        let saved = &mut self.rare.get_or_insert_with(Default::default).temp_saved;
+        if !saved[m..].iter().any(|(k, _)| *k == fd) {
+            saved.push((fd, io.get_fd(fd).cloned()));
         }
-        let mut out = io.clone();
-        let mut mark_fd = |n: usize| {
-            if let Some(ref mut v) = touched {
-                if !v.contains(&n) {
-                    v.push(n);
-                }
-            }
-        };
+    }
+
+    pub fn apply_redirs_in_place(&mut self, redirs: &[Redir], io: &mut Io, save_mark: Option<usize>) -> Result<(), RedirErr> {
+        if redirs.is_empty() {
+            return Ok(());
+        }
+        flush_out();
+        let mut allocated_untracked: Vec<usize> = Vec::new();
         let res: Result<(), RedirErr> = (|| {
         for r in redirs {
             if matches!(r.op, RedirOp::HereDoc | RedirOp::HereString) {
                 let fd = if r.fd_var.is_some() {
-                    out.alloc_fd()
+                    io.alloc_fd()
                 } else {
                     let n = r.fd.unwrap_or(0) as usize;
                     if n > 1023 {
@@ -7479,9 +7375,9 @@ impl Shell {
                 };
                 let text = if r.op == RedirOp::HereDoc {
                     let w = r.heredoc.as_ref().and_then(|s| s.get().cloned()).unwrap_or(Word { parts: vec![] });
-                    self.expand_heredoc(&w, &out)?
+                    self.expand_heredoc(&w, io)?
                 } else {
-                    let mut s = self.expand_nosplit(&r.target, &out)?;
+                    let mut s = self.expand_nosplit(&r.target, io)?;
                     if let Some(z) = s.find('\0') {
                         s.truncate(z);
                     }
@@ -7509,12 +7405,16 @@ impl Shell {
                 }
                 let rd = Arc::new(rd);
                 builtins::register_owned(&rd);
-                out.set_fd(fd, Some(rd.clone()));
-                mark_fd(fd);
+                if r.fd_var.is_none() || self.opts.varredir_close {
+                    self.save_fd_once(save_mark, io, fd);
+                } else {
+                    allocated_untracked.push(fd);
+                }
+                io.set_fd(fd, Some(rd));
                 if let Some(var) = &r.fd_var {
-                    self.set_fd_var(var, fd.to_string(), &out)?;
-                    if !self.opts.varredir_close {
-                        self.persist_fd(fd, rd);
+                    if let Err(e) = self.set_fd_var(var, fd.to_string(), io) {
+                        io.set_fd(fd, None);
+                        return Err(e);
                     }
                 }
                 continue;
@@ -7537,16 +7437,16 @@ impl Shell {
             if r.op == RedirOp::In {
                 if let [WordPart::ProcSub(prog, true)] = r.target.parts.as_slice() {
                     if r.fd_var.is_some() {
-                        fd = out.alloc_fd();
+                        fd = io.alloc_fd();
                     }
                     let (rd, wr) = make_pipe().map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
                     flush_out();
-                    builtins::hand_off(&out);
+                    builtins::hand_off(io);
                     let mut sub = self.subshell_clone();
                     sub.jobs.inherit(&self.jobs);
                     sub.paren_sub = true;
                     sub.opts.errexit &= sub.opts.inherit_errexit;
-                    let mut io_w = out.clone();
+                    let mut io_w = io.clone();
                     io_w.fds[1] = Some(Arc::new(wr));
                     let prog = Arc::clone(prog);
                     let pid = crate::jobs::synthetic_id();
@@ -7555,15 +7455,16 @@ impl Shell {
                     let handle = std::thread::spawn(move || {
                         crate::jobs::set_current(Some(ctl2));
                         let _um = crate::umask::scope(sub.umask);
-                        TOP_IO.with(|t| *t.borrow_mut() = Some(io_w.clone()));
                         let mark = outsub_mark();
-                        let st = match sub.run_program(&prog, &io_w) {
+                        let st = match sub.run_program(&prog, &mut io_w) {
                             Ok(s) => s,
                             Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                             Err(_) => 0,
                         };
                         sub.status = st;
-                        let st = sub.run_exit_trap(&io_w).unwrap_or(st);
+                        let st = sub.run_exit_trap(&mut io_w).unwrap_or(st);
+                        flush_out();
+                        sub.finish_procsub_jobs(&mut io_w);
                         run_outsubs_since(mark, true);
                         flush_out();
                         drop(io_w);
@@ -7575,12 +7476,16 @@ impl Shell {
                     self.last_bg = Some(pid);
                     let rd = Arc::new(rd);
                     builtins::register_owned(&rd);
-                    out.set_fd(fd, Some(rd.clone()));
-                    mark_fd(fd);
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
+                    io.set_fd(fd, Some(rd));
                     if let Some(var) = &r.fd_var {
-                        self.set_fd_var(var, fd.to_string(), &out)?;
-                        if !self.opts.varredir_close {
-                            self.persist_fd(fd, rd);
+                        if let Err(e) = self.set_fd_var(var, fd.to_string(), io) {
+                            io.set_fd(fd, None);
+                            return Err(e);
                         }
                     }
                     continue;
@@ -7592,16 +7497,16 @@ impl Shell {
             if matches!(r.op, RedirOp::Out | RedirOp::Clobber | RedirOp::Append) {
                 if let [WordPart::ProcSub(prog, false)] = r.target.parts.as_slice() {
                     if r.fd_var.is_some() {
-                        fd = out.alloc_fd();
+                        fd = io.alloc_fd();
                     }
                     let (rd, wr) = make_pipe().map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
                     flush_out();
-                    builtins::hand_off(&out);
+                    builtins::hand_off(io);
                     let mut sub = self.subshell_clone();
                     sub.jobs.inherit(&self.jobs);
                     sub.paren_sub = true;
                     sub.opts.errexit &= sub.opts.inherit_errexit;
-                    let mut io_c = out.clone();
+                    let mut io_c = io.clone();
                     io_c.fds[0] = Some(Arc::new(rd));
                     let prog = Arc::clone(prog);
                     let pid = crate::jobs::synthetic_id();
@@ -7610,15 +7515,16 @@ impl Shell {
                     let handle = std::thread::spawn(move || {
                         crate::jobs::set_current(Some(ctl2));
                         let _um = crate::umask::scope(sub.umask);
-                        TOP_IO.with(|t| *t.borrow_mut() = Some(io_c.clone()));
                         let mark = outsub_mark();
-                        let st = match sub.run_program(&prog, &io_c) {
+                        let st = match sub.run_program(&prog, &mut io_c) {
                             Ok(s) => s,
                             Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                             Err(_) => 0,
                         };
                         sub.status = st;
-                        let st = sub.run_exit_trap(&io_c).unwrap_or(st);
+                        let st = sub.run_exit_trap(&mut io_c).unwrap_or(st);
+                        flush_out();
+                        sub.finish_procsub_jobs(&mut io_c);
                         run_outsubs_since(mark, true);
                         flush_out();
                         drop(io_c);
@@ -7628,75 +7534,89 @@ impl Shell {
                     });
                     self.jobs.add_procsub(pid, crate::jobs::Kind::Thread(Some(handle)), ctl, ">(...)".to_string());
                     self.last_bg = Some(pid);
-                    self.rare.get_or_insert_with(Default::default).pipe_outsubs.push(pid);
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.rare.get_or_insert_with(Default::default).pipe_outsubs.push(pid);
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
                     let wr = Arc::new(wr);
-                    out.set_fd(fd, Some(wr.clone()));
-                    mark_fd(fd);
+                    io.set_fd(fd, Some(wr));
                     if let Some(var) = &r.fd_var {
-                        self.set_fd_var(var, fd.to_string(), &out)?;
-                        if !self.opts.varredir_close {
-                            self.persist_fd(fd, wr);
+                        if let Err(e) = self.set_fd_var(var, fd.to_string(), io) {
+                            io.set_fd(fd, None);
+                            return Err(e);
                         }
                     }
                     continue;
                 }
             }
-            let target = self.expand_redirect(&r.target, &out)?;
+            let target = self.expand_redirect(&r.target, io)?;
             if let Some(var) = &r.fd_var {
                 if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) && target == "-" {
-                    let Some(n) = self.get_fd_var(var, &out)?.and_then(|s| s.parse::<usize>().ok()) else {
+                    let Some(n) = self.get_fd_var(var, io)?.and_then(|s| s.parse::<usize>().ok()) else {
                         return Err(RedirErr::Msg(err_bad_fd(var)));
                     };
-                    out.set_fd(n, None);
-                    mark_fd(n);
+                    self.save_fd_once(save_mark, io, n);
+                    io.set_fd(n, None);
                     continue;
                 }
-                fd = out.alloc_fd();
+                fd = io.alloc_fd();
             }
             match r.op {
                 RedirOp::DupOut | RedirOp::DupIn => {
                     if target == "-" {
-                        out.set_fd(fd, None);
-                        mark_fd(fd);
+                        self.save_fd_once(save_mark, io, fd);
+                        io.set_fd(fd, None);
                     } else if let Ok(n) = target.trim_end_matches('-').parse::<usize>() {
-                        let Some(f) = out.get_fd(n).cloned() else {
+                        let Some(f) = io.get_fd(n).cloned() else {
                             return Err(RedirErr::Msg(err_bad_fd(&target)));
                         };
-                        let dst_was_open = out.get_fd(fd).is_some();
-                        out.set_fd(fd, Some(f));
-                        mark_fd(fd);
+                        let dst_was_open = io.get_fd(fd).is_some();
+                        if r.fd_var.is_none() || self.opts.varredir_close {
+                            self.save_fd_once(save_mark, io, fd);
+                        } else {
+                            allocated_untracked.push(fd);
+                        }
+                        io.set_fd(fd, Some(f));
                         if target.ends_with('-') {
-                            out.set_fd(n, None);
-                            mark_fd(n);
-                            if !dst_was_open && n < 64 {
-                                self.moved_closed |= 1u64 << n;
-                                self.io_dirty |= 4;
+                            if dst_was_open {
+                                self.save_fd_once(save_mark, io, n);
                             }
+                            io.set_fd(n, None);
                         }
                     } else if r.op == RedirOp::DupOut && r.fd.is_none() && r.fd_var.is_none() {
                         // >&file  == &>file
-                        let f = self.open_out(&target, false, false, &out)?;
-                        out.fds[1] = Some(f.clone());
-                        out.fds[2] = Some(f);
-                        mark_fd(1);
-                        mark_fd(2);
+                        let f = self.open_out(&target, false, false, io)?;
+                        self.save_fd_once(save_mark, io, 1);
+                        self.save_fd_once(save_mark, io, 2);
+                        io.fds[1] = Some(f.clone());
+                        io.fds[2] = Some(f);
                     } else {
                         return Err(RedirErr::Msg(format!("{}: ambiguous redirect", target)));
                     }
                 }
                 RedirOp::In if dev_special_enabled() && dev_kind(&target).is_some() => {
                     let f = dev_pipe(dev_kind(&target).unwrap()).ok_or_else(|| RedirErr::Msg(format!("{}: cannot open", target)))?;
-                    out.set_fd(fd, Some(f));
-                    mark_fd(fd);
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
+                    io.set_fd(fd, Some(f));
                 }
                 RedirOp::In if dev_std_fd(&target).is_some() => {
                     // `< /dev/stdin`, `< /dev/fd/3`: the shell's current descriptor (bash on
                     // Linux opens /proc/self/fd/N, Git Bash emulates it)
                     let n = dev_std_fd(&target).unwrap();
-                    match out.get_fd(n).cloned() {
+                    match io.get_fd(n).cloned() {
                         Some(f) => {
-                            out.set_fd(fd, Some(f));
-                            mark_fd(fd);
+                            if r.fd_var.is_none() || self.opts.varredir_close {
+                                self.save_fd_once(save_mark, io, fd);
+                            } else {
+                                allocated_untracked.push(fd);
+                            }
+                            io.set_fd(fd, Some(f));
                         }
                         None => return Err(RedirErr::Msg(err_bad_fd(&target))),
                     }
@@ -7706,8 +7626,12 @@ impl Shell {
                     let f = File::open(&p).map_err(|e| err_target_io(&target, &e))?;
                     let f = Arc::new(f);
                     builtins::register_owned(&f);
-                    out.set_fd(fd, Some(f));
-                    mark_fd(fd);
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
+                    io.set_fd(fd, Some(f));
                 }
                 RedirOp::InOut => {
                     builtins::note_write_open();
@@ -7716,38 +7640,61 @@ impl Shell {
                     oo.read(true).write(true).create(true).truncate(false);
                     let f = crate::umask::open_create(&p, &oo)
                         .map_err(|e| err_target_io(&target, &e))?;
-                    out.set_fd(fd, Some(Arc::new(f)));
-                    mark_fd(fd);
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
+                    io.set_fd(fd, Some(Arc::new(f)));
                 }
                 RedirOp::Out | RedirOp::Clobber | RedirOp::Append => {
-                    let f = self.open_out(&target, r.op == RedirOp::Append, r.op == RedirOp::Clobber, &out)?;
-                    out.set_fd(fd, Some(f));
-                    mark_fd(fd);
+                    let f = self.open_out(&target, r.op == RedirOp::Append, r.op == RedirOp::Clobber, io)?;
+                    if r.fd_var.is_none() || self.opts.varredir_close {
+                        self.save_fd_once(save_mark, io, fd);
+                    } else {
+                        allocated_untracked.push(fd);
+                    }
+                    io.set_fd(fd, Some(f));
                 }
                 RedirOp::AndOut | RedirOp::AndAppend => {
-                    let f = self.open_out(&target, r.op == RedirOp::AndAppend, false, &out)?;
-                    out.fds[1] = Some(f.clone());
-                    out.fds[2] = Some(f);
-                    mark_fd(1);
-                    mark_fd(2);
+                    let f = self.open_out(&target, r.op == RedirOp::AndAppend, false, io)?;
+                    self.save_fd_once(save_mark, io, 1);
+                    self.save_fd_once(save_mark, io, 2);
+                    io.fds[1] = Some(f.clone());
+                    io.fds[2] = Some(f);
                 }
                 _ => {}
             }
             if let Some(var) = &r.fd_var {
-                self.set_fd_var(var, fd.to_string(), &out)?;
-                if !self.opts.varredir_close {
-                    if let Some(f) = out.get_fd(fd) {
-                        self.persist_fd(fd, f.clone());
-                    }
+                if let Err(e) = self.set_fd_var(var, fd.to_string(), io) {
+                    io.set_fd(fd, None);
+                    return Err(e);
                 }
             }
         }
         Ok(())
         })();
         match res {
-            Ok(()) => Ok(out),
-            Err(RedirErr::Msg(m)) => Err(RedirErr::MsgAt(m, out.fds[2].clone())),
-            Err(e) => Err(e),
+            Ok(()) => Ok(()),
+            Err(RedirErr::Msg(m)) => {
+                let err_fd2 = io.fds[2].clone();
+                if let Some(m_idx) = save_mark {
+                    self.restore_temp_redirs(m_idx, io);
+                }
+                for ufd in allocated_untracked {
+                    io.set_fd(ufd, None);
+                }
+                Err(RedirErr::MsgAt(m, err_fd2))
+            }
+            Err(e) => {
+                if let Some(m_idx) = save_mark {
+                    self.restore_temp_redirs(m_idx, io);
+                }
+                for ufd in allocated_untracked {
+                    io.set_fd(ufd, None);
+                }
+                Err(e)
+            }
         }
     }
 
@@ -8636,7 +8583,7 @@ impl Shell {
     }
 
     /// Run the EXIT trap (once). Returns the exit status if the trap itself ran `exit N`.
-    pub fn run_exit_trap(&mut self, io: &Io) -> Option<i32> {
+    pub fn run_exit_trap(&mut self, io: &mut Io) -> Option<i32> {
         if self.exit_trap_done {
             return None;
         }
@@ -8672,18 +8619,15 @@ impl Shell {
     /// A copy of the shell for a subshell: own $BASHPID, traps reset (ignored signals stay ignored).
     pub fn subshell_clone(&self) -> Shell {
         let mut sub = self.clone();
-        sub.moved_closed = 0;
-        sub.io_dirty &= !5;
         sub.subshell += 1;
         sub.loop_depth = 0;
         sub.exit_trap_done = false;
+        sub.bare_exec_persisted = false;
         if let Some(rare) = sub.rare.as_mut() {
             rare.exit_trap_status = None;
-            rare.exec_ops.clear();
-            rare.persist_fds.clear();
+            rare.temp_saved.clear();
             rare.pipe_outsubs.clear();
         }
-        sub.io_dirty &= !7;
         sub.bashpid = crate::jobs::synthetic_id();
         if !self.traps.is_empty() {
             sub.rare.get_or_insert_with(Default::default).subshell_traps = self.traps.clone();
@@ -8697,7 +8641,7 @@ impl Shell {
     }
 
     /// Run a trap's command text with $? and $PIPESTATUS preserved; control flow propagates.
-    pub fn run_trap(&mut self, name: &str, io: &Io) -> R<i32> {
+    pub fn run_trap(&mut self, name: &str, io: &mut Io) -> R<i32> {
         let cmd = match self.traps.get(name) {
             Some(c) if !c.is_empty() => c.clone(),
             _ => return Ok(0),
@@ -8749,7 +8693,7 @@ impl Shell {
     }
 
     /// Deliver any pending external soft/OS signals (`kill` / `timeout`) to this shell.
-    pub fn check_pending_signals(&mut self, io: &Io) -> R<()> {
+    pub fn check_pending_signals(&mut self, io: &mut Io) -> R<()> {
         if self.subshell > 0 {
             return Ok(());
         }
@@ -8773,7 +8717,7 @@ impl Shell {
 
     /// After a builtin: deliver a signal the script sent to itself (`kill -TERM $$`).
     #[inline]
-    fn after_builtin(&mut self, io: &Io) -> R<()> {
+    fn after_builtin(&mut self, io: &mut Io) -> R<()> {
         if crate::proc::has_pending_signal() {
             self.check_pending_signals(io)?;
         }
@@ -8785,7 +8729,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn after_builtin_self_sig(&mut self, io: &Io) -> R<()> {
+    fn after_builtin_self_sig(&mut self, io: &mut Io) -> R<()> {
         let pend: Vec<String> = SIG_TRAP_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         for cmd in pend {
             let st = self.status;
@@ -9425,8 +9369,9 @@ fn run_outsub(o: OutSub) {
         let mut io2 = io.clone();
         io2.fds[0] = Some(Arc::new(f));
         let _um = crate::umask::scope(sh.umask);
-        let _ = sh.run_program(&prog, &io2);
+        let _ = sh.run_program(&prog, &mut io2);
         flush_out();
+        sh.finish_procsub_jobs(&mut io2);
     }
     // `io` (and with it any pipe write end the consumer writes to) is dropped here, so a reader
     // downstream (`| wc`, `$(…)`) sees end of file
@@ -9508,11 +9453,6 @@ thread_local! {
     pub static SIG_TRAP_PENDING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// a signal the script sent to itself with no trap: the shell (or subshell) ends with 128+sig
     pub static SELF_SIGNAL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// Shell's top-level descriptors (updated by bare `exec`), used by `exit` to run EXIT traps.
-    pub static TOP_IO: std::cell::RefCell<Option<Io>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Split a compound array word `[key]=val` or `[key]+=val` into `(key_word, append, val_word)`.

@@ -241,7 +241,7 @@ fn main() {
         sh.rare.get_or_insert_with(Default::default).from_stdin = true;
         sh.pos.extend(arg);
         sh.pos.extend(args);
-        execute_stdin(sh, &io);
+        execute_stdin(sh, &mut io);
     } else {
         shell::SCRIPT_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
         file_top = true;
@@ -260,10 +260,10 @@ fn main() {
         }
     };
     sh.pos.extend(args);
-    execute(sh, &src, &io, file_top);
+    execute(sh, &src, &mut io, file_top);
 }
 
-fn run_bash_env(sh: &mut Shell, io: &Io) {
+fn run_bash_env(sh: &mut Shell, io: &mut Io) {
     if !sh.opts.posix && !sh.opts.noexec {
         if let Some(env_path) = sh.get_str("BASH_ENV").filter(|s| !s.is_empty()) {
             let p = path::resolve(&sh.cwd, &env_path);
@@ -278,19 +278,18 @@ fn run_bash_env(sh: &mut Shell, io: &Io) {
     }
 }
 
-fn finish_execute(sh: &mut Shell, io: &Io, code: i32) -> ! {
+fn finish_execute(sh: &mut Shell, io: &mut Io, code: i32) -> ! {
     sh.status = code;
     let code = sh.run_exit_trap(io).unwrap_or(code);
     shell::flush_out();
-    sh.finish_procsub_jobs();
+    sh.finish_procsub_jobs(io);
     shell::flush_procsubs();
     use std::io::Write;
     let _ = std::io::stdout().flush();
     std::process::exit(code);
 }
 
-fn execute_stdin(mut sh: Shell, io: &Io) -> ! {
-    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+fn execute_stdin(mut sh: Shell, io: &mut Io) -> ! {
     run_bash_env(&mut sh, io);
     let code = match sh.run_stdin_stream(io) {
         Ok(s) => s,
@@ -300,8 +299,7 @@ fn execute_stdin(mut sh: Shell, io: &Io) -> ! {
     finish_execute(&mut sh, io, code);
 }
 
-fn execute(mut sh: Shell, src: &str, io: &Io, file_top: bool) -> ! {
-    shell::TOP_IO.with(|t| *t.borrow_mut() = Some(io.clone()));
+fn execute(mut sh: Shell, src: &str, io: &mut Io, file_top: bool) -> ! {
     run_bash_env(&mut sh, io);
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let code = match sh.run_source_mode(src, io, file_top) {
@@ -474,5 +472,5 @@ fn run_standby() -> ! {
 
     let mut sh = Shell::new("flash-sh", vec![]);
     sh.rare.get_or_insert_with(Default::default).exec_string = Some(cmd.clone());
-    execute(sh, &cmd, &io, false);
+    execute(sh, &cmd, &mut io, false);
 }

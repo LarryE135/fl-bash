@@ -347,13 +347,37 @@ fn split_records<'a>(data: &'a [u8], sep: u8) -> Vec<&'a [u8]> {
 
 // ========================================================================= cat
 
+fn cat_is_self_output(rd: &File, out_isreg: bool, out_id: Option<(u64, u64)>) -> bool {
+    if !out_isreg {
+        return false;
+    }
+    let Some(oid) = out_id else {
+        return false;
+    };
+    if file_id_of_file(rd) != Some(oid) {
+        return false;
+    }
+    // Match GNU cat: only reject when the input file has unread bytes that would be
+    // re-read endlessly as stdout grows (e.g. `cat log >> log`, `cat a b > b`).
+    let pos = (&*rd).stream_position().unwrap_or(0);
+    let len = rd.metadata().map_or(0, |m| m.len());
+    pos < len
+}
+
 #[inline(never)]
 fn cat_plain(files: &[&str], io: &Io, cwd: &Path, mut out_fd: &File) -> i32 {
     let mut st = 0;
+    let out_isreg = is_regular_disk_file(out_fd);
+    let out_id = if out_isreg { file_id_of_file(out_fd) } else { None };
     let mut stack_buf = [0u8; 4096];
     let mut heap_buf: Vec<u8> = Vec::new();
     for &f in files {
         let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
+        if cat_is_self_output(&rd, out_isreg, out_id) {
+            io.errf(format_args!("cat: {}: input file is output file\n", f));
+            st = 1;
+            continue;
+        }
         loop {
             let slice: &mut [u8] = if heap_buf.is_empty() { &mut stack_buf } else { &mut heap_buf };
             let n = match rd.read(slice) {
@@ -448,8 +472,21 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
         dst.push(b'\t');
     }
 
+    let out_isreg = is_regular_disk_file(out_fd);
+    let out_id = if out_isreg { file_id_of_file(out_fd) } else { None };
     for f in files {
+        if !out_buf.is_empty() {
+            if let Err(we) = out_w.write_all(&out_buf) {
+                return finish_w(Err(we), st);
+            }
+            out_buf.clear();
+        }
         let mut rd = match open_reader(f, io, cwd, "cat") { Ok(r) => r, Err(_) => { st = 1; continue; } };
+        if cat_is_self_output(&rd, out_isreg, out_id) {
+            io.errf(format_args!("cat: {}: input file is output file\n", f));
+            st = 1;
+            continue;
+        }
         loop {
             let n = match rd.read(&mut buf) {
                 Ok(0) => break,
@@ -1354,6 +1391,11 @@ fn tail_follow_drain(
 #[inline(never)]
 pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let Some(RangeOpts { by_bytes, count, special_sign: plus, quiet, verbose, zero, follow, retry, sleep_interval, files }) = parse_range_opts(args, io, true) else { return 1 };
+    // GNU tail: `-F` / `--follow=name` cannot follow stdin ('-') even alongside other files.
+    if follow == FollowMode::Name && files.iter().any(|&f| is_dev_stdin(f)) {
+        io.err("tail: cannot follow '-' by name\n");
+        return 1;
+    }
     // Do not consume shared stdin or even open named operands for tail -0 (unless following).
     if count == 0 && !plus && follow == FollowMode::None { return 0; }
     let show_hdr = verbose || (!quiet && files.len() > 1);
@@ -1365,6 +1407,12 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut entries: Vec<FollowEntry<'_>> = Vec::new();
     for &f in &files {
         let is_stdin = is_dev_stdin(f);
+        // GNU tail: `-F` / `--follow=name` on stdin fails immediately before reading or printing.
+        if follow == FollowMode::Name && is_stdin {
+            io.err("tail: cannot follow '-' by name\n");
+            st = 1;
+            continue;
+        }
         let file = match range_input(f, io, cwd, "tail", &mut out, &mut header, false) {
             Ok(Some(file)) => file,
             Ok(None) => continue,
@@ -1388,10 +1436,8 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let is_regular = is_regular_disk_file(&file);
         if count == 0 && !plus {
             // Follow mode with -n 0 / -c 0: position at current end without emitting existing bytes.
-            let offset = if is_regular {
-                let mut fr = &file;
-                fr.seek(SeekFrom::End(0)).unwrap_or_else(|_| file.metadata().map_or(0, |m| m.len()))
-            } else {
+            if is_stdin && !is_regular {
+                // Drain non-regular stdin pipe to EOF, then ignore `-f` (a closed pipe gets no more data).
                 let mut fr = &file;
                 let mut tmp = [0u8; 64 * 1024];
                 loop {
@@ -1400,6 +1446,12 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         Ok(_) => {}
                     }
                 }
+                continue;
+            }
+            let offset = if is_regular {
+                let mut fr = &file;
+                fr.seek(SeekFrom::End(0)).unwrap_or_else(|_| file.metadata().map_or(0, |m| m.len()))
+            } else {
                 0
             };
             let file_id = if is_regular { file_id_of_file(&file) } else { None };
