@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.2.0`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`7270d59999a28419e7947faec49a18443fecec46701a17a3fd3d67a4d4155b5a`，`3,219,456 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
+> 当前最新版本：**`v1.2.1`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`8889dbb66091b24d2398c179d9781d330646db05813345420264fc50b4876ef2`，`3,270,144 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -63,6 +63,10 @@
     - **兼容性扩展与修复**：`printf '%()T'` 空格式默认 `%X`（对齐 Bash 5.3）；`readlink -n` 多参数 stderr 警告（对齐 GNU coreutils）；内置 `jq` 新增 5 项常用 1.7 CLI 参数（`-f`/`--from-file`、`-M`/`--monochrome-output`、`--unbuffered`、`--raw-output0`、`-a`/`--ascii-output`）以及 `path(expr)`、`@urid`、`trimstr(s)`、`toboolean`、路径表达式 `..`/`recurse`/类型选择器/`if-then-else`；修复 `awk` 聚合快路径 EOF `RT` 保存与空过滤数组提升守卫。
     - **6 轮高频场景提速（官方 `v1.1.9` Dist vs `v1.2.0` Dist 独占交替配对，100% SHA-256 一致）**：`jq -R` CSV→选滤/对象/TSV（**3.36×–5.79×**）、`.tags |= map(upcase)`（**3.32×**）、`select | del`（**3.20×**）、`-s` 条件过滤 `group_by`/`sort_by`/`unique_by`/`max_by`/`add`/`avg`/`length`/`[-1]`（**1.43×–3.19×**）、`select(.tags|len>1)`（**2.16×–2.97×**）、`to_entries[]`（**2.39×**）、`.tags|join`（**2.31×**）、`.+{ntags/dbl}`（**2.20×–2.24×**）与投影/插值/迭代（**1.14×–1.71×**）；`awk` 融合改写/`split`/`gsub`/分组极值/列运算/正则条件/哈希连接/条件标量与分组聚合（**1.34×–3.31×**）；`sed` 锚定 2/3 捕获含 `(.*)`、单类/3 类全局捕获与同长原地补丁（**1.22×–3.03×**）；Shell `for` 数组寄存器 VM & `a+=($i)`（**2.09×**）、`while read` 64 KiB 分块（**1.71×**）、`m[$k]="v$i"`/`a+=("v$i")`（**1.25×–1.47×**）与 `case` 预编译分发（**1.20×**）；`grep` 共享前缀 4096 模式 `CommonPrefix`（**1.17×**）、`wc -m` 单遍 SWAR（**1.16×**）及 `fold` 有界 SIMD Tab 跳转（**1.13×–1.14×**）。
     - **全套验证**：零新增外部 crate，Rust 回归增至 **151/151**（63 单元 + 88 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项（2,680 次比较）与 `--no-inproc` 886 项相对 `v1.1.9` 基线均 **0 回归**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,219,456 B`（3.07 MiB）**。
+19. **`v1.2.1`**（正式版）集中闭环公开 Issue **#27**、**#28** 的数据安全、作用域重定向、fd 继承、输出进程替换及内置工具兼容性缺陷，并落地 Issue **#25** 的纯静态默认拒绝只读分析与 AST 检查 CLI：
+    - **Issue #27 & #28 闭环**：`cp`/`mv`/`ln` 引入同级临时暂存与失败回滚机制（消除 `ln -f`、Windows 锁文件覆盖、`cp -b`/`mv -b` 备份冲突、跨设备误回退及 `cp -b -T` 覆盖目录等全部 P0 丢文件风险），补齐 `dir/.` 路径语义与 Windows `ls /dev/null`；Shell 以版本化 `Shell::exec_ver` + `RareShell::exec_ops` 替代 TLS `EXEC_IO`，完整修复 `exec` 重定向跨作用域丢失与单语句函数临时重定向泄漏；补齐自调用子进程 `fd >= 3` 继承（Windows `HANDLE_LIST` + Unix 异步信号安全纯栈 `pre_exec`）、`ERR` trap 去重与作用域保护、`${!#}`、`source /dev/stdin` / `/dev/fd/N`、重定向按序写当前 fd 2 与实时管道输出进程替换 `N> >(cmd)` + `wait $!`；补齐 `grep`/`sed` `{,n}`、`sort -k1,1.3`、`sed '$a\'`、`awk` `printf` 千分位 `'`、`tail -f`/`-F` 管道行为及 `date -d` 12 小时制 `am`/`pm`。
+    - **Issue #25 静态只读分析（`src/check.rs`）**：新增 `--check=read-only [--json]`（`0` 允许 / `1` 拒绝 / `2` 语法或参数错误）与 `--inspect`（结构化 JSON AST 摘要），复用真实 `flash-sh` 解析器、零执行且不加载 `BASH_ENV`；明确拒绝 `--check=workspace-write`（退出码 `2`）并在 `SECURITY.md` 标明其为建议性静态分类器而非 OS 沙箱。
+    - **全套验证**：零新增外部 crate，Rust 回归增至 **155/155**（64 单元 + 91 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项（2,680 次比较）相对 `v1.2.0` 基线 **0 回归**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,270,144 B`（3.12 MiB）**。
 
 ## 1. v1.0.5 发布时全套件实测总览
 

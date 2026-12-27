@@ -2,6 +2,26 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.2.1] - 2026-12-27
+
+### Added & Fixed
+- **Issues #27 & #28 — File-loss prevention, `exec` redirection scoping, fd inheritance, process substitution, and Bash/GNU applet compatibility**:
+  - **`cp`/`mv`/`ln` data safety & Windows file-lock hardening (`src/applets/fs_ops.rs`)**: Replaced pre-delete overwrite paths in `ln -f`/`-i`, `cp -b`/`-f`/hardlink/symlink, and `mv -b`/empty-dir target replacement with exclusive sibling staging + rollback so locked Windows files or failed symlink/copy operations never destroy existing destinations; unified backup suffix normalization (`-S ""` → `"~"`) and source/backup conflict checks across all operands (case-insensitive on Windows); refused overwriting real directories with `ln -f` or non-directories with `cp -b -T`; restricted `mv` copy-fallback strictly to true cross-device errors (`EXDEV` / Win32 `17`) and checked `remove_tree` errors; handled trailing `/.` paths (`cp -r s/. t1` copies contents directly; `mv s/. t2` fails cleanly leaving `s` and `t2` intact); synthesized `ls /dev/null` char-device metadata on Windows.
+  - **Shell `exec` redirections, child fd >= 3 inheritance, `ERR` trap, redirection ordering, and output process substitution (`src/{shell,builtins,parser,expand,jobs,main,proc/win_spawn.rs,proc/win_spawn/command.rs}`)**:
+    - Replaced thread-local `EXEC_IO` with versioned `Shell::exec_ver` + `RareShell::exec_ops` recording only fds mutated by bare `exec`, synced across top-level lines, `if`/`while`/`until`/`for`/`case`, `eval`, `source`, functions, `return`, and `lastpipe` (preserving `exec` redirections across scopes without leaking temporary redirections from single-statement functions).
+    - Propagated open child fds `>= 3` across `flash-sh` self-invocations (`bash -c 'echo side >&3' 3>&1`) using deduplicated Windows `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `FLASH_SH_EXTRA_FDS` and stack-only async-signal-safe Unix `pre_exec`.
+    - Fixed `ERR` trap double-firing when set inside a failing function and scoped inner `trap - ERR` so outer saved handlers are not clobbered.
+    - Added `${!#}` indirect `#` expansion, `source /dev/stdin` / `/dev/fd/N`, left-to-right redirection error reporting to the active fd 2 (`cat 2>/dev/null < missing`), and live pipe output process substitution `N> >(cmd)` registered for `wait $!`.
+  - **Built-in applet compatibility (`src/applets/{grep,sed,text,awk,sys_ops}.rs`)**: Normalized `{,n}` ERE/BRE intervals to `{0,n}` in `grep`/`sed`, clamped `sort -k1,1.3` end character to line length, fixed `sed '$a\'` newline append on unterminated vs terminated lines, accepted the `'` thousands-grouping flag in `awk` `printf`/`sprintf`, made `tail -f` ignore `-f` on non-regular stdin pipes while rejecting `-F` on stdin, and added 12-hour `am`/`pm` time parsing in `date -d`.
+- **Issue #25 — Static fail-closed read-only & AST inspection CLI (`src/check.rs`, `src/main.rs`, `SECURITY.md`)**:
+  - Added `--check=read-only` / `--check read-only` (exit `0` = read-only, `1` = denied, `2` = syntax/usage error), `--json` structured report output, and `--inspect` (always-JSON AST summary, exit `0` on valid syntax, `2` on syntax error) powered by the real `flash-sh` parser with zero execution and no `BASH_ENV` loading.
+  - Explicitly rejected `--check=workspace-write` (exit `2`) and documented in [SECURITY.md](SECURITY.md) that `--check=read-only` is an advisory static classifier, not an OS sandbox.
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **3,270,144 B** (3.12 MiB).
+
+### Verification
+- Added `check::tests::issue_25_acceptance_and_bypasses` in [src/check.rs](src/check.rs) plus `issues_27_28_regressions`, `issues_27_28_windows_regressions`, and `issue_25_static_readonly_and_inspect_cli` in [tests/compat_regressions.rs](tests/compat_regressions.rs).
+- **155/155** Rust unit & black-box tests (`cargo test --release --locked`, 64 unit + 91 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (2,680 checks, 0 regressions vs `v1.2.0`), and **38/38** unpacked `fl-bash-mcp-1.2.1` self-tests.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added & Fixed
