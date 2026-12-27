@@ -1582,15 +1582,24 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
             Ok(Err(e)) => return finish_w(Err(e), st),
             Ok(Ok(())) => {
                 if follow != FollowMode::None {
-                    let offset = if is_regular {
-                        let mut fr = &file;
-                        fr.stream_position().unwrap_or_else(|_| file.metadata().map_or(0, |m| m.len()))
+                    // GNU tail: `-f` on a pipe/FIFO stdin is ignored once initial input hits EOF
+                    // (a closed pipe can never receive further data); `-F` on stdin is an error.
+                    if is_stdin && !is_regular {
+                        if follow == FollowMode::Name {
+                            io.err("tail: cannot follow '-' by name\n");
+                            st = 1;
+                        }
                     } else {
-                        0
-                    };
-                    let file_id = if is_regular { file_id_of_file(&file) } else { None };
-                    if show_hdr { last_printed = Some(entries.len()); }
-                    entries.push(FollowEntry { name: f, is_stdin, is_regular, file: Some(file), offset, file_id });
+                        let offset = if is_regular {
+                            let mut fr = &file;
+                            fr.stream_position().unwrap_or_else(|_| file.metadata().map_or(0, |m| m.len()))
+                        } else {
+                            0
+                        };
+                        let file_id = if is_regular { file_id_of_file(&file) } else { None };
+                        if show_hdr { last_printed = Some(entries.len()); }
+                        entries.push(FollowEntry { name: f, is_stdin, is_regular, file: Some(file), offset, file_id });
+                    }
                 }
             }
         }
@@ -2944,7 +2953,7 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
                     if eff_end_b {
                         while e0 < line.len() && (line[e0] == b' ' || line[e0] == b'\t') { e0 += 1; }
                     }
-                    (e0 + ks.end_char).min(e1)
+                    (e0 + ks.end_char).min(line.len())
                 } else {
                     e1
                 }

@@ -12,7 +12,7 @@ fn whitelist_deduplicates_merged_streams() -> io::Result<()> {
     let (_reader, writer) = crate::shell::make_pipe()?;
     io.fds[1] = Some(Arc::new(writer));
     io.fds[2] = io.fds[1].clone();
-    let streams = Stdio::new(&io)?;
+    let streams = Stdio::new(&io, false)?;
     assert_eq!(streams.copies.len(), 2); // NUL for closed stdin, one shared writer
     assert_eq!(streams.slots[1], streams.slots[2]);
     for copy in &streams.copies {
@@ -36,7 +36,7 @@ fn probe() -> io::Result<command::Launch> {
 fn suspended_fallback_assigns_before_resume() -> io::Result<()> {
     let tree = CommandTree::prepare(CommandKind::Timeout, None)?.unwrap();
     let job = tree.job.try_clone()?;
-    let mut child = create(&probe()?, &Stdio::new(&Io::default())?, Some(tree), true)?;
+    let mut child = create(&probe()?, &Stdio::new(&Io::default(), false)?, Some(tree), true)?;
     assert!(child.wait_for(5000)?.unwrap().success());
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     check(unsafe {
@@ -57,7 +57,7 @@ fn suspended_fallback_rejects_a_sealed_job() -> io::Result<()> {
     let tree = CommandTree::prepare(CommandKind::External, None)?.unwrap();
     assert!(CommandTree::set_limits(&tree.job, true));
     let job = tree.job.try_clone()?;
-    assert!(create(&probe()?, &Stdio::new(&Io::default())?, Some(tree), true).is_err());
+    assert!(create(&probe()?, &Stdio::new(&Io::default(), false)?, Some(tree), true).is_err());
     assert_eq!(CommandTree::active(&job), Some(0));
     Ok(())
 }

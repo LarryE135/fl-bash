@@ -9376,3 +9376,422 @@ arr=(x y z); printf -v 'arr[1]' 'v=%03d' 9; echo "pva=${arr[0]}|${arr[1]}|${arr[
         ),
     );
 }
+
+#[test]
+fn issues_27_28_regressions() {
+    let w = Work::new();
+
+    // 1. P0 file-loss protection (ln -f, cp -b, mv -b, empty -S "", real dirs, no temp leftovers) & dir/.
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir g1 && cd g1
+echo old > dst; ln -f missing dst 2>/dev/null; echo "ln1=$? $(cat dst)"
+echo old > f; echo custom > f.bak; mv -b -S .bak f.bak f 2>/dev/null; echo "mv1=$? $(cat f) $(cat f.bak)"
+echo old > d; echo custom > d~; cp -b ./d~ d 2>/dev/null; echo "cp1=$? $(cat d) $(cat d~)"
+mv -b ./d~ d 2>/dev/null; echo "mv2=$? $(cat d) $(cat d~)"
+cp -b -S .bak f.bak f 2>/dev/null; echo "cp2=$? $(cat f) $(cat f.bak)"
+echo src > s1; echo old > d1; cp -b -S "" s1 d1; echo "cpS=$? $(cat d1) $(cat d1~)"
+echo a1 > a; echo b1 > b; echo b0 > b~; mv -b a b; echo "mvbak=$? $(cat b) $(cat b~)"
+mkdir empty; ln -f -T missing empty 2>/dev/null; echo "lne=$? $(test -d empty && echo dir || echo gone)"
+echo real > rsrc; ln -f -T rsrc empty 2>/dev/null; echo "lne2=$? $(test -d empty && echo dir || echo gone)"
+mkdir folder; echo keep > folder/missing; ln -f missing folder 2>/dev/null; echo "lnf=$? $(cat folder/missing)"
+echo newlnk > lsrc; echo oldlnk > ldst; ln -f lsrc ldst; echo "lnok=$? $(cat ldst)"
+echo "temps=$(ls -a | grep '^\.flsh-' | wc -l)"
+
+mkdir s t1 t2; echo 1 > s/f
+cp -r s/. t1; echo "t1=$(ls t1)"
+mv s/. t2 2>/dev/null; echo "mvdot=$? t2=$(ls t2) s=$(ls s)"
+
+# Extra #27/#28 edge cases: cp -b -T file existing_dir, multi-source conflict, s/./, grep {,0}
+mkdir ed && cd ed
+echo f > f1; mkdir d_dir
+cp -b -T f1 d_dir 2>/dev/null; echo "cp_dir=$? isdir=$(test -d d_dir && echo y || echo n)"
+mkdir ms_src ms_dst; echo old > ms_dst/a; echo a_src > ms_src/a; echo bak_src > ms_dst/a~
+cp -b ms_dst/a~ ms_src/a ms_dst/ 2>/dev/null; echo "cp_multi=$? dst_a=$(cat ms_dst/a) dst_bak=$(cat ms_dst/a~)"
+mkdir sd t3 t4; echo 9 > sd/x
+cp -r sd/./ t3; echo "t3=$(ls t3)"
+mv sd/./ t4 2>/dev/null; echo "mvdot2=$? t4=$(ls t4)"
+echo "g0=$(echo aaa | grep -oE 'a{,0}' | wc -l)"
+"#,
+        ],
+        0,
+        concat!(
+            "ln1=1 old\n",
+            "mv1=1 old custom\n",
+            "cp1=1 old custom\n",
+            "mv2=1 old custom\n",
+            "cp2=1 old custom\n",
+            "cpS=0 src old\n",
+            "mvbak=0 a1 b1\n",
+            "lne=1 dir\n",
+            "lne2=1 dir\n",
+            "lnf=1 keep\n",
+            "lnok=0 newlnk\n",
+            "temps=0\n",
+            "t1=f\n",
+            "mvdot=1 t2= s=f\n",
+            "cp_dir=1 isdir=y\n",
+            "cp_multi=1 dst_a=old dst_bak=bak_src\n",
+            "t3=x\n",
+            "mvdot2=1 t4=\n",
+            "g0=0\n",
+        ),
+    );
+
+    // 2. exec redirections across all scopes + opposite single-statement function temp-redir leak
+    w.check(
+        &[
+            "-c",
+            r#"
+mkdir g2 && cd g2
+exec 5>&1
+if true; then exec > log; fi; echo hidden; exec >&5; echo "if:$(cat log)"
+exec 3> lock && echo locked >&3; exec 3>&-; echo "and:$(cat lock)"
+exec > x2 && echo FIRST; echo SECOND; exec >&5; echo "x2:$(tr '\n' ',' < x2)"
+
+fn() { exec 3>x3; }
+fn >outer
+echo "after_fn_stdout"
+echo from3 >&3
+exec 3>&-
+echo "outer:[$(cat outer)] x3:[$(cat x3)]"
+
+fn2() { exec 3>x3b; echo in_fn2; }
+fn2 >outer2
+echo "after_fn2_stdout"
+echo from3b >&3
+exec 3>&-
+echo "outer2:[$(cat outer2)] x3b:[$(cat x3b)]"
+
+fn3() { exec >inner3; echo a3; }
+fn3 >outer3
+echo b3
+exec >&5
+echo "outer3:[$(cat outer3)] inner3:[$(tr '\n' ',' < inner3)]"
+
+exec 3>xclose
+fn_close() { exec 3>&-; }
+fn_close
+echo nope >&3 2>/dev/null; echo "closed_rc=$?"
+
+i=0; while [ $i -lt 1 ]; do exec >wlog; i=1; done; echo w1; exec >&5; echo "w:$(cat wlog)"
+i=0; until [ $i -ge 1 ]; do exec >ulog; i=1; done; echo u1; exec >&5; echo "u:$(cat ulog)"
+for x in 1; do exec >flog; done; echo f1; exec >&5; echo "f:$(cat flog)"
+for ((k=0;k<1;k++)); do exec >aflog; done; echo af1; exec >&5; echo "af:$(cat aflog)"
+case a in a) exec >clog ;& b) echo c1 ;; esac; echo c2; exec >&5; echo "c:$(tr '\n' ',' < clog)"
+{ exec >blog; }; echo b1; exec >&5; echo "b:$(cat blog)"
+eval 'exec >elog'; echo e1; exec >&5; echo "e:$(cat elog)"
+echo 'exec >slog' > sc.sh; source sc.sh; echo s1; exec >&5; echo "s:$(cat slog)"
+mfn() { true; exec >mlog; return 0; }; mfn; echo m1; exec >&5; echo "m:$(cat mlog)"
+shopt -s lastpipe; echo lp | { read v; exec >lplog; }; echo "lp:$v"; exec >&5; echo "lp:$(cat lplog)"
+( exec >sublog; echo insub ); echo "sub_isolated:$(cat sublog)"
+exec 5>&-
+"#,
+        ],
+        0,
+        concat!(
+            "if:hidden\n",
+            "and:locked\n",
+            "x2:FIRST,SECOND,\n",
+            "after_fn_stdout\n",
+            "outer:[] x3:[from3]\n",
+            "after_fn2_stdout\n",
+            "outer2:[in_fn2] x3b:[from3b]\n",
+            "outer3:[] inner3:[a3,b3,]\n",
+            "closed_rc=1\n",
+            "w:w1\n",
+            "u:u1\n",
+            "f:f1\n",
+            "af:af1\n",
+            "c:c1,c2,\n",
+            "b:b1\n",
+            "e:e1\n",
+            "s:s1\n",
+            "m:m1\n",
+            "lp:lp:lp\n",
+            "sub_isolated:insub\n",
+        ),
+    );
+
+    // 3. Cases 4-13 + compat items 2-4
+    w.check(
+        &[
+            "-c",
+            r#"
+export LC_ALL=C.UTF-8 TZ=UTC
+# 4. fd >= 3 inherited by child shell (including nested and fd 10)
+bash -c 'echo side >&3' 3>&1
+bash -c 'bash -c "echo deep >&3"' 3>&1
+bash -c 'echo hi10 >&10' 10>&1
+
+# 5. ERR trap when function sets ERR and fails (and outer/set -E variants)
+f() { trap 'echo failed' ERR; false; }; f; trap - ERR
+f_ret() { trap 'echo noreturn' ERR; return 1; }; f_ret; trap - ERR
+trap 'echo outer_ok' ERR; f_out() { false; }; f_out; trap - ERR
+trap 'echo keep_outer' ERR; f_clr() { trap - ERR; false; }; f_clr; trap - ERR
+
+# 6. ${!#}
+g() { echo "last:${!#}"; }; g a b
+
+# 7. {,n} in ERE & BRE (sed & grep)
+echo aaa | sed -E 's/a{,2}/X/'
+echo aaa | sed 's/a\{,2\}/X/'
+echo aaa | grep -oE 'a{,2}'
+echo aaa | grep -o 'a\{,2\}'
+
+# 8. sort -k1,1.3 extending past field 1 (whitespace and -t)
+printf 'a b\na a\n' | sort -s -k1,1.3
+printf 'a:b\na:a\n' | sort -t: -s -k1,1.3
+
+# 9. sed '$a\' adding missing final newline without doubling existing newline
+printf 'a' | sed '$a\' | od -An -tx1 | tr -s ' ' | sed 's/^ //;s/ $//'
+printf 'a\n' | sed '$a\' | od -An -tx1 | tr -s ' ' | sed 's/^ //;s/ $//'
+printf 'a' | sed -n '$a\' | wc -c
+
+# 10. awk printf %'d
+awk "BEGIN { printf \"%'d %s\n\", 1234567, \"x\" }"
+
+# 11. redirection order: 2>/dev/null before < missing silences diagnostic; reverse prints it
+e1=$(cat 2>/dev/null < missing_file_27 2>&1); rc1=$?
+e2=$(cat 2>&- < missing_file_27 2>&1); rc2=$?
+e3=$(cat < missing_file_27 2>/dev/null); rc3=$?
+echo "r1=$rc1:[${e1}] r2=$rc2:[${e2}] r3=$rc3"
+err_rev=$( (cat < missing_file_27 2>/dev/null) 2>&1 )
+case "$err_rev" in *missing_file_27*) echo "rev_err=yes";; *) echo "rev_err=no:$err_rev";; esac
+
+# 12. tail -f on a pipe returns immediately with status 0
+echo one | timeout 2 tail -f; echo "tail_rc=$?"
+
+# 13. wait $! for output process substitution (direct and closing fd inside if)
+exec 4> >(cat; exit 7); echo first >&4; exec 4>&-; wait $!; echo "wait=$?"
+exec 4> >(cat; exit 9); echo second >&4; if true; then exec 4>&-; fi; wait $!; echo "wait2=$?"
+
+# Compat 2-4: source /dev/stdin, ls /dev/null, date -d 12h am/pm
+source /dev/stdin <<< 'sx=5'; echo "src_stdin=$sx"
+ls /dev/null
+date -u -d '10 Jan 2024 3pm' '+%F %T'
+date -u -d '10 Jan 2024 12am' '+%F %T'
+date -u -d '10 Jan 2024 12pm' '+%F %T'
+date -u -d '10 Jan 2024 3:15 PM' '+%F %T'
+"#,
+        ],
+        0,
+        concat!(
+            "side\n",
+            "deep\n",
+            "hi10\n",
+            "failed\n",
+            "outer_ok\n",
+            "keep_outer\n",
+            "last:b\n",
+            "Xa\n",
+            "Xa\n",
+            "aa\n",
+            "a\n",
+            "aa\n",
+            "a\n",
+            "a a\n",
+            "a b\n",
+            "a:a\n",
+            "a:b\n",
+            "61 0a\n",
+            "61 0a\n",
+            "0\n",
+            "1234567 x\n",
+            "r1=1:[] r2=1:[] r3=1\n",
+            "rev_err=yes\n",
+            "one\n",
+            "tail_rc=0\n",
+            "first\n",
+            "wait=7\n",
+            "second\n",
+            "wait2=9\n",
+            "src_stdin=5\n",
+            "/dev/null\n",
+            "2024-01-10 15:00:00\n",
+            "2024-01-10 00:00:00\n",
+            "2024-01-10 12:00:00\n",
+            "2024-01-10 15:15:00\n",
+        ),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn issues_27_28_windows_regressions() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = Work::new();
+
+    // 1. Windows case-alias source/backup conflict (`./D~` vs `d~`).
+    w.write("d", "old\n");
+    w.write("d~", "custom\n");
+    w.check(
+        &[
+            "-c",
+            r#"
+cp -b ./D~ d 2>/dev/null; echo "cpD=$? $(cat d) $(cat d~)"
+mv -b ./D~ d 2>/dev/null; echo "mvD=$? $(cat d) $(cat d~)"
+"#,
+        ],
+        0,
+        "cpD=1 old custom\nmvD=1 old custom\n",
+    );
+
+    // 2. Windows locked target with existing backup must NOT delete existing `dst~`.
+    let run_code = |script: &str| -> i32 {
+        Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+            .args(["-c", script])
+            .env_remove("FLASH_SH_APPLET")
+            .current_dir(&w.0)
+            .output()
+            .unwrap()
+            .status
+            .code()
+            .unwrap_or(-1)
+    };
+    w.write("src", "new");
+    w.write("dst", "old");
+    w.write("dst~", "keepbak");
+    {
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(w.0.join("dst"))
+            .unwrap();
+        assert_ne!(run_code("cp -b src dst"), 0);
+        assert_eq!(std::fs::read_to_string(w.0.join("dst~")).unwrap(), "keepbak");
+        assert_ne!(run_code("mv -b src dst"), 0);
+        assert_eq!(std::fs::read_to_string(w.0.join("dst~")).unwrap(), "keepbak");
+        assert_eq!(std::fs::read_to_string(w.0.join("src")).unwrap(), "new");
+    }
+    assert_eq!(std::fs::read_to_string(w.0.join("dst")).unwrap(), "old");
+
+    // 3. Windows locked source on `mv` (both FileShare::None and FileShare::Read) must return non-zero
+    // and never silently report 0 while source still exists.
+    for share in [0u32, 1u32] {
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(w.0.join("src"))
+            .unwrap();
+        assert_ne!(run_code("mv src moved_dst"), 0, "mv with locked source (share={}) must fail", share);
+        assert!(w.0.join("src").exists());
+        assert!(!w.0.join("moved_dst").exists());
+    }
+
+    // 4. `ln -sf` when symlink creation fails on Windows must keep existing `lndst` intact.
+    w.write("lndst", "keepme");
+    let rc_ln = run_code("ln -sf target lndst");
+    if rc_ln != 0 {
+        assert_eq!(std::fs::read_to_string(w.0.join("lndst")).unwrap(), "keepme");
+    }
+}
+
+#[test]
+fn issue_25_static_readonly_and_inspect_cli() {
+    let w = Work::new();
+    // Create a BASH_ENV script that would create a sentinel file if executed.
+    w.write("env_hook.sh", "echo ran > ran_env.txt\n");
+    let env_hook = w.0.join("env_hook.sh").to_string_lossy().into_owned();
+
+    // 1. Safe read-only commands exit 0 with silent stdout/stderr, and NEVER execute BASH_ENV or commands.
+    for cmd in [
+        "cat file",
+        "grep -n x f",
+        "head -20 f",
+        "find . -maxdepth 2 -name '*.md'",
+        "wc -l f",
+        "sed -n '1,10p' f",
+        "cat a && wc -l a",
+        "git status && git diff --stat",
+        "awk -F, '$3 > 10 { s += $3 } END { print s }' data.csv",
+    ] {
+        let out = w.check_env(&["--check=read-only", "-c", cmd], &[("BASH_ENV", &env_hook)], 0, "");
+        assert!(out.stderr.is_empty(), "{cmd}: {:?}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!w.0.join("ran_env.txt").exists(), "BASH_ENV must not run in --check mode");
+
+    // 2. JSON output for --check=read-only
+    let out = w.check_env(
+        &["--check=read-only", "--json", "-c", "cat a && wc -l a"],
+        &[("BASH_ENV", &env_hook)],
+        0,
+        "{\"mode\":\"read-only\",\"verdict\":\"read-only\",\"safe\":true,\"reasons\":[],\"commands\":[\"cat\",\"wc\"],\"features\":[\"&&\"],\"redirs\":[],\"dynamic\":false,\"syntax_error\":null}\n",
+    );
+    assert!(out.stderr.is_empty());
+
+    // 3. Disallowed / write / dynamic commands exit 1 and never touch disk.
+    for cmd in [
+        "echo x > out.txt",
+        "sed -i s/a/b/ f",
+        "cp a b",
+        "rm f",
+        "find . -delete",
+        "find . -exec rm {} \\;",
+        "cat $(echo hi > side.txt)",
+        "(cat a)",
+        "eval 'cat a'",
+        "source env_hook.sh",
+        "sort -o out.txt f",
+        "awk '{ print > \"out.txt\" }' f",
+        "git commit -m test",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+            .args(["--check=read-only", "--json", "-c", cmd])
+            .env_remove("FLASH_SH_APPLET")
+            .env("BASH_ENV", &env_hook)
+            .current_dir(&w.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for `{cmd}`");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\"verdict\":\"denied\""), "{cmd}: {stdout}");
+        assert!(stdout.contains("\"safe\":false"), "{cmd}: {stdout}");
+    }
+    assert!(!w.0.join("out.txt").exists());
+    assert!(!w.0.join("side.txt").exists());
+    assert!(!w.0.join("ran_env.txt").exists());
+
+    // 4. --inspect emits structured JSON with exit 0 on valid syntax even for write commands.
+    let out = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["--inspect", "-c", "echo hi > out.txt"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("\"mode\":\"inspect\""), "{s}");
+    assert!(s.contains("\"verdict\":\"denied\""), "{s}");
+    assert!(s.contains("\"op\":\">\",\"target\":\"out.txt\""), "{s}");
+
+    // 5. Syntax error -> exit 2; unsupported --check=workspace-write -> exit 2; --json alone -> exit 2.
+    let bad_syn = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["--check=read-only", "--json", "-c", "if true; then echo hi"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(bad_syn.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_syn.stdout).contains("\"verdict\":\"syntax-error\""));
+
+    let bad_ws = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["--check=workspace-write", "-c", "echo hi > a"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(bad_ws.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_ws.stderr).contains("not an OS sandbox"));
+
+    let bad_json = Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+        .args(["--json", "-c", "echo hi"])
+        .env_remove("FLASH_SH_APPLET")
+        .current_dir(&w.0)
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(2));
+}

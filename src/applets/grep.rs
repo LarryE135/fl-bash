@@ -560,14 +560,31 @@ pub fn ere_to_rust(s: &str) -> String {
                 }
             }
             '{' => {
-                // valid interval?
+                // valid interval? `{m}`, `{m,}`, `{m,n}`, or GNU `{,n}` (equivalent to `{0,n}`)
                 let mut j = i + 1;
                 while j < c.len() && (c[j].is_ascii_digit() || c[j] == ',') {
                     j += 1;
                 }
-                if j < c.len() && c[j] == '}' && j > i + 1 && c[i + 1].is_ascii_digit() && !o.is_empty() {
-                    o.extend(c[i..=j].iter());
-                    i = j + 1;
+                if j < c.len() && c[j] == '}' && j > i + 1 && !o.is_empty() {
+                    let inner = &c[i + 1..j];
+                    let comma_cnt = inner.iter().filter(|&&ch| ch == ',').count();
+                    if comma_cnt <= 1 && inner[0].is_ascii_digit() {
+                        o.extend(c[i..=j].iter());
+                        i = j + 1;
+                    } else if comma_cnt == 1
+                        && inner[0] == ','
+                        && inner.len() >= 2
+                        && inner[1..].iter().all(|ch| ch.is_ascii_digit())
+                    {
+                        o.push('{');
+                        o.push('0');
+                        o.extend(inner.iter());
+                        o.push('}');
+                        i = j + 1;
+                    } else {
+                        o.push_str("\\{");
+                        i += 1;
+                    }
                 } else {
                     o.push_str("\\{");
                     i += 1;

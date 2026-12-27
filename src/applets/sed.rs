@@ -3841,11 +3841,10 @@ impl<'a> ExecState<'a> {
                     };
                     self.write_line(&first, add_sep).map_err(|e| e.to_string())?;
                 }
-                Action::Append(t) => {
-                    if let Some(bytes) = t {
-                        self.appends.push(PendingAppend::Line(bytes.clone()));
-                    }
-                }
+                Action::Append(t) => match t {
+                    Some(bytes) => self.appends.push(PendingAppend::Line(bytes.clone())),
+                    None => self.appends.push(PendingAppend::Raw(Vec::new())),
+                },
                 Action::Insert(t) => {
                     if let Some(bytes) = t {
                         let s = bytes.clone();

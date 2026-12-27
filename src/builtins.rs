@@ -307,7 +307,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &Io) -> R<i32> {
         "dirs" => dirs_builtin(sh, args, io),
         "mapfile" | "readarray" => return mapfile(sh, args, io),
         "kill" => kill(sh, args, io),
-        "exec" => return sh.exec_builtin(argv, vec![], io),
+        "exec" => return sh.exec_builtin(argv, vec![], io, &[]),
         _ => 127,
     })
 }
@@ -4086,25 +4086,49 @@ fn source(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             return if sh.opts.posix { Err(Flow::Exit(2)) } else { Ok(2) };
         }
     };
-    let mut p = path::resolve(&sh.cwd, file);
-    let file_dec = path::decode_path(file);
-    let has_sep = file_dec.contains('/') || (path::IS_WIN && file_dec.contains('\\'));
-    if !p.is_file() && !has_sep && sh.opts.shopt_enabled("sourcepath") {
-        let pathv = sh.get_str("PATH").unwrap_or_default();
-        for d in crate::shell::split_path_list(&pathv) {
-            let dir_p = path::resolve(&sh.cwd, &d);
-            let c = path::join_raw(&dir_p, file);
-            if c.is_file() {
-                p = c;
-                break;
+    let dev_fd = if file == "/dev/stdin" {
+        Some(0usize)
+    } else {
+        file.strip_prefix("/dev/fd/").and_then(|n| n.parse::<usize>().ok())
+    };
+    let src = if let Some(fd_num) = dev_fd {
+        match io.get_fd(fd_num) {
+            Some(f) => {
+                let mut buf = Vec::new();
+                match (&**f).read_to_end(&mut buf) {
+                    Ok(_) => crate::shell::encode_raw_vec(buf),
+                    Err(e) => {
+                        sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
+                        return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
+                    }
+                }
+            }
+            None => {
+                sh.errf(io, format_args!("{}: Bad file descriptor", file));
+                return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
             }
         }
-    }
-    let src = match std::fs::read(&p) {
-        Ok(b) => crate::shell::encode_raw_vec(b),
-        Err(e) => {
-            sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
-            return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
+    } else {
+        let mut p = path::resolve(&sh.cwd, file);
+        let file_dec = path::decode_path(file);
+        let has_sep = file_dec.contains('/') || (path::IS_WIN && file_dec.contains('\\'));
+        if !p.is_file() && !has_sep && sh.opts.shopt_enabled("sourcepath") {
+            let pathv = sh.get_str("PATH").unwrap_or_default();
+            for d in crate::shell::split_path_list(&pathv) {
+                let dir_p = path::resolve(&sh.cwd, &d);
+                let c = path::join_raw(&dir_p, file);
+                if c.is_file() {
+                    p = c;
+                    break;
+                }
+            }
+        }
+        match std::fs::read(&p) {
+            Ok(b) => crate::shell::encode_raw_vec(b),
+            Err(e) => {
+                sh.errf(io, format_args!("{}: {}", file, crate::shell::io_err_text(&e)));
+                return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
+            }
         }
     };
     if sh.source_depth >= 128 {
@@ -7559,9 +7583,9 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     for s in sigs {
         match trap_name(s) {
             Some(name) => {
-                if name == "DEBUG" {
+                if name == "DEBUG" && (action.is_some() || sh.traps.contains_key("DEBUG")) {
                     sh.trap_debug_gen = sh.trap_debug_gen.wrapping_add(1);
-                } else if name == "ERR" {
+                } else if name == "ERR" && (action.is_some() || sh.traps.contains_key("ERR")) {
                     sh.trap_err_gen = sh.trap_err_gen.wrapping_add(1);
                 }
                 match &action {
@@ -7701,6 +7725,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
 #[inline(never)]
 fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &Io) -> R<i32> {
+    crate::shell::flush_out();
     let (mut any, mut dest) = (false, None);
     while let Some((arg, rest)) = args.split_first() {
         if !arg.starts_with('-') || arg == "-" { break; }
@@ -7874,6 +7899,9 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut out = String::new();
     let mut done = vec![];
     for i in 0..n {
+        if j.list[i].procsub {
+            continue;
+        }
         if !specs.is_empty() && !specs.iter().any(|s| j.find(s) == Some(i)) {
             continue;
         }

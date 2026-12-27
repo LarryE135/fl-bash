@@ -119,15 +119,17 @@ fn usable(h: HANDLE) -> bool {
 struct Stdio {
     slots: [HANDLE; 3],
     copies: Vec<OwnedHandle>,
+    extra_fds: Vec<(usize, usize)>,
 }
 
 impl Stdio {
-    fn new(io: &Io) -> io::Result<Self> {
+    fn new(io: &Io, pass_extra: bool) -> io::Result<Self> {
         let mut result = Self {
             slots: [null_mut(); 3],
             copies: Vec::with_capacity(3),
+            extra_fds: Vec::new(),
         };
-        let mut sources = [null_mut(); 3];
+        let mut src_to_copy: Vec<(HANDLE, HANDLE)> = Vec::with_capacity(6);
         let process = unsafe { GetCurrentProcess() };
         for i in 0..3 {
             let mut source = io.fds[i].as_ref().map_or(null_mut(), |f| f.as_raw_handle());
@@ -135,11 +137,10 @@ impl Stdio {
             if usable(source) {
                 // `2>&1` must refer to the same handle in STARTUPINFO, but
                 // UpdateProcThreadAttribute accepts it only once in the list.
-                if let Some(index) = sources[..i].iter().position(|&h| h == source) {
-                    result.slots[i] = result.slots[index];
+                if let Some(&(_, existing)) = src_to_copy.iter().find(|&&(s, _)| s == source) {
+                    result.slots[i] = existing;
                     continue;
                 }
-                sources[i] = source;
             } else {
                 let name = if !source.is_null()
                     && source != INVALID_HANDLE_VALUE
@@ -164,9 +165,61 @@ impl Stdio {
             if !usable(copy) {
                 return Err(io::Error::other("invalid stdio duplicate"));
             }
+            if io.fds[i].is_some() {
+                src_to_copy.push((source, copy));
+            }
             result.slots[i] = copy;
         }
+        if pass_extra {
+            let mut add_extra = |fd_num: usize, f: &std::fs::File| -> io::Result<()> {
+                let source = f.as_raw_handle();
+                if !usable(source) {
+                    return Ok(());
+                }
+                if let Some(&(_, existing)) = src_to_copy.iter().find(|&&(s, _)| s == source) {
+                    result.extra_fds.push((fd_num, existing as usize));
+                    return Ok(());
+                }
+                let mut copy = null_mut();
+                check(unsafe {
+                    DuplicateHandle(process, source, process, &mut copy, 0, 1, DUPLICATE_SAME_ACCESS)
+                })?;
+                result.copies.push(unsafe { OwnedHandle::from_raw_handle(copy) });
+                if usable(copy) {
+                    src_to_copy.push((source, copy));
+                    result.extra_fds.push((fd_num, copy as usize));
+                }
+                Ok(())
+            };
+            for fd_num in 3..10 {
+                if let Some(f) = io.fds[fd_num].as_deref() {
+                    add_extra(fd_num, f)?;
+                }
+            }
+            if let Some(extra) = io.extra.as_deref() {
+                for (fd_num, f) in extra {
+                    if *fd_num >= 3 {
+                        add_extra(*fd_num, f)?;
+                    }
+                }
+            }
+        }
         Ok(result)
+    }
+
+    fn extra_fds_env(&self) -> Option<String> {
+        if self.extra_fds.is_empty() {
+            return None;
+        }
+        let mut s = String::new();
+        for (i, (fd, h)) in self.extra_fds.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(s, "{}:{}", fd, h);
+        }
+        Some(s)
     }
 }
 
@@ -222,9 +275,12 @@ fn unsupported(err: &io::Error) -> bool {
 }
 
 pub(crate) fn spawn(cmd: &Command, io: &Io, kind: CommandKind, keep_desc: Option<bool>) -> io::Result<Child> {
-    let launch = command::Launch::new(cmd)?;
+    let mut launch = command::Launch::new(cmd)?;
     let tree = CommandTree::prepare(kind, keep_desc)?;
-    let streams = Stdio::new(io)?;
+    let streams = Stdio::new(io, launch.is_self)?;
+    if let Some(ef) = streams.extra_fds_env() {
+        launch.append_env("FLASH_SH_EXTRA_FDS", &ef);
+    }
     create(&launch, &streams, tree, false)
 }
 

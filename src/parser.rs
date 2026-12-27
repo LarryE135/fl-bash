@@ -2162,7 +2162,7 @@ impl Parser {
                 self.pos += 1;
                 prefix_op = Some(ParamOp::Length);
             }
-        } else if self.peek() == Some('!') && self.peek_at(1).map_or(false, |c| c == '_' || c.is_ascii_alphanumeric() || c == '@' || c == '*') {
+        } else if self.peek() == Some('!') && self.peek_at(1).map_or(false, |c| c == '_' || c.is_ascii_alphanumeric() || matches!(c, '@' | '*' | '#')) {
             self.pos += 1;
             prefix_op = Some(ParamOp::Indirect);
         }

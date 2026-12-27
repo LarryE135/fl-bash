@@ -78,6 +78,7 @@ pub struct Entry {
     pub ctl: Arc<JobCtl>,
     pub cmd: String,
     pub status: Option<i32>,
+    pub procsub: bool,
 }
 
 impl Entry {
@@ -153,7 +154,7 @@ impl Table {
     pub fn inherit(&mut self, parent: &Self) {
         self.list.extend(parent.list.iter().map(|e| Entry {
             num: e.num, pid: e.pid, kind: Kind::Inherited,
-            ctl: e.ctl.clone(), cmd: e.cmd.clone(), status: e.status,
+            ctl: e.ctl.clone(), cmd: e.cmd.clone(), status: e.status, procsub: e.procsub,
         }));
     }
 
@@ -188,11 +189,19 @@ impl Table {
     }
 
     pub fn add(&mut self, pid: u32, kind: Kind, ctl: Arc<JobCtl>, cmd: String) -> usize {
+        self.add_inner(pid, kind, ctl, cmd, false)
+    }
+
+    pub fn add_procsub(&mut self, pid: u32, kind: Kind, ctl: Arc<JobCtl>, cmd: String) -> usize {
+        self.add_inner(pid, kind, ctl, cmd, true)
+    }
+
+    fn add_inner(&mut self, pid: u32, kind: Kind, ctl: Arc<JobCtl>, cmd: String, procsub: bool) -> usize {
         self.own_jobs();
         // Process IDs can be reused after the OS child has been reaped.
         if matches!(kind, Kind::Child(_)) { self.done.retain(|e| e.0 != pid); }
         let num = self.list.iter().map(|e| e.num).max().unwrap_or(0) + 1;
-        self.list.push(Entry { num, pid, kind, ctl, cmd, status: None });
+        self.list.push(Entry { num, pid, kind, ctl, cmd, status: None, procsub });
         num
     }
     /// Resolve a job spec (`%1`, `%%`, `%+`, `%-`, `%name`, `%?text`) or a pid to an index.

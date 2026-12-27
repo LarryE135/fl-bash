@@ -695,10 +695,10 @@ fn parse_named_date_toks(toks: &[String], start: usize, default_year: i64) -> Re
             y_opt = Some(yy);
             k += 1;
         } else if k < toks.len() {
-            if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[k]) {
+            if let Some((hh, mi, sc, nss, eoff, used)) = parse_time_toks(toks, k) {
                 time_opt = Some((hh, mi, sc, nss));
                 explicit_off = eoff;
-                k += 1;
+                k += used;
                 if explicit_off.is_none() && k < toks.len() && !is_signed_rel_tok(toks, k) {
                     if let Some(eo) = parse_tz_offset_tok(&toks[k]) {
                         explicit_off = Some(eo);
@@ -718,6 +718,66 @@ fn parse_named_date_toks(toks: &[String], start: usize, default_year: i64) -> Re
         return Err(());
     }
     Ok(Some(ParsedNamedDate { y, m, d, time: time_opt, explicit_off, next_idx: k }))
+}
+
+/// Parse `HH[:MM[:SS][.frac]][am|pm]` or `HH[:MM[:SS][.frac]] AM|PM` or 24-hour `HH:MM[:SS][.frac][Z|±HH[:]MM]`.
+/// Returns `(h, min, sec, ns, explicit_tz_off, consumed_tokens)`.
+fn parse_time_toks(toks: &[String], idx: usize) -> Option<(i64, i64, i64, u32, Option<i64>, usize)> {
+    let tok = toks.get(idx)?.as_str();
+    let parse_ampm_word = |s: &str| -> Option<bool> {
+        if s.eq_ignore_ascii_case("am") || s.eq_ignore_ascii_case("a.m.") {
+            Some(false)
+        } else if s.eq_ignore_ascii_case("pm") || s.eq_ignore_ascii_case("p.m.") {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    let adjust_12h = |h: i64, is_pm: bool| -> Option<i64> {
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        Some(match (h, is_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, true) => h + 12,
+            (h, false) => h,
+        })
+    };
+    // Case 1: attached suffix `3pm`, `12am`, `3:15pm`, `3:15:30pm`
+    let attached_ampm = if tok.len() > 2 && tok[tok.len() - 2..].eq_ignore_ascii_case("am") {
+        Some((&tok[..tok.len() - 2], false))
+    } else if tok.len() > 2 && tok[tok.len() - 2..].eq_ignore_ascii_case("pm") {
+        Some((&tok[..tok.len() - 2], true))
+    } else {
+        None
+    };
+    if let Some((base, is_pm)) = attached_ampm {
+        if base.contains(':') {
+            let (h, min, sec, ns, eoff) = parse_time_tok(base)?;
+            if eoff.is_some() {
+                return None;
+            }
+            return Some((adjust_12h(h, is_pm)?, min, sec, ns, None, 1));
+        } else if !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit()) {
+            let h: i64 = base.parse().ok()?;
+            return Some((adjust_12h(h, is_pm)?, 0, 0, 0, None, 1));
+        }
+    }
+    // Case 2: separate `AM`/`PM` token (`3 pm`, `3:15 PM`, `3:15:30 PM`)
+    if let Some(is_pm) = toks.get(idx + 1).and_then(|n| parse_ampm_word(n)) {
+        if tok.contains(':') {
+            let (h, min, sec, ns, eoff) = parse_time_tok(tok)?;
+            if eoff.is_none() {
+                return Some((adjust_12h(h, is_pm)?, min, sec, ns, None, 2));
+            }
+        } else if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+            let h: i64 = tok.parse().ok()?;
+            return Some((adjust_12h(h, is_pm)?, 0, 0, 0, None, 2));
+        }
+    }
+    // Case 3: standard 24-hour `HH:MM[:SS][.frac][Z|±HH[:]MM]`
+    parse_time_tok(tok).map(|(h, m, s, ns, eo)| (h, m, s, ns, eo, 1))
 }
 
 /// Parse HH:MM[:SS][.frac][Z|±HH[:]MM] -> (h, min, sec, ns, explicit_tz_off)
@@ -926,7 +986,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     // 0. Optional leading timezone token (e.g. `UTC 2024-01-01`, `GMT 12:00:00`)
     if toks.len() >= 2
         && parse_iso_date_tok(&toks[0]).is_none()
-        && parse_time_tok(&toks[0]).is_none()
+        && parse_time_toks(&toks, 0).is_none()
         && !is_signed_rel_tok(&toks, 0)
     {
         if let Some(eo) = parse_tz_offset_tok(&toks[0]) {
@@ -964,14 +1024,14 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             has_base_date = true;
             idx = pb.next_idx;
             if !has_base_time && idx < toks.len() {
-                if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
+                if let Some((hh, mi, sc, nss, eoff, used)) = parse_time_toks(&toks, idx) {
                     h = hh;
                     min = mi;
                     sec = sc;
                     ns = nss;
                     if let Some(eo) = eoff { explicit_off = Some(eo); }
                     has_base_time = true;
-                    idx += 1;
+                    idx += used;
                 }
             }
             if explicit_off.is_none() && idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
@@ -980,14 +1040,14 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
                     idx += 1;
                 }
             }
-        } else if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
+        } else if let Some((hh, mi, sc, nss, eoff, used)) = parse_time_toks(&toks, idx) {
             h = hh;
             min = mi;
             sec = sc;
             ns = nss;
             if let Some(eo) = eoff { explicit_off = Some(eo); }
             has_base_time = true;
-            idx += 1;
+            idx += used;
             if idx < toks.len() && !is_signed_rel_tok(&toks, idx) {
                 if let Some(eo) = parse_tz_offset_tok(&toks[idx]) {
                     explicit_off = Some(eo);
@@ -1032,11 +1092,11 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         let low = toks[idx].to_ascii_lowercase();
         // Time or TZ token appearing after a base keyword
         if !has_base_time {
-            if let Some((hh, mi, sc, nss, eoff)) = parse_time_tok(&toks[idx]) {
+            if let Some((hh, mi, sc, nss, eoff, used)) = parse_time_toks(&toks, idx) {
                 h = hh; min = mi; sec = sc; ns = nss;
                 if let Some(eo) = eoff { explicit_off = Some(eo); }
                 has_base_time = true;
-                idx += 1;
+                idx += used;
                 continue;
             }
         }

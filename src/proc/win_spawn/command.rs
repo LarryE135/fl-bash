@@ -13,6 +13,7 @@ pub(super) struct Launch {
     pub line: Vec<u16>,
     pub env: Vec<u16>,
     pub cwd: Option<Vec<u16>>,
+    pub is_self: bool,
 }
 
 fn invalid(s: &'static str) -> io::Error {
@@ -200,11 +201,34 @@ impl Launch {
             line.push(b'"' as u16);
         }
         line.push(0);
+        let is_self = !batch
+            && env::current_exe()
+                .ok()
+                .and_then(|me| std::path::absolute(&me).ok().or(Some(me)))
+                .is_some_and(|me| {
+                    me.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+                        || user_path(&me).as_os_str().eq_ignore_ascii_case(user_path(&exe).as_os_str())
+                });
         Ok(Self {
             exe: terminated(exe.as_os_str())?,
             line,
             env,
             cwd,
+            is_self,
         })
+    }
+
+    pub(super) fn append_env(&mut self, key: &str, value: &str) {
+        // `self.env` ends with either `[0, 0]` (empty) or `... 0, 0`.
+        if self.env.len() == 2 && self.env[0] == 0 && self.env[1] == 0 {
+            self.env.clear();
+        } else if self.env.last() == Some(&0) {
+            self.env.pop();
+        }
+        self.env.extend(key.encode_utf16());
+        self.env.push(b'=' as u16);
+        self.env.extend(value.encode_utf16());
+        self.env.push(0);
+        self.env.push(0);
     }
 }

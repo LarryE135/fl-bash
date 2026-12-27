@@ -1794,6 +1794,7 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String) -> Result<(), String>
                 b' ' => flags |= F_SPACE,
                 b'#' => flags |= F_HASH,
                 b'0' => flags |= F_ZERO,
+                b'\'' => {}
                 _ => break,
             }
             j += 1;
@@ -4294,6 +4295,7 @@ fn compile_printf_simple(fmt: &str) -> Option<Vec<PrintfPart>> {
                 b' ' => flags |= F_SPACE,
                 b'#' => flags |= F_HASH,
                 b'0' => flags |= F_ZERO,
+                b'\'' => {}
                 _ => break,
             }
             j += 1;

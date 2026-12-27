@@ -501,7 +501,7 @@ impl Shell {
                     if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1 && sc.redirs[0].op == RedirOp::In {
                         let target = match self.expand_redirect(&sc.redirs[0].target, io) {
                             Ok(t) => t,
-                            Err(crate::shell::RedirErr::Msg(e)) => {
+                            Err(crate::shell::RedirErr::Msg(e) | crate::shell::RedirErr::MsgAt(e, _)) => {
                                 self.errmsg(io, &e);
                                 return Ok(self.finish_subst(vec![], 1, io));
                             }
@@ -637,7 +637,7 @@ impl Shell {
             if let Some(r) = sc.redirs.first() {
                 let target = match self.expand_redirect(&r.target, io) {
                     Ok(t) => t,
-                    Err(crate::shell::RedirErr::Msg(e)) => {
+                    Err(crate::shell::RedirErr::Msg(e) | crate::shell::RedirErr::MsgAt(e, _)) => {
                         self.errmsg(io, &e);
                         return Ok(Some(self.finish_subst(vec![], 1, io)));
                     }
