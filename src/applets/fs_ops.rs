@@ -1065,9 +1065,16 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
             dst_exists = true;
         }
         let target = fs::read_link(src).map_err(|e| CopyErr::Msg(io_err(&e)))?;
+        #[cfg(windows)]
+        let src_is_dir_link = {
+            use std::os::windows::fs::FileTypeExt;
+            smeta.file_type().is_symlink_dir()
+        };
+        #[cfg(not(windows))]
+        let src_is_dir_link = false;
         if dst_exists {
             let tmp_link = unique_sibling_path(dst, "cp");
-            make_symlink(&target, &tmp_link).map_err(|e| CopyErr::Msg(io_err(&e)))?;
+            make_symlink_inner(&target, &tmp_link, src_is_dir_link).map_err(|e| CopyErr::Msg(io_err(&e)))?;
             let staged = match stage_cp_backup(Some(src), dst, src_disp, dst_disp, false, opts, extra_sources) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1086,7 +1093,7 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
                 sb.commit();
             }
         } else {
-            make_symlink(&target, dst).map_err(|e| CopyErr::Msg(io_err(&e)))?;
+            make_symlink_inner(&target, dst, src_is_dir_link).map_err(|e| CopyErr::Msg(io_err(&e)))?;
         }
         if opts.verbose {
             io.outf(format_args!("'{}' -> '{}'\n", src_disp, dst_disp));
@@ -2540,27 +2547,104 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
 
 // ========================================================================= ln
 
+#[cfg(windows)]
+fn normalize_win_symlink_target(target: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    for u in &mut wide {
+        if *u == b'/' as u16 {
+            *u = b'\\' as u16;
+        }
+    }
+    PathBuf::from(OsString::from_wide(&wide))
+}
+
 fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    make_symlink_inner(target, link, false)
+}
+
+fn make_symlink_inner(target: &Path, link: &Path, hint_dir: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        // NTFS does not normalize '/' inside symlink reparse points; convert '/' -> '\' losslessly in UTF-16.
+        let norm = normalize_win_symlink_target(target);
         let is_dir = {
-            let resolved = if target.is_absolute() {
-                target.to_path_buf()
+            let resolved = if norm.is_absolute() {
+                norm.clone()
             } else {
-                link.parent().unwrap_or(Path::new(".")).join(target)
+                let base = match link.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                base.join(&norm)
             };
-            fs::metadata(&resolved).map(|m| m.is_dir()).unwrap_or(false)
+            match fs::metadata(&resolved) {
+                Ok(m) => m.is_dir(),
+                Err(_) => {
+                    hint_dir
+                        || norm
+                            .as_os_str()
+                            .encode_wide()
+                            .last()
+                            .is_some_and(|u| u == b'\\' as u16)
+                }
+            }
         };
         if is_dir {
-            std::os::windows::fs::symlink_dir(target, link)
+            std::os::windows::fs::symlink_dir(&norm, link)
         } else {
-            std::os::windows::fs::symlink_file(target, link)
+            std::os::windows::fs::symlink_file(&norm, link)
         }
     }
     #[cfg(unix)]
     {
+        let _ = hint_dir;
         std::os::unix::fs::symlink(target, link)
     }
+}
+
+/// Compute `(shown_target, fs_target)` for `ln -s` / `ln -sr`.
+/// `shown_target` preserves POSIX `/` display for `-v`; on Windows `fs_target` uses `\`
+/// so NTFS reparse points resolve cleanly in both `flash-sh` and native Windows programs.
+fn ln_symlink_target_w(t: &str, cwd: &Path, lp: &Path, relative: bool, win: bool) -> (String, String) {
+    if relative {
+        let abs_t = lexical_abs(&path::resolve(cwd, t));
+        let abs_l_dir = lp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(lexical_abs)
+            .unwrap_or_else(|| lexical_abs(cwd));
+        if let Some(r) = rel_path(&abs_l_dir, &abs_t) {
+            let rel_raw = r.to_string_lossy();
+            let shown = if path::IS_WIN { rel_raw.replace('\\', "/") } else { rel_raw.into_owned() };
+            let fs_target = if win {
+                shown.replace('/', "\\")
+            } else {
+                shown.clone()
+            };
+            return (shown, fs_target);
+        }
+        // Cross-drive fallback (e.g. C:\ vs D:\ on Windows): resolve to native absolute path.
+        let abs_str = abs_t.to_string_lossy().into_owned();
+        let shown = path::native_to_posix_w(&abs_str, win);
+        let fs_target = if win { abs_str.replace('/', "\\") } else { abs_str };
+        return (shown, fs_target);
+    }
+    let raw = if t == "/tmp"
+        || t.starts_with("/tmp/")
+        || (t.len() >= 2
+            && t.starts_with('/')
+            && t.as_bytes()[1].is_ascii_alphabetic()
+            && (t.len() == 2 || t.as_bytes()[2] == b'/'))
+    {
+        if win { path::to_native(t) } else { t.to_string() }
+    } else {
+        path::decode_path(t).into_owned()
+    };
+    let fs_target = if win { raw.replace('/', "\\") } else { raw };
+    (t.to_string(), fs_target)
 }
 
 #[inline(never)]
@@ -2743,19 +2827,8 @@ pub fn ln(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let mut shown_target = t.clone();
         let make_at = |dest: &Path, shown: &mut String| -> std::io::Result<()> {
             if sym {
-                let targ_str = if relative {
-                    let abs_t = lexical_abs(&path::resolve(cwd, &t));
-                    let abs_l_dir = lp.parent().map(lexical_abs).unwrap_or_else(|| lexical_abs(cwd));
-                    let rel = rel_path(&abs_l_dir, &abs_t)
-                        .map(|r| r.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|| t.clone());
-                    *shown = rel.clone();
-                    rel
-                } else if t.starts_with("/tmp") || (t.len() >= 2 && t.starts_with('/') && t.as_bytes()[1].is_ascii_alphabetic() && (t.len() == 2 || t.as_bytes()[2] == b'/')) {
-                    path::to_native(&t)
-                } else {
-                    path::decode_path(&t).into_owned()
-                };
+                let (disp, targ_str) = ln_symlink_target_w(&t, cwd, &lp, relative, path::IS_WIN);
+                *shown = disp;
                 make_symlink(Path::new(&targ_str), dest)
             } else {
                 fs::hard_link(tp_opt.as_ref().unwrap(), dest)
@@ -5053,5 +5126,67 @@ mod audit_tests {
         assert!(!is_inside(&base.join("ab"), &base.join("a")));
         assert!(!is_inside(&base.join("x/a"), &base.join("a")));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_29_ln_symlink_target_normalization() {
+        let cwd = std::env::temp_dir().join("fsh-ln-norm-test");
+        let lp_root = cwd.join("rel_dot.txt");
+        let lp_sub = cwd.join("sub").join("rel_parent.txt");
+
+        // Relative paths on Windows convert '/' -> '\' for NTFS reparse point, while keeping shown display intact.
+        let (shown, target) = ln_symlink_target_w("./target.txt", &cwd, &lp_root, false, true);
+        assert_eq!(shown, "./target.txt");
+        assert_eq!(target, r".\target.txt");
+
+        let (shown, target) = ln_symlink_target_w("../target.txt", &cwd, &lp_sub, false, true);
+        assert_eq!(shown, "../target.txt");
+        assert_eq!(target, r"..\target.txt");
+
+        let (shown, target) = ln_symlink_target_w("a/b/c.txt", &cwd, &lp_root, false, true);
+        assert_eq!(shown, "a/b/c.txt");
+        assert_eq!(target, r"a\b\c.txt");
+
+        let (shown, target) = ln_symlink_target_w(r"..\target.txt", &cwd, &lp_sub, false, true);
+        assert_eq!(shown, r"..\target.txt");
+        assert_eq!(target, r"..\target.txt");
+
+        let (shown, target) = ln_symlink_target_w("C:/foo/bar.txt", &cwd, &lp_root, false, true);
+        assert_eq!(shown, "C:/foo/bar.txt");
+        assert_eq!(target, r"C:\foo\bar.txt");
+
+        // ln -sr (--relative): shown keeps POSIX '/', Windows fs_target uses '\'.
+        let (shown, target) = ln_symlink_target_w("target.txt", &cwd, &lp_sub, true, true);
+        assert_eq!(shown, "../target.txt");
+        assert_eq!(target, r"..\target.txt");
+
+        let (shown, target) = ln_symlink_target_w("dir/sub/file.txt", &cwd, &lp_sub, true, true);
+        assert_eq!(shown, "../dir/sub/file.txt");
+        assert_eq!(target, r"..\dir\sub\file.txt");
+
+        // Unix mode leaves '/' untouched.
+        let (shown, target) = ln_symlink_target_w("./target.txt", &cwd, &lp_root, false, false);
+        assert_eq!(shown, "./target.txt");
+        assert_eq!(target, "./target.txt");
+        let (shown, target) = ln_symlink_target_w("target.txt", &cwd, &lp_sub, true, false);
+        assert_eq!(shown, "../target.txt");
+        assert_eq!(target, "../target.txt");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_win_symlink_target(Path::new("./target.txt")), PathBuf::from(r".\target.txt"));
+            assert_eq!(normalize_win_symlink_target(Path::new("../dir/sub/")), PathBuf::from(r"..\dir\sub\"));
+            assert_eq!(normalize_win_symlink_target(Path::new("//srv/share/a")), PathBuf::from(r"\\srv\share\a"));
+            // POSIX drive path & cross-drive ln -sr fallback on Windows
+            let (shown, target) = ln_symlink_target_w("/d/repo/file.txt", Path::new(r"C:\work"), Path::new(r"C:\work\link.txt"), false, true);
+            assert_eq!(shown, "/d/repo/file.txt");
+            assert_eq!(target, r"D:\repo\file.txt");
+            let (shown, target) = ln_symlink_target_w("/d/repo/file.txt", Path::new(r"C:\work"), Path::new(r"C:\work\link.txt"), true, true);
+            assert_eq!(shown, "/d/repo/file.txt");
+            assert_eq!(target, r"D:\repo\file.txt");
+            // /tmpfoo should NOT be hijacked as /tmp
+            let (_, target) = ln_symlink_target_w("/tmp/a/b", &cwd, &lp_root, false, true);
+            assert!(!target.contains('/'), "expected backslashes in /tmp symlink target: {}", target);
+        }
     }
 }

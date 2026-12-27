@@ -9795,3 +9795,127 @@ fn issue_25_static_readonly_and_inspect_cli() {
         .unwrap();
     assert_eq!(bad_json.status.code(), Some(2));
 }
+
+#[test]
+fn issue_29_relative_and_slash_symlinks() {
+    let w = Work::new();
+    fs::create_dir_all(w.0.join("sub")).unwrap();
+    fs::create_dir_all(w.0.join("dir")).unwrap();
+    w.write("target.txt", "HELLO_SYMLINK\n");
+    w.write("target2.txt", "UPDATED_SYMLINK\n");
+    w.write("dir/inner.txt", "INSIDE_DIR\n");
+
+    let run = |script: &str| {
+        Command::new(env!("CARGO_BIN_EXE_flash-sh"))
+            .args(["-c", script])
+            .env_remove("FLASH_SH_APPLET")
+            .current_dir(&w.0)
+            .output()
+            .unwrap()
+    };
+
+    // Probe symlink capability (on unprivileged Windows without Developer Mode, CreateSymbolicLinkW returns 1314).
+    let probe = run("ln -s ./target.txt rel_dot.txt");
+    #[cfg(windows)]
+    if !probe.status.success() {
+        let err = String::from_utf8_lossy(&probe.stderr);
+        if err.contains("privilege") || err.contains("特权") || err.contains("1314") || err.contains("os error 1314") {
+            return;
+        }
+        panic!("ln -s ./target.txt failed unexpectedly: {err}");
+    }
+    assert!(probe.status.success(), "stderr: {}", String::from_utf8_lossy(&probe.stderr));
+
+    // 1. ./target.txt, ../target.txt, ln -sr target.txt, ln -srv, dir symlinks, cp -P, ln -sf
+    let out = run(r#"
+set -e
+cat rel_dot.txt
+readlink rel_dot.txt
+
+ln -s ../target.txt sub/rel_parent.txt
+cat sub/rel_parent.txt
+readlink sub/rel_parent.txt
+
+ln -sr target.txt sub/rel_flag.txt
+cat sub/rel_flag.txt
+readlink sub/rel_flag.txt
+
+ln -srv target.txt sub/rel_verbose.txt
+cat sub/rel_verbose.txt
+
+ln -s ./dir dir_dot
+cat dir_dot/inner.txt
+ln -s ../dir sub/dir_parent
+cat sub/dir_parent/inner.txt
+ln -sr dir sub/dir_rel
+cat sub/dir_rel/inner.txt
+
+cp -P sub/rel_flag.txt sub/copied_link.txt
+cat sub/copied_link.txt
+
+ln -sf ./target2.txt rel_dot.txt
+cat rel_dot.txt
+"#);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "HELLO_SYMLINK\n",
+            "./target.txt\n",
+            "HELLO_SYMLINK\n",
+            "../target.txt\n",
+            "HELLO_SYMLINK\n",
+            "../target.txt\n",
+            "'sub/rel_verbose.txt' -> '../target.txt'\n",
+            "HELLO_SYMLINK\n",
+            "INSIDE_DIR\n",
+            "INSIDE_DIR\n",
+            "INSIDE_DIR\n",
+            "HELLO_SYMLINK\n",
+            "UPDATED_SYMLINK\n",
+        )
+    );
+
+    // Native Rust / OS reads must also succeed through every created symlink.
+    assert_eq!(fs::read_to_string(w.0.join("rel_dot.txt")).unwrap(), "UPDATED_SYMLINK\n");
+    assert_eq!(fs::read_to_string(w.0.join("sub/rel_parent.txt")).unwrap(), "HELLO_SYMLINK\n");
+    assert_eq!(fs::read_to_string(w.0.join("sub/rel_flag.txt")).unwrap(), "HELLO_SYMLINK\n");
+    assert_eq!(fs::read_to_string(w.0.join("sub/copied_link.txt")).unwrap(), "HELLO_SYMLINK\n");
+    assert_eq!(fs::read_to_string(w.0.join("dir_dot/inner.txt")).unwrap(), "INSIDE_DIR\n");
+    assert_eq!(fs::read_to_string(w.0.join("sub/dir_parent/inner.txt")).unwrap(), "INSIDE_DIR\n");
+    assert_eq!(fs::read_to_string(w.0.join("sub/dir_rel/inner.txt")).unwrap(), "INSIDE_DIR\n");
+
+    #[cfg(windows)]
+    {
+        // Verify NTFS reparse points contain '\' rather than '/' on Windows, and backslash control case still works.
+        for (rel, exp) in [
+            ("rel_dot.txt", r".\target2.txt"),
+            ("sub/rel_parent.txt", r"..\target.txt"),
+            ("sub/rel_flag.txt", r"..\target.txt"),
+            ("sub/copied_link.txt", r"..\target.txt"),
+            ("dir_dot", r".\dir"),
+            ("sub/dir_parent", r"..\dir"),
+            ("sub/dir_rel", r"..\dir"),
+        ] {
+            let raw = fs::read_link(w.0.join(rel)).unwrap();
+            let s = raw.to_string_lossy();
+            assert!(!s.contains('/'), "NTFS symlink {rel} still contains '/': {s}");
+            assert_eq!(s, exp, "NTFS symlink {rel} target mismatch");
+        }
+
+        // Control case: explicit backslash relative path and forward-slash Windows drive path.
+        let win_abs_slash = w.0.join("target.txt").to_string_lossy().replace('\\', "/");
+        let ctrl = run(&format!(
+            "set -e\nln -s '..\\target.txt' sub/rel_bs.txt\ncat sub/rel_bs.txt\nln -s '{}' abs_slash.txt\ncat abs_slash.txt\n",
+            win_abs_slash
+        ));
+        assert!(ctrl.status.success(), "stderr: {}", String::from_utf8_lossy(&ctrl.stderr));
+        assert_eq!(String::from_utf8_lossy(&ctrl.stdout), "HELLO_SYMLINK\nHELLO_SYMLINK\n");
+        assert!(!fs::read_link(w.0.join("abs_slash.txt")).unwrap().to_string_lossy().contains('/'));
+    }
+}
