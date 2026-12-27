@@ -32,43 +32,76 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Performance (Windows x64)
 
-Measured on Windows x64 comparing standalone `flash-sh.exe` (`1.0.0` / `0.1.9` engine) against `cmd.exe`, `gitbash -c`, `gitbash -lc`, and `pwsh -NoProfile`:
+Measured on Windows 11 x64 (Intel Core Ultra 5 125H / 24 GB RAM) using the official **`v1.2.1`** size-optimized Dist binary (`3,270,144 B`; `v1.2.2` only fixes Windows `ln -s` slash normalization with identical engine performance) against `cmd.exe`, `Git Bash 5.3.9` (`-c` & `-lc`), and `PowerShell 7.6.4` (`-NoProfile`). Every workload verifies byte-for-byte output parity across shells; reproduce with [bench/readme_bench.py](./bench/readme_bench.py) and re-render charts with [bench/render_readme_charts.py](./bench/render_readme_charts.py).
 
-### Startup & Memory
+### Startup Latency & Process-Tree Peak Memory
 
-| Shell | Cold Start | Min | Startup RAM | `grep 23MB` Peak RAM |
-|---|---:|---:|---:|---:|
-| **`flash-sh`** | **14.4 ms** | **12.5 ms** | **5.3 MB** | **5.6 MB** |
-| `cmd.exe` | 14.3 ms | 13.0 ms | — | — |
-| `gitbash -c` | 49.5 ms | 44.6 ms | 11.1 MB | — |
-| `pwsh -NoProfile` | 350.6 ms | 335.3 ms | 80.7 MB | 265.2 MB |
-| `gitbash -lc` | 385.4 ms | 354.5 ms | 13.2 MB | 13.3 MB |
+![Startup Latency & Process-Tree Peak Memory](./docs/images/bench-startup-memory-en.webp)
 
-### Single-Call Workloads (Median ms)
+| Shell | Median Startup | Min | Startup Peak RAM | `grep 22 MB` Tree Peak | vs `gitbash -lc` |
+|---|---:|---:|---:|---:|---:|
+| **`flash-sh --standby`** | **2.3 ms** | **2.1 ms** | Pre-warmed | — | **160× faster** |
+| **`flash-sh` (cold)** | **22.9 ms** | **21.8 ms** | **5.4 MB** | **7.8 MB** | **16.3× faster** |
+| `cmd.exe` | 16.5 ms | 15.5 ms | 5.4 MB | — | 22.6× faster |
+| `gitbash -c` | 63.1 ms | 61.6 ms | 9.0 MB | 14.4 MB | 5.9× faster |
+| `pwsh -NoProfile` | 331.7 ms | 322.7 ms | 74.3 MB | 103.6 MB | 1.1× faster |
+| `gitbash -lc` | 373.6 ms | 358.5 ms | 54.5 MB | 54.5 MB | 1.0× |
 
-| Workload | `flash-sh` | `gitbash -c` | `gitbash -lc` | `pwsh` | vs `gitbash -lc` | vs `pwsh` |
-|---|---:|---:|---:|---:|---:|---:|
-| Empty command | **14.4** | 49.5 | 385.4 | 350.6 | 26.8× | 24.3× |
-| `grep -c` 23 MB | **33.8** | 84.0 | 410.3 | 1499.6 | 12.1× | 44.4× |
-| `wc -l` 23 MB | **33.2** | 99.2 | 424.8 | 2543.4 | 12.8× | 76.6× |
-| CSV sum 300k rows | **102.1** | 110.7 | 476.8 | 1631.1 | 4.7× | 16.0× |
-| Sort 100k integers | **30.4** | 138.6 | 469.6 | 844.4 | 15.4× | 27.8× |
-| Recursive `find` 3k files | 121.0 | 113.9 | 466.6 | 379.9 | 3.9× | 3.1× |
-| `git log` 50 commits | **72.3** | 126.9 | 496.5 | 419.5 | 6.9× | 5.8× |
-| Shell loop 10k iters | **18.4** | 98.5 | 418.6 | 301.9 | 22.8× | 16.4× |
-| `base64` 23 MB | **80.4** | 122.9 | 454.3 | 305.5 | 5.7× | 3.8× |
-| `cat` 23 MB byte count | **23.3** | 101.7 | 475.6 | 364.5 | 20.4× | 15.6× |
-| `sed` replace 300k rows | **45.8** | 259.2 | 570.1 | 3145.0 | 12.4× | 68.7× |
-| Spawn Python child | **60.0** | 94.5 | 431.7 | 364.5 | 7.2× | 6.1× |
+> Startup is the median of 21 runs (3 warmup). Memory reports Win32 `max(PeakWorkingSet, Job PeakJobMemoryUsed)` across the entire process tree, accounting for `gitbash` child processes (`grep.exe` and `/etc/profile` helpers).
 
-### End-to-End DSH Tool Wait Time (with `--standby` warm pool in `fl-bash`)
+### 12 Classic Single-Call Workloads (Median ms)
 
-| Task | `fl_bash` tool | `gitbash` (via pwsh tool) | `pwsh` tool |
-|---|---:|---:|---:|
-| `echo` | **39 ms** (min **3 ms**) | 871 ms | 559 ms |
-| `grep 23MB` | **24 ms** | 886 ms | 1679 ms |
-| `find 3000` | **114 ms** | 937 ms | 607 ms |
-| `git log 50` | **61 ms** | 964 ms | 666 ms |
+![12 Classic Single-Call Workloads](./docs/images/bench-12-workloads-en.webp)
+
+| Workload | `flash-sh` | `gitbash -c` | `gitbash -lc` | `pwsh` | vs `-c` | vs `-lc` | vs `pwsh` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Empty command | **22.4** | 66.6 | 376.5 | 336.2 | **3.0×** | **16.8×** | **15.0×** |
+| `grep -c` 22 MB | **26.3** | 100.0 | 414.2 | 1,149.4 | **3.8×** | **15.8×** | **43.7×** |
+| `wc -l` 22 MB | **28.4** | 117.6 | 430.0 | 1,613.0 | **4.2×** | **15.2×** | **56.9×** |
+| CSV sum 300k rows | **31.7** | 146.4 | 455.6 | 1,100.6 | **4.6×** | **14.4×** | **34.7×** |
+| Sort 100k integers | **35.4** | 143.2 | 469.2 | 2,475.4 | **4.0×** | **13.3×** | **70.0×** |
+| Recursive `find` 3k files | **33.2** | 145.9 | 464.5 | 513.1 | **4.4×** | **14.0×** | **15.4×** |
+| `git log` 50 commits | **86.3** | 154.7 | 478.3 | 506.0 | **1.8×** | **5.5×** | **5.9×** |
+| Shell loop 10k iters | **24.0** | 102.3 | 420.0 | 376.3 | **4.3×** | **17.5×** | **15.7×** |
+| `base64` 22 MB | **32.6** | 154.4 | 476.0 | 509.9 | **4.7×** | **14.6×** | **15.7×** |
+| `cat` 22 MB byte count | **30.4** | 171.0 | 484.3 | 484.1 | **5.6×** | **15.9×** | **15.9×** |
+| `sed` replace 300k rows | **33.9** | 333.0 | 648.8 | 3,134.8 | **9.8×** | **19.2×** | **92.6×** |
+| Spawn Python child | **62.9** | 107.6 | 412.5 | 467.0 | **1.7×** | **6.6×** | **7.4×** |
+
+> 12/12 wins across all baselines. Geometric mean speedup: **3.9×** vs `gitbash -c`, **13.3×** vs `gitbash -lc`, **23.0×** vs `pwsh`. The 22 MB file is 300k lines (`21,900,000 B`).
+
+### High-Frequency CLI & AI Agent Workloads (Median ms)
+
+Real-world AI agent and CLI patterns highlighting in-process applets, pipeline fusion, `find`/`xargs` in-process dispatch, chunked `while read`, streaming `awk`/`sed`, parallel `diff -rq`, and zero-dependency built-in `jq` (10/10 wins; geometric mean **19.5×** vs `gitbash -c`, **31.1×** vs `gitbash -lc`):
+
+![High-Frequency CLI & AI Agent Workloads](./docs/images/bench-common-scenarios-en.webp)
+
+| Workload | `flash-sh` | `gitbash -c` | `gitbash -lc` | vs `-c` | vs `-lc` |
+|---|---:|---:|---:|---:|---:|
+| 200× in-loop coreutils (`cat /dev/null`) | **25.6** | 8,092.7 | 9,013.2 | **316.4×** | **352.4×** |
+| `while read` parse 50k CSV rows | **28.3** | 5,430.5 | 5,745.4 | **191.8×** | **202.9×** |
+| `sed -E` 300k capture rewrite | **39.3** | 1,087.2 | 1,460.4 | **27.6×** | **37.1×** |
+| `find` 3k files `\| xargs grep` | **106.5** | 1,791.7 | 2,136.2 | **16.8×** | **20.1×** |
+| Agent mixed ops (create 30 files / grep / sort / rm) | **52.4** | 672.3 | 1,027.2 | **12.8×** | **19.6×** |
+| 10-stage text pipeline (100k rows) | **35.8** | 387.6 | 704.6 | **10.8×** | **19.7×** |
+| `diff -rq` recursive 1k-file trees | **65.8** | 535.5 | 841.9 | **8.1×** | **12.8×** |
+| Built-in `jq` 40k NDJSON filter/project¹ | **34.1** | 253.3 | 566.0 | **7.4×** | **16.6×** |
+| 5-stage log filter pipeline (300k rows) | **42.0** | 261.3 | 577.4 | **6.2×** | **13.7×** |
+| `awk` 300k group-by sum & count | **36.6** | 202.3 | 519.9 | **5.5×** | **14.2×** |
+
+> ¹ Git Bash on Windows does not bundle `jq`, so the `jq` row compares `flash-sh`'s built-in `jq` against `gitbash` + `Python 3.13 json`; PowerShell `ConvertFrom-Json` takes **2,016.7 ms** (**59×** slower).
+
+### `--standby` Pre-Warmed One-Shot Worker Latency (Median ms)
+
+End-to-end round-trip over the `FSHR` + `FSH1` pipe frame protocol (same per-command isolated OS process & Job Object model used by MCP and DSH `StandbyPool`):
+
+| Task | `flash-sh --standby` (min) | `flash-sh` cold | `gitbash -c` | `gitbash -lc` | `pwsh` |
+|---|---:|---:|---:|---:|---:|
+| `echo hi` | **2.4** (**2.2**) | 22.8 | 64.4 | 373.6 | 448.0 |
+| `grep -c` 22 MB | **5.6** (**5.4**) | 25.3 | 100.1 | 419.9 | 1,145.3 |
+| `find` 3k files | **11.7** (**11.5**) | 31.9 | 149.2 | 469.5 | 518.6 |
+| Built-in `jq` 40k NDJSON | **13.9** (**13.6**) | 35.6 | 249.2¹ | 565.0¹ | 2,016.7 |
+| `git log` 50 commits | **65.4** (**64.5**) | 82.8 | 140.6 | 483.0 | 502.6 |
 
 ---
 
@@ -147,8 +180,8 @@ pwsh -File winsuite/run.ps1 -FlashSh target/release/flash-sh.exe -NoBench
 - `src/` — Rust shell engine (`shell.rs`, `parser.rs`, `ast.rs`, `check.rs`, `expand.rs`, `pattern.rs`, `builtins.rs`, `arith.rs`, `path.rs`, `proc.rs`, `proc/win_spawn.rs`, `fast.rs`, `jobs.rs`, `timeout.rs`, `umask.rs`, `main.rs`, `tests.rs`) and in-process built-in applets (`src/applets/`)
 - `tests/` — conformance, `jq`, Windows, `awk`, arithmetic, process-tree, and `read`-fuzz test suites
 - `winsuite/` & `winsuite-src/` — Windows differential test corpus and benchmark runner
-- `bench/` — startup, throughput, and binary-size profiling scripts
-- `docs/` — architecture and optimization notes (note: Stage 1 doc describes the initial design before `0.1.7` replaced uutils with self-written applets)
+- `bench/` — benchmark suites, chart renderer, and binary-size profiling scripts (`readme_bench.py`, `render_readme_charts.py`, `dir_enum_bench.py`, `size_by_crate.py`)
+- `docs/` — architecture notes, compatibility baselines (`docs/compat/`), and README benchmark charts (`docs/images/`)
 - `.github/workflows/ci.yml` — Linux & Windows CI build and test matrix
 
 ---
