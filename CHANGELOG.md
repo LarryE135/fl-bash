@@ -2,6 +2,34 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+### Added & Fixed
+- **Built-in `jq` 1.7 CLI flags, formats, path expressions, and built-ins (`src/applets/jq.rs`)**:
+  - **CLI options**: Added `-f FILE` / `--from-file FILE` (including attached `-fFILE` / `-rfFILE` and `-`/`/dev/stdin`, bypassed cleanly from `run_in_mem`), `-M` / `--monochrome-output`, `--unbuffered` (per-output immediate flush across all emit paths), `--raw-output0` (NUL-delimited output rejecting NUL-containing strings with exit status `5`), and `-a` / `--ascii-output` (`\uXXXX` & UTF-16 astral surrogate pair escaping for JSON outputs while keeping `-r` raw strings UTF-8).
+  - **Built-ins & path expressions**: Added `path(expr)` (`path/1`, including `{"start": s, "end": e}` for slices), `@urid` (RFC 3986 percent-decoding with strict hex/UTF-8/type errors), `trimstr(s)`, `toboolean`, and extended `paths_inner` with `..` (`F::Recurse`), `recurse/0`, type-selector filters (`nulls`, `booleans`, `numbers`, `strings`, `arrays`, `objects`, `iterables`, `scalars`, `values`, `normals`, `finites`), and `if ... then ... else ... end` (unlocking `del(.. | nulls)`, `(.. | strings) |= ascii_upcase`, `del(if .flag then .a else .b end)`).
+- **Bash 5.3, `readlink`, `awk`, and shell assignment fixes (`src/builtins.rs`, `src/applets/fs_ops.rs`, `src/applets/awk.rs`, `src/shell.rs`)**:
+  - `printf '%()T'`: Empty time format inside `%(...)T` now defaults to `%X` (`%H:%M:%S` in C/POSIX locale), matching Bash 5.3.
+  - `readlink -n` with multiple operands now emits `readlink: ignoring --no-newline with multiple arguments` to stderr even when `-q`/`-s` is set, matching GNU coreutils.
+  - `awk`: Preserved `RT` (`"\n"` vs `""`) at EOF in `try_fast_scalar_agg` and `try_fast_group_agg`, unwrapped parenthesized expressions via `unwrap_grp`, and guarded empty filtered group-by runs so unmatched variables are not promoted to empty arrays before `END`.
+  - `shell`: Fixed double-quoted literal `WordPart::SQ` matching inside `DQ` in assignment fast paths (accelerating `m[$k]="v$i"` and `k="k$((i%100))"`).
+
+### Performance
+- **6 rounds of targeted common-workload optimizations across `jq`, `awk`, `sed`, `shell`, `grep`, `fold`, and `wc` (all solo alternating A/B verified on Official GNU Dist vs immutable `v1.1.9` Dist with 100% SHA-256 parity and zero guard regressions; per-round target geomeans 1.58×–2.47×)**:
+  - **`jq`**:
+    - `jq -R` CSV/delimited `RawSplitPlan` supporting `@tsv`/`@csv` (`RawSplitBody::RowFmt`), compact `{...}` (`RawSplitBody::Obj`), optional `select(.[k] ==/!= "lit")`, negative indices, and zero-alloc `is_fast_tonumber_canonical` — **3.36×–5.79×** faster (`csv->sel|obj` **5.79×**, `csv->tsv` **5.10×**, `csv->obj` **3.36×**).
+    - Streaming `SlurpFast` with `flatten_pipes` associativity normalization and optional `map(select(pred))` / `[.[] | select(pred)]` filtering across `SelectCount` (**2.82×–2.90×**), `Count` / `Index` (`length` **2.66×**, `.[-1]` **2.70×**), `SortByFieldSlice` + `reverse` (**2.95×–3.09×**), `MinMaxByField` (**2.87×–2.99×**), `UniqueByField` (**2.95×–3.06×**), `GroupByAgg` with `MapMax`/`MapMin` (**1.78×–3.19×**), and `MapFieldAdd`/`Avg`/`MinMax`/`UniqueLen` (**1.43×–2.88×**).
+    - Zero-alloc NDJSON streaming fast paths: `.tags |= map(ascii_upcase/...)` via `PatchSlot::RawArrCase` (**3.32×**), `select(pred) | del(...)` (**3.20×**), `select(.tags | length > 1) | ...` via `FastAtomOp::LenCmp` (**2.16×–2.97×**), `to_entries[] | "\(.key)=\(.value)"` (**2.39×**), `.field | join("sep")` (**2.31×**), `. + {ntags: (.tags | length)}` / `. + {dbl: (.score * 2)}` via zero-alloc stack `skip_json_val_slice` (**2.20×–2.24×**), `select(pred)` single-`memcpy` pass-through (**1.70×–1.71×**), `{id, nt: (.tags | length)}` / `{id, t0: .tags[0]}` (**1.64×–1.70×**), `select(pred) | update_chain` (**1.66×**), `.field[]` (`RawMulti`, **1.37×**), `select(pred) | [...]` (**1.32×**), and `select(pred) | ObjProj / StrInterp` (**1.14×–1.18×**).
+  - **`awk`**: Fused 2-statement `$k = expr; print` (**3.31×**), `split($k, arr, sep); print` (**3.13×**), and `sub`/`gsub(..., $k); print` (**2.22×**); group-by min/max (**2.80×**); `$3 + $1` (`FieldBinField`, **2.03×**) & `$3 * 2` (`FieldArith`, **2.10×**); `FastCond::FieldRegex` (`$2 ~ /re/`, `!~`, `/re/`, `!/re/`) with two-phase `split_fields_to` & 256 KiB `memmem` block prefilter (**1.50×–1.69×**); `NF >= N` (**1.64×**) & `length($0) > N` (**1.38×**); 2-file streaming `try_fast_hash_join` (**1.59×**); shared `FastRuleCond` filtered `try_fast_scalar_agg` & `try_fast_group_agg` (**1.34×–1.68×**); and compact `SimpleEmitOp` + `emit_fast_plain_int` (`printf %s:%d`, **1.04×**).
+  - **`sed`**: `ChunkAnchoredTwo/ThreeClassDelimRest` (including capturing `(.*)` as `\3`/`\4`, **2.80×–3.03×**), `ChunkThreeClassDelimCap` (**2.65×**), `ChunkSingleClassCap` (`s/([0-9]+)/[\1]/g`, **2.24×**), and `TwoCapSameLen` in-place chunk patching + `memchr_iter` (**1.22×**).
+  - **`shell`**: Outlined `#[inline(never)]` hot-loop fast paths preserving compact stack frames (`GUARD sh arith` 0.97×): `for x in "${a[@]}"` zero-clone register VM + `for ((...)); do a+=($i)` direct `BTreeMap` push (**2.09×**), `while read -r a b c` 64 KiB `drain_read_win_chunk` (**1.71×**), `m[$k]="v$i"` (**1.47×**) & `a+=("v$i")` (**1.25×**), `case` pre-compiled integer/literal dispatch (**1.20×**), and 256 B stack-buffered single-pass `FastPrintfBuf` (`printf -v`).
+  - **`grep`, `wc`, `fold`**: `grep` `MultiLit::CommonPrefix` (2..=4096 shared-prefix patterns via `memmem` + 256-bucket longest-first, **1.17×**), improved `IcaseLit` anchor frequency ranking & stack decimal `whole_buf_mode` line numbers (**1.07×**); single-pass RFC 3629 SWAR `wc -m` (**1.16×**); and chunk-level control check + bounded SIMD `memchr(b'\t')` `fold` (**1.13×–1.14×**).
+- **Zero new Cargo crate dependencies** (`Cargo.lock` external crate set unchanged); Windows x64 Dist (`BUILD_STD=1`): **3,219,456 B** (3.07 MiB).
+
+### Verification
+- Added 6 black-box regression suites (`v1110_goal_r1`..`r6`) in [tests/compat_regressions.rs](tests/compat_regressions.rs) plus exhaustive `wc_utf8_chars_only_matches_std_from_utf8` unit test.
+- **151/151** Rust unit & black-box tests (`cargo test --release --locked`, 63 unit + 88 integration, 0 Rust warnings), **181/181** `jq`, **30/30** `wintest.py`, **35/35** `job_control.py`, **5/5** standby, **16/16** `module-awk-sed` (0 diffs), **908/908** `compat-edge --suite all` (2,680 checks, 0 regressions vs `v1.1.9`) & `--no-inproc` (886 checks, 0 regressions), and **38/38** unpacked `fl-bash-mcp-1.2.0` self-tests.
+
 ## [1.1.9] - 2026-12-26
 
 ### Added & Fixed
