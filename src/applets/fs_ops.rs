@@ -3751,6 +3751,9 @@ pub fn readlink(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return 1;
     }
     let sep = if zero { '\0' } else { '\n' };
+    if no_newline && paths.len() > 1 {
+        io.err("readlink: ignoring --no-newline with multiple arguments\n");
+    }
     let suppress_nl = no_newline && paths.len() == 1;
     let mut out = String::new();
     let mut st = 0;

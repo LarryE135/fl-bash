@@ -1292,51 +1292,139 @@ pub fn printf_capture(sh: &mut Shell, args: &[String], io: &Io) -> Option<(Vec<u
     Some((out, st))
 }
 
-thread_local! {
-    static PRINTF_FAST_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(128));
+struct FastPrintfBuf<'a> {
+    stack: &'a mut [u8; 256],
+    len: usize,
+    spill: Option<Vec<u8>>,
 }
 
-/// Zero-allocation fast path for `printf -v VAR FMT args...` on plain ASCII formats and scalar vars.
+impl<'a> FastPrintfBuf<'a> {
+    #[inline]
+    fn new(stack: &'a mut [u8; 256]) -> Self {
+        Self { stack, len: 0, spill: None }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_grow(&mut self, extra: usize) -> &mut Vec<u8> {
+        let len = self.len;
+        let stack = &self.stack[..len];
+        self.spill.get_or_insert_with(|| {
+            let mut v = Vec::with_capacity((len + extra).max(512));
+            v.extend_from_slice(stack);
+            v
+        })
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        if let Some(ref mut v) = self.spill {
+            v.push(b);
+        } else if self.len < self.stack.len() {
+            self.stack[self.len] = b;
+            self.len += 1;
+        } else {
+            self.spill_grow(1).push(b);
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        if let Some(ref mut v) = self.spill {
+            v.extend_from_slice(s);
+        } else if self.len + s.len() <= self.stack.len() {
+            self.stack[self.len..self.len + s.len()].copy_from_slice(s);
+            self.len += s.len();
+        } else {
+            self.spill_grow(s.len()).extend_from_slice(s);
+        }
+    }
+
+    #[inline]
+    fn push_repeat(&mut self, n: usize, b: u8) {
+        if n == 0 {
+            return;
+        }
+        if let Some(ref mut v) = self.spill {
+            v.resize(v.len() + n, b);
+        } else if self.len + n <= self.stack.len() {
+            self.stack[self.len..self.len + n].fill(b);
+            self.len += n;
+        } else {
+            let v = self.spill_grow(n);
+            v.resize(v.len() + n, b);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match &self.spill {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.len],
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self.spill {
+            Some(v) => v,
+            None => self.stack[..self.len].to_vec(),
+        }
+    }
+}
+
+/// Zero-allocation, zero-TLS fast path for `printf -v VAR FMT args...` on plain ASCII formats and scalar vars.
 /// Returns `true` if handled completely (status 0), `false` to fall back to general `printf_builtin`.
 pub fn printf_v_fast(sh: &mut Shell, var: &str, fmt: &str, args: &[&str]) -> bool {
     if var.is_empty() || var.contains('[') || !crate::parser::is_name(var) {
         return false;
     }
-    let mut buf = PRINTF_FAST_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    buf.clear();
-    let ok = try_format_printf_fast_into(fmt, args, &mut buf);
-    if !ok || memchr::memchr(0, &buf).is_some() {
-        buf.clear();
-        PRINTF_FAST_BUF.with(|b| *b.borrow_mut() = buf);
+    if var.len() >= 4
+        && matches!(var.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
+        && matches!(
+            var,
+            "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST"
+        )
+    {
         return false;
     }
-    let handled = if let Ok(s_utf8) = std::str::from_utf8(&buf) {
-        if !sh.has_nref {
-            if let Some(v) = sh.lookup_mut_raw(var) {
-                if !v.readonly && !v.integer && v.case == 0 {
-                    if let Value::Str(ref mut dst) = v.val {
+    let mut stack = [0u8; 256];
+    let mut out = FastPrintfBuf::new(&mut stack);
+    if !try_format_printf_fast_into(fmt, args, &mut out) {
+        return false;
+    }
+    let bytes = out.as_slice();
+    if memchr::memchr(0, bytes).is_some() {
+        return false;
+    }
+    let Ok(s_utf8) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if !sh.has_nref {
+        let allexport = sh.opts.allexport;
+        if let Some(v) = sh.lookup_mut_raw(var) {
+            if !v.readonly && !v.integer && v.case == 0 {
+                match &mut v.val {
+                    Value::Str(dst) => {
                         dst.clear();
                         dst.push_str(s_utf8);
                         v.unset = false;
-                        true
-                    } else {
-                        false
+                        v.exported |= allexport;
+                        return true;
                     }
-                } else {
-                    false
+                    Value::Int(_) => {
+                        v.val = Value::Str(s_utf8.to_owned());
+                        v.unset = false;
+                        v.exported |= allexport;
+                        return true;
+                    }
+                    _ => return false,
                 }
-            } else {
-                sh.set_var(var, s_utf8.to_string()).is_ok()
             }
-        } else {
-            false
+            return false;
         }
-    } else {
-        false
-    };
-    buf.clear();
-    PRINTF_FAST_BUF.with(|b| *b.borrow_mut() = buf);
-    handled
+        return sh.set_var(var, s_utf8.to_owned()).is_ok();
+    }
+    false
 }
 
 fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
@@ -2116,71 +2204,38 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
     o
 }
 
-/// Fast zero-temporary-allocation formatter for common ASCII `printf` formats containing only
-/// literals, `\n`/`\t`/`\r`/`\\`, `%%`, `%[-][width]s`, and `%[-+ 0][width][diu]` with plain
-/// decimal arguments. Returns `false` to fall back to the full general `format_printf_bytes`.
-fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> bool {
+/// Single-pass ASCII fast path for `printf`: handles plain literals, `\n`/`\t`/`\r`/`\\`, `%%`,
+/// `%[-][width][.prec]s`, `%[-][width]c`, `%[-+ 0][width][.prec][diu]`, and `%[-#0][width][.prec][xXo]`
+/// with plain decimal arguments. Returns `false` to fall back to the full general `format_printf_bytes`.
+fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut FastPrintfBuf<'_>) -> bool {
     if !fmt.is_ascii() {
         return false;
     }
     let fb = fmt.as_bytes();
-    // Validate format string first so we never return partial output on fallback.
-    let mut p = 0usize;
-    let mut has_spec = false;
-    while p < fb.len() {
-        match fb[p] {
-            b'\\' => {
-                p += 1;
-                if p >= fb.len() || !matches!(fb[p], b'n' | b't' | b'r' | b'\\') {
-                    return false;
-                }
-                p += 1;
-            }
-            b'%' => {
-                p += 1;
-                if p >= fb.len() {
-                    return false;
-                }
-                if fb[p] == b'%' {
-                    p += 1;
-                    continue;
-                }
-                while p < fb.len() && matches!(fb[p], b'-' | b'+' | b' ' | b'0') {
-                    p += 1;
-                }
-                let ws = p;
-                while p < fb.len() && fb[p].is_ascii_digit() {
-                    p += 1;
-                }
-                if p - ws > 4 {
-                    return false;
-                }
-                if p >= fb.len() || !matches!(fb[p], b's' | b'd' | b'i' | b'u') {
-                    return false;
-                }
-                has_spec = true;
-                p += 1;
-            }
-            _ => p += 1,
-        }
-    }
-    out.reserve(fb.len() + args.iter().map(|a| a.len()).sum::<usize>() + 8);
     let mut ai = 0usize;
     loop {
         let start_ai = ai;
+        let mut has_spec = false;
         let mut i = 0usize;
         while i < fb.len() {
-            if fb[i] == b'\\' {
-                out.push(match fb[i + 1] {
+            let b = fb[i];
+            if b == b'\\' {
+                i += 1;
+                if i >= fb.len() {
+                    return false;
+                }
+                let esc = match fb[i] {
                     b'n' => b'\n',
                     b't' => b'\t',
                     b'r' => b'\r',
-                    _ => b'\\',
-                });
-                i += 2;
+                    b'\\' => b'\\',
+                    _ => return false,
+                };
+                out.push(esc);
+                i += 1;
                 continue;
             }
-            if fb[i] != b'%' {
+            if b != b'%' {
                 let st = i;
                 i += 1;
                 while i < fb.len() && fb[i] != b'%' && fb[i] != b'\\' {
@@ -2190,56 +2245,108 @@ fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> b
                 continue;
             }
             i += 1;
+            if i >= fb.len() {
+                return false;
+            }
             if fb[i] == b'%' {
                 out.push(b'%');
                 i += 1;
                 continue;
             }
-            let (mut left, mut plus, mut space, mut zero) = (false, false, false, false);
-            while matches!(fb[i], b'-' | b'+' | b' ' | b'0') {
+            let (mut left, mut plus, mut space, mut zero, mut alt) = (false, false, false, false, false);
+            while i < fb.len() && matches!(fb[i], b'-' | b'+' | b' ' | b'0' | b'#') {
                 match fb[i] {
                     b'-' => left = true,
                     b'+' => plus = true,
                     b' ' => space = true,
-                    _ => zero = true,
+                    b'0' => zero = true,
+                    _ => alt = true,
                 }
                 i += 1;
             }
+            let ws = i;
             let mut width = 0usize;
-            while fb[i].is_ascii_digit() {
+            while i < fb.len() && fb[i].is_ascii_digit() {
                 width = width * 10 + (fb[i] - b'0') as usize;
                 i += 1;
             }
+            if i - ws > 4 {
+                return false;
+            }
+            let mut prec: Option<usize> = None;
+            if i < fb.len() && fb[i] == b'.' {
+                i += 1;
+                let ps = i;
+                let mut pv = 0usize;
+                while i < fb.len() && fb[i].is_ascii_digit() {
+                    pv = pv * 10 + (fb[i] - b'0') as usize;
+                    i += 1;
+                }
+                if i - ps > 4 {
+                    return false;
+                }
+                if i < fb.len() && fb[i] == b'*' {
+                    return false;
+                }
+                prec = Some(pv);
+            }
+            if i >= fb.len() {
+                return false;
+            }
             let conv = fb[i];
             i += 1;
+            has_spec = true;
             let arg = args.get(ai).copied();
             ai += 1;
             match conv {
                 b's' => {
-                    if zero || plus || space {
+                    if zero || plus || space || alt {
                         return false;
                     }
                     let s = arg.unwrap_or("");
                     if !s.is_ascii() {
                         return false;
                     }
-                    let sb = s.as_bytes();
+                    let sb = match prec {
+                        Some(p) => &s.as_bytes()[..s.len().min(p)],
+                        None => s.as_bytes(),
+                    };
                     let pad = width.saturating_sub(sb.len());
-                    if !left && pad > 0 {
-                        out.resize(out.len() + pad, b' ');
+                    if !left {
+                        out.push_repeat(pad, b' ');
                     }
                     out.extend_from_slice(sb);
-                    if left && pad > 0 {
-                        out.resize(out.len() + pad, b' ');
+                    if left {
+                        out.push_repeat(pad, b' ');
+                    }
+                }
+                b'c' => {
+                    if zero || plus || space || alt || prec.is_some() {
+                        return false;
+                    }
+                    let s = arg.unwrap_or("");
+                    if s.is_empty() || !s.is_ascii() {
+                        return false;
+                    }
+                    let pad = width.saturating_sub(1);
+                    if !left {
+                        out.push_repeat(pad, b' ');
+                    }
+                    out.push(s.as_bytes()[0]);
+                    if left {
+                        out.push_repeat(pad, b' ');
                     }
                 }
                 b'd' | b'i' | b'u' => {
+                    if alt {
+                        return false;
+                    }
                     let s = arg.unwrap_or("0");
                     if s.is_empty() {
                         return false;
                     }
                     let sb = s.as_bytes();
-                    let (neg, digs) = if sb[0] == b'-' {
+                    let (neg, mut digs) = if sb[0] == b'-' {
                         if conv == b'u' {
                             return false;
                         }
@@ -2256,6 +2363,10 @@ fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> b
                     {
                         return false;
                     }
+                    if prec == Some(0) && digs == b"0" {
+                        digs = b"";
+                    }
+                    let prec_zeros = prec.map_or(0, |p| p.saturating_sub(digs.len()));
                     let sign: Option<u8> = if neg {
                         Some(b'-')
                     } else if conv != b'u' && plus {
@@ -2265,20 +2376,97 @@ fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> b
                     } else {
                         None
                     };
-                    let body_len = usize::from(sign.is_some()) + digs.len();
+                    let body_len = usize::from(sign.is_some()) + prec_zeros + digs.len();
                     let pad = width.saturating_sub(body_len);
-                    if !left && pad > 0 && !zero {
-                        out.resize(out.len() + pad, b' ');
+                    let zero_pad = zero && !left && prec.is_none();
+                    if !left && !zero_pad {
+                        out.push_repeat(pad, b' ');
                     }
                     if let Some(sg) = sign {
                         out.push(sg);
                     }
-                    if !left && pad > 0 && zero {
-                        out.resize(out.len() + pad, b'0');
+                    if zero_pad {
+                        out.push_repeat(pad, b'0');
                     }
+                    out.push_repeat(prec_zeros, b'0');
                     out.extend_from_slice(digs);
-                    if left && pad > 0 {
-                        out.resize(out.len() + pad, b' ');
+                    if left {
+                        out.push_repeat(pad, b' ');
+                    }
+                }
+                b'x' | b'X' | b'o' => {
+                    if plus || space {
+                        return false;
+                    }
+                    let s = arg.unwrap_or("0");
+                    let sb = s.as_bytes();
+                    if sb.is_empty()
+                        || sb.len() > 18
+                        || (sb.len() > 1 && sb[0] == b'0')
+                        || !sb.iter().all(|b| b.is_ascii_digit())
+                    {
+                        return false;
+                    }
+                    let mut v: u64 = 0;
+                    for &d in sb {
+                        v = v * 10 + (d - b'0') as u64;
+                    }
+                    let mut tmp = [0u8; 24];
+                    let mut pos = tmp.len();
+                    if !(v == 0 && prec == Some(0)) {
+                        if conv == b'o' {
+                            let mut x = v;
+                            loop {
+                                pos -= 1;
+                                tmp[pos] = b'0' + (x & 7) as u8;
+                                x >>= 3;
+                                if x == 0 {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let hex = if conv == b'X' { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+                            let mut x = v;
+                            loop {
+                                pos -= 1;
+                                tmp[pos] = hex[(x & 15) as usize];
+                                x >>= 4;
+                                if x == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let digs = &tmp[pos..];
+                    let mut prec_zeros = prec.map_or(0, |p| p.saturating_sub(digs.len()));
+                    if alt && conv == b'o' && prec_zeros == 0 && digs.first() != Some(&b'0') {
+                        prec_zeros = 1;
+                    }
+                    let alt_prefix: &[u8] = if alt && v != 0 {
+                        match conv {
+                            b'x' => b"0x",
+                            b'X' => b"0X",
+                            _ => b"",
+                        }
+                    } else {
+                        b""
+                    };
+                    let body_len = alt_prefix.len() + prec_zeros + digs.len();
+                    let pad = width.saturating_sub(body_len);
+                    let zero_pad = zero && !left && prec.is_none();
+                    if !left && !zero_pad {
+                        out.push_repeat(pad, b' ');
+                    }
+                    if !alt_prefix.is_empty() {
+                        out.extend_from_slice(alt_prefix);
+                    }
+                    if zero_pad {
+                        out.push_repeat(pad, b'0');
+                    }
+                    out.push_repeat(prec_zeros, b'0');
+                    out.extend_from_slice(digs);
+                    if left {
+                        out.push_repeat(pad, b' ');
                     }
                 }
                 _ => return false,
@@ -2292,7 +2480,8 @@ fn try_format_printf_fast_into(fmt: &str, args: &[&str], out: &mut Vec<u8>) -> b
 }
 
 fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut stack = [0u8; 256];
+    let mut out = FastPrintfBuf::new(&mut stack);
     let ok = if args.len() <= 16 {
         let mut refs = [""; 16];
         for (i, a) in args.iter().enumerate() {
@@ -2303,7 +2492,7 @@ fn try_format_printf_fast(fmt: &str, args: &[String]) -> Option<Vec<u8>> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         try_format_printf_fast_into(fmt, &refs, &mut out)
     };
-    if ok { Some(out) } else { None }
+    if ok { Some(out.into_vec()) } else { None }
 }
 
 /// Byte-accurate printf formatter. Returns (raw output bytes, status, error messages).
@@ -2513,7 +2702,8 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                         };
                         let tz_str = sh.get_str("TZ");
                         let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(tz_str.as_deref(), false, t);
-                        let mut body = crate::applets::sys_ops::format_date(&tf, t, 0, off, &tz_name);
+                        let tf_eff = if tf.is_empty() { "%X" } else { tf.as_str() };
+                        let mut body = crate::applets::sys_ops::format_date(tf_eff, t, 0, off, &tz_name);
                         if let Some(p) = prec {
                             body = body.chars().take(p).collect();
                         }
@@ -4548,6 +4738,8 @@ thread_local! {
     /// bytes taken from the OS but not used (a failed seek-back, or a pipe re-parse after
     /// another reader got in between); handed to the next `read` on that file
     static READ_PUSHBACK: std::cell::RefCell<Vec<(std::sync::Weak<std::fs::File>, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// fast check to avoid RefCell borrowing `READ_PUSHBACK` on every line when empty
+    static READ_PUSHBACK_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static READ_WIN: std::cell::RefCell<Option<Window>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -4639,16 +4831,24 @@ fn kind_cached(f: &crate::shell::Fd) -> SrcKind {
 }
 
 fn take_pushback(f: &crate::shell::Fd) -> Vec<u8> {
+    if !READ_PUSHBACK_NONEMPTY.with(|c| c.get()) {
+        return vec![];
+    }
     READ_PUSHBACK.with(|p| {
         let mut p = p.borrow_mut();
         if p.is_empty() {
+            READ_PUSHBACK_NONEMPTY.with(|c| c.set(false));
             return vec![]; // the normal case: nothing parked
         }
         p.retain(|(w, _)| w.strong_count() > 0);
-        match p.iter().position(|(w, _)| same(w, f)) {
+        let res = match p.iter().position(|(w, _)| same(w, f)) {
             Some(i) => p.swap_remove(i).1,
             None => vec![],
+        };
+        if p.is_empty() {
+            READ_PUSHBACK_NONEMPTY.with(|c| c.set(false));
         }
+        res
     })
 }
 
@@ -4656,6 +4856,7 @@ fn put_pushback(f: &crate::shell::Fd, bytes: Vec<u8>) {
     if bytes.is_empty() {
         return;
     }
+    READ_PUSHBACK_NONEMPTY.with(|c| c.set(true));
     READ_PUSHBACK.with(|p| {
         let mut p = p.borrow_mut();
         // keep the order: older parked bytes first
@@ -4670,7 +4871,108 @@ fn put_pushback(f: &crate::shell::Fd, bytes: Vec<u8>) {
 }
 
 fn has_pushback(f: &crate::shell::Fd) -> bool {
+    if !READ_PUSHBACK_NONEMPTY.with(|c| c.get()) {
+        return false;
+    }
     READ_PUSHBACK.with(|p| p.borrow().iter().any(|(w, b)| same(w, f) && !b.is_empty()))
+}
+
+/// Fast in-place pop of a single `\n`-terminated line from the thread's active `READ_WIN`
+/// without `Arc::downgrade`/`Weak::drop`, `ByteSrc` construction, or `READ_LINE_BUF` TLS traffic.
+#[inline]
+fn try_read_line_from_win(f: &crate::shell::Fd, dst: &mut [u8]) -> Option<usize> {
+    if READ_PUSHBACK_NONEMPTY.with(|c| c.get()) {
+        return None;
+    }
+    READ_WIN.with(|w| {
+        let mut guard = w.borrow_mut();
+        let win = guard.as_mut()?;
+        if !win.excl || win.has_nul || !same(&win.key, f) {
+            return None;
+        }
+        let g = gens();
+        let gens_ok = if win.kind == SrcKind::File { win.gens == g } else { win.gens.0 == g.0 };
+        if !gens_ok {
+            return None;
+        }
+        let start = win.start;
+        if start >= win.bytes.len() {
+            return None;
+        }
+        let avail = &win.bytes[start..];
+        let rel = memchr::memchr(b'\n', avail)?;
+        let next_start = start + rel + 1;
+        if win.kind == SrcKind::File {
+            if win.os_at < next_start {
+                return None;
+            }
+        } else if win.os_at > start {
+            return None;
+        }
+        let mut end = rel;
+        if path::IS_WIN && end > 0 && avail[end - 1] == b'\r' {
+            end -= 1;
+        }
+        if end > dst.len() {
+            return None;
+        }
+        dst[..end].copy_from_slice(&avail[..end]);
+        win.start = next_start;
+        Some(end)
+    })
+}
+
+/// Drain all complete `\n`-terminated lines currently sitting in `READ_WIN` for `fd` in a single
+/// borrow. Stops before advancing `win.start` if `on_line` returns `false`, so the caller can
+/// cleanly fall back to full `read` for that exact line.
+pub(crate) fn drain_read_win_chunk<F: FnMut(&[u8]) -> bool>(io: &Io, fd: usize, mut on_line: F) -> bool {
+    let Some(f) = io.get_fd(fd) else {
+        return false;
+    };
+    if READ_PUSHBACK_NONEMPTY.with(|c| c.get()) {
+        return false;
+    }
+    READ_WIN.with(|w| {
+        let mut guard = w.borrow_mut();
+        let Some(win) = guard.as_mut() else {
+            return false;
+        };
+        if !win.excl || win.has_nul || !same(&win.key, f) {
+            return false;
+        }
+        let g = gens();
+        let is_file = win.kind == SrcKind::File;
+        let gens_ok = if is_file { win.gens == g } else { win.gens.0 == g.0 };
+        if !gens_ok {
+            return false;
+        }
+        let os_at = win.os_at;
+        let mut any = false;
+        while win.start < win.bytes.len() {
+            let avail = &win.bytes[win.start..];
+            let Some(rel) = memchr::memchr(b'\n', avail) else {
+                break;
+            };
+            let next_start = win.start + rel + 1;
+            if is_file {
+                if os_at < next_start {
+                    break;
+                }
+            } else if os_at > win.start {
+                break;
+            }
+            let mut end = rel;
+            if path::IS_WIN && end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            if !on_line(&avail[..end]) {
+                break;
+            }
+            win.start = next_start;
+            any = true;
+        }
+        any
+    })
 }
 
 /// The window for `f`, if it is still valid (see `Window`): (bytes, start, os_at, next_w, excl, has_nul).
@@ -5459,6 +5761,164 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
         if !ok {
             sh.errf(io, format_args!("read: `{}': not a valid identifier", n));
             return Ok(1);
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum FastReadIfs {
+        Reply,
+        Empty,
+        SingleNonWs(u8),
+        WsOnly(bool, bool, bool),
+        Other,
+    }
+    let classify_fast_ifs = |ifs: &str, is_reply: bool| -> FastReadIfs {
+        if is_reply {
+            FastReadIfs::Reply
+        } else if ifs.is_empty() {
+            FastReadIfs::Empty
+        } else if ifs.len() == 1 {
+            let b = ifs.as_bytes()[0];
+            if matches!(b, b' ' | b'\t' | b'\n') {
+                FastReadIfs::WsOnly(b == b' ', b == b'\t', b == b'\n')
+            } else if b < 0x80 {
+                FastReadIfs::SingleNonWs(b)
+            } else {
+                FastReadIfs::Other
+            }
+        } else if ifs.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\n') {
+            FastReadIfs::WsOnly(ifs.contains(' '), ifs.contains('\t'), ifs.contains('\n'))
+        } else {
+            FastReadIfs::Other
+        }
+    };
+    if inline_input.is_none()
+        && raw
+        && !exact
+        && nchars.is_none()
+        && timeout.is_none()
+        && prompt.is_none()
+        && delim == Some(b'\n')
+        && arr.is_none()
+    {
+        if let Some(f) = io.get_fd(fd) {
+            let eff_ifs = ifs_override.unwrap_or_else(|| sh.ifs_str());
+            let mode = classify_fast_ifs(eff_ifs, first_name.is_none());
+            if !matches!(mode, FastReadIfs::Other) {
+                let mut stack_line = [0u8; 512];
+                if let Some(line_len) = try_read_line_from_win(f, &mut stack_line) {
+                    let line_cow = crate::shell::encode_raw_cow(&stack_line[..line_len]);
+                    let line_s: &str = &line_cow;
+                    let bytes = line_s.as_bytes();
+                    match mode {
+                        FastReadIfs::Reply => {
+                            if let Err(e) = sh.set_var_str("REPLY", line_s) {
+                                return report_read_assign_err(sh, io, &e, false);
+                            }
+                            return Ok(0);
+                        }
+                        FastReadIfs::Empty => {
+                            let total = 1 + total_extra;
+                            for idx in 0..total {
+                                let name = if idx == 0 { first_name.unwrap() } else { extra_at(idx - 1) };
+                                let field = if idx == 0 { line_s } else { "" };
+                                let r = if name.contains('[') {
+                                    read_assign_elem(sh, name, field.to_string(), io)
+                                } else {
+                                    sh.set_var_str(name, field)
+                                };
+                                if let Err(e) = r {
+                                    return report_read_assign_err(sh, io, &e, idx + 1 < total);
+                                }
+                            }
+                            return Ok(0);
+                        }
+                        FastReadIfs::SingleNonWs(sep) => {
+                            let total = 1 + total_extra;
+                            let mut pos = 0usize;
+                            for idx in 0..total {
+                                let name = if idx == 0 { first_name.unwrap() } else { extra_at(idx - 1) };
+                                let field = if pos >= bytes.len() {
+                                    ""
+                                } else if idx + 1 == total {
+                                    match memchr::memchr(sep, &bytes[pos..]) {
+                                        None => &line_s[pos..],
+                                        Some(rel) => {
+                                            let j = pos + rel;
+                                            if j + 1 == bytes.len() {
+                                                &line_s[pos..j]
+                                            } else {
+                                                &line_s[pos..]
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    match memchr::memchr(sep, &bytes[pos..]) {
+                                        Some(rel) => {
+                                            let f = &line_s[pos..pos + rel];
+                                            pos += rel + 1;
+                                            f
+                                        }
+                                        None => {
+                                            let f = &line_s[pos..];
+                                            pos = bytes.len();
+                                            f
+                                        }
+                                    }
+                                };
+                                let r = if name.contains('[') {
+                                    read_assign_elem(sh, name, field.to_string(), io)
+                                } else {
+                                    sh.set_var_str(name, field)
+                                };
+                                if let Err(e) = r {
+                                    return report_read_assign_err(sh, io, &e, idx + 1 < total);
+                                }
+                            }
+                            return Ok(0);
+                        }
+                        FastReadIfs::WsOnly(sp, tb, nl) => {
+                            let is_ws = |b: u8| (b == b' ' && sp) || (b == b'\t' && tb) || (b == b'\n' && nl);
+                            let total = 1 + total_extra;
+                            let mut pos = 0usize;
+                            while pos < bytes.len() && is_ws(bytes[pos]) {
+                                pos += 1;
+                            }
+                            for idx in 0..total {
+                                let name = if idx == 0 { first_name.unwrap() } else { extra_at(idx - 1) };
+                                let field = if pos >= bytes.len() {
+                                    ""
+                                } else if idx + 1 == total {
+                                    let mut end = bytes.len();
+                                    while end > pos && is_ws(bytes[end - 1]) {
+                                        end -= 1;
+                                    }
+                                    &line_s[pos..end]
+                                } else {
+                                    let st = pos;
+                                    while pos < bytes.len() && !is_ws(bytes[pos]) {
+                                        pos += 1;
+                                    }
+                                    let f = &line_s[st..pos];
+                                    while pos < bytes.len() && is_ws(bytes[pos]) {
+                                        pos += 1;
+                                    }
+                                    f
+                                };
+                                let r = if name.contains('[') {
+                                    read_assign_elem(sh, name, field.to_string(), io)
+                                } else {
+                                    sh.set_var_str(name, field)
+                                };
+                                if let Err(e) = r {
+                                    return report_read_assign_err(sh, io, &e, idx + 1 < total);
+                                }
+                            }
+                            return Ok(0);
+                        }
+                        FastReadIfs::Other => unreachable!(),
+                    }
+                }
+            }
         }
     }
     let mut timed_out = false;
@@ -7583,6 +8043,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 Some(cmd) if cmd.is_empty() => continue, // ignored
                 Some(cmd) => {
                     crate::shell::SIG_TRAP_PENDING.with(|p| p.borrow_mut().push(cmd));
+                    crate::shell::SELF_SIG_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 None => {
@@ -7590,6 +8051,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         continue; // CHLD CONT URG WINCH: ignored by default
                     }
                     crate::shell::SELF_SIGNAL.with(|s| s.set(sig));
+                    crate::shell::SELF_SIG_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
             }

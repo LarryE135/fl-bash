@@ -1815,9 +1815,186 @@ fn is_wc_utf8_ws(c: char, posix: bool) -> bool {
     )
 }
 
+/// Fast SWAR UTF-8 codepoint counter for already-validated UTF-8 slices:
+/// counts bytes that are NOT UTF-8 continuation bytes (`(b & 0xC0) != 0x80`).
+#[inline]
+fn count_utf8_chars_swar(bytes: &[u8]) -> u64 {
+    let mut cont = 0u64;
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        let m = (w & ((!w) << 1)) & 0x8080_8080_8080_8080;
+        cont += m.count_ones() as u64;
+        i += 8;
+    }
+    while i < len {
+        cont += ((bytes[i] & 0xC0) == 0x80) as u64;
+        i += 1;
+    }
+    len as u64 - cont
+}
+
+/// Single-pass, zero-allocation RFC 3629 UTF-8 codepoint counter for `wc -m` (when `-w` and `-L`
+/// are not active). Matches `std::str::from_utf8` validity and error-recovery semantics identically
+/// (invalid sequences are skipped without incrementing `m`, incomplete trailing sequences up to
+/// 3 bytes are carried across chunk boundaries).
+#[inline(never)]
+fn wc_utf8_chars_only(
+    chunk: &[u8],
+    carry: &mut [u8; 4],
+    carry_len: &mut usize,
+    m: &mut u64,
+    eof: bool,
+) {
+    #[inline(always)]
+    fn scan_utf8_chars(bytes: &[u8], eof: bool) -> (u64, usize) {
+        let mut cnt = 0u64;
+        let mut i = 0usize;
+        let len = bytes.len();
+        while i < len {
+            while i + 8 <= len {
+                let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                if (w & 0x8080_8080_8080_8080) != 0 {
+                    break;
+                }
+                cnt += 8;
+                i += 8;
+            }
+            if i >= len {
+                break;
+            }
+            let b0 = bytes[i];
+            if b0 < 0x80 {
+                cnt += 1;
+                i += 1;
+            } else if b0 < 0xC2 {
+                // Continuation byte or overlong 2-byte lead: invalid 1-byte sequence.
+                i += 1;
+            } else if b0 < 0xE0 {
+                // 2-byte sequence: C2..DF 80..BF
+                if i + 2 > len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                if (bytes[i + 1] & 0xC0) == 0x80 {
+                    cnt += 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if b0 < 0xF0 {
+                // 3-byte sequence: E0 A0..BF 80..BF | E1..EC/EE..EF 80..BF 80..BF | ED 80..9F 80..BF
+                if i + 1 >= len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                let b1 = bytes[i + 1];
+                let b1_ok = match b0 {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if !b1_ok {
+                    i += 1;
+                    continue;
+                }
+                if i + 2 >= len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                if (bytes[i + 2] & 0xC0) == 0x80 {
+                    cnt += 1;
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+            } else if b0 <= 0xF4 {
+                // 4-byte sequence: F0 90..BF | F1..F3 80..BF | F4 80..8F
+                if i + 1 >= len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                let b1 = bytes[i + 1];
+                let b1_ok = match b0 {
+                    0xF0 => (0x90..=0xBF).contains(&b1),
+                    0xF4 => (0x80..=0x8F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if !b1_ok {
+                    i += 1;
+                    continue;
+                }
+                if i + 2 >= len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                if (bytes[i + 2] & 0xC0) != 0x80 {
+                    i += 2;
+                    continue;
+                }
+                if i + 3 >= len {
+                    if eof {
+                        i = len;
+                    }
+                    break;
+                }
+                if (bytes[i + 3] & 0xC0) == 0x80 {
+                    cnt += 1;
+                    i += 4;
+                } else {
+                    i += 3;
+                }
+            } else {
+                // F5..FF: always invalid.
+                i += 1;
+            }
+        }
+        (cnt, i)
+    }
+
+    let mut off = 0usize;
+    if *carry_len > 0 {
+        let mut mini = [0u8; 8];
+        let cl = *carry_len;
+        mini[..cl].copy_from_slice(&carry[..cl]);
+        let take = (4 - cl).min(chunk.len());
+        mini[cl..cl + take].copy_from_slice(&chunk[..take]);
+        let mlen = cl + take;
+        let (cnt, consumed) = scan_utf8_chars(&mini[..mlen], eof && take == chunk.len());
+        *m += cnt;
+        if consumed < cl {
+            // Still incomplete inside carry+mini (e.g. tiny chunk < 3 bytes).
+            let rem = mlen - consumed;
+            carry[..rem].copy_from_slice(&mini[consumed..mlen]);
+            *carry_len = rem;
+            return;
+        }
+        *carry_len = 0;
+        off = consumed - cl;
+    }
+    let rem = &chunk[off..];
+    let (cnt, consumed) = scan_utf8_chars(rem, eof);
+    *m += cnt;
+    if consumed < rem.len() {
+        let tail = rem.len() - consumed;
+        carry[..tail].copy_from_slice(&rem[consumed..]);
+        *carry_len = tail;
+    }
+}
+
 /// Process a byte slice for `wc -m` (valid UTF-8 chars), `wc -L` (display width), and/or UTF-8 `wc -w`.
 /// Maintains up to 3 trailing incomplete UTF-8 bytes in `carry` across chunks.
-#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn wc_utf8_chunk(
@@ -1856,7 +2033,9 @@ fn wc_utf8_chunk(
         return;
     }
     let feed_valid = |valid: &str, w: &mut u64, in_word: &mut bool, m: &mut u64, cur_l: &mut u64, max_l: &mut u64| {
-        if fm { *m += valid.chars().count() as u64; }
+        if fm {
+            *m += count_utf8_chars_swar(valid.as_bytes());
+        }
         if fw || f_l {
             for ch in valid.chars() {
                 if fw {
@@ -2126,22 +2305,26 @@ fn wc_count_reader<R: std::io::Read>(
             } else {
                 let use_utf8 = (fm || fw) && (utf8_carry_len > 0 || !chunk.is_ascii());
                 if use_utf8 {
-                    wc_utf8_chunk(
-                        chunk,
-                        &mut utf8_carry,
-                        &mut utf8_carry_len,
-                        false,
-                        posix,
-                        fw,
-                        fm,
-                        false,
-                        &mut w,
-                        &mut in_word,
-                        &mut m,
-                        &mut cur_l,
-                        &mut max_l,
-                        false,
-                    );
+                    if fm && !fw {
+                        wc_utf8_chars_only(chunk, &mut utf8_carry, &mut utf8_carry_len, &mut m, false);
+                    } else {
+                        wc_utf8_chunk(
+                            chunk,
+                            &mut utf8_carry,
+                            &mut utf8_carry_len,
+                            false,
+                            posix,
+                            fw,
+                            fm,
+                            false,
+                            &mut w,
+                            &mut in_word,
+                            &mut m,
+                            &mut cur_l,
+                            &mut max_l,
+                            false,
+                        );
+                    }
                 } else {
                     if fm {
                         m += n as u64;
@@ -8916,25 +9099,91 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut st = 0;
     let mut chunk_buf = vec![0u8; 256 * 1024];
-    let mut scratch = Vec::with_capacity(256 * 1024 + 4096);
-    let fold_line = |mut cur: &[u8], dst: &mut Vec<u8>| {
-        if by_bytes || memchr::memchr3(b'\t', b'\r', 0x08, cur).is_none() {
-            if !spaces {
-                while cur.len() > width {
-                    dst.extend_from_slice(&cur[..width]);
-                    dst.push(b'\n');
-                    cur = &cur[width..];
-                }
-                dst.extend_from_slice(cur);
-            } else {
-                while cur.len() > width {
-                    let split_at = memchr::memrchr2(b' ', b'\t', &cur[..width]).map_or(width, |sp| sp + 1);
-                    dst.extend_from_slice(&cur[..split_at]);
-                    dst.push(b'\n');
-                    cur = &cur[split_at..];
-                }
-                dst.extend_from_slice(cur);
+    let mut scratch = Vec::with_capacity(256 * 1024 + 32 * 1024);
+    let fold_bytes = |mut cur: &[u8], dst: &mut Vec<u8>| {
+        if !spaces {
+            while cur.len() > width {
+                dst.extend_from_slice(&cur[..width]);
+                dst.push(b'\n');
+                cur = &cur[width..];
             }
+            dst.extend_from_slice(cur);
+        } else if by_bytes {
+            while cur.len() > width {
+                let split_at = memchr::memrchr2(b' ', b'\t', &cur[..width]).map_or(width, |sp| sp + 1);
+                dst.extend_from_slice(&cur[..split_at]);
+                dst.push(b'\n');
+                cur = &cur[split_at..];
+            }
+            dst.extend_from_slice(cur);
+        } else {
+            while cur.len() > width {
+                let split_at = memchr::memrchr(b' ', &cur[..width]).map_or(width, |sp| sp + 1);
+                dst.extend_from_slice(&cur[..split_at]);
+                dst.push(b'\n');
+                cur = &cur[split_at..];
+            }
+            dst.extend_from_slice(cur);
+        }
+    };
+    let fold_tabs = |mut cur: &[u8], dst: &mut Vec<u8>| {
+        let pick_split = |cur: &[u8], break_idx: usize, last_tab: usize| -> usize {
+            if !spaces {
+                return break_idx;
+            }
+            if break_idx > last_tab {
+                if let Some(sp) = memchr::memrchr(b' ', &cur[last_tab..break_idx]) {
+                    return last_tab + sp + 1;
+                }
+            }
+            if last_tab > 0 { last_tab } else { break_idx }
+        };
+        loop {
+            let mut pos = 0usize;
+            let mut col = 0usize;
+            let mut last_tab = 0usize;
+            let mut split_at = cur.len();
+            while pos < cur.len() {
+                if col >= width {
+                    split_at = pick_split(cur, pos, last_tab);
+                    break;
+                }
+                let rem = width - col;
+                let avail_len = cur.len() - pos;
+                let scan_len = rem.min(avail_len);
+                match memchr::memchr(b'\t', &cur[pos..pos + scan_len]) {
+                    None => {
+                        if avail_len <= rem {
+                            break;
+                        }
+                        split_at = pick_split(cur, pos + rem, last_tab);
+                        break;
+                    }
+                    Some(rel) => {
+                        col += rel;
+                        pos += rel;
+                        let adv = 8 - (col & 7);
+                        if col + adv > width && pos > 0 {
+                            split_at = pick_split(cur, pos, last_tab);
+                            break;
+                        }
+                        col += adv;
+                        pos += 1;
+                        last_tab = pos;
+                    }
+                }
+            }
+            dst.extend_from_slice(&cur[..split_at]);
+            if split_at >= cur.len() {
+                break;
+            }
+            dst.push(b'\n');
+            cur = &cur[split_at..];
+        }
+    };
+    let fold_ctrl = |mut cur: &[u8], dst: &mut Vec<u8>| {
+        if memchr::memchr2(b'\r', 0x08, cur).is_none() {
+            fold_tabs(cur, dst);
             return;
         }
         loop {
@@ -8995,14 +9244,37 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
             };
             let chunk = &chunk_buf[..cut_at];
             scratch.clear();
+            scratch.reserve(chunk.len());
+            let chunk_has_ctrl = !by_bytes && memchr::memchr3(b'\t', b'\r', 0x08, chunk).is_some();
+            let chunk_has_cr_bs = chunk_has_ctrl && memchr::memchr2(b'\r', 0x08, chunk).is_some();
             let mut start = 0usize;
-            for nl in memchr::memchr_iter(b'\n', chunk) {
-                fold_line(&chunk[start..nl], &mut scratch);
-                scratch.push(b'\n');
-                start = nl + 1;
-            }
-            if start < chunk.len() {
-                fold_line(&chunk[start..], &mut scratch);
+            if !chunk_has_ctrl {
+                for nl in memchr::memchr_iter(b'\n', chunk) {
+                    fold_bytes(&chunk[start..nl], &mut scratch);
+                    scratch.push(b'\n');
+                    start = nl + 1;
+                }
+                if start < chunk.len() {
+                    fold_bytes(&chunk[start..], &mut scratch);
+                }
+            } else if !chunk_has_cr_bs {
+                for nl in memchr::memchr_iter(b'\n', chunk) {
+                    fold_tabs(&chunk[start..nl], &mut scratch);
+                    scratch.push(b'\n');
+                    start = nl + 1;
+                }
+                if start < chunk.len() {
+                    fold_tabs(&chunk[start..], &mut scratch);
+                }
+            } else {
+                for nl in memchr::memchr_iter(b'\n', chunk) {
+                    fold_ctrl(&chunk[start..nl], &mut scratch);
+                    scratch.push(b'\n');
+                    start = nl + 1;
+                }
+                if start < chunk.len() {
+                    fold_ctrl(&chunk[start..], &mut scratch);
+                }
             }
             if !scratch.is_empty() {
                 if let Err(e) = out.write_all(&scratch) {
@@ -14704,6 +14976,64 @@ mod r2_unit_tests {
             assert_eq!(dst2[g * 3], (v0 << 2) | (v1 >> 4));
             assert_eq!(dst2[g * 3 + 1], (v1 << 4) | (v2 >> 2));
             assert_eq!(dst2[g * 3 + 2], (v2 << 6) | v3);
+        }
+    }
+
+    #[test]
+    fn wc_utf8_chars_only_matches_std_from_utf8() {
+        fn ref_count(data: &[u8]) -> u64 {
+            let mut carry = [0u8; 4];
+            let mut cl = 0usize;
+            let (mut w, mut in_w, mut m, mut cur_l, mut max_l) = (0u64, false, 0u64, 0u64, 0u64);
+            wc_utf8_chunk(data, &mut carry, &mut cl, false, false, false, true, false, &mut w, &mut in_w, &mut m, &mut cur_l, &mut max_l, true);
+            m
+        }
+        fn fast_count_chunked(data: &[u8], chunk_sz: usize) -> u64 {
+            let mut carry = [0u8; 4];
+            let mut cl = 0usize;
+            let mut m = 0u64;
+            for ch in data.chunks(chunk_sz) {
+                wc_utf8_chars_only(ch, &mut carry, &mut cl, &mut m, false);
+            }
+            if cl > 0 {
+                wc_utf8_chars_only(&[], &mut carry, &mut cl, &mut m, true);
+            }
+            m
+        }
+        let samples: Vec<Vec<u8>> = vec![
+            b"hello world 1234567890!".to_vec(),
+            "hello 世界 🎉 alpha 测试 βγδ 1234567890\n".as_bytes().to_vec(),
+            // Invalid sequences: overlong, surrogate, >U+10FFFF, lone continuations, truncated tails.
+            vec![0x80, 0xBF, 0xC0, 0xAF, 0xC1, 0xBF, 0xC2, 0x80, 0xE0, 0x9F, 0x80, 0xE0, 0xA0, 0x80],
+            vec![0xED, 0x9F, 0xBF, 0xED, 0xA0, 0x80, 0xED, 0xBF, 0xBF, 0xF0, 0x8F, 0x80, 0x80, 0xF0, 0x90, 0x80, 0x80],
+            vec![0xF4, 0x8F, 0xBF, 0xBF, 0xF4, 0x90, 0x80, 0x80, 0xF5, 0x80, 0x80, 0x80, 0xFF, b'A'],
+            vec![0xE4, 0xB8, b'A', 0xF0, 0x9F, 0x98, b'B', 0xE4, 0xB8],
+            // Deterministic pseudo-random mix of valid UTF-8 + arbitrary bytes.
+            {
+                let mut v = Vec::new();
+                let mut st = 0x1234_5678u32;
+                for i in 0..400 {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match i % 5 {
+                        0 => v.extend_from_slice("世界".as_bytes()),
+                        1 => v.extend_from_slice("🚀".as_bytes()),
+                        2 => v.extend_from_slice(b"abcdefghij"),
+                        3 => v.push((st >> 24) as u8),
+                        _ => {
+                            v.push((st >> 24) as u8);
+                            v.push((st >> 16) as u8);
+                        }
+                    }
+                }
+                v
+            },
+        ];
+        for (si, s) in samples.iter().enumerate() {
+            let want = ref_count(s);
+            for &csz in &[1usize, 2, 3, 4, 5, 7, 13, 64, 4096] {
+                let got = fast_count_chunked(s, csz);
+                assert_eq!(got, want, "sample {si} chunk_sz={csz} mismatch");
+            }
         }
     }
 }

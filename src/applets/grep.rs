@@ -666,17 +666,19 @@ struct IcaseLit {
 impl IcaseLit {
     fn new(pat: &[u8]) -> Self {
         let lower: Vec<u8> = pat.iter().map(|b| b.to_ascii_lowercase()).collect();
-        let rank = |b: u8| -> u8 {
-            if !b.is_ascii_alphabetic() {
-                if matches!(b, b' ' | b'\t' | b'0'..=b'9') { 2 } else { 0 }
-            } else {
-                match b {
-                    b'z' | b'q' | b'x' | b'j' => 1,
-                    b'k' | b'v' | b'w' | b'y' | b'f' | b'b' | b'g' | b'p' => 3,
-                    b'm' | b'h' | b'c' | b'd' | b'u' | b'l' => 4,
-                    _ => 5,
-                }
-            }
+        let rank = |b: u8| -> (u8, bool) {
+            let r = match b {
+                b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'?' | b'~'
+                | b';' | b'+' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'|' | b'\\'
+                | b'\'' | b'"' | b'`' => 0,
+                b'2'..=b'9' | b'z' | b'q' | b'x' | b'j' => 1,
+                b'0' | b'1' | b'k' | b'v' | b'w' | b'y' | b'f' | b'b' | b'g' | b'p' => 2,
+                b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b',' | b'(' | b')' => 3,
+                b'm' | b'h' | b'c' | b'd' | b'u' | b'l' => 4,
+                b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b' ' | b'\t' => 5,
+                _ => 0,
+            };
+            (r, b.is_ascii_alphabetic())
         };
         let mut anchor = 0usize;
         let mut best = rank(lower[0]);
@@ -685,7 +687,7 @@ impl IcaseLit {
             if r < best {
                 best = r;
                 anchor = i;
-                if best == 0 {
+                if best == (0, false) {
                     break;
                 }
             }
@@ -937,15 +939,27 @@ fn parse_grep_prefix_class(src: &str, word: bool, line_match: bool) -> Option<Pr
     Some(PrefixClass { prefix: finder, class: Box::new(lut), suffix })
 }
 
-struct MultiLit {
-    lits: Vec<Vec<u8>>,
-    firsts: [u8; 3],
-    n_first: u8,
+enum MultiLitKind {
+    SmallFirst {
+        lits: Vec<Vec<u8>>,
+        firsts: [u8; 3],
+        n_first: u8,
+    },
+    CommonPrefix {
+        finder: memchr::memmem::Finder<'static>,
+        pfx_len: usize,
+        buckets: Box<[(u16, u16); 256]>,
+        sufs_buf: Vec<u8>,
+        sufs_span: Vec<(u32, u32)>,
+        has_empty: bool,
+    },
 }
+
+struct MultiLit(MultiLitKind);
 
 impl MultiLit {
     fn new(mut lits: Vec<Vec<u8>>) -> Option<Self> {
-        if lits.len() < 2 || lits.len() > 8 {
+        if lits.len() < 2 || lits.len() > 4096 {
             return None;
         }
         lits.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -960,42 +974,151 @@ impl MultiLit {
                 return None;
             }
             let f = lit[0];
-            if !firsts[..n_first as usize].contains(&f) {
-                if n_first >= 3 {
-                    return None;
+            if n_first <= 3 && !firsts[..(n_first as usize).min(3)].contains(&f) {
+                if n_first < 3 {
+                    firsts[n_first as usize] = f;
                 }
-                firsts[n_first as usize] = f;
                 n_first += 1;
             }
         }
-        Some(Self { lits, firsts, n_first })
-    }
-    #[inline]
-    fn find(&self, buf: &[u8], mut pos: usize, word: bool) -> Option<(usize, usize)> {
-        let n = buf.len();
-        let (b0, b1, b2) = (self.firsts[0], self.firsts[1], self.firsts[2]);
-        while pos < n {
-            let rel = match self.n_first {
-                1 => memchr::memchr(b0, &buf[pos..])?,
-                2 => memchr::memchr2(b0, b1, &buf[pos..])?,
-                _ => memchr::memchr3(b0, b1, b2, &buf[pos..])?,
-            };
-            let idx = pos + rel;
-            let fb = buf[idx];
-            if !word || !is_word_before(buf, idx) {
-                let tail = &buf[idx..];
-                for lit in &self.lits {
-                    if lit[0] == fb && tail.starts_with(lit) {
-                        let end = idx + lit.len();
-                        if !word || !is_word_after(buf, end) {
-                            return Some((idx, end));
-                        }
-                    }
+        if lits.len() <= 8 && n_first <= 3 {
+            return Some(Self(MultiLitKind::SmallFirst { lits, firsts, n_first }));
+        }
+        // Strategy 2: longest common prefix >= 2 with memmem::Finder + bucketed suffixes
+        // (avoids regex Teddy saturation when many patterns share a common prefix).
+        let mut pfx_len = lits[0].len();
+        for lit in &lits[1..] {
+            let lim = pfx_len.min(lit.len());
+            let mut k = 0usize;
+            while k < lim && lits[0][k] == lit[k] {
+                k += 1;
+            }
+            pfx_len = k;
+            if pfx_len < 2 {
+                break;
+            }
+        }
+        if pfx_len >= 2 {
+            let mut has_empty = false;
+            let mut non_empty: Vec<(u8, &[u8])> = Vec::with_capacity(lits.len());
+            let mut total_tail_bytes = 0usize;
+            for lit in &lits {
+                if lit.len() == pfx_len {
+                    has_empty = true;
+                } else {
+                    let tail = &lit[pfx_len + 1..];
+                    total_tail_bytes += tail.len();
+                    non_empty.push((lit[pfx_len], tail));
                 }
             }
-            pos = idx + 1;
+            if total_tail_bytes <= u32::MAX as usize {
+                non_empty.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| b.1.len().cmp(&a.1.len()))
+                        .then_with(|| a.1.cmp(b.1))
+                });
+                let mut buckets: Box<[(u16, u16); 256]> =
+                    vec![(0u16, 0u16); 256].into_boxed_slice().try_into().ok()?;
+                let mut sufs_buf = Vec::with_capacity(total_tail_bytes);
+                let mut sufs_span = Vec::with_capacity(non_empty.len());
+                let mut idx = 0usize;
+                while idx < non_empty.len() {
+                    let b = non_empty[idx].0;
+                    let start = idx as u16;
+                    while idx < non_empty.len() && non_empty[idx].0 == b {
+                        let tail = non_empty[idx].1;
+                        let so = sufs_buf.len() as u32;
+                        sufs_buf.extend_from_slice(tail);
+                        let se = sufs_buf.len() as u32;
+                        sufs_span.push((so, se));
+                        idx += 1;
+                    }
+                    buckets[b as usize] = (start, (idx as u16) - start);
+                }
+                let finder = memchr::memmem::Finder::new(&lits[0][..pfx_len]).into_owned();
+                return Some(Self(MultiLitKind::CommonPrefix {
+                    finder,
+                    pfx_len,
+                    buckets,
+                    sufs_buf,
+                    sufs_span,
+                    has_empty,
+                }));
+            }
         }
         None
+    }
+
+    #[inline]
+    fn find(&self, buf: &[u8], mut pos: usize, word: bool) -> Option<(usize, usize)> {
+        match &self.0 {
+            MultiLitKind::SmallFirst { lits, firsts, n_first } => {
+                let n = buf.len();
+                let (b0, b1, b2) = (firsts[0], firsts[1], firsts[2]);
+                while pos < n {
+                    let rel = match *n_first {
+                        1 => memchr::memchr(b0, &buf[pos..])?,
+                        2 => memchr::memchr2(b0, b1, &buf[pos..])?,
+                        _ => memchr::memchr3(b0, b1, b2, &buf[pos..])?,
+                    };
+                    let idx = pos + rel;
+                    let fb = buf[idx];
+                    if !word || !is_word_before(buf, idx) {
+                        let tail = &buf[idx..];
+                        for lit in lits {
+                            if lit[0] == fb && tail.starts_with(lit) {
+                                let end = idx + lit.len();
+                                if !word || !is_word_after(buf, end) {
+                                    return Some((idx, end));
+                                }
+                            }
+                        }
+                    }
+                    pos = idx + 1;
+                }
+                None
+            }
+            MultiLitKind::CommonPrefix {
+                finder,
+                pfx_len,
+                buckets,
+                sufs_buf,
+                sufs_span,
+                has_empty,
+            } => {
+                let plen = *pfx_len;
+                let n = buf.len();
+                while pos < n {
+                    let rel = finder.find(&buf[pos..])?;
+                    let hit = pos + rel;
+                    if !word || !is_word_before(buf, hit) {
+                        let after_pfx = hit + plen;
+                        if after_pfx < n {
+                            let (bo, bl) = buckets[buf[after_pfx] as usize];
+                            if bl != 0 {
+                                let rem1 = &buf[after_pfx + 1..];
+                                let s = bo as usize;
+                                let e = s + bl as usize;
+                                for &(so, se) in &sufs_span[s..e] {
+                                    let tail = &sufs_buf[so as usize..se as usize];
+                                    if rem1.starts_with(tail) {
+                                        let mend = after_pfx + 1 + tail.len();
+                                        if !word || !is_word_after(buf, mend) {
+                                            return Some((hit, mend));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if *has_empty && (!word || !is_word_after(buf, after_pfx)) {
+                            return Some((hit, after_pfx));
+                        }
+                    }
+                    pos = hit + 1;
+                }
+                None
+            }
+        }
     }
 }
 
@@ -2378,7 +2501,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         } else {
             None
         };
-        let multi_lit = if !o.icase && !o.line && !o.zero && lit.is_none() && !active_pats.is_empty() {
+        let multi_lit = if !o.icase && !o.line && !o.zero && lit.is_none() && !active_pats.is_empty() && active_pats.len() <= 4096 {
             let mut branches: Vec<Vec<u8>> = Vec::new();
             let mut ok = true;
             match o.mode {
@@ -2400,7 +2523,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                             p
                         };
                         for part in inner.split('|') {
-                            if !is_plain_lit(part) || !part.is_ascii() {
+                            if !is_plain_lit(part) || !part.is_ascii() || branches.len() >= 4096 {
                                 ok = false;
                                 break;
                             }
@@ -2850,7 +2973,7 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
                     };
                     rem -= n;
                     let avail_s = &buf[..n];
-                    let chunk_ascii = re.lit.is_some() || re.bytes_only || avail_s.is_ascii();
+                    let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail_s.is_ascii();
                     let mut pos = 0usize;
                     if !carry.is_empty() {
                         if let Some(rel) = memchr::memchr(b'\n', avail_s) {
@@ -2890,6 +3013,7 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
                                 };
                             }
                         } else if re.lit.is_some()
+                            || re.multi_lit.is_some()
                             || re.has_backref_prefilter()
                             || (re.icase_lit.is_some() && chunk_ascii)
                             || (re.icase_lit.is_none()
@@ -3009,6 +3133,10 @@ fn scan_regular_file(
                                 return Err(());
                             }
                             return Ok(true);
+                        }
+                    } else if let Some(ref ml) = re.multi_lit {
+                        if ml.find(small_buf, 0, false).is_none() {
+                            return Ok(false);
                         }
                     } else if let Some(ref il) = re.icase_lit {
                         if small_buf.is_ascii() && il.find(small_buf, 0, false).is_none() {
@@ -3181,6 +3309,21 @@ impl StreamState {
     }
 }
 
+#[inline]
+fn push_usize_dec(dst: &mut Vec<u8>, mut n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    dst.extend_from_slice(&tmp[i..]);
+}
+
 /// Grep one input. Ok(matched) or Err(()) when writing hit a closed pipe.
 #[allow(clippy::too_many_arguments)]
 fn grep_stream(
@@ -3225,6 +3368,11 @@ fn grep_stream(
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_ascii = true;
     let mut only_buf: Vec<u8> = if whole_only_mode { Vec::with_capacity(64 * 1024 + 256) } else { Vec::new() };
+    let mut out_buf: Vec<u8> = if whole_buf_mode && !o.count && !o.quiet && !o.list {
+        Vec::with_capacity(64 * 1024 + 256)
+    } else {
+        Vec::new()
+    };
     if !skip_scan {
         loop {
             let avail = match rd.fill_buf() {
@@ -3264,7 +3412,12 @@ fn grep_stream(
                 if stop.is_none() && pos < avail.len() && carry.is_empty() {
                     let slice = &avail[pos..];
                     let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+                    let use_multi_lit_only = re.multi_lit.is_some()
+                        && o.mode != 'P'
+                        && re.reset_k_cap.is_none()
+                        && re.reset_k_prefix_len.is_none();
                     if re.lit.is_some()
+                        || use_multi_lit_only
                         || re.has_backref_prefilter()
                         || (chunk_ascii && (!strip_cr || memchr::memchr(b'\r', slice).is_none()))
                     {
@@ -3285,6 +3438,23 @@ fn grep_stream(
                                         only_buf.clear();
                                         *any_printed = true;
                                     }
+                                }
+                            } else if let Some(ref ml) = re.multi_lit.as_ref().filter(|_| use_multi_lit_only) {
+                                let mut p = 0usize;
+                                while p < complete.len() {
+                                    let Some((ms, me)) = ml.find(complete, p, false) else { break };
+                                    state.count += 1;
+                                    only_buf.extend_from_slice(&complete[ms..me]);
+                                    only_buf.push(b'\n');
+                                    if only_buf.len() >= 64 * 1024 {
+                                        if out.write_all(&only_buf).is_err() {
+                                            stop = Some(Err(()));
+                                            break;
+                                        }
+                                        only_buf.clear();
+                                        *any_printed = true;
+                                    }
+                                    p = me;
                                 }
                             } else if let Some(ref pc) = re.prefix_class.as_ref().filter(|_| re.reset_k_cap.is_none()) {
                                 let kpre = re.reset_k_prefix_len.unwrap_or(0);
@@ -3685,6 +3855,9 @@ fn grep_stream(
                         if let Some(last_nl) = memchr::memrchr(b'\n', slice) {
                             let complete = &slice[..=last_nl];
                             let mut p = 0usize;
+                            let name_bytes = name.as_bytes();
+                            let sep_byte = if o.null { 0u8 } else { b':' };
+                            out_buf.clear();
                             while p < complete.len() {
                                 let Some((m_start, m_end)) = re.find_whole(complete, p, strip_cr) else {
                                     if o.number && (!whole_file || pos + last_nl + 1 < avail.len()) {
@@ -3693,7 +3866,11 @@ fn grep_stream(
                                     p = complete.len();
                                     break;
                                 };
-                                let line_end = m_end + memchr::memchr(b'\n', &complete[m_end..]).unwrap_or(complete.len() - 1 - m_end);
+                                let line_end = if m_end < complete.len() && complete[m_end] == b'\n' {
+                                    m_end
+                                } else {
+                                    m_end + memchr::memchr(b'\n', &complete[m_end..]).unwrap_or(complete.len() - 1 - m_end)
+                                };
                                 if o.quiet {
                                     stop = Some(Ok(true));
                                     p = line_end + 1;
@@ -3711,19 +3888,35 @@ fn grep_stream(
                                     if o.number {
                                         state.ln += memchr::memchr_iter(b'\n', &complete[p..line_start]).count() + 1;
                                     }
-                                    let wr = (|| -> std::io::Result<()> {
-                                        if show_name { write!(out, "{}{}", name, sep)?; }
-                                        if o.number { write!(out, "{}:", state.ln)?; }
-                                        out.write_all(&complete[line_start..=line_end])
-                                    })();
-                                    if wr.is_err() {
-                                        stop = Some(Err(()));
-                                        p = line_end + 1;
-                                        break;
+                                    if show_name {
+                                        out_buf.extend_from_slice(name_bytes);
+                                        out_buf.push(sep_byte);
                                     }
-                                    *any_printed = true;
+                                    if o.number {
+                                        push_usize_dec(&mut out_buf, state.ln);
+                                        out_buf.push(b':');
+                                    }
+                                    out_buf.extend_from_slice(&complete[line_start..=line_end]);
+                                    if out_buf.len() >= 64 * 1024 {
+                                        if out.write_all(&out_buf).is_err() {
+                                            out_buf.clear();
+                                            stop = Some(Err(()));
+                                            p = line_end + 1;
+                                            break;
+                                        }
+                                        out_buf.clear();
+                                        *any_printed = true;
+                                    }
                                 }
                                 p = line_end + 1;
+                            }
+                            if !matches!(stop, Some(Err(()))) && !out_buf.is_empty() {
+                                if out.write_all(&out_buf).is_err() {
+                                    stop = Some(Err(()));
+                                } else {
+                                    *any_printed = true;
+                                }
+                                out_buf.clear();
                             }
                             pos += if stop.is_some() { p } else { last_nl + 1 };
                             if stop.is_none() && pos < avail.len() {
