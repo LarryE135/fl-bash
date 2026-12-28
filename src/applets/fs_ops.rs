@@ -2764,7 +2764,7 @@ fn ln_basename(t: &str, resolved: &Path) -> String {
 fn link_display(target: &Path) -> String {
     let s = target.to_string_lossy();
     if !path::IS_WIN { return s.into_owned(); }
-    if matches!(s.as_ref(), r"\\?\NUL" | r"\\.\NUL" | "NUL") {
+    if s.eq_ignore_ascii_case(path::WIN_NULL_TARGET) {
         return "/dev/null".into();
     }
     s.replace('\\', "/")
@@ -2776,7 +2776,7 @@ fn link_display(target: &Path) -> String {
 fn ln_symlink_target_w(t: &str, cwd: &Path, lp: &Path, relative: bool, win: bool) -> (String, String) {
     if win && t == "/dev/null" {
         // A bare NUL would be interpreted relative to the link's parent.
-        return (t.into(), r"\\?\NUL".into());
+        return (t.into(), path::WIN_NULL_TARGET.into());
     }
     if relative {
         let abs_t = lexical_abs(&path::resolve(cwd, t));

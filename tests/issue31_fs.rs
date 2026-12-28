@@ -479,8 +479,19 @@ fn null_device_uses_its_posix_basename() {
 fn null_device_symlink_points_to_the_device() {
     use std::io::Read;
     let w = Work::new();
+    let check_io = |name: &str| {
+        let out = w.run(
+            &format!(
+                "printf discard >{name} && printf more >>{name} && \
+                 cat {name} && sed -n p {name} && awk '1' {name} && wc -c <{name}"
+            ),
+            0,
+        );
+        assert_eq!(out.stdout, b"0\n");
+    };
+    check_io("/dev/null");
     #[cfg(windows)]
-    if let Err(e) = std::os::windows::fs::symlink_file("file", w.path("probe")) {
+    if let Err(e) = std::os::windows::fs::symlink_file(r"\\?\NUL", w.path("probe")) {
         assert_eq!(e.raw_os_error(), Some(1314), "{e}");
         return;
     }
@@ -489,8 +500,25 @@ fn null_device_symlink_points_to_the_device() {
     assert_eq!(out.stdout, b"/dev/null\n");
     let p = w.path("links/null");
     assert!(p.is_symlink());
-    fs::write(&p, b"discard").unwrap();
-    assert_eq!(File::open(p).unwrap().read(&mut [0u8]).unwrap(), 0);
+    check_io("links/null");
+    w.run("test -L links/null && test -e links/null && test -c links/null && \
+           test -r links/null && test -w links/null", 0);
+    // Compare native access to a separate system-created control link.
+    // On Windows, even that link can fail with ERROR_INVALID_REPARSE_DATA.
+    match fs::write(&p, b"discard") {
+        Ok(()) => assert_eq!(File::open(&p).unwrap().read(&mut [0u8]).unwrap(), 0),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(4392) => {
+            assert_eq!(fs::write(w.path("probe"), b"control").unwrap_err().raw_os_error(), Some(4392));
+            assert_eq!(fs::read_link(&p).unwrap(), fs::read_link(w.path("probe")).unwrap());
+        }
+        Err(e) => panic!("{e}"),
+    }
+    w.run("rm links/null", 0);
+    assert_eq!(fs::read_dir(w.path("links")).unwrap().count(), 0);
+    w.put("null", "keep");
+    w.run("ln -s ../null links/null && printf me >>links/null", 0);
+    w.check("null", "keepme");
 }
 
 #[cfg(windows)]

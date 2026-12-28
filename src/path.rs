@@ -5,6 +5,34 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub const IS_WIN: bool = cfg!(windows);
+pub const WIN_NULL_TARGET: &str = r"\\?\NUL";
+
+#[cfg(windows)]
+pub fn is_null_link(p: &Path) -> bool {
+    std::fs::read_link(p).is_ok_and(|t| t.as_os_str().eq_ignore_ascii_case(WIN_NULL_TARGET))
+}
+
+#[cfg(windows)]
+pub fn rejected_null_link(p: &Path, e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_REPARSE_DATA;
+    e.raw_os_error() == Some(ERROR_INVALID_REPARSE_DATA as i32) && is_null_link(p)
+}
+
+/// Some Windows versions store the absolute NUL symlink but reject it when
+/// following it. Retry only that specific failure, preserving the open mode.
+/// Keep this out of resolve() so unlink and rename still act on the link.
+pub fn open_stream(p: &Path, options: &std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    let result = options.open(p);
+    #[cfg(windows)]
+    if matches!(&result, Err(e) if rejected_null_link(p, e)) {
+        return options.open(WIN_NULL_TARGET);
+    }
+    result
+}
+
+pub fn open_read(p: &Path) -> std::io::Result<std::fs::File> {
+    open_stream(p, std::fs::OpenOptions::new().read(true))
+}
 
 #[cfg(windows)]
 use windows_sys::Win32::Globalization::{

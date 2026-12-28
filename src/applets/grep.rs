@@ -2938,7 +2938,7 @@ fn grep_file_id(f: &std::fs::File) -> Option<(u64, u64)> {
 
 #[inline(never)]
 fn open_grep_file(p: &std::path::Path) -> Result<std::fs::File, String> {
-    match std::fs::File::open(p) {
+    match crate::path::open_read(p) {
         #[cfg(windows)]
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_dir() => Err("Is a directory".into()),
         #[cfg(not(windows))]

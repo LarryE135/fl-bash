@@ -50,7 +50,7 @@ fn input_file(name: &str, io: &Io, cwd: &Path) -> std::io::Result<File> {
         return io.fds[0].as_deref().ok_or(ErrorKind::NotConnected)?.try_clone();
     }
     let p = path::resolve(cwd, name);
-    match File::open(&p) {
+    match path::open_read(&p) {
         #[cfg(windows)]
         Err(e) if e.kind() == ErrorKind::PermissionDenied && p.is_dir() => Err(ErrorKind::IsADirectory.into()),
         #[cfg(not(windows))]
@@ -1680,7 +1680,7 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             if follow == FollowMode::Name && !entry.is_stdin {
                 let p = path::resolve(cwd, entry.name);
-                let opened = match File::open(&p) {
+                let opened = match path::open_read(&p) {
                     #[cfg(windows)]
                     Err(e) if e.kind() == ErrorKind::PermissionDenied && p.is_dir() => Err(ErrorKind::IsADirectory),
                     #[cfg(not(windows))]
@@ -8379,7 +8379,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 is_dir_col[idx] = true;
                 continue;
             }
-            match File::open(&p) {
+            match path::open_read(&p) {
                 Ok(file) => {
                     if file.metadata().is_ok_and(|m| m.is_dir()) {
                         owned.push(None);

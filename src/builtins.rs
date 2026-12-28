@@ -4229,7 +4229,13 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
     }
     let p = || path::resolve(&sh.cwd, a);
     match op {
-        "-e" | "-a" => p().exists(),
+        "-e" | "-a" => {
+            let pp = p();
+            #[cfg(windows)]
+            { pp.try_exists().unwrap_or_else(|e| path::rejected_null_link(&pp, &e)) }
+            #[cfg(not(windows))]
+            { pp.exists() }
+        }
         "-f" => p().is_file(),
         "-d" => p().is_dir(),
         "-s" => p().metadata().map(|m| m.len() > 0).unwrap_or(false),
@@ -4244,7 +4250,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
             }
             #[cfg(not(unix))]
             {
-                pp.exists() && (std::fs::File::open(&pp).is_ok() || pp.is_dir())
+                path::open_read(&pp).is_ok() || pp.is_dir()
             }
         }
         "-w" => {
@@ -4257,7 +4263,13 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
             }
             #[cfg(not(unix))]
             {
-                pp.metadata().map(|m| !m.permissions().readonly()).unwrap_or(false)
+                match pp.metadata() {
+                    Ok(m) => !m.permissions().readonly(),
+                    #[cfg(windows)]
+                    Err(e) => path::rejected_null_link(&pp, &e),
+                    #[cfg(not(windows))]
+                    Err(_) => false,
+                }
             }
         }
         "-x" => {
@@ -4310,10 +4322,10 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
                     _ => m.mtime() > m.atime(),
                 }
             }
-            #[cfg(not(unix))]
-            {
-                op == "-c" && a == "/dev/null"
-            }
+            #[cfg(windows)]
+            { op == "-c" && path::is_null_link(&p()) }
+            #[cfg(not(any(unix, windows)))]
+            { op == "-c" && a == "/dev/null" }
         }
         "-O" => {
             #[cfg(unix)]

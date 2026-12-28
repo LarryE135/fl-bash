@@ -125,7 +125,7 @@ pub fn apply_to_command(c: &mut std::process::Command) {
 /// Open `p` for writing, creating it if needed, with the thread's mask on a new file.
 pub fn open_create(p: &std::path::Path, oo: &std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     let existed = override_mask().is_some() && std::fs::symlink_metadata(p).is_ok();
-    let f = oo.open(p)?;
+    let f = crate::path::open_stream(p, oo)?;
     if !existed {
         fix_new_file(&f);
     }

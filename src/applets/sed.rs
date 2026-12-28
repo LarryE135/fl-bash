@@ -3799,7 +3799,7 @@ impl<'a> ExecState<'a> {
                 return None;
             }
         }
-        File::open(path::resolve(&self.cwd, f)).ok()
+        path::open_read(&path::resolve(&self.cwd, f)).ok()
     }
 
     fn exec_block(&mut self, cmds: &mut [Cmd], seek_label: &mut Option<String>) -> Result<Flow, String> {
@@ -9531,7 +9531,7 @@ fn report_sed_error(io: &Io, msg: &str) -> i32 {
 }
 
 fn sed_open_file(p: &std::path::Path) -> Result<File, (bool, String)> {
-    match File::open(p) {
+    match path::open_read(p) {
         Ok(f) => {
             #[cfg(not(windows))]
             if f.metadata().is_ok_and(|m| m.is_dir()) {

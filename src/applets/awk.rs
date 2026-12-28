@@ -8767,7 +8767,7 @@ impl<'a> Interp<'a> {
                                 self.globals.insert("ERRNO".into(), Cell::Scalar(val_str_ref("Bad file descriptor")));
                                 return Ok(Val::Num(-1.0));
                             } else {
-                                match std::fs::File::open(crate::path::resolve(&self.cwd, key)) {
+                                match crate::path::open_read(&crate::path::resolve(&self.cwd, key)) {
                                     Ok(f) => InStream::File(AwkInput::new(f, 64 * 1024)),
                                     Err(e) => {
                                         self.globals.insert("ERRNO".into(), Cell::Scalar(val_str(crate::shell::io_err_text(&e))));
@@ -8776,7 +8776,7 @@ impl<'a> Interp<'a> {
                                 }
                             }
                         } else {
-                            match std::fs::File::open(crate::path::resolve(&self.cwd, key)) {
+                            match crate::path::open_read(&crate::path::resolve(&self.cwd, key)) {
                                 Ok(f) => InStream::File(AwkInput::new(f, 64 * 1024)),
                                 Err(e) => {
                                     self.globals.insert("ERRNO".into(), Cell::Scalar(val_str(crate::shell::io_err_text(&e))));
@@ -10802,13 +10802,13 @@ impl<'a> Interp<'a> {
                     } else if cfg!(windows) || fd_num <= 2 {
                         (f, None, None, Some("Bad file descriptor".to_string()), Some(idx))
                     } else {
-                        match std::fs::File::open(crate::path::resolve(&self.cwd, &f)) {
+                        match crate::path::open_read(&crate::path::resolve(&self.cwd, &f)) {
                             Ok(h) => (f, Some(h), None, None, Some(idx)),
                             Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e)), Some(idx)),
                         }
                     }
                 } else {
-                    match std::fs::File::open(crate::path::resolve(&self.cwd, &f)) {
+                    match crate::path::open_read(&crate::path::resolve(&self.cwd, &f)) {
                         Ok(h) => (f, Some(h), None, None, Some(idx)),
                         Err(e) => (f, None, None, Some(crate::shell::io_err_text(&e)), Some(idx)),
                     }

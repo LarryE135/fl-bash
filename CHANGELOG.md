@@ -6,14 +6,14 @@ All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in 
 
 ### Fixed
 - **File replacement and backups ([#31](https://github.com/LarryE135/fl-bash/issues/31)).** Multi-source `cp`, `mv` and `ln` protect outputs already created by the same command. Numbered backups allow repeated names. Archive copies, read-only replacements and `sed -i` backups preserve unrelated hard links. Ordinary copies get a fresh modification time, and archive copies restore directory times after copying their children.
-- **Windows paths.** Resolve directory components before stepping through `..`, including junctions. Preserve trailing dots and spaces in generated destinations and backups. Handle unmatched globs with `rm -f` and use the basename `null` for `cp /dev/null dir/` and `ln -s /dev/null dir/`. Native symbolic links still require OS permission.
+- **Windows paths.** Resolve directory components before stepping through `..`, including junctions. Preserve trailing dots and spaces in generated destinations and backups. Handle unmatched globs with `rm -f` and use the basename `null` for `cp /dev/null dir/` and `ln -s /dev/null dir/`. Native symbolic links still require OS permission. Redirections and common text commands handle Windows error 4392 for links to the null device. External programs can still encounter that error.
 - **Text processing.** Fix `sed` range starts, multi-file `q` and `Q`, shared write targets, unbuffered pipes and backup patterns. Check `split` outputs against the input before truncating them. Reject conflicting `sort` modes before opening the output, and handle trailing blanks in sort keys. Fix `diff --strip-trailing-cr` at EOF and the order of `awk -F` and `-v FS=...`.
 - **Failure handling.** Report input, output and flush errors in affected applets, including `awk`, `grep`, `diff`, `jq`, `sed`, `find` and `xargs`. This prevents an erroneous success status from triggering a following `&& mv` or `&& rm`. Reject `find -prune` with implicit `-delete` depth traversal before visiting any files.
 - **Shell and environment.** Restore argument boundaries in quoted array slices and `read -N`, preserve CR in CRLF input, and use positional parameters on both sides of `=~`. Fix background cleanup, process substitution status, here-documents in `declare -f`, descriptor forwarding and inherited options. Respect exported time zones, backup settings and locale-sensitive byte offsets.
 
 ### Verification
 - Added 57 Windows regression tests across [shell and I/O](tests/compat_regressions.rs), [file operations](tests/issue31_fs.rs) and [text tools](tests/issue31_text.rs). Native link checks depend on host permissions.
-- Windows x64 size-optimized build (`BUILD_STD=1`) weighs 3,300,352 bytes, up 23 KiB from v1.2.3. The external Cargo dependencies are unchanged.
+- Windows x64 size-optimized build (`BUILD_STD=1`) weighs 3,301,376 bytes, up 24 KiB from v1.2.3. The external Cargo dependencies are unchanged.
 
 ## [1.2.3] - 2026-12-27
 

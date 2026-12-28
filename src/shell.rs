@@ -7652,7 +7652,7 @@ impl Shell {
                 }
                 RedirOp::In => {
                     let p = self.redirection_path(&target)?;
-                    let f = File::open(&p).map_err(|e| err_target_io(&target, &e))?;
+                    let f = path::open_read(&p).map_err(|e| err_target_io(&target, &e))?;
                     let f = Arc::new(f);
                     builtins::register_owned(&f);
                     if r.fd_var.is_none() || self.opts.varredir_close {
