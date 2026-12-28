@@ -14,9 +14,9 @@
 
 ## 核心特性
 
-- **单文件静态产物（约 3.12 MiB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **17 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
-  - 标准 stable 构建（`cargo build --release`）：约 3.7 MB
-  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**3.12 MiB**（`v1.2.3` 实测 `3,276,800 B`）
+- **单文件静态产物（约 3.15 MiB）**：`x86_64-pc-windows-gnu` 目标仅静态链接 **17 个**宽松许可（MIT / Apache-2.0 / Unlicense）Rust crate，零 uutils / ICU4X / MinGW 运行时 DLL，也不链接任何网络 DLL。
+  - 标准 stable 构建（`cargo build --release`）：约 4.1 MB（Windows GNU x64）
+  - Nightly `build-std` 体积优化构建（`BUILD_STD=1 ./build-dist.sh`）：**3.15 MiB**（`v1.2.4` 实测 `3,300,352 B`）
 - **高兼容 Bash 语法子集**：增量逐行解析、管道、重定向、Heredoc 与 Here-string、进程替换 `<(cmd)`、命令替换 `$(...)`、参数展开（`${var:-x}` / `${#v}` / `${v%x}` / `${v//a/b}` / `${v:1:2}` / `${v@a}`）、算术展开 `$((...))`、索引与关联数组、函数与 `local` / `readonly -f` / `export -f`、`alias` / `unalias` / `BASH_ALIASES`、`[[ ]]` 与 `=~` 正则、`trap`、`set -euo pipefail`、`shopt`、`read`（无过读管道/文件）、`mapfile` / `readarray`、`eval`、`source`、`getopts`、`time` 及流式 `-s` 标准输入。
 - **全内置就地执行 Applet**（常用文本/文件管道不再反复创建子进程，含 `xargs`/`find -exec` 进程内快路径）：
   - 文本与流处理：`sed`（`regex::bytes` + 迭代堆栈回溯 VM，支持 GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`、`\u`/`\U`/`\l`/`\L`/`\E`、`\xHH`、UTF-8 分块 `y///`、SIMD `A,Bd` 与 GBK/原始字节安全）、`awk` / `gawk`（POSIX + `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/位运算/`IGNORECASE`/动态 `ARGV` 等常用 gawk 扩展，原地追加无二次退化，原始字节/GBK 安全）、`grep` / `egrep` / `fgrep`（含 `\1..\9` 反向引用、`-P` 前向/后向断言与 `\K`/`\Q..\E`/`\xHH` 及 SIMD 预筛）、`jq`（1.7 常用子集，含 `-f`/`--from-file`/`-M`/`-a`/`--raw-output0`/`--unbuffered`/`-R`/`-S`/`--indent`/`--tab`/`--args`/`--jsonargs`/`--slurpfile`/`--rawfile`、`try`/`catch`/`error`、`foreach`/`label`/`break`、解构 `as`、正则 `test`/`match`/`capture`/`sub`/`gsub`/`scan`/`splits`、路径 `path`/`paths`/`getpath`/`setpath`/`delpaths`/`walk`/`pick`、`@urid`/`trimstr`/`toboolean`/`map_values`/`IN`/`INDEX`/`JOIN`/`tostream`/`fromstream`/`input`/`inputs`、UTC 日期与数学函数、流式聚合与哈希宽对象索引，181/181 用例通过）、`diff`（线性空间 Myers，支持并行 `-rq`、`-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`）、`sort`（多线程并行与最小堆流式 `-m`）、`uniq`、`cut`、`tr`、`wc`、`head`、`tail`（含 `-f`/`-F`）、`tac`、`paste`、`comm`、`nl`、`fold`、`expand`、`join`、`split`、`od`、`shuf`、`cat`、`tee`、`seq`、`expr`、`yes`。
@@ -24,7 +24,10 @@
 - **Windows 优先体验与进程隔离**：
   - 自动双向路径转换（`/c/x` ↔ `C:\x`、路径列表 `/c/a:/d/b` → `C:\a;D:\b`、`~`、`/tmp`、`/dev/null`、`/dev/zero`、`/dev/urandom`、`/dev/stdin`/`/dev/stdout`/`/dev/stderr`，并兼容 `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL` 与常见 `/bin/*`、`/usr/bin/*` 命令映射）。
   - Windows Job Object 整树回收：前台命令结束、`--timeout` 超时、Ctrl+C 或父进程退出时自动清理全部遗留子孙进程，防止 `$(...)` / 管道被孤儿进程占管卡死。若前台脚本需要启动并在返回后继续存活的后台服务（如 `.cmd` 内 `start /b`），可设置 `FLASH_SH_KEEP_DESCENDANTS=1`（支持父进程环境、`export` 或单条命令前缀 `FLASH_SH_KEEP_DESCENDANTS=1 ./start.cmd`），或直接使用 Bash 后台语法 `cmd &`。
-  - **行尾（CRLF）约定**：`sed` 与 `awk` 默认遵循 Linux/GNU 字节精确语义（`\r` 视为行内容而不静默剥离，确保 `sed -i` 不会破坏 Windows CRLF 文件原有行尾、且跨平台行为一致）；处理 CRLF 文本时可按需显式使用 `tr -d '\r'`、`sed 's/\r$//'` 或 `awk -v RS='\r?\n'`。
+  - `ln -s` 使用 Windows 原生符号链接，需要相应权限。将 `/dev/null` 复制或链接到目录时，目录项名为 `null`。
+  - 按行读取 **CRLF 文本**时，`read -r`、`sed` 和 `awk` 都保留换行符前的 `\r`。只想去掉行尾的回车时，可用 `sed 's/\r$//'` 或 `awk -v RS='\r?\n'`。
+  - 当生效的区域设置为 `C`、`POSIX`、`C.UTF-8` 或 `C.utf8` 时，`cut -c` 和 `uniq -s/-w` **按字节计数**，可能截断多字节字符。需要按字符处理时可用 `LC_ALL=en_US.UTF-8`。在 `C.UTF-8` 下，`awk` 的 `length()` 仍按字符计数。
+  - `find` 默认拒绝同时使用 **`-prune` 和 `-delete`**。显式指定 `-depth` 会先访问子目录内容，此时 `-prune` 无法保护其中的文件。清理前可保留 `-depth`，将 `-delete` 换成 `-print` 核对选中的路径。
   - 预热待命单次执行模式（`--standby`：`FSHR` 就绪握手 + `FSH1` 帧协议，并将命令 stdin 重定向到 `NUL` / `/dev/null`），在保持每条命令独立 OS 进程隔离的前提下显著压低 Windows 冷启动开销。
   - 静态只读分析与 AST 检查（`--check=read-only [--json]` / `--inspect`）：直接复用真实 `flash-sh` 解析器在不执行命令的前提下提供默认拒绝（fail-closed）的只读判定与结构化 JSON 摘要（供上层 Agent 审批层使用，非 OS 沙箱，边界见 [SECURITY.md](./SECURITY.md)）。
 
@@ -32,7 +35,7 @@
 
 ## Windows x64 实测性能
 
-以 **`v1.2.1`** 官方精简发行版（`3,270,144 B`；`v1.2.2`–`v1.2.3` 仅包含兼容性与安全修复，执行引擎性能一致）在 Windows 11 x64（Intel Core Ultra 5 125H / 24 GB RAM）上同机对照 `cmd.exe`、`Git Bash 5.3.9`（`-c` 与 `-lc`）与 `PowerShell 7.6.4`（`-NoProfile`）。全部用例逐字节校验输出一致，复现脚本见 [bench/readme_bench.py](./bench/readme_bench.py)（绘图脚本 [bench/render_readme_charts.py](./bench/render_readme_charts.py)）。
+以 **`v1.2.1`** 官方精简发行版（`3,270,144 B`）在 Windows 11 x64（Intel Core Ultra 5 125H / 24 GB RAM）上同机对照 `cmd.exe`、`Git Bash 5.3.9`（`-c` 与 `-lc`）与 `PowerShell 7.6.4`（`-NoProfile`）。全部用例逐字节校验输出一致，复现脚本见 [bench/readme_bench.py](./bench/readme_bench.py)（绘图脚本 [bench/render_readme_charts.py](./bench/render_readme_charts.py)）。
 
 ### 一、启动与进程树峰值内存
 
@@ -109,9 +112,9 @@
 
 ### 下载预编译二进制（Windows x64）
 
-如需接入 MCP，请从 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `fl-bash-mcp-1.2.3-win32-x64.zip`，按照包内 README 配置（需要 Node.js 22.15+）。独立运行解释器无需 Node.js。
+如需接入 MCP，请从 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `fl-bash-mcp-1.2.4-win32-x64.zip`，按照包内 README 配置（需要 Node.js 22.15+）。独立运行解释器无需 Node.js。
 
-前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.2.3-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
+前往 [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) 下载 `flash-sh.exe` 或 `flash-sh-1.2.4-win32-x64.zip`，核对 `SHA256SUMS.txt` 后即可直接运行：
 
 ```powershell
 .\flash-sh.exe --version
@@ -138,7 +141,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### 体积优化发行构建（Nightly + `rust-src`，约 3.12 MiB）
+### 体积优化发行构建（Nightly + `rust-src`，约 3.15 MiB）
 
 ```bash
 # 需安装：rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src
@@ -151,7 +154,7 @@ BUILD_STD=1 ./build-dist.sh x86_64-pc-windows-gnu
 
 ## 运行测试
 
-脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)；`v1.2.3` 全套件兼容性实测情况、脱敏日志、剩余差异与跨设备续测指南见 [docs/compat/README.md](docs/compat/README.md)。
+脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)；`v1.2.4` 全套件兼容性实测情况、脱敏日志、剩余差异与跨设备续测指南见 [docs/compat/README.md](docs/compat/README.md)。
 
 ```bash
 # Rust 单元与回归测试

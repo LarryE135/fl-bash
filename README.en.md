@@ -14,9 +14,9 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Highlights
 
-- **Single static binary (~3.12 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
-  - Standard stable release build (`cargo build --release`): ~3.7 MB
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.12 MiB** (`3,276,800 B` in `v1.2.3`)
+- **Single static binary (~3.15 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
+  - Standard stable release build (`cargo build --release`): ~4.1 MB on Windows GNU x64
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.15 MiB** (`3,300,352 B` in `v1.2.4`)
 - **Bash-compatible subset**: incremental line-by-line parsing, pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `alias` / `unalias` / `BASH_ALIASES`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`, and streaming `-s` stdin.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines, including in-process fast paths for `xargs` / `find -exec`):
   - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, `\u`/`\U`/`\l`/`\L`/`\E`, `\xHH`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind, `\K`/`\Q..\E`/`\xHH` & SIMD prefiltering), `jq` (1.7 subset with `-f`/`--from-file`/`-M`/`-a`/`--raw-output0`/`--unbuffered`/`-R`/`-S`/`--indent`/`--tab`/`--args`/`--jsonargs`/`--slurpfile`/`--rawfile`, `try`/`catch`/`error`, `foreach`/`label`/`break`, destructuring `as`, regex `test`/`match`/`capture`/`sub`/`gsub`/`scan`/`splits`, path ops `path`/`paths`/`getpath`/`setpath`/`delpaths`/`walk`/`pick`, `@urid`/`trimstr`/`toboolean`/`map_values`/`IN`/`INDEX`/`JOIN`/`tostream`/`fromstream`/`input`/`inputs`, UTC date & math built-ins, streaming aggregations, and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, parallel `-rq`, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail` (including `-f`/`-F`), `tac`, `paste`, `comm`, `nl`, `fold`, `expand`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
@@ -24,7 +24,10 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 - **Windows-first ergonomics & process isolation**:
   - Automatic POSIX/Windows path bridging (`/c/x` ↔ `C:\x`, colon-separated path lists `/c/a:/d/b` → `C:\a;D:\b`, `~`, `/tmp`, `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/stdin`/`/dev/stdout`/`/dev/stderr`), with `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL` opt-out and `/bin/*` / `/usr/bin/*` fallback mapping.
   - Windows Job Object process-tree cleanup on foreground command exit, `--timeout`, Ctrl+C, or parent death to prevent orphaned grandchildren from hanging `$(...)` or pipelines. To keep detached descendants started by a foreground script (e.g. `start /b` inside a `.cmd` wrapper), set `FLASH_SH_KEEP_DESCENDANTS=1` (via parent env, `export`, or per-command `FLASH_SH_KEEP_DESCENDANTS=1 ./start.cmd`), or launch directly with Bash background syntax `cmd &`.
-  - **CRLF line endings**: `sed` and `awk` intentionally follow Linux/GNU byte-exact semantics (`\r` is kept as part of the line so `sed -i` never silently rewrites CRLF source files to LF and cross-platform behavior stays identical); for CRLF input, strip explicitly with `tr -d '\r'`, `sed 's/\r$//'`, or `awk -v RS='\r?\n'`.
+  - `ln -s` creates native Windows symbolic links and requires permission to do so. Copying or linking `/dev/null` into a directory uses the name `null`.
+  - When reading **CRLF text** line by line, `read -r`, `sed`, and `awk` keep the `\r` before each newline. To strip just the trailing carriage return, use `sed 's/\r$//'` or `awk -v RS='\r?\n'`.
+  - In the `C`, `POSIX`, `C.UTF-8`, and `C.utf8` locales, `cut -c` and `uniq -s/-w` **count bytes** and can split a multibyte character. Use `LC_ALL=en_US.UTF-8` for character offsets. In `C.UTF-8`, `awk` still counts characters in `length()`.
+  - By default, `find` rejects the combination of **`-prune` and `-delete`**. Explicit `-depth` visits directory contents first, so `-prune` cannot protect the files inside. To check which paths would be selected, keep `-depth` and replace `-delete` with `-print`.
   - Pre-warmed one-shot worker mode (`--standby`, with `FSHR` readiness handshake + `FSH1` frame protocol and stdin redirected to `NUL` / `/dev/null`) to cut repeated Windows cold-start latency while preserving full per-command OS process isolation.
   - Static fail-closed read-only & AST inspection (`--check=read-only [--json]`, `--inspect`): uses the real `flash-sh` parser without executing commands to emit read-only verdicts and structured JSON AST summaries for agent approval layers (advisory classifier only, not an OS sandbox; see [SECURITY.md](./SECURITY.md)).
 
@@ -32,7 +35,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Performance (Windows x64)
 
-Measured on Windows 11 x64 (Intel Core Ultra 5 125H / 24 GB RAM) using the official **`v1.2.1`** size-optimized Dist binary (`3,270,144 B`; `v1.2.2`–`v1.2.3` only add compatibility and safety fixes with identical engine performance) against `cmd.exe`, `Git Bash 5.3.9` (`-c` & `-lc`), and `PowerShell 7.6.4` (`-NoProfile`). Every workload verifies byte-for-byte output parity across shells; reproduce with [bench/readme_bench.py](./bench/readme_bench.py) and re-render charts with [bench/render_readme_charts.py](./bench/render_readme_charts.py).
+Measured on Windows 11 x64 (Intel Core Ultra 5 125H / 24 GB RAM) using the official **`v1.2.1`** size-optimized Dist binary (`3,270,144 B`) against `cmd.exe`, `Git Bash 5.3.9` (`-c` & `-lc`), and `PowerShell 7.6.4` (`-NoProfile`). Every workload verifies byte-for-byte output parity across shells; reproduce with [bench/readme_bench.py](./bench/readme_bench.py) and re-render charts with [bench/render_readme_charts.py](./bench/render_readme_charts.py).
 
 ### Startup Latency & Process-Tree Peak Memory
 
@@ -109,9 +112,9 @@ End-to-end round-trip over the `FSHR` + `FSH1` pipe frame protocol (same per-com
 
 ### Download Prebuilt Binary (Windows x64)
 
-For MCP clients, download `fl-bash-mcp-1.2.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
+For MCP clients, download `fl-bash-mcp-1.2.4-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
 
-Download `flash-sh.exe` or `flash-sh-1.2.3-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.2.4-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -138,7 +141,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### Size-Optimized Release Build (Nightly + `rust-src`, ~3.12 MiB)
+### Size-Optimized Release Build (Nightly + `rust-src`, ~3.15 MiB)
 
 ```bash
 # Requires: rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src
@@ -151,7 +154,7 @@ See [build-dist.sh](./build-dist.sh) and [env.sh.example](./env.sh.example) for 
 
 ## Testing
 
-See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.2.3` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
+See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.2.4` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
 
 ```bash
 # Rust unit & regression tests

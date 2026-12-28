@@ -1,6 +1,6 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本：**`v1.2.3`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`13aa7bfd90e2f5c25567abcd6f8551caf0a350bfcda29f73a4ddab45795fad10`，`3,276,800 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
+> 当前最新版本为 **`v1.2.4`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`d5b9b0e8c3ed519fa4e7c725596b7bce873fea78b6185ba805cc88cdde64bccc`，`3,300,352 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
 >
 > 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
 
@@ -73,6 +73,10 @@
 21. **`v1.2.3`**（正式版）集中修复公开 Issue **#30** 全部 10 项（含评论补充项）与 6 项同类延伸审计问题：
     - **Issue #30 与同类审计修复**：`path::resolve("")` 按 POSIX 4.13 返回空路径并护卫单参 `ln`（彻底消除 `rm -rf ""` 误删当前目录风险，且空路径在 `mkdir`/`cat`/`ls`/`cp`/`mv`/`ln` 均正确报错）；`cp -b`/`mv -b` 拒绝递归删除非空已有备份目录、`-S`/`--suffix` 隐含开启备份（除非显式 `--backup=none`）并补齐 `cp --remove-destination`、`SIMPLE_BACKUP_SUFFIX` 与 `VERSION_CONTROL`；`cat` 与 `grep`（普通/格式化/stdin/递归/并行）检测输入输出自追加环路；Shell 执行层重构为单所有权 `&mut Io` + `temp_saved` 临时重定向回滚，完整修复作用域 `exec` 重定向、函数/`EXIT` trap 内 `exec > >(cmd)` 等待死锁、`command exec` 持久性及 `set -o posix` 特殊内建临时赋值/重定向语义；修复 Windows `cp /dev/null`、`test`/`[[` 对 `/dev/*` 与 `/dev/fd/N` 及 `-t N`、Windows 仅大小写目录重命名（`mv foo FOO`）、`ls -l` 正斜杠符号链接展示以及全链路（`resolve`/`rm`/`find`/`cp -r`/`ls`/`du`/`grep -r`/`diff -r`）的 `\\?\` 尾随空格/点文件名保留；修复 `tail -F` 单/多文件含 `-` 前置拒绝与 `tail -n0/-c0 -f` 管道 EOF、`date -d` ASCII 字节 `am`/`pm` 判别防止 UTF-8 边界 panic，以及 `type -a`/`which -a` 在被遮蔽的 `PATH` 命中前列出激活的内置 Applet 与自解释器。
     - **全套验证**：零新增外部 crate，Rust 回归增至 **159/159**（65 单元 + 94 黑盒，0 Rust 告警），`jq` **181/181**，`wintest.py` **30/30**，`job_control.py` **35/35**，standby **5/5**，`module-awk-sed` **16/16 exact**，`compat-edge --suite all` 908 项（2,680 次比较）**0 回归**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`3,276,800 B`（3.12 MiB）**。
+22. **`v1.2.4`** 修复 [#31](https://github.com/LarryE135/fl-bash/issues/31) 以及相关文件、管道和参数边界问题。
+    - `cp`、`mv`、`ln` 保护同一条命令新建的同名目标。Windows 会先验证 `..` 之前的目录，保留目标名及备份名末尾的空格和点。`sed -i` 提前退出时保留后续输入，替换备份时保护其他硬链接。多种命令会在读取、写入或刷新失败时返回非零状态，避免误执行后续的 `&& mv` 或 `&& rm`。
+    - 新增 [文件操作](../../tests/issue31_fs.rs)、[文本工具](../../tests/issue31_text.rs) 和 [Shell 回归](../../tests/compat_regressions.rs)。Windows GNU release 测试共 216 项，WSL 黑盒测试共 133 项。原生符号链接需要系统授权，缺少权限时测试仍检查目标名冲突，跳过实际创建。
+    - Windows 精简版通过 181 项内置 jq 测试、30 项 Windows 专项、35 项作业控制和 5 项待命协议测试。与同机 `v1.2.3` 比较，`compat-edge --suite all` 的 908 个用例、2,680 次比较没有新增行为差异。`io/read-raw-crlf` 的三种入口现已一致。与 Git Bash 5.3.15 对照仍有 `words/unicode` 和 `reader/read-N-backslash` 两个用例的输出差异，另有 31 个用例仅诊断文本不同。
 
 ## 1. v1.0.5 发布时全套件实测总览
 
