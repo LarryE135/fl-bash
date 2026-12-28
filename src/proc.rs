@@ -588,16 +588,14 @@ pub(crate) fn status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> 
     #[cfg(not(windows))]
     return cmd.status();
     #[cfg(windows)]
-    {
-        let mut child = crate::shell::spawn_with_io(
-            cmd,
-            &crate::shell::Io::from_std(),
-            CommandKind::External,
-        )?;
-        let result = child.wait();
-        unregister(child.id());
-        result
-    }
+    status_with_io(cmd, &crate::shell::Io::from_std())
+}
+
+pub(crate) fn status_with_io(cmd: &mut Command, io: &crate::shell::Io) -> io::Result<std::process::ExitStatus> {
+    let mut child = crate::shell::spawn_with_io(cmd, io, CommandKind::External)?;
+    let result = child.wait();
+    unregister(child.id());
+    result
 }
 
 pub fn register(c: &Child) {

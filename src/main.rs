@@ -64,7 +64,7 @@ fn main() {
             eprintln!("flash-sh: applet name missing");
             std::process::exit(2);
         }
-        let code = applets::run(argv);
+        let code = applets::run(argv, inherited_extra_fds.as_deref());
         shell::flush_out();
         std::process::exit(code);
     }
@@ -251,7 +251,14 @@ fn main() {
             source: std::sync::Arc::from(sh.arg0.as_str()),
             call_line: 0,
         });
-        match std::fs::read(path::resolve(&sh.cwd, &sh.arg0)) {
+        let script = if let Some(fd) = shell::dev_std_fd(&sh.arg0) {
+            let mut buf = Vec::new();
+            io.get_fd(fd).ok_or(std::io::ErrorKind::NotFound.into())
+                .and_then(|f| std::io::Read::read_to_end(&mut &**f, &mut buf)).map(|_| buf)
+        } else {
+            std::fs::read(path::resolve(&sh.cwd, &sh.arg0))
+        };
+        match script {
             Ok(b) => shell::encode_raw_vec(b),
             Err(e) => {
                 eprintln!("flash-sh: {}: {}", sh.arg0, shell::io_err_text(&e));

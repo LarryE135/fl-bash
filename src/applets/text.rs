@@ -32,11 +32,14 @@ fn is_broken(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232)
 }
 
-fn finish_w(r: std::io::Result<()>, ok: i32) -> i32 {
+fn finish_w(io: &Io, cmd: &str, r: std::io::Result<()>, ok: i32) -> i32 {
     match r {
         Ok(()) => ok,
-        Err(e) if is_broken(&e) || e.kind() == std::io::ErrorKind::WriteZero => SIGPIPE,
-        Err(_) => 1,
+        Err(e) if is_broken(&e) || e.kind() == ErrorKind::WriteZero => SIGPIPE,
+        Err(e) => {
+            io.errf(format_args!("{}: write error: {}\n", cmd, io_err(&e)));
+            1
+        }
     }
 }
 
@@ -387,7 +390,7 @@ fn cat_plain(files: &[&str], io: &Io, cwd: &Path, mut out_fd: &File) -> i32 {
                 Err(e) => { crate::applets::err_io(io, "cat", f, &e); st = 1; break; }
             };
             if let Err(e) = out_fd.write_all(&slice[..n]) {
-                return finish_w(Err(e), st);
+                return finish_w(io, "cat", Err(e), st);
             }
             if heap_buf.is_empty() && n == stack_buf.len() {
                 heap_buf.resize(256 * 1024, 0);
@@ -477,7 +480,7 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
     for f in files {
         if !out_buf.is_empty() {
             if let Err(we) = out_w.write_all(&out_buf) {
-                return finish_w(Err(we), st);
+                return finish_w(io, "cat", Err(we), st);
             }
             out_buf.clear();
         }
@@ -495,7 +498,7 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Err(e) => {
                     if !out_buf.is_empty() {
                         if let Err(we) = out_w.write_all(&out_buf) {
-                            return finish_w(Err(we), st);
+                            return finish_w(io, "cat", Err(we), st);
                         }
                         out_buf.clear();
                     }
@@ -584,7 +587,7 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     if out_buf.len() >= 64 * 1024 {
                         if let Err(e) = out_w.write_all(&out_buf) {
-                            return finish_w(Err(e), st);
+                            return finish_w(io, "cat", Err(e), st);
                         }
                         out_buf.clear();
                     }
@@ -686,7 +689,7 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     if out_buf.len() >= 64 * 1024 {
                         if let Err(e) = out_w.write_all(&out_buf) {
-                            return finish_w(Err(e), st);
+                            return finish_w(io, "cat", Err(e), st);
                         }
                         out_buf.clear();
                     }
@@ -699,10 +702,10 @@ pub fn cat(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     if !out_buf.is_empty() {
         if let Err(e) = out_w.write_all(&out_buf) {
-            return finish_w(Err(e), st);
+            return finish_w(io, "cat", Err(e), st);
         }
     }
-    finish_w(out_w.flush(), st)
+    finish_w(io, "cat", out_w.flush(), st)
 }
 
 // ========================================================================= head / tail
@@ -723,7 +726,7 @@ fn range_input(name: &str, io: &Io, cwd: &Path, cmd: &str, out: &mut dyn Write,
     if let Some(first) = header {
         let label = if name == "-" { "standard input" } else { name };
         if let Err(e) = writeln!(out, "{}==> {} <==", if *first { "" } else { "\n" }, label) {
-            return Err(finish_w(Err(e), 1));
+            return Err(finish_w(io, cmd, Err(e), 1));
         }
         *first = false;
     }
@@ -1151,35 +1154,35 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if by_bytes {
                 let mut fr = fref;
                 let mut buf = [0u8; 8192];
-                let wr = (|| -> std::io::Result<()> {
+                let wr = (|| -> Result<std::io::Result<()>, ()> {
                     while left > 0 {
                         let want = (buf.len() as u64).min(left) as usize;
                         match fr.read(&mut buf[..want]) {
                             Ok(0) => break,
                             Ok(n) => {
-                                out.write_all(&buf[..n])?;
+                                if let Err(e) = out.write_all(&buf[..n]) { return Ok(Err(e)); }
                                 left -= n as u64;
                             }
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
+                            Err(e) => { crate::applets::err_io(io, "head", f, &e); return Err(()); }
                         }
                     }
-                    Ok(())
+                    Ok(Ok(()))
                 })();
-                return Ok(wr);
+                return wr;
             }
             if hbuf.is_empty() {
                 hbuf.resize(if multi_files { 8 * 1024 } else { 64 * 1024 }, 0);
             }
             let mut fr = fref;
             let mut seek_back: i64 = 0;
-            let wr = (|| -> std::io::Result<()> {
+            let wr = (|| -> Result<std::io::Result<()>, ()> {
                 while left > 0 {
                     let n = match fr.read(&mut hbuf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
+                        Err(e) => { crate::applets::err_io(io, "head", f, &e); return Err(()); }
                     };
                     let chunk = &hbuf[..n];
                     let mut take = n;
@@ -1190,26 +1193,26 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             break;
                         }
                     }
-                    out.write_all(&chunk[..take])?;
+                    if let Err(e) = out.write_all(&chunk[..take]) { return Ok(Err(e)); }
                     if left == 0 && take < n {
                         seek_back = (n - take) as i64;
                         break;
                     }
                 }
-                Ok(())
+                Ok(Ok(()))
             })();
             if is_dev_stdin(f) && seek_back > 0 {
                 let _ = fr.seek(SeekFrom::Current(-seek_back));
             }
-            Ok(wr)
+            wr
         })();
         match r_res {
             Err(()) => st = 1,
-            Ok(Err(e)) => return finish_w(Err(e), st),
+            Ok(Err(e)) => return finish_w(io, "head", Err(e), st),
             Ok(Ok(())) => {}
         }
     }
-    finish_w(out.flush(), st)
+    finish_w(io, "head", out.flush(), st)
 }
 
 /// Zero-pipe / zero-thread in-memory `tail` for stdin-only pipelines (`tail`, `tail -n N`, `tail -n +N`, `tail -N`, `tail -c N`).
@@ -1631,7 +1634,7 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 st = 1;
                 last_printed = None;
             }
-            Ok(Err(e)) => return finish_w(Err(e), st),
+            Ok(Err(e)) => return finish_w(io, "tail", Err(e), st),
             Ok(Ok(())) => {
                 if follow != FollowMode::None {
                     // GNU tail: `-f` on a pipe/FIFO stdin is ignored once initial input hits EOF
@@ -1657,10 +1660,10 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     }
     if follow == FollowMode::None || entries.is_empty() {
-        return finish_w(out.flush(), st);
+        return finish_w(io, "tail", out.flush(), st);
     }
     if let Err(e) = out.flush() {
-        return finish_w(Err(e), st);
+        return finish_w(io, "tail", Err(e), st);
     }
     let mut header_first = header.unwrap_or(true);
     let mut fbuf = vec![0u8; 64 * 1024];
@@ -1698,7 +1701,7 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                 if let Err(e) = tail_follow_drain(
                                     entry, idx, show_hdr, &mut header_first, &mut last_printed, &mut out, &mut fbuf, &mut any_new,
                                 ) {
-                                    return finish_w(Err(e), st);
+                                    return finish_w(io, "tail", Err(e), st);
                                 }
                             }
                             entry.is_regular = is_regular_disk_file(&new_f);
@@ -1712,7 +1715,7 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             if let Err(e) = tail_follow_drain(
                                 entry, idx, show_hdr, &mut header_first, &mut last_printed, &mut out, &mut fbuf, &mut any_new,
                             ) {
-                                return finish_w(Err(e), st);
+                                return finish_w(io, "tail", Err(e), st);
                             }
                             if retry {
                                 entry.file = None;
@@ -1726,7 +1729,7 @@ pub fn tail(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if let Err(e) = tail_follow_drain(
                 entry, idx, show_hdr, &mut header_first, &mut last_printed, &mut out, &mut fbuf, &mut any_new,
             ) {
-                return finish_w(Err(e), st);
+                return finish_w(io, "tail", Err(e), st);
             }
         }
         if !any_new {
@@ -1760,9 +1763,14 @@ pub fn is_c_locale_env() -> bool {
     false
 }
 
+// GNU cut -c and uniq -s/-w count bytes even in the C.UTF-8 locale.
+pub fn byte_offsets_locale(loc: Option<&str>) -> bool {
+    is_c_locale_val(loc) || loc.is_some_and(|s| s.eq_ignore_ascii_case("C.UTF-8") || s.eq_ignore_ascii_case("C.utf8"))
+}
+
 pub fn uniq_locale_ctx(loc: Option<&str>) -> Option<String> {
     let s = loc?;
-    if matches!(s, "C" | "POSIX") {
+    if byte_offsets_locale(loc) {
         return Some("C".to_string());
     }
     let low = s.to_ascii_lowercase();
@@ -2263,6 +2271,13 @@ fn wc_max_line_ascii_prefix(chunk: &[u8], cur_l: &mut u64, max_l: &mut u64) -> u
     }
 }
 
+// A read error still leaves valid counts for the portion already consumed.
+#[derive(Default)]
+struct WcRead {
+    l: u64, w: u64, c: u64, m: u64, max_l: u64,
+    error: Option<std::io::Error>,
+}
+
 fn wc_count_reader<R: std::io::Read>(
     mut rd: R,
     fl: bool,
@@ -2273,19 +2288,28 @@ fn wc_count_reader<R: std::io::Read>(
     posix: bool,
     stack_buf: &mut [u8; 4096],
     heap_buf: &mut Vec<u8>,
-) -> Result<(u64, u64, u64, u64, u64), std::io::Error> {
+) -> WcRead {
     let (mut l, mut w, mut c, mut m, mut max_l, mut cur_l) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut in_word = false;
     let mut utf8_carry = [0u8; 4];
     let mut utf8_carry_len = 0usize;
     let c_lut = if posix { &WC_WS_ASCII } else { &WC_WS_C_NONPOSIX };
-    loop {
+    let error = loop {
         let slice: &mut [u8] = if heap_buf.is_empty() { stack_buf.as_mut_slice() } else { heap_buf.as_mut_slice() };
-        let n = match rd.read(slice) {
-            Ok(0) => break,
+        let read = rd.read(slice);
+        // A Windows byte-range lock rejects an entire large read, including
+        // its readable prefix. Retry smaller reads only on lock violations.
+        #[cfg(windows)]
+        let read = if slice.len() > 4096 && matches!(&read, Err(e) if e.raw_os_error() == Some(33)) {
+            rd.read(&mut slice[..4096])
+        } else {
+            read
+        };
+        let n = match read {
+            Ok(0) => break None,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) => break Some(e),
         };
         let chunk = &slice[..n];
         c += n as u64;
@@ -2399,7 +2423,7 @@ fn wc_count_reader<R: std::io::Read>(
         if heap_buf.is_empty() && n == stack_buf.len() {
             heap_buf.resize(256 * 1024, 0);
         }
-    }
+    };
     if utf8_carry_len > 0 {
         wc_utf8_chunk(
             &[],
@@ -2421,7 +2445,7 @@ fn wc_count_reader<R: std::io::Read>(
     if cur_l > max_l {
         max_l = cur_l;
     }
-    Ok((l, w, c, m, max_l))
+    WcRead { l, w, c, m, max_l, error }
 }
 
 #[inline(never)]
@@ -2565,9 +2589,8 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     };
     if par_threads >= 2 {
         enum ParWc {
-            Ok { l: u64, w: u64, c: u64, m: u64, max_l: u64, seekable: bool },
+            Read(WcRead, bool),
             OpenErr { kind: ErrorKind, why: String },
-            ReadErr { why: String, seekable: bool },
         }
         let n_files = files_to_read.len();
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -2590,23 +2613,14 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                             },
                             Ok(file) => {
                                 let seekable = crate::builtins::is_seekable_file(&file);
-                                if bytes_only && seekable {
-                                    if let Ok(meta) = file.metadata() {
-                                        if meta.is_file() {
-                                            *results[idx].lock().unwrap() = Some(ParWc::Ok {
-                                                l: 0, w: 0, c: meta.len(), m: 0, max_l: 0, seekable,
-                                            });
-                                            continue;
-                                        }
-                                    }
-                                }
-                                match wc_count_reader(&file, fl, fw, fm, f_l, c_locale, posix, &mut sbuf, &mut hbuf) {
-                                    Ok((l, w, c, m, max_l)) => ParWc::Ok { l, w, c, m, max_l, seekable },
-                                    Err(e) => ParWc::ReadErr {
-                                        why: io_err(&e),
-                                        seekable,
-                                    },
-                                }
+                                let count = if bytes_only && seekable {
+                                    file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
+                                } else { None };
+                                let result = match count {
+                                    Some(c) => WcRead { c, ..WcRead::default() },
+                                    None => wc_count_reader(&file, fl, fw, fm, f_l, c_locale, posix, &mut sbuf, &mut hbuf),
+                                };
+                                ParWc::Read(result, seekable)
                             }
                         };
                         *results[idx].lock().unwrap() = Some(item);
@@ -2625,13 +2639,11 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         rows.push(Counts { name: Some(f), ..Counts::default() });
                     }
                 }
-                ParWc::ReadErr { why, seekable } => {
-                    crate::applets::err_path_msg(io, "wc", f, &why);
-                    st = 1;
-                    if !single && !nonregular { nonregular = !seekable; }
-                    rows.push(Counts { name: (!no_args).then_some(f), ..Counts::default() });
-                }
-                ParWc::Ok { l, w, c, m, max_l, seekable } => {
+                ParWc::Read(WcRead { l, w, c, m, max_l, error }, seekable) => {
+                    if let Some(e) = error {
+                        crate::applets::err_io(io, "wc", f, &e);
+                        st = 1;
+                    }
                     if !single && !nonregular { nonregular = !seekable; }
                     tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
                     rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
@@ -2656,26 +2668,28 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             };
             let seekable = crate::builtins::is_seekable_file(&rd);
             if !single && !nonregular { nonregular = !seekable; }
-            if bytes_only && !is_dev_stdin(f) && seekable {
-                if let Ok(meta) = rd.metadata() {
-                    if meta.is_file() {
-                        let c = meta.len();
-                        tot.c += c;
-                        rows.push(Counts { c, name: (!no_args).then_some(f), ..Counts::default() });
-                        continue;
-                    }
+            if bytes_only && seekable {
+                let count = if is_dev_stdin(f) {
+                    // Count only the unread bytes and advance the shared fd.
+                    let mut file = &rd;
+                    file.stream_position().and_then(|start| file.seek(SeekFrom::End(0))
+                        .map(|end| end.saturating_sub(start)))
+                } else {
+                    rd.metadata().map(|m| m.len())
+                };
+                if let Ok(c) = count {
+                    tot.c += c;
+                    rows.push(Counts { c, name: (!no_args).then_some(f), ..Counts::default() });
+                    continue;
                 }
             }
-            let (l, w, c, m, max_l) = match wc_count_reader(
+            let WcRead { l, w, c, m, max_l, error } = wc_count_reader(
                 &rd, fl, fw, fm, f_l, c_locale, posix, &mut stack_buf, &mut heap_buf,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    crate::applets::err_io(io, "wc", f, &e);
-                    st = 1;
-                    (0, 0, 0, 0, 0)
-                }
-            };
+            );
+            if let Some(e) = error {
+                crate::applets::err_io(io, "wc", f, &e);
+                st = 1;
+            }
             tot.l += l; tot.w += w; tot.c += c; tot.m += m; tot.max_l = tot.max_l.max(max_l);
             rows.push(Counts { l, w, c, m, max_l, name: (!no_args).then_some(f) });
         }
@@ -2733,8 +2747,8 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
         }
         out.push('\n');
     }
-    if !io.out(&out) { return SIGPIPE; }
-    st
+    let Some(mut fd) = io.fds[1].as_deref() else { return 1 };
+    finish_w(io, "wc", fd.write_all(&crate::shell::decode_raw_bytes(&out)), st)
 }
 
 /// Zero-pipe / zero-thread in-memory `wc` for stdin-only `$(echo/printf ... | wc ...)`.
@@ -2778,9 +2792,9 @@ pub fn wc_in_mem(args: &[String], input: &[u8], ctx: Option<&str>) -> Option<(Ve
     let num_cols = fl as usize + fw as usize + fc as usize + fm as usize + f_l as usize;
     let mut stack_buf = [0u8; 4096];
     let mut heap_buf = Vec::new();
-    let (l, w, c, m, max_l) = wc_count_reader(
+    let WcRead { l, w, c, m, max_l, .. } = wc_count_reader(
         input, fl, fw, fm, f_l, c_locale, posix, &mut stack_buf, &mut heap_buf,
-    ).ok()?;
+    );
     let width = if num_cols == 1 {
         1usize
     } else {
@@ -2824,6 +2838,49 @@ struct SortFlags {
     ignore_nonprinting: bool,
 }
 
+impl SortFlags {
+    fn set(&mut self, flag: u8) -> bool {
+        match flag {
+            b'r' => self.reverse = true,
+            b'n' => self.numeric = true,
+            b'g' => self.general_num = true,
+            b'h' => self.human_num = true,
+            b'M' => self.month = true,
+            b'R' => self.random = true,
+            b'V' => self.version = true,
+            b'f' => self.ignore_case = true,
+            b'b' => self.ignore_blanks = true,
+            b'd' => self.dict_order = true,
+            b'i' => self.ignore_nonprinting = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn conflicts(&self) -> bool {
+        let modes = self.numeric as u8 + self.general_num as u8 + self.human_num as u8 + self.month as u8;
+        modes > 1 || (modes == 1 && (self.random || self.version || self.dict_order || self.ignore_nonprinting))
+    }
+}
+
+fn valid_sort_size(s: &str) -> bool {
+    let s = s.trim_start();
+    let split = s.bytes().position(|b| !b.is_ascii_digit() && b != b'+').unwrap_or(s.len());
+    let (digits, suffix) = s.split_at(split);
+    let shift = match suffix.as_bytes() {
+        b"b" | b"%" => 0,
+        b"" | b"k" | b"K" => 10,
+        b"m" | b"M" => 20,
+        b"g" | b"G" => 30,
+        b"t" | b"T" => 40,
+        b"P" => 50,
+        b"E" => 60,
+        _ => return false,
+    };
+    if digits.is_empty() { return shift != 0 && !suffix.is_empty(); }
+    digits.parse::<u64>().is_ok_and(|n| n <= u64::MAX >> shift)
+}
+
 #[derive(Clone)]
 struct KeySpec {
     start_field: usize, // 1-based
@@ -2843,7 +2900,7 @@ fn parse_key_part(s: &str, is_start: bool) -> Option<(usize, usize, SortFlags, b
     let mut i = 0;
     let mut f = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
-        f = f * 10 + (bytes[i] - b'0') as usize;
+        f = f.checked_mul(10)?.checked_add((bytes[i] - b'0') as usize)?;
         i += 1;
     }
     if f == 0 { return None; }
@@ -2852,7 +2909,7 @@ fn parse_key_part(s: &str, is_start: bool) -> Option<(usize, usize, SortFlags, b
         i += 1;
         let d0 = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
-            c = c * 10 + (bytes[i] - b'0') as usize;
+            c = c.checked_mul(10)?.checked_add((bytes[i] - b'0') as usize)?;
             i += 1;
         }
         if i == d0 || (is_start && c == 0) {
@@ -2861,20 +2918,7 @@ fn parse_key_part(s: &str, is_start: bool) -> Option<(usize, usize, SortFlags, b
     }
     while i < bytes.len() {
         has_f = true;
-        match bytes[i] {
-            b'r' => fl.reverse = true,
-            b'n' => fl.numeric = true,
-            b'g' => fl.general_num = true,
-            b'h' => fl.human_num = true,
-            b'M' => fl.month = true,
-            b'R' => fl.random = true,
-            b'V' => fl.version = true,
-            b'f' => fl.ignore_case = true,
-            b'b' => fl.ignore_blanks = true,
-            b'd' => fl.dict_order = true,
-            b'i' => fl.ignore_nonprinting = true,
-            _ => return None,
-        }
+        if !fl.set(bytes[i]) { return None; }
         i += 1;
     }
     Some((f, c, fl, has_f))
@@ -2973,8 +3017,9 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
         let mut i = 0usize;
         while i < line.len() {
             let st = i;
+            // Whitespace belongs to the following field, including a
+            // trailing all-blank field, unless -b explicitly skips it.
             while i < line.len() && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
-            if i == line.len() { break; }
             while i < line.len() && line[i] != b' ' && line[i] != b'\t' { i += 1; }
             if field_no == sidx { start_span = Some((st, i)); }
             if eidx == Some(field_no) { end_span = Some((st, i)); }
@@ -2994,7 +3039,7 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
         }
     }
     if ks.start_char > 1 {
-        start = (start + ks.start_char - 1).min(line.len());
+        start = start.saturating_add(ks.start_char - 1).min(line.len());
     }
     let end = match eidx {
         None => line.len(),
@@ -3005,7 +3050,7 @@ fn extract_key<'a>(line: &'a [u8], ks: &KeySpec, delim: Option<u8>, ignore_blank
                     if eff_end_b {
                         while e0 < line.len() && (line[e0] == b' ' || line[e0] == b'\t') { e0 += 1; }
                     }
-                    (e0 + ks.end_char).min(line.len())
+                    e0.saturating_add(ks.end_char).min(line.len())
                 } else {
                     e1
                 }
@@ -3338,6 +3383,64 @@ fn parse_general_num(b: &[u8]) -> (u8, f64) {
     }
 }
 
+// f64 is a useful primary key, but -gu must not merge distinct long
+// integers or fractional values rounded to the same float. Compare decimal
+// digits only on ties, keeping the decimal point and exponent out of the key.
+#[inline(never)]
+fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
+    if a == b || !value.is_finite() { return Ordering::Equal; }
+    fn parts(s: &[u8]) -> (i8, i64, &[u8]) {
+        let s = s.trim_ascii_start();
+        let neg = s.first() == Some(&b'-');
+        let s = if matches!(s.first(), Some(b'+' | b'-')) { &s[1..] } else { s };
+        let mut first = None;
+        let mut last = 0;
+        let mut dot = None;
+        let mut i = 0;
+        while i < s.len() {
+            match s[i] {
+                b'1'..=b'9' => { first.get_or_insert(i); last = i + 1; }
+                b'0' => {}
+                b'.' if dot.is_none() => dot = Some(i),
+                _ => break,
+            }
+            i += 1;
+        }
+        let Some(start) = first else { return (0, 0, b""); };
+        let point = dot.unwrap_or(i);
+        let mut scale = point as i64 - start as i64 + i64::from(start > point);
+        if matches!(s.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            let minus = s.get(i) == Some(&b'-');
+            if matches!(s.get(i), Some(b'+' | b'-')) { i += 1; }
+            let mut exp = 0i64;
+            for &b in &s[i..] {
+                if !b.is_ascii_digit() { break; }
+                exp = exp.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+            }
+            scale = scale.saturating_add(if minus { -exp } else { exp });
+        }
+        (if neg { -1 } else { 1 }, scale, &s[start..last])
+    }
+    let hex = |s: &[u8]| {
+        let s = s.trim_ascii_start();
+        let s = s.strip_prefix(b"-").or_else(|| s.strip_prefix(b"+")).unwrap_or(s);
+        s.starts_with(b"0x") || s.starts_with(b"0X")
+    };
+    let rendered;
+    let (a, b) = if hex(a) || hex(b) {
+        rendered = value.to_string();
+        (if hex(a) { rendered.as_bytes() } else { a }, if hex(b) { rendered.as_bytes() } else { b })
+    } else { (a, b) };
+    let (sa, ea, da) = parts(a);
+    let (sb, eb, db) = parts(b);
+    if sa != sb { return sa.cmp(&sb); }
+    let ord = ea.cmp(&eb).then_with(|| {
+        da.iter().filter(|&&c| c != b'.').cmp(db.iter().filter(|&&c| c != b'.'))
+    });
+    if sa < 0 { ord.reverse() } else { ord }
+}
+
 /// GNU `sort -h` (`human_numcompare`): compares `(sign_rank, signed_unit_rank, magnitude)`.
 /// All zeroes compare equal regardless of suffix (`0K == 0`); nonzero values order by SI unit
 /// rank (`none < K/k < M < G < T < P < E < Z < Y < R < Q`, inverted for negatives) before value.
@@ -3561,7 +3664,7 @@ pub fn cmp_file_version(a: &[u8], b: &[u8]) -> Ordering {
 enum PreKey<'a> {
     Raw(&'a [u8]),
     Num(f64, &'a [u8], bool),
-    GenNum(u8, f64),
+    GenNum(u8, f64, &'a [u8]),
     Human(i8, i8, f64, &'a [u8], bool),
     Month(u8),
     Rand(u64, &'a [u8]),
@@ -3571,8 +3674,9 @@ enum PreKey<'a> {
 
 impl<'a> PreKey<'a> {
     #[inline]
-    fn build(mut slice: &'a [u8], fl: &SortFlags, rand_seed: u64, num_loc: (u8, u8)) -> Self {
-        if fl.ignore_blanks {
+    fn build(mut slice: &'a [u8], fl: &SortFlags, rand_seed: u64, num_loc: (u8, u8), whole_line: bool) -> Self {
+        // extract_key has already applied -b before the character offset.
+        if whole_line && fl.ignore_blanks {
             while slice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { slice = &slice[1..]; }
         }
         if fl.numeric {
@@ -3580,7 +3684,7 @@ impl<'a> PreKey<'a> {
             PreKey::Num(v, slice, exact)
         } else if fl.general_num {
             let (cls, v) = parse_general_num(slice);
-            PreKey::GenNum(cls, v)
+            PreKey::GenNum(cls, v, slice)
         } else if fl.human_num {
             let (sr, ur, v, sb, ex) = parse_human_key(slice, num_loc);
             PreKey::Human(sr, ur, v, sb, ex)
@@ -3613,8 +3717,10 @@ impl<'a> PreKey<'a> {
                     if *ea && *eb { Ordering::Equal } else { cmp_num_str(sa, sb, num_loc) }
                 })
             }
-            (PreKey::GenNum(ca, a), PreKey::GenNum(cb, b)) => {
-                ca.cmp(cb).then_with(|| if *ca == 2 { a.partial_cmp(b).unwrap_or(Ordering::Equal) } else { Ordering::Equal })
+            (PreKey::GenNum(ca, a, sa), PreKey::GenNum(cb, b, sb)) => {
+                ca.cmp(cb).then_with(|| if *ca == 2 {
+                    a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| general_tie(sa, sb, *a))
+                } else { Ordering::Equal })
             }
             (PreKey::Human(sra, ura, a, sa, ea), PreKey::Human(srb, urb, b, sb, eb)) => {
                 sra.cmp(srb).then_with(|| ura.cmp(urb)).then_with(|| {
@@ -4343,12 +4449,8 @@ fn cmp_key2_slot(
                 ord = if fold { cmp_fold_bytes(sa, sb) } else { sa.cmp(sb) };
             }
         } else {
-            let mut sa = extract_key(lines[ia as usize], ks, delim, blanks);
-            let mut sb = extract_key(lines[ib as usize], ks, delim, blanks);
-            if blanks {
-                while sa.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sa = &sa[1..]; }
-                while sb.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sb = &sb[1..]; }
-            }
+            let sa = extract_key(lines[ia as usize], ks, delim, blanks);
+            let sb = extract_key(lines[ib as usize], ks, delim, blanks);
             ord = if fold { cmp_fold_bytes(sa, sb) } else { sa.cmp(sb) };
         }
     }
@@ -4519,7 +4621,7 @@ fn cmp_ver_only(
         Some(k) => extract_key(lines[b.idx as usize], k, delim, ignore_blanks),
         None => lines[b.idx as usize],
     };
-    if ignore_blanks {
+    if ks.is_none() && ignore_blanks {
         while sa.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sa = &sa[1..]; }
         while sb.first().is_some_and(|c| *c == b' ' || *c == b'\t') { sb = &sb[1..]; }
     }
@@ -4631,31 +4733,27 @@ fn par_sort_idx(src: &mut [usize], tmp: &mut [usize], depth: u8, cmp: &(dyn Fn(u
 }
 
 fn write_sort_out(out_file: Option<String>, io: &Io, cwd: &Path, f: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> i32 {
-    if let Some(of) = out_file {
-        if let Some(fd) = dev_out_fd(&of) {
-            let out_fd = match io.fds[fd].as_deref() { Some(fh) => fh, None => return 1 };
-            let mut bw = BufWriter::with_capacity(256 * 1024, out_fd);
-            return finish_w(f(&mut bw), 0);
-        }
-        let p = path::resolve(cwd, &of);
-        match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(true)) {
-            Ok(fh) => {
-                let mut bw = BufWriter::with_capacity(256 * 1024, &fh);
-                if let Err(e) = f(&mut bw) {
-                    crate::applets::err_io(io, "sort", &of, &e);
-                    return 2;
-                }
-                0
-            }
-            Err(e) => {
-                io.errf(format_args!("sort: open failed: {}: {}\n", of, io_err(&e)));
-                2
-            }
-        }
+    let name = out_file.as_deref().unwrap_or("/dev/stdout");
+    let file;
+    let out = if let Some(fd) = dev_out_fd(name) {
+        let Some(f) = io.fds[fd].as_deref() else { io.err("sort: bad output descriptor\n"); return 2 };
+        f
     } else {
-        let out_fd = match io.fds[1].as_deref() { Some(fh) => fh, None => return 1 };
-        let mut bw = BufWriter::with_capacity(256 * 1024, out_fd);
-        finish_w(f(&mut bw), 0)
+        let p = path::resolve(cwd, name);
+        file = match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(true)) {
+            Ok(fh) => fh,
+            Err(e) => {
+                io.errf(format_args!("sort: open failed: {}: {}\n", name, io_err(&e)));
+                return 2;
+            }
+        };
+        &file
+    };
+    let mut bw = BufWriter::with_capacity(256 * 1024, out);
+    match f(&mut bw).and_then(|_| bw.flush()) {
+        Ok(()) => 0,
+        Err(e) if is_broken(&e) => SIGPIPE,
+        Err(e) => { crate::applets::err_io(io, "sort", name, &e); 2 }
     }
 }
 
@@ -4682,135 +4780,116 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if !done && a == "--" { done = true; }
-        else if !done && a.starts_with('-') && a != "-" {
-            if a == "--reverse" { gflags.reverse = true; }
-            else if a == "--numeric-sort" { gflags.numeric = true; }
-            else if a == "--general-numeric-sort" { gflags.general_num = true; }
-            else if a == "--human-numeric-sort" { gflags.human_num = true; }
-            else if a == "--month-sort" { gflags.month = true; }
-            else if a == "--random-sort" { gflags.random = true; }
-            else if a == "--version-sort" { gflags.version = true; }
-            else if a == "--ignore-case" { gflags.ignore_case = true; }
-            else if a == "--ignore-leading-blanks" { gflags.ignore_blanks = true; }
-            else if a == "--dictionary-order" { gflags.dict_order = true; }
-            else if a == "--ignore-nonprinting" { gflags.ignore_nonprinting = true; }
-            else if a == "--unique" { unique = true; }
-            else if a == "--stable" { stable = true; }
-            else if a == "--check" || a == "--check=diagnose-first" { check = true; }
-            else if a == "--check=quiet" || a == "--check=silent" { check = true; check_quiet = true; }
-            else if let Some(v) = a.strip_prefix("--check=") {
-                crate::applets::err_arg_for(io, "sort", &(v), "--check");
-                return 2;
-            }
-            else if a == "--zero-terminated" { zero = true; }
-            else if a == "--merge" { merge = true; }
-            else if a == "--files0-from" {
-                i += 1;
-                match args.get(i) {
-                    Some(v) => files0_from = Some(v.clone()),
-                    None => { io.err("sort: option '--files0-from' requires an argument\n"); return 2; }
-                }
-            }
-            else if let Some(v) = a.strip_prefix("--files0-from=") { files0_from = Some(v.to_string()); }
-            else if a == "--output" {
-                i += 1;
-                match args.get(i) {
-                    Some(v) => out_file = Some(v.clone()),
-                    None => { io.err("sort: option '--output' requires an argument\n"); return 2; }
-                }
-            }
-            else if let Some(v) = a.strip_prefix("--output=") { out_file = Some(v.to_string()); }
-            else if a == "--key" {
-                i += 1;
-                if let Some(k) = args.get(i).and_then(|v| parse_key(v)) { keys.push(k); }
-                else { io.err("sort: invalid key\n"); return 2; }
-            } else if let Some(v) = a.strip_prefix("--key=") {
-                if let Some(k) = parse_key(v) { keys.push(k); }
-                else { crate::applets::err_val(io, "sort", "invalid key", &(v)); return 2; }
-            } else if a == "--field-separator" {
-                i += 1;
-                let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("sort: option '--field-separator' requires an argument\n"); return 2; };
-                if v == "\\0" { delim = Some(0); }
-                else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
-                else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
-                else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
-            } else if let Some(v) = a.strip_prefix("--field-separator=") {
-                if v == "\\0" { delim = Some(0); }
-                else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
-                else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
-                else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
-            } else if a.starts_with("--buffer-size") || a.starts_with("--parallel") || a.starts_with("--temporary-directory") {
-                if !a.contains('=') { i += 1; }
-            } else if !a.starts_with("--") {
-                let bs = a.as_bytes();
-                let mut k = 1;
-                while k < bs.len() {
-                    match bs[k] {
-                        b'r' => gflags.reverse = true,
-                        b'n' => gflags.numeric = true,
-                        b'g' => gflags.general_num = true,
-                        b'h' => gflags.human_num = true,
-                        b'M' => gflags.month = true,
-                        b'R' => gflags.random = true,
-                        b'V' => gflags.version = true,
-                        b'f' => gflags.ignore_case = true,
-                        b'b' => gflags.ignore_blanks = true,
-                        b'd' => gflags.dict_order = true,
-                        b'u' => unique = true,
-                        b's' => stable = true,
-                        b'c' => check = true,
-                        b'C' => { check = true; check_quiet = true; }
-                        b'z' => zero = true,
-                        b'm' => merge = true,
-                        b'i' => gflags.ignore_nonprinting = true,
-                        b'k' => {
-                            let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
-                            match parse_key(v) {
-                                Some(ks) => keys.push(ks),
-                                None => { crate::applets::err_val(io, "sort", "invalid key", &(v)); return 2; }
-                            }
-                            break;
-                        }
-                        b't' => {
-                            let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
-                            let Some(v) = v else { io.err("sort: option requires an argument -- 't'\n"); return 2; };
-                            if v == "\\0" { delim = Some(0); }
-                            else if v.len() == 1 { delim = Some(v.as_bytes()[0]); }
-                            else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
-                            else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; }
-                            break;
-                        }
-                        b'o' => {
-                            let v = if k + 1 < bs.len() {
-                                Some(a[k + 1..].to_string())
-                            } else {
-                                i += 1;
-                                args.get(i).cloned()
-                            };
-                            match v {
-                                Some(v) => out_file = Some(v),
-                                None => { io.err("sort: option requires an argument -- 'o'\n"); return 2; }
-                            }
-                            break;
-                        }
-                        b'S' | b'T' => {
-                            if k + 1 == bs.len() { i += 1; }
-                            break;
-                        }
-                        c => { crate::applets::err_invalid_opt(io, "sort", c as char); return 2; }
-                    }
-                    k += 1;
-                }
-            } else {
-                crate::applets::err_unrec_opt(io, "sort", a);
-                return 2;
+        i += 1;
+        if done || !a.starts_with('-') || a == "-" {
+            files.push(a.to_string());
+            continue;
+        }
+        if a == "--" { done = true; continue; }
+        // Short and long forms share the same operand and conflict checks.
+        let (opt, inline) = if a.starts_with("--") {
+            let (name, val) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
+            match (name, val) {
+                ("--reverse", None) => { gflags.reverse = true; continue; }
+                ("--numeric-sort", None) => { gflags.numeric = true; continue; }
+                ("--general-numeric-sort", None) => { gflags.general_num = true; continue; }
+                ("--human-numeric-sort", None) => { gflags.human_num = true; continue; }
+                ("--month-sort", None) => { gflags.month = true; continue; }
+                ("--random-sort", None) => { gflags.random = true; continue; }
+                ("--version-sort", None) => { gflags.version = true; continue; }
+                ("--ignore-case", None) => { gflags.ignore_case = true; continue; }
+                ("--ignore-leading-blanks", None) => { gflags.ignore_blanks = true; continue; }
+                ("--dictionary-order", None) => { gflags.dict_order = true; continue; }
+                ("--ignore-nonprinting", None) => { gflags.ignore_nonprinting = true; continue; }
+                ("--unique", None) => { unique = true; continue; }
+                ("--stable", None) => { stable = true; continue; }
+                ("--zero-terminated", None) => { zero = true; continue; }
+                ("--merge", None) => { merge = true; continue; }
+                ("--check", None | Some("diagnose-first")) => { check = true; continue; }
+                ("--check", Some("quiet" | "silent")) => { check_quiet = true; continue; }
+                ("--check", Some(v)) => { crate::applets::err_arg_for(io, "sort", v, "--check"); return 2; }
+                ("--output", _) => (b'o', val),
+                ("--key", _) => (b'k', val),
+                ("--field-separator", _) => (b't', val),
+                ("--buffer-size", _) => (b'S', val),
+                ("--temporary-directory", _) => (b'T', val),
+                ("--files0-from", _) => (b'F', val),
+                ("--parallel", _) => (b'P', val),
+                ("--sort", _) => (b'O', val),
+                _ => { crate::applets::err_unrec_opt(io, "sort", a); return 2; }
             }
         } else {
-            files.push(a.to_string());
+            let mut operand = None;
+            for (k, c) in a.bytes().enumerate().skip(1) {
+                match c {
+                    b'u' => unique = true,
+                    b's' => stable = true,
+                    b'c' => check = true,
+                    b'C' => check_quiet = true,
+                    b'z' => zero = true,
+                    b'm' => merge = true,
+                    b'k' | b't' | b'o' | b'S' | b'T' => {
+                        operand = Some((c, (k + 1 < a.len()).then(|| &a[k+1..])));
+                        break;
+                    }
+                    _ if gflags.set(c) => {}
+                    _ => { crate::applets::err_invalid_opt(io, "sort", c as char); return 2; }
+                }
+            }
+            let Some(pair) = operand else { continue };
+            pair
+        };
+        let Some(v) = inline.or_else(|| { i += 1; args.get(i - 1).map(String::as_str) }) else {
+            io.errf(format_args!("sort: option '{}' requires an argument\n", a));
+            return 2;
+        };
+        match opt {
+            b'k' => match parse_key(v) {
+                Some(k) => keys.push(k),
+                None => { crate::applets::err_val(io, "sort", "invalid key", v); return 2; }
+            }
+            b't' => {
+                let d = if v == "\\0" { 0 }
+                    else if v.len() == 1 { v.as_bytes()[0] }
+                    else if v.is_empty() { io.err("sort: empty tab\n"); return 2; }
+                    else { io.errf(format_args!("sort: multi-character tab '{}'\n", v)); return 2; };
+                if delim.is_some_and(|old| old != d) {
+                    io.err("sort: incompatible tabs\n");
+                    return 2;
+                }
+                delim = Some(d);
+            }
+            b'o' => {
+                if out_file.as_deref().is_some_and(|old| old != v) {
+                    io.err("sort: multiple output files specified\n");
+                    return 2;
+                }
+                out_file = Some(v.to_owned());
+            }
+            b'F' => files0_from = Some(v.to_owned()),
+            b'O' => match v {
+                "numeric" => gflags.numeric = true,
+                "general-numeric" => gflags.general_num = true,
+                "human-numeric" => gflags.human_num = true,
+                "month" => gflags.month = true,
+                "random" => gflags.random = true,
+                "version" => gflags.version = true,
+                _ => { crate::applets::err_arg_for(io, "sort", v, "--sort"); return 2; }
+            }
+            b'P' if v.trim_start().parse::<usize>().is_ok_and(|n| n > 0) => {}
+            b'S' if valid_sort_size(v) => {}
+            b'T' => {}
+            _ => { crate::applets::err_val(io, "sort", "invalid option argument", v); return 2; }
         }
-        i += 1;
     }
+    if (check && check_quiet) || ((check || check_quiet) && out_file.is_some())
+        || (keys.is_empty() && gflags.conflicts())
+        || keys.iter().any(|k| if k.has_own_flags { k.flags.conflicts() } else { gflags.conflicts() })
+    {
+        io.err("sort: options are incompatible\n");
+        return 2;
+    }
+    check |= check_quiet;
     if let Some(ref f0) = files0_from {
         if !files.is_empty() {
             io.errf(format_args!("sort: extra operand '{}'\nfile operands cannot be combined with --files0-from\n", files[0]));
@@ -4820,15 +4899,21 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
             Ok(b) => b,
             Err(()) => return 2,
         };
+        if raw.is_empty() {
+            io.errf(format_args!("sort: no input from '{}'\n", f0));
+            return 2;
+        }
         let slice = raw.strip_suffix(b"\0").unwrap_or(&raw);
-        if !slice.is_empty() {
-            for (idx, part) in slice.split(|&b| b == 0).enumerate() {
-                if part.is_empty() {
-                    io.errf(format_args!("sort: {}:{}: invalid zero-length file name\n", f0, idx + 1));
-                    return 2;
-                }
-                files.push(String::from_utf8_lossy(part).into_owned());
+        for (idx, part) in slice.split(|&b| b == 0).enumerate() {
+            if part.is_empty() {
+                io.errf(format_args!("sort: {}:{}: invalid zero-length file name\n", f0, idx + 1));
+                return 2;
             }
+            if part == b"-" {
+                io.err("sort: when reading file names from a file, '-' is not allowed\n");
+                return 2;
+            }
+            files.push(crate::shell::encode_raw_bytes(part));
         }
     }
     if check && files.len() > 1 {
@@ -5001,13 +5086,13 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
     let last_rev = gflags.reverse;
     let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
         if keys.is_empty() {
-            PreKey::build(a, &gflags, rand_seed, num_loc).cmp_with(&PreKey::build(b, &gflags, rand_seed, num_loc), gflags.reverse, num_loc)
+            PreKey::build(a, &gflags, rand_seed, num_loc, true).cmp_with(&PreKey::build(b, &gflags, rand_seed, num_loc, true), gflags.reverse, num_loc)
         } else {
             for ks in &keys {
                 let fl = if ks.has_own_flags { &ks.flags } else { &gflags };
                 let ka = extract_key(a, ks, delim, fl.ignore_blanks);
                 let kb = extract_key(b, ks, delim, fl.ignore_blanks);
-                let ord = PreKey::build(ka, fl, rand_seed, num_loc).cmp_with(&PreKey::build(kb, fl, rand_seed, num_loc), fl.reverse, num_loc);
+                let ord = PreKey::build(ka, fl, rand_seed, num_loc, false).cmp_with(&PreKey::build(kb, fl, rand_seed, num_loc, false), fl.reverse, num_loc);
                 if ord != Ordering::Equal { return ord; }
             }
             Ordering::Equal
@@ -5450,7 +5535,7 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                                     Some(k) => extract_key(line, k, delim, ignore_blanks),
                                     None => line,
                                 };
-                                if ignore_blanks {
+                                if ks_ref.is_none() && ignore_blanks {
                                     while kslice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kslice = &kslice[1..]; }
                                 }
                                 rec_chunk[j] = make_ver_rec(kslice, (base + j) as u32);
@@ -5466,7 +5551,7 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                         Some(k) => extract_key(line, k, delim, single.ignore_blanks),
                         None => line,
                     };
-                    if single.ignore_blanks {
+                    if ks_ref.is_none() && single.ignore_blanks {
                         while kslice.first().is_some_and(|c| *c == b' ' || *c == b'\t') { kslice = &kslice[1..]; }
                     }
                     v.push(make_ver_rec(kslice, idx as u32));
@@ -5618,10 +5703,10 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                         extract_key(line, ks2, delim, fl2.ignore_blanks),
                     )
                 };
-                if fl1.ignore_blanks {
+                if simple_delim_pair.is_some() && fl1.ignore_blanks {
                     while s1.first().is_some_and(|c| *c == b' ' || *c == b'\t') { s1 = &s1[1..]; }
                 }
-                if fl2.ignore_blanks {
+                if simple_delim_pair.is_some() && fl2.ignore_blanks {
                     while s2.first().is_some_and(|c| *c == b' ' || *c == b'\t') { s2 = &s2[1..]; }
                 }
                 let (k1, off1, len1) = if fl1.numeric {
@@ -5713,11 +5798,11 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
             let mut table = Vec::with_capacity(lines.len() * width);
             for &line in &lines {
                 if keys.is_empty() {
-                    table.push(PreKey::build(line, &gflags, rand_seed, num_loc));
+                    table.push(PreKey::build(line, &gflags, rand_seed, num_loc, true));
                 } else {
                     for k in &keys {
                         let fl = if k.has_own_flags { &k.flags } else { &gflags };
-                        table.push(PreKey::build(extract_key(line, k, delim, fl.ignore_blanks), fl, rand_seed, num_loc));
+                        table.push(PreKey::build(extract_key(line, k, delim, fl.ignore_blanks), fl, rand_seed, num_loc, false));
                     }
                 }
             }
@@ -5937,29 +6022,31 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
     }
     let inp = files.first().map(|s| s.as_str()).unwrap_or("-");
     let out_dev_fd = files.get(1).and_then(|s| dev_out_fd(s.as_str()));
-    let same_in_out = match files.get(1).map(|s| s.as_str()) {
-        Some(of) if of != "-" && out_dev_fd.is_none() && !is_dev_stdin(inp) => {
-            crate::applets::fs_ops::same_file_id(&path::resolve(cwd, inp), &path::resolve(cwd, of), true, true)
-        }
-        _ => false,
-    };
-    let mem_in: Option<(Vec<u8>, usize)> = if same_in_out {
-        match read_all_input(inp, io, cwd, "uniq") { Ok(b) => Some((b, 0)), Err(()) => return 1 }
-    } else {
-        None
-    };
-    let in_file = if mem_in.is_none() {
-        match open_in_file(inp, io, cwd, "uniq") { Ok(f) => Some(f), Err(()) => return 1 }
-    } else {
-        None
-    };
+    let in_file = match open_in_file(inp, io, cwd, "uniq") { Ok(f) => f, Err(()) => return 1 };
+    let mut mem_in = None;
     let out_owned: Option<File> = match files.get(1).map(|s| s.as_str()) {
         Some(of) if of != "-" && out_dev_fd.is_none() => {
             let p = path::resolve(cwd, of);
-            match File::create(&p) {
-                Ok(f) => Some(f),
+            let file = match crate::umask::open_create(&p, OpenOptions::new().write(true).create(true).truncate(false)) {
+                Ok(f) => f,
                 Err(e) => { crate::applets::err_io(io, "uniq", of, &e); return 1; }
+            };
+            if is_regular_disk_file(&file) {
+                // Preserve the existing in-place extension for hard links
+                // and redirected stdin as well as identical pathnames.
+                let input = in_file.as_file();
+                if is_regular_disk_file(input) {
+                    let (Some(a), Some(b)) = (file_id_of_file(input), file_id_of_file(&file)) else {
+                        io.err("uniq: cannot determine file identity\n");
+                        return 1;
+                    };
+                    if a == b {
+                        mem_in = match read_contents(input, inp, io, "uniq") { Ok(data) => Some(data), Err(()) => return 1 };
+                    }
+                }
+                if let Err(e) = file.set_len(0) { crate::applets::err_io(io, "uniq", of, &e); return 1; }
             }
+            Some(file)
         }
         _ => None,
     };
@@ -6029,7 +6116,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
             }
             Ok(())
         };
-        if let Some((buf, _)) = mem_in.as_ref() {
+        if let Some(buf) = mem_in.as_ref() {
             let mut pos = 0usize;
             for end in memchr::memchr_iter(sep, buf) {
                 wr = feed_fast(&buf[pos..end]);
@@ -6040,7 +6127,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
                 wr = feed_fast(&buf[pos..]);
             }
         } else {
-            let mut fr = in_file.as_ref().unwrap().as_file();
+            let mut fr = in_file.as_file();
             let mut rbuf = vec![0u8; 256 * 1024];
             let mut valid = 0usize;
             let mut eof = false;
@@ -6085,11 +6172,10 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
         if wr.is_ok() && !obuf.is_empty() {
             wr = out_f.write_all(&obuf);
         }
-        return finish_w(wr, 0);
+        return finish_w(io, "uniq", wr, 0);
     }
 
     let mut out = BufWriter::with_capacity(64 * 1024, out_ref);
-    let mut rd = in_file.as_ref().map(|f| BufReader::with_capacity(256 * 1024, f.as_file()));
     let sep_b = [sep];
 
     let mut prev = Vec::new();
@@ -6213,7 +6299,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
         Ok(())
     };
 
-    if let Some((buf, _)) = mem_in.as_ref() {
+    if let Some(buf) = mem_in.as_ref() {
         let mut pos = 0usize;
         while pos < buf.len() {
             let line = if let Some(rel) = memchr::memchr(sep, &buf[pos..]) {
@@ -6231,7 +6317,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
             }
         }
     } else {
-        let r = rd.as_mut().unwrap();
+        let r = &mut BufReader::with_capacity(256 * 1024, in_file.as_file());
         loop {
             let mut consumed = 0usize;
             let mut hit_eof = false;
@@ -6308,7 +6394,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
             }
         }
     }
-    finish_w(wr.and_then(|_| out.flush()), 0)
+    finish_w(io, "uniq", wr.and_then(|_| out.flush()), 0)
 }
 
 // ========================================================================= cut
@@ -6476,8 +6562,6 @@ fn push_field_ranges_vec(
     max_field: Option<usize>,
     odel: &[u8],
     only_delim: bool,
-    zero: bool,
-    had_sep: bool,
     sep: u8,
     dst: &mut Vec<u8>,
 ) {
@@ -6489,7 +6573,6 @@ fn push_field_ranges_vec(
         return;
     };
     let mut first = true;
-    let mut wrote_any = false;
     let mut fidx = 1usize;
     let mut st = 0usize;
     let mut pos = first_d;
@@ -6497,11 +6580,9 @@ fn push_field_ranges_vec(
         if in_ranges(fidx, ranges) {
             if !first {
                 dst.extend_from_slice(odel);
-                wrote_any = true;
             }
             if pos > st {
                 dst.extend_from_slice(&line[st..pos]);
-                wrote_any = true;
             }
             first = false;
         }
@@ -6516,19 +6597,14 @@ fn push_field_ranges_vec(
                 if in_ranges(fidx, ranges) {
                     if !first {
                         dst.extend_from_slice(odel);
-                        wrote_any = true;
                     }
                     if line.len() > st {
                         dst.extend_from_slice(&line[st..]);
-                        wrote_any = true;
                     }
                 }
                 break;
             }
         }
-    }
-    if zero && !had_sep && !only_delim && !wrote_any && line.last() == Some(&delim) {
-        return;
     }
     dst.push(sep);
 }
@@ -6541,8 +6617,6 @@ fn push_field_mask64_single_odel(
     mf: usize,
     od: u8,
     only_delim: bool,
-    zero: bool,
-    had_sep: bool,
     sep: u8,
     dst: &mut Vec<u8>,
 ) {
@@ -6555,7 +6629,6 @@ fn push_field_mask64_single_odel(
         return;
     };
     let mut first = true;
-    let mut wrote_any = false;
     let mut fidx = 1usize;
     let mut st = 0usize;
     let mut pos = first_d;
@@ -6563,11 +6636,9 @@ fn push_field_mask64_single_odel(
         if (mask & (1u64 << (fidx - 1))) != 0 {
             if !first {
                 dst.push(od);
-                wrote_any = true;
             }
             if pos > st {
                 dst.extend_from_slice(&line[st..pos]);
-                wrote_any = true;
             }
             first = false;
         }
@@ -6582,19 +6653,14 @@ fn push_field_mask64_single_odel(
                 if (mask & (1u64 << (fidx - 1))) != 0 {
                     if !first {
                         dst.push(od);
-                        wrote_any = true;
                     }
                     if line.len() > st {
                         dst.extend_from_slice(&line[st..]);
-                        wrote_any = true;
                     }
                 }
                 break;
             }
         }
-    }
-    if zero && !had_sep && !only_delim && !wrote_any && line.last() == Some(&delim) {
-        return;
     }
     dst.push(sep);
 }
@@ -6605,8 +6671,6 @@ fn push_field_single_fast(
     delim: u8,
     target: usize,
     only_delim: bool,
-    zero: bool,
-    had_sep: bool,
     sep: u8,
     dst: &mut Vec<u8>,
 ) {
@@ -6621,8 +6685,6 @@ fn push_field_single_fast(
     if target == 1 {
         if first_d > 0 {
             dst.extend_from_slice(&line[..first_d]);
-        } else if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-            return;
         }
         dst.push(sep);
         return;
@@ -6631,9 +6693,6 @@ fn push_field_single_fast(
     let mut fidx = 2usize;
     while fidx < target {
         let Some(p) = it.next() else {
-            if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-                return;
-            }
             dst.push(sep);
             return;
         };
@@ -6644,8 +6703,6 @@ fn push_field_single_fast(
     let en = it.next().unwrap_or(line.len());
     if en > st {
         dst.extend_from_slice(&line[st..en]);
-    } else if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-        return;
     }
     dst.push(sep);
 }
@@ -6656,8 +6713,6 @@ fn push_field_from_fast(
     delim: u8,
     start_field: usize,
     only_delim: bool,
-    zero: bool,
-    had_sep: bool,
     sep: u8,
     dst: &mut Vec<u8>,
 ) {
@@ -6672,9 +6727,6 @@ fn push_field_from_fast(
     let mut d = first_d;
     for _ in 2..start_field {
         let Some(p) = it.next() else {
-            if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-                return;
-            }
             dst.push(sep);
             return;
         };
@@ -6683,8 +6735,6 @@ fn push_field_from_fast(
     let st = d + 1;
     if st < line.len() {
         dst.extend_from_slice(&line[st..]);
-    } else if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-        return;
     }
     dst.push(sep);
 }
@@ -6696,8 +6746,6 @@ fn push_field_drop_mid_fast(
     keep_left_end: usize,
     resume_field: usize,
     only_delim: bool,
-    zero: bool,
-    had_sep: bool,
     sep: u8,
     dst: &mut Vec<u8>,
 ) {
@@ -6739,8 +6787,6 @@ fn push_field_drop_mid_fast(
     } else {
         if da > 0 {
             dst.extend_from_slice(&line[..da]);
-        } else if zero && !had_sep && !only_delim && line.last() == Some(&delim) {
-            return;
         }
         dst.push(sep);
     }
@@ -6802,6 +6848,17 @@ fn cut_chunk_into(
             }
         }
         _ => {
+            // A final record without a terminator only occurs once per
+            // input. Keep the GNU -z first-field buffering rule out of
+            // the hot paths for complete records.
+            let tail = |line: &[u8], dst: &mut Vec<u8>| {
+                push_field_ranges_vec(line, delim, ranges, max_field, odel, only_delim, sep, dst);
+                if zero && line.last() == Some(&delim) && only_delim == in_ranges(1, ranges)
+                    && !line[..line.len() - 1].contains(&delim)
+                {
+                    dst.pop();
+                }
+            };
             let mask64 = max_field.filter(|&mf| mf > 0 && mf <= 64).map(|mf| {
                 let mut m = 0u64;
                 for f in 1..=mf {
@@ -6815,22 +6872,22 @@ fn cut_chunk_into(
             if let Some((m, mf)) = mask64 {
                 if m.count_ones() == 1 {
                     for nl in memchr::memchr_iter(sep, chunk) {
-                        push_field_single_fast(&chunk[start..nl], delim, mf, only_delim, zero, true, sep, scratch);
+                        push_field_single_fast(&chunk[start..nl], delim, mf, only_delim, sep, scratch);
                         start = nl + 1;
                     }
                     if start < chunk.len() {
-                        push_field_single_fast(&chunk[start..], delim, mf, only_delim, zero, false, sep, scratch);
+                        tail(&chunk[start..], scratch);
                     }
                     return;
                 }
                 if odel.len() == 1 {
                     let od = odel[0];
                     for nl in memchr::memchr_iter(sep, chunk) {
-                        push_field_mask64_single_odel(&chunk[start..nl], delim, m, mf, od, only_delim, zero, true, sep, scratch);
+                        push_field_mask64_single_odel(&chunk[start..nl], delim, m, mf, od, only_delim, sep, scratch);
                         start = nl + 1;
                     }
                     if start < chunk.len() {
-                        push_field_mask64_single_odel(&chunk[start..], delim, m, mf, od, only_delim, zero, false, sep, scratch);
+                        tail(&chunk[start..], scratch);
                     }
                     return;
                 }
@@ -6838,11 +6895,11 @@ fn cut_chunk_into(
                 if ranges.len() == 1 && ranges[0].0 >= 2 && ranges[0].1.is_none() {
                     let sf = ranges[0].0;
                     for nl in memchr::memchr_iter(sep, chunk) {
-                        push_field_from_fast(&chunk[start..nl], delim, sf, only_delim, zero, true, sep, scratch);
+                        push_field_from_fast(&chunk[start..nl], delim, sf, only_delim, sep, scratch);
                         start = nl + 1;
                     }
                     if start < chunk.len() {
-                        push_field_from_fast(&chunk[start..], delim, sf, only_delim, zero, false, sep, scratch);
+                        tail(&chunk[start..], scratch);
                     }
                     return;
                 }
@@ -6850,11 +6907,11 @@ fn cut_chunk_into(
                     if let (Some(a), (b, None)) = (ranges[0].1, ranges[1]) {
                         if b > a + 1 {
                             for nl in memchr::memchr_iter(sep, chunk) {
-                                push_field_drop_mid_fast(&chunk[start..nl], delim, a, b, only_delim, zero, true, sep, scratch);
+                                push_field_drop_mid_fast(&chunk[start..nl], delim, a, b, only_delim, sep, scratch);
                                 start = nl + 1;
                             }
                             if start < chunk.len() {
-                                push_field_drop_mid_fast(&chunk[start..], delim, a, b, only_delim, zero, false, sep, scratch);
+                                tail(&chunk[start..], scratch);
                             }
                             return;
                         }
@@ -6862,11 +6919,11 @@ fn cut_chunk_into(
                 }
             }
             for nl in memchr::memchr_iter(sep, chunk) {
-                push_field_ranges_vec(&chunk[start..nl], delim, ranges, max_field, odel, only_delim, zero, true, sep, scratch);
+                push_field_ranges_vec(&chunk[start..nl], delim, ranges, max_field, odel, only_delim, sep, scratch);
                 start = nl + 1;
             }
             if start < chunk.len() {
-                push_field_ranges_vec(&chunk[start..], delim, ranges, max_field, odel, only_delim, zero, false, sep, scratch);
+                tail(&chunk[start..], scratch);
             }
         }
     }
@@ -7205,7 +7262,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
                 ob.push(sep);
             }
             if !ob.is_empty() {
-                if let Err(e) = out_f.write_all(&ob) { return finish_w(Err(e), st); }
+                if let Err(e) = out_f.write_all(&ob) { return finish_w(io, "cut", Err(e), st); }
             }
             continue;
         }
@@ -7247,7 +7304,7 @@ pub fn cut_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
             cut_chunk_into(chunk, mode, delim, &ranges, max_field, odel, only_delim, zero, sep, c_locale, &mut scratch);
             if !scratch.is_empty() {
                 if let Err(e) = out_f.write_all(&scratch) {
-                    return finish_w(Err(e), st);
+                    return finish_w(io, "cut", Err(e), st);
                 }
             }
             if cut_at < valid {
@@ -7384,8 +7441,11 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
             let ch = parse_atom(b, &mut j);
             if j < b.len() && b[j] == b'*' {
                 if let Some(rel) = b[j + 1..].iter().position(|&x| x == b']') {
-                    let raw_num = std::str::from_utf8(&b[j + 1..j + 1 + rel]).unwrap_or("");
+                    let raw_num = std::str::from_utf8(&b[j + 1..j + 1 + rel]).map_err(|_| "invalid repeat count")?;
                     let num_s = raw_num.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    if !raw_num.is_empty() && num_s.is_empty() {
+                        return Err(format!("invalid repeat count '{}' in [c*n] construct", raw_num));
+                    }
                     if num_s.is_empty() || num_s.bytes().all(|c| c == b'0') {
                         if !is_set2 {
                             return Err("the [c*] repeat construct may not appear in string1".into());
@@ -7405,7 +7465,8 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
                         };
                         match parsed {
                             Ok(n) => {
-                                for _ in 0..n { out.push(ch); }
+                                out.try_reserve(n).map_err(|_| "repeat count too large")?;
+                                out.resize(out.len() + n, ch);
                             }
                             Err(_) => return Err(format!("invalid repeat count '{}' in [c*n] construct", raw_num)),
                         }
@@ -7667,7 +7728,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 *b = map[*b as usize];
             }
             if let Err(e) = out.write_all(&rbuf[..n]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "tr", Err(e), 0);
             }
         } else if let Some(db) = single_del {
             let src = &rbuf[..n];
@@ -7686,7 +7747,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 wlen += tail;
             }
             if let Err(e) = out.write_all(&wbuf[..wlen]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "tr", Err(e), 0);
             }
         } else if delete && !squeeze {
             // Branchless compaction avoids branch mispredictions on dense/random deleted chars (e.g. `tr -d '0-9'`).
@@ -7697,7 +7758,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 wlen += usize::from(!del_tbl[b as usize]);
             }
             if let Err(e) = out.write_all(&wbuf[..wlen]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "tr", Err(e), 0);
             }
         } else if let Some(sb) = single_sq {
             if translating {
@@ -7743,12 +7804,12 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 }
                 prev = if src[n - 1] == sb { sb as u16 } else { 256 };
                 if let Err(e) = out.write_all(&wbuf[..wlen]) {
-                    return finish_w(Err(e), 0);
+                    return finish_w(io, "tr", Err(e), 0);
                 }
             } else {
                 prev = if src[n - 1] == sb { sb as u16 } else { 256 };
                 if let Err(e) = out.write_all(&src[pos..]) {
-                    return finish_w(Err(e), 0);
+                    return finish_w(io, "tr", Err(e), 0);
                 }
             }
         } else if !delete && !translating && squeeze {
@@ -7762,7 +7823,7 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 wlen += 1;
             }
             if let Err(e) = out.write_all(&wbuf[..wlen]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "tr", Err(e), 0);
             }
         } else {
             let mut wlen = 0usize;
@@ -7779,11 +7840,11 @@ pub fn tr(args: &[String], io: &Io) -> i32 {
                 wlen += 1;
             }
             if let Err(e) = out.write_all(&wbuf[..wlen]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "tr", Err(e), 0);
             }
         }
     }
-    finish_w(out.flush(), 0)
+    finish_w(io, "tr", out.flush(), 0)
 }
 
 // ========================================================================= tee
@@ -8011,14 +8072,14 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 if let Some((p, m_end)) = found {
                     if before {
-                        if let Err(e) = out.write_all(&data[p..end]) { return finish_w(Err(e), st); }
+                        if let Err(e) = out.write_all(&data[p..end]) { return finish_w(io, "tac", Err(e), st); }
                         end = p;
                         limit = p;
                     } else if !skipped_trail && end == data.len() && m_end == end {
                         skipped_trail = true;
                         limit = p;
                     } else {
-                        if let Err(e) = out.write_all(&data[m_end..end]) { return finish_w(Err(e), st); }
+                        if let Err(e) = out.write_all(&data[m_end..end]) { return finish_w(io, "tac", Err(e), st); }
                         end = m_end;
                         limit = p;
                     }
@@ -8027,7 +8088,7 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             }
             if end > 0 {
-                if let Err(e) = out.write_all(&data[..end]) { return finish_w(Err(e), st); }
+                if let Err(e) = out.write_all(&data[..end]) { return finish_w(io, "tac", Err(e), st); }
             }
             continue;
         }
@@ -8058,13 +8119,13 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if before {
                     if slen == 1 {
                         for p in memchr::memrchr_iter(sep[0], &buf[..end]) {
-                            if let Err(e) = out.write_all(&buf[p..end]) { return finish_w(Err(e), st); }
+                            if let Err(e) = out.write_all(&buf[p..end]) { return finish_w(io, "tac", Err(e), st); }
                             end = p;
                         }
                     } else {
                         while end > 0 {
                             if let Some(p) = rfind_bytes(&buf[..end], &sep) {
-                                if let Err(e) = out.write_all(&buf[p..end]) { return finish_w(Err(e), st); }
+                                if let Err(e) = out.write_all(&buf[p..end]) { return finish_w(io, "tac", Err(e), st); }
                                 end = p;
                             } else {
                                 break;
@@ -8084,14 +8145,14 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     };
                     if slen == 1 {
                         for p in memchr::memrchr_iter(sep[0], &buf[..limit]) {
-                            if let Err(e) = out.write_all(&buf[p + 1..end]) { return finish_w(Err(e), st); }
+                            if let Err(e) = out.write_all(&buf[p + 1..end]) { return finish_w(io, "tac", Err(e), st); }
                             end = p + 1;
                             limit = p;
                         }
                     } else {
                         while limit > 0 {
                             if let Some(p) = rfind_bytes(&buf[..limit], &sep) {
-                                if let Err(e) = out.write_all(&buf[p + slen..end]) { return finish_w(Err(e), st); }
+                                if let Err(e) = out.write_all(&buf[p + slen..end]) { return finish_w(io, "tac", Err(e), st); }
                                 end = p + slen;
                                 limit = p;
                             } else {
@@ -8104,7 +8165,7 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
             }
             if !read_err && !buf.is_empty() {
-                if let Err(e) = out.write_all(&buf) { return finish_w(Err(e), st); }
+                if let Err(e) = out.write_all(&buf) { return finish_w(io, "tac", Err(e), st); }
             }
             if !read_err && is_dev_stdin(f) {
                 let _ = fr.seek(SeekFrom::Start(len));
@@ -8117,10 +8178,10 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
             let mut end = data.len();
             while end > 0 {
                 if let Some(p) = rfind_bytes(&data[..end], &sep) {
-                    if let Err(e) = out.write_all(&data[p..end]) { return finish_w(Err(e), st); }
+                    if let Err(e) = out.write_all(&data[p..end]) { return finish_w(io, "tac", Err(e), st); }
                     end = p;
                 } else {
-                    if let Err(e) = out.write_all(&data[..end]) { return finish_w(Err(e), st); }
+                    if let Err(e) = out.write_all(&data[..end]) { return finish_w(io, "tac", Err(e), st); }
                     break;
                 }
             }
@@ -8129,17 +8190,17 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
             let mut limit = if end >= slen && &data[end - slen..end] == sep.as_slice() { end - slen } else { end };
             loop {
                 if let Some(p) = rfind_bytes(&data[..limit], &sep) {
-                    if let Err(e) = out.write_all(&data[p + slen..end]) { return finish_w(Err(e), st); }
+                    if let Err(e) = out.write_all(&data[p + slen..end]) { return finish_w(io, "tac", Err(e), st); }
                     end = p + slen;
                     limit = p;
                 } else {
-                    if let Err(e) = out.write_all(&data[..end]) { return finish_w(Err(e), st); }
+                    if let Err(e) = out.write_all(&data[..end]) { return finish_w(io, "tac", Err(e), st); }
                     break;
                 }
             }
         }
     }
-    finish_w(out.flush(), st)
+    finish_w(io, "tac", out.flush(), st)
 }
 
 // ========================================================================= paste
@@ -8244,7 +8305,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
                         if !out_buf.is_empty() {
-                            if let Err(we) = out_raw.write_all(&out_buf) { return finish_w(Err(we), st); }
+                            if let Err(we) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(we), st); }
                             out_buf.clear();
                         }
                         crate::applets::err_io(io, "paste", f, &e);
@@ -8288,20 +8349,20 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     out_buf.extend_from_slice(&chunk[pos..n]);
                 }
                 if out_buf.len() >= 256 * 1024 {
-                    if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), st); }
+                    if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), st); }
                     out_buf.clear();
                 }
             }
             out_buf.push(sep);
             if out_buf.len() >= 256 * 1024 {
-                if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), st); }
+                if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), st); }
                 out_buf.clear();
             }
         }
         if !out_buf.is_empty() {
-            if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), st); }
+            if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), st); }
         }
-        return finish_w(Ok(()), st);
+        return finish_w(io, "paste", Ok(()), st);
     }
 
     // Parallel mode: open all non-stdin files BEFORE reading stdin so missing files do not drain stdin.
@@ -8399,7 +8460,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 p0 += r0 + 1;
                 p1 += r1 + 1;
                 if out_buf.len() >= 256 * 1024 {
-                    if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), 0); }
+                    if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), 0); }
                     out_buf.clear();
                 }
             }
@@ -8431,14 +8492,14 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             out_buf.push(sep);
             if out_buf.len() >= 256 * 1024 {
-                if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), 0); }
+                if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), 0); }
                 out_buf.clear();
             }
         }
         if !out_buf.is_empty() {
-            if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(Err(e), 0); }
+            if let Err(e) = out_raw.write_all(&out_buf) { return finish_w(io, "paste", Err(e), 0); }
         }
-        return finish_w(Ok(()), 0);
+        return finish_w(io, "paste", Ok(()), 0);
     }
 
     let mut stdin_rd = if files.iter().any(|f| is_dev_stdin(f)) {
@@ -8534,14 +8595,14 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         row_buf.push(sep);
         if row_buf.len() >= 256 * 1024 {
-            if let Err(e) = out_raw.write_all(&row_buf) { return finish_w(Err(e), st); }
+            if let Err(e) = out_raw.write_all(&row_buf) { return finish_w(io, "paste", Err(e), st); }
             row_buf.clear();
         }
     }
     if !row_buf.is_empty() {
-        if let Err(e) = out_raw.write_all(&row_buf) { return finish_w(Err(e), st); }
+        if let Err(e) = out_raw.write_all(&row_buf) { return finish_w(io, "paste", Err(e), st); }
     }
-    finish_w(Ok(()), st)
+    finish_w(io, "paste", Ok(()), st)
 }
 
 // ========================================================================= comm
@@ -8736,7 +8797,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 seen_unpairable = true;
                 c1 += 1;
                 if !s1 {
-                    if let Err(e) = out.write_all(&cur1).and_then(|_| out.write_all(&sep_b)) { return finish_w(Err(e), 0); }
+                    if let Err(e) = out.write_all(&cur1).and_then(|_| out.write_all(&sep_b)) { return finish_w(io, "comm", Err(e), 0); }
                 }
                 std::mem::swap(&mut prev1, &mut cur1);
                 has_prev1 = true;
@@ -8747,7 +8808,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 c2 += 1;
                 if !s2 {
                     if let Err(e) = out.write_all(p2).and_then(|_| out.write_all(&cur2)).and_then(|_| out.write_all(&sep_b)) {
-                        return finish_w(Err(e), 0);
+                        return finish_w(io, "comm", Err(e), 0);
                     }
                 }
                 std::mem::swap(&mut prev2, &mut cur2);
@@ -8758,7 +8819,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 c3 += 1;
                 if !s3 {
                     if let Err(e) = out.write_all(&p3).and_then(|_| out.write_all(&cur1)).and_then(|_| out.write_all(&sep_b)) {
-                        return finish_w(Err(e), 0);
+                        return finish_w(io, "comm", Err(e), 0);
                     }
                 }
                 std::mem::swap(&mut prev1, &mut cur1);
@@ -8789,7 +8850,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
     } else {
         0
     };
-    finish_w(out.flush(), st)
+    finish_w(io, "comm", out.flush(), st)
 }
 
 // ========================================================================= nl
@@ -9008,7 +9069,7 @@ pub fn nl_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                     section = ns;
                     blank_run = 0;
                     if !no_renumber { line_no = start; line_overflow = false; }
-                    if let Err(e) = out.write_all(b"\n") { return finish_w(Err(e), st); }
+                    if let Err(e) = out.write_all(b"\n") { return finish_w(io, "nl", Err(e), st); }
                     continue;
                 }
             }
@@ -9079,10 +9140,10 @@ pub fn nl_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                 out.write_all(l)?;
                 out.write_all(b"\n")
             })();
-            if let Err(e) = r { return finish_w(Err(e), st); }
+            if let Err(e) = r { return finish_w(io, "nl", Err(e), st); }
         }
     }
-    finish_w(out.flush(), st)
+    finish_w(io, "nl", out.flush(), st)
 }
 
 // ========================================================================= fold
@@ -9339,7 +9400,7 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             if !scratch.is_empty() {
                 if let Err(e) = out.write_all(&scratch) {
-                    return finish_w(Err(e), st);
+                    return finish_w(io, "fold", Err(e), st);
                 }
             }
             if cut_at < valid {
@@ -9348,7 +9409,7 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
             valid -= cut_at;
         }
     }
-    finish_w(out.flush(), st)
+    finish_w(io, "fold", out.flush(), st)
 }
 
 // ========================================================================= join
@@ -9360,13 +9421,13 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         Byte(u8),
         Bytes(Vec<u8>),
     }
-    let (mut f1, mut f2) = (1usize, 1usize);
+    let (mut f1, mut f2) = (None, None);
     let mut delim_spec: Option<String> = None;
     let mut empty_delim = false;
     let mut unpair1 = false;
     let mut unpair2 = false;
     let mut only_unpair = false;
-    let mut empty_str = String::new();
+    let mut empty_str: Option<&str> = None;
     let mut icase = false;
     let mut header = false;
     let mut zero = false;
@@ -9410,15 +9471,30 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                         b'i' => icase = true,
                         b'z' => zero = true,
                         b'1' | b'2' | b'j' => {
-                            let opt = bs[k];
-                            let Some(v) = take(&mut i, k) else {
+                            let mut opt = bs[k];
+                            let Some(mut v) = take(&mut i, k) else {
                                 io.errf(format_args!("join: option requires an argument -- '{}'\n", opt as char));
                                 return 1;
                             };
+                            // Legacy -j1 N / -j2 N designate just one input.
+                            // With only two operands, -j2 still means -j 2.
+                            if opt == b'j' && k + 1 < bs.len() && matches!(v, "1" | "2")
+                                && i + 3 < args.len() && parse_field_num(&args[i+1]).is_ok()
+                            {
+                                opt = v.as_bytes()[0];
+                                i += 1;
+                                v = &args[i];
+                            }
                             match parse_field_num(v) {
                                 Ok(n) => {
-                                    if opt != b'2' { f1 = n; }
-                                    if opt != b'1' { f2 = n; }
+                                    if (opt != b'2' && f1.is_some_and(|x| x != n))
+                                        || (opt != b'1' && f2.is_some_and(|x| x != n))
+                                    {
+                                        io.err("join: incompatible join fields\n");
+                                        return 1;
+                                    }
+                                    if opt != b'2' { f1 = Some(n); }
+                                    if opt != b'1' { f2 = Some(n); }
                                 }
                                 Err(()) => { bad_field(v); return 1; }
                             }
@@ -9429,8 +9505,13 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                                 io.err("join: option requires an argument -- 't'\n");
                                 return 1;
                             };
-                            if v.is_empty() { empty_delim = true; delim_spec = None; }
-                            else { empty_delim = false; delim_spec = Some(v.to_string()); }
+                            let v = if v == "\\0" { "\0" } else { v };
+                            if delim_spec.as_deref().is_some_and(|prev| prev != v) {
+                                io.err("join: incompatible tabs\n");
+                                return 1;
+                            }
+                            empty_delim = v.is_empty();
+                            delim_spec = Some(v.to_string());
                             break;
                         }
                         b'a' | b'v' => {
@@ -9452,7 +9533,11 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                                 io.err("join: option requires an argument -- 'e'\n");
                                 return 1;
                             };
-                            empty_str = v.to_string();
+                            if empty_str.is_some_and(|prev| prev != v) {
+                                io.err("join: incompatible empty-field replacements\n");
+                                return 1;
+                            }
+                            empty_str = Some(v);
                             break;
                         }
                         b'o' => {
@@ -9496,7 +9581,15 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     } else {
         JoinDelim::Blank
     };
+    let (f1, f2) = (f1.unwrap_or(1), f2.unwrap_or(1));
+    if files.len() > 2 && !fmt_specs.is_empty() {
+        fmt_specs.extend(files.drain(..files.len() - 2));
+    }
     if files.len() != 2 { io.err("join: requires two files\n"); return 1; }
+    if files[0] == "-" && files[1] == "-" {
+        io.err("join: both files cannot be standard input\n");
+        return 1;
+    }
     enum JoinFmt {
         Default,
         Auto,
@@ -9516,7 +9609,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                 crate::applets::err_val(io, "join", "invalid field spec:", fs);
                 return 1;
             }
-            for item in fs.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|x| !x.is_empty()) {
+            for item in fs.split([',', ' ', '\t']) {
                 if item == "0" {
                     items.push((0u8, 0usize));
                 } else if let Some((fno, ci)) = item.split_once('.').and_then(|(f, c)| {
@@ -9550,14 +9643,14 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         JoinDelim::Byte(b) => { osep_storage = [*b]; &osep_storage }
         JoinDelim::Bytes(bs) => bs.as_slice(),
     };
-    let empty_b = empty_str.as_bytes();
+    let empty_b = empty_str.unwrap_or("").as_bytes();
 
-    // GNU/POSIX join default field separator is blank (' ' and '\t' only; never \r, \v, \f, or NBSP).
+    // With -z, LF is also a field separator inside each NUL record.
     fn next_ws_tok(line: &[u8], p: &mut usize) -> Option<(usize, usize)> {
         let n = line.len();
-        while *p < n && matches!(line[*p], b' ' | b'\t') { *p += 1; }
+        while *p < n && matches!(line[*p], b' ' | b'\t' | b'\n') { *p += 1; }
         let s = *p;
-        while *p < n && !matches!(line[*p], b' ' | b'\t') { *p += 1; }
+        while *p < n && !matches!(line[*p], b' ' | b'\t' | b'\n') { *p += 1; }
         (*p > s).then_some((s, *p))
     }
 
@@ -9911,7 +10004,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     if header && (r1.has_cur || r2.has_cur) {
         let k = if r1.has_cur { r1.cur_key() } else { r2.cur_key() };
         if let Err(e) = write_pair(&mut out, &mut out_batch, r1.has_cur.then(|| r1.cur_line()), r2.has_cur.then(|| r2.cur_line()), k) {
-            return finish_w(Err(e), 0);
+            return finish_w(io, "join", Err(e), 0);
         }
         if r1.has_cur && r1.advance(f1, &delim, io, &files[0], &mut out_batch, &mut out).is_err() { return 1; }
         if r2.has_cur && r2.advance(f2, &delim, io, &files[1], &mut out_batch, &mut out).is_err() { return 1; }
@@ -9964,7 +10057,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
         match ord {
             Ordering::Less => {
                 if unpair1 {
-                    if let Err(e) = write_pair(&mut out, &mut out_batch, Some(r1.cur_line()), None, r1.cur_key()) { return finish_w(Err(e), 0); }
+                    if let Err(e) = write_pair(&mut out, &mut out_batch, Some(r1.cur_line()), None, r1.cur_key()) { return finish_w(io, "join", Err(e), 0); }
                 }
                 if order_mode != 2 {
                     prev1.clear();
@@ -9978,7 +10071,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
             }
             Ordering::Greater => {
                 if unpair2 {
-                    if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(r2.cur_line()), r2.cur_key()) { return finish_w(Err(e), 0); }
+                    if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(r2.cur_line()), r2.cur_key()) { return finish_w(io, "join", Err(e), 0); }
                 }
                 if order_mode != 2 {
                     prev2.clear();
@@ -10017,7 +10110,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                                 out_batch.extend_from_slice(&l2[k2_rel_end..]);
                                 out_batch.push(rec_sep);
                                 if out_batch.len() >= 128 * 1024 {
-                                    if let Err(e) = out.write_all(&out_batch) { return finish_w(Err(e), 0); }
+                                    if let Err(e) = out.write_all(&out_batch) { return finish_w(io, "join", Err(e), 0); }
                                     out_batch.clear();
                                 }
                             } else if fast_blank_emit {
@@ -10047,11 +10140,11 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                                 }
                                 out_batch.push(rec_sep);
                                 if out_batch.len() >= 128 * 1024 {
-                                    if let Err(e) = out.write_all(&out_batch) { return finish_w(Err(e), 0); }
+                                    if let Err(e) = out.write_all(&out_batch) { return finish_w(io, "join", Err(e), 0); }
                                     out_batch.clear();
                                 }
                             } else if let Err(e) = write_pair(&mut out, &mut out_batch, Some(l1), Some(l2), k1) {
-                                return finish_w(Err(e), 0);
+                                return finish_w(io, "join", Err(e), 0);
                             }
                         }
                         r1.commit_peek(nc1, nk1);
@@ -10101,7 +10194,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
                         let k1 = if x == 0 && !icase { key1_buf.as_slice() } else { join_key_slice(&grp1[x], f1, &delim) };
                         for y in 0..g2 {
                             if let Err(e) = write_pair(&mut out, &mut out_batch, Some(&grp1[x]), Some(&grp2[y]), k1) {
-                                return finish_w(Err(e), 0);
+                                return finish_w(io, "join", Err(e), 0);
                             }
                         }
                     }
@@ -10115,7 +10208,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     }
     while r1.has_cur {
         if unpair1 {
-            if let Err(e) = write_pair(&mut out, &mut out_batch, Some(r1.cur_line()), None, r1.cur_key()) { return finish_w(Err(e), 0); }
+            if let Err(e) = write_pair(&mut out, &mut out_batch, Some(r1.cur_line()), None, r1.cur_key()) { return finish_w(io, "join", Err(e), 0); }
         }
         if order_mode != 2 {
             prev1.clear();
@@ -10128,7 +10221,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     }
     while r2.has_cur {
         if unpair2 {
-            if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(r2.cur_line()), r2.cur_key()) { return finish_w(Err(e), 0); }
+            if let Err(e) = write_pair(&mut out, &mut out_batch, None, Some(r2.cur_line()), r2.cur_key()) { return finish_w(io, "join", Err(e), 0); }
         }
         if order_mode != 2 {
             prev2.clear();
@@ -10141,7 +10234,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     }
     if !out_batch.is_empty() {
         if let Err(e) = out.write_all(&out_batch) {
-            return finish_w(Err(e), 0);
+            return finish_w(io, "join", Err(e), 0);
         }
         out_batch.clear();
     }
@@ -10152,7 +10245,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     } else {
         0
     };
-    finish_w(out.flush(), st)
+    finish_w(io, "join", out.flush(), st)
 }
 
 // ========================================================================= split
@@ -10397,6 +10490,10 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         i += 1;
     }
+    if pos_args.len() > 2 {
+        io.err("split: extra operand\n");
+        return 1;
+    }
     let inp = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let prefix = pos_args.get(1).map(|s| s.as_str()).unwrap_or("x");
     if let Some(0) = bytes_per {
@@ -10453,12 +10550,43 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         for c in chars { s.push(c); }
         Ok(s)
     };
+    let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
+    let id = if is_regular_disk_file(in_file.as_file()) {
+        let Some(id) = file_id_of_file(in_file.as_file()) else {
+            io.err("split: cannot determine input file identity\n");
+            return 1;
+        };
+        Some(id)
+    } else { None };
+    let mut open_part = |cur_name: &mut String| -> Result<File, i32> {
+        let suf = next_suf()?;
+        *cur_name = format!("{}{}{}", prefix, suf, add_suf);
+        let p = path::resolve(cwd, cur_name);
+        let fail = |e| { crate::applets::err_io(io, "split", cur_name, &e); 1 };
+        // The common case is a new file. For existing names, compare the
+        // opened handles before truncating that same handle (also for stdin).
+        match crate::umask::open_create(&p, OpenOptions::new().write(true).create_new(true)) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(e)),
+        }
+        let f = OpenOptions::new().write(true).open(&p).map_err(fail)?;
+        if is_regular_disk_file(&f) {
+            if let Some(input_id) = id {
+                if file_id_of_file(&f).is_none_or(|out_id| out_id == input_id) {
+                    io.errf(format_args!("split: '{}' would overwrite input file '{}'\n", cur_name, inp));
+                    return Err(1);
+                }
+            }
+            f.set_len(0).map_err(fail)?;
+        }
+        Ok(f)
+    };
     let mut cur_name = String::new();
 
     if let Some(cm) = chunks_mode {
         match cm {
             ChunkMode::RoundRobin(n_chunks, pick) => {
-                let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
                 let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
                 let mut line_buf = Vec::new();
                 if let Some(k) = pick {
@@ -10469,56 +10597,47 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             Ok(None) => break,
                             Ok(Some(_)) => {
                                 if idx % n_chunks + 1 == k {
-                                    if let Err(e) = out.write_all(&line_buf) { return finish_w(Err(e), 0); }
+                                    if let Err(e) = out.write_all(&line_buf) { return finish_w(io, "split", Err(e), 0); }
                                 }
                                 idx += 1;
                             }
                             Err(e) => { crate::applets::err_io(io, "split", inp, &e); return 1; }
                         }
                     }
-                    return finish_w(out.flush(), 0);
+                    return finish_w(io, "split", out.flush(), 0);
                 }
-                let mut names = Vec::with_capacity(n_chunks);
-                let mut outs: Vec<Option<File>> = Vec::with_capacity(n_chunks);
-                for _ in 0..n_chunks {
-                    let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
-                    let nm = format!("{}{}{}", prefix, suf, add_suf);
-                    let f = if elide_empty {
-                        None
-                    } else {
-                        match File::create(path::resolve(cwd, &nm)) {
-                            Ok(f) => Some(f),
-                            Err(e) => { crate::applets::err_io(io, "split", &nm, &e); return 1; }
-                        }
-                    };
-                    names.push(nm);
-                    outs.push(f);
-                }
-                let mut idx = 0usize;
+                // Open destinations in record order. An alias in slot two
+                // must not erase the input before slot one has been written.
+                let mut outs: Vec<(String, File)> = Vec::new();
+                let mut slot = 0;
                 loop {
                     match read_record_ex(&mut rd, sep, &mut line_buf, false) {
                         Ok(None) => break,
                         Ok(Some(_)) => {
-                            let slot = idx % n_chunks;
-                            if outs[slot].is_none() {
-                                match File::create(path::resolve(cwd, &names[slot])) {
-                                    Ok(f) => outs[slot] = Some(f),
-                                    Err(e) => { crate::applets::err_io(io, "split", &names[slot], &e); return 1; }
-                                }
+                            if slot == outs.len() {
+                                let mut name = String::new();
+                                let f = match open_part(&mut name) { Ok(f) => f, Err(c) => return c };
+                                outs.push((name, f));
                             }
-                            if let Err(e) = outs[slot].as_mut().unwrap().write_all(&line_buf) {
-                                crate::applets::err_io(io, "split", &names[slot], &e);
+                            let (name, f) = &mut outs[slot];
+                            if let Err(e) = f.write_all(&line_buf) {
+                                crate::applets::err_io(io, "split", name, &e);
                                 return 1;
                             }
-                            idx += 1;
+                            slot = (slot + 1) % n_chunks;
                         }
                         Err(e) => { crate::applets::err_io(io, "split", inp, &e); return 1; }
+                    }
+                }
+                if !elide_empty {
+                    for _ in outs.len()..n_chunks {
+                        if let Err(c) = open_part(&mut cur_name) { return c; }
                     }
                 }
                 return 0;
             }
             ChunkMode::Bytes(n_chunks, pick) => {
-                let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
+                let data = match read_contents(in_file.as_file(), inp, io, "split") { Ok(d) => d, Err(()) => return 1 };
                 let total = data.len();
                 let base_sz = if total == 0 { 0 } else { (total / n_chunks).max(1) };
                 let range_for = |k: usize| -> (usize, usize) {
@@ -10529,26 +10648,21 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if let Some(k) = pick {
                     let (s, e) = range_for(k);
                     let Some(mut out) = out_writer(io) else { return 1 };
-                    if let Err(err) = out.write_all(&data[s..e]) { return finish_w(Err(err), 0); }
-                    return finish_w(out.flush(), 0);
+                    if let Err(err) = out.write_all(&data[s..e]) { return finish_w(io, "split", Err(err), 0); }
+                    return finish_w(io, "split", out.flush(), 0);
                 }
                 for k in 1..=n_chunks {
                     let (s, e) = range_for(k);
                     if elide_empty && s == e {
                         continue;
                     }
-                    let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
-                    cur_name = format!("{}{}{}", prefix, suf, add_suf);
-                    let mut f = match File::create(path::resolve(cwd, &cur_name)) {
-                        Ok(f) => f,
-                        Err(e) => { crate::applets::err_io(io, "split", &cur_name, &e); return 1; }
-                    };
+                    let mut f = match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c };
                     if let Err(err) = f.write_all(&data[s..e]) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
                 }
                 return 0;
             }
             ChunkMode::Lines(n_chunks, pick) => {
-                let data = match read_all_input(inp, io, cwd, "split") { Ok(d) => d, Err(()) => return 1 };
+                let data = match read_contents(in_file.as_file(), inp, io, "split") { Ok(d) => d, Err(()) => return 1 };
                 let total = data.len();
                 let base_sz = if total == 0 { 0 } else { (total / n_chunks).max(1) };
                 let mut pos = 0usize;
@@ -10568,18 +10682,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     if let Some(pk) = pick {
                         if k == pk {
                             let out = out_stdout.as_mut().unwrap();
-                            if let Err(err) = out.write_all(slice) { return finish_w(Err(err), 0); }
-                            return finish_w(out.flush(), 0);
+                            if let Err(err) = out.write_all(slice) { return finish_w(io, "split", Err(err), 0); }
+                            return finish_w(io, "split", out.flush(), 0);
                         }
                     } else if elide_empty && slice.is_empty() {
                         continue;
                     } else {
-                        let suf = match next_suf() { Ok(s) => s, Err(c) => return c };
-                        cur_name = format!("{}{}{}", prefix, suf, add_suf);
-                        let mut f = match File::create(path::resolve(cwd, &cur_name)) {
-                            Ok(f) => f,
-                            Err(e) => { crate::applets::err_io(io, "split", &cur_name, &e); return 1; }
-                        };
+                        let mut f = match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c };
                         if let Err(err) = f.write_all(slice) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
                     }
                 }
@@ -10588,14 +10697,6 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     }
 
-    let mut open_part = |cur_name: &mut String| -> Result<File, i32> {
-        let suf = next_suf()?;
-        *cur_name = format!("{}{}{}", prefix, suf, add_suf);
-        let p = path::resolve(cwd, cur_name);
-        File::create(&p).map_err(|e| { crate::applets::err_io(io, "split", cur_name, &e); 1 })
-    };
-
-    let in_file = match open_in_file(inp, io, cwd, "split") { Ok(f) => f, Err(()) => return 1 };
     let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
     if let Some(bp) = bytes_per {
         let mut cur_out: Option<File> = None;
@@ -10823,7 +10924,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                 args[i].clone()
                             }
                         };
-                        if out_file.is_some() { io.err("shuf: multiple output files specified\n"); return 1; }
+                        if out_file.as_ref().is_some_and(|prev| prev != &v) { io.err("shuf: multiple output files specified\n"); return 1; }
                         out_file = Some(v);
                     }
                     Some(("--random-source", inline)) => {
@@ -10894,7 +10995,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                 io.err("shuf: option requires an argument -- 'o'\n");
                                 return 1;
                             };
-                            if out_file.is_some() { io.err("shuf: multiple output files specified\n"); return 1; }
+                            if out_file.as_ref().is_some_and(|prev| prev != &v) { io.err("shuf: multiple output files specified\n"); return 1; }
                             out_file = Some(v);
                             break;
                         }
@@ -11109,7 +11210,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         if let Some(fd) = dev_out_fd(&of) {
             let Some(fh) = io.fds[fd].as_deref() else { return 1 };
             let mut bw = BufWriter::with_capacity(64 * 1024, fh);
-            return finish_w(bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0);
+            return finish_w(io, "shuf", bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0);
         }
         let p = path::resolve(cwd, &of);
         if let Err(e) = std::fs::write(&p, &out_bytes) {
@@ -11119,7 +11220,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return 0;
     }
     let Some(mut bw) = out_writer(io) else { return 1 };
-    finish_w(bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0)
+    finish_w(io, "shuf", bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0)
 }
 
 // ========================================================================= base64
@@ -11164,7 +11265,7 @@ pub fn base64_in_mem(args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>,
                 let mut chars = a[1..].chars();
                 while let Some(c) = chars.next() {
                     match c {
-                        'd' | 'D' => decode = true,
+                        'd' => decode = true,
                         'i' => ignore_garbage = true,
                         'w' => {
                             let v = if !chars.as_str().is_empty() {
@@ -11249,10 +11350,8 @@ pub fn base64_in_mem(args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>,
         }
         if b == b'=' {
             if qlen == 2 {
-                if (q[1] & 0x0f) != 0 { invalid = true; break; }
                 pad_need = 1;
             } else if qlen == 3 {
-                if (q[2] & 0x03) != 0 { invalid = true; break; }
                 qlen = 0;
             } else {
                 invalid = true;
@@ -11511,7 +11610,7 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 let mut chars = a[1..].chars();
                 while let Some(c) = chars.next() {
                     match c {
-                        'd' | 'D' => decode = true,
+                        'd' => decode = true,
                         'i' => ignore_garbage = true,
                         'w' => {
                             let v = if !chars.as_str().is_empty() {
@@ -11657,12 +11756,12 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 out_buf.len()
             };
             if let Err(e) = out_fd.write_all(&out_buf[..written]) {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "base64", Err(e), 0);
             }
         }
         if !aligned_wrap && wrap > 0 && col > 0 {
             if let Err(e) = out_fd.write_all(b"\n") {
-                return finish_w(Err(e), 0);
+                return finish_w(io, "base64", Err(e), 0);
             }
         }
         return 0;
@@ -11756,16 +11855,8 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             if b == b'=' {
                 if qlen == 2 {
-                    if (q[1] & 0x0f) != 0 {
-                        invalid = true;
-                        break;
-                    }
                     pad_need = 1;
                 } else if qlen == 3 {
-                    if (q[2] & 0x03) != 0 {
-                        invalid = true;
-                        break;
-                    }
                     qlen = 0;
                 } else {
                     invalid = true;
@@ -11790,7 +11881,7 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         if out_len > 0 {
             if let Err(e) = out_f.write_all(&decoded[..out_len]) {
-                return finish_w(Err(e), if invalid { 1 } else { 0 });
+                return finish_w(io, "base64", Err(e), if invalid { 1 } else { 0 });
             }
         }
         if invalid {
@@ -12344,7 +12435,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         }
                         out_b.push(b'\n');
                         if out_b.len() >= 64 * 1024 {
-                            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+                            if let Err(e) = out_w.write_all(&out_b) { return finish_w(io, "od", Err(e), st); }
                             out_b.clear();
                         }
                     }
@@ -12372,9 +12463,9 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             out_b.push(b'\n');
         }
         if !out_b.is_empty() {
-            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+            if let Err(e) = out_w.write_all(&out_b) { return finish_w(io, "od", Err(e), st); }
         }
-        return finish_w(out_w.flush(), st);
+        return finish_w(io, "od", out_w.flush(), st);
     }
 
     let addr_pad = match addr_radix { 'n' => b"" as &[u8], 'x' => b"      ", _ => b"       " };
@@ -12425,7 +12516,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 out_b.extend_from_slice(b"*\n");
                 starred = true;
                 if out_b.len() >= 64 * 1024 {
-                    if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+                    if let Err(e) = out_w.write_all(&out_b) { return finish_w(io, "od", Err(e), st); }
                     out_b.clear();
                 }
             }
@@ -12547,7 +12638,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         off += line.len() as u64;
         if out_b.len() >= 64 * 1024 {
-            if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+            if let Err(e) = out_w.write_all(&out_b) { return finish_w(io, "od", Err(e), st); }
             out_b.clear();
         }
     }
@@ -12556,9 +12647,9 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         out_b.push(b'\n');
     }
     if !out_b.is_empty() {
-        if let Err(e) = out_w.write_all(&out_b) { return finish_w(Err(e), st); }
+        if let Err(e) = out_w.write_all(&out_b) { return finish_w(io, "od", Err(e), st); }
     }
-    finish_w(out_w.flush(), st)
+    finish_w(io, "od", out_w.flush(), st)
 }
 
 // ========================================================================= seq
@@ -13080,7 +13171,7 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                                     if bpos > 0 { out.write_all(&batch[..bpos])?; }
                                     out.flush()
                                 })();
-                                return finish_w(r, 0);
+                                return finish_w(io, "seq", r, 0);
                             }
                         }
                         let mut cur = first;
@@ -13097,7 +13188,7 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                             if !first_out { out.write_all(b"\n")?; }
                             out.flush()
                         })();
-                        return finish_w(r, 0);
+                        return finish_w(io, "seq", r, 0);
                     }
                 }
             }
@@ -13164,7 +13255,7 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                                         }
                                         out.flush()
                                     })();
-                                    return finish_w(r, 0);
+                                    return finish_w(io, "seq", r, 0);
                                 }
                             }
                         }
@@ -13227,7 +13318,7 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                             }
                             out.flush()
                         })();
-                        return finish_w(r, 0);
+                        return finish_w(io, "seq", r, 0);
                     }
                 }
             }
@@ -13307,7 +13398,7 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
         if !batch.is_empty() { out.write_all(&batch)?; }
         out.flush()
     })();
-    finish_w(r, 0)
+    finish_w(io, "seq", r, 0)
 }
 
 fn fmt_i64(buf: &mut [u8; 24], v: i64) -> &[u8] {
@@ -14672,7 +14763,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                     if pending_len > 0 {
                         if wp > 0 {
                             if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-                                return finish_w(Err(e), st);
+                                return finish_w(io, "expand", Err(e), st);
                             }
                             wp = 0;
                         }
@@ -14716,7 +14807,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                 }
                 if wp > 0 {
                     if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-                        return finish_w(Err(e), st);
+                        return finish_w(io, "expand", Err(e), st);
                     }
                     wp = 0;
                 }
@@ -14732,7 +14823,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                 if let Some(uw) = uniform_w.filter(|&w| w <= 16) {
                     if !obuf.is_empty() {
                         if let Err(e) = out_f.write_all(&obuf) {
-                            return finish_w(Err(e), st);
+                            return finish_w(io, "expand", Err(e), st);
                         }
                         obuf.clear();
                     }
@@ -14741,7 +14832,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                     while pos < chunk.len() {
                         if wp >= 128 * 1024 {
                             if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-                                return finish_w(Err(e), st);
+                                return finish_w(io, "expand", Err(e), st);
                             }
                             wp = 0;
                         }
@@ -14779,7 +14870,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                 } else {
                     if wp > 0 {
                         if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-                            return finish_w(Err(e), st);
+                            return finish_w(io, "expand", Err(e), st);
                         }
                         wp = 0;
                     }
@@ -14814,7 +14905,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                                 pos += 1;
                                 if obuf.len() >= FLUSH_AT {
                                     if let Err(e) = out_f.write_all(&obuf) {
-                                        return finish_w(Err(e), st);
+                                        return finish_w(io, "expand", Err(e), st);
                                     }
                                     obuf.clear();
                                 }
@@ -14830,7 +14921,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
             } else {
                 if wp > 0 {
                     if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-                        return finish_w(Err(e), st);
+                        return finish_w(io, "expand", Err(e), st);
                     }
                     wp = 0;
                 }
@@ -14848,7 +14939,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                         }
                         if obuf.len() >= FLUSH_AT {
                             if let Err(e) = out_f.write_all(&obuf) {
-                                return finish_w(Err(e), st);
+                                return finish_w(io, "expand", Err(e), st);
                             }
                             obuf.clear();
                         }
@@ -14947,7 +15038,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                     }
                     if obuf.len() >= FLUSH_AT {
                         if let Err(e) = out_f.write_all(&obuf) {
-                            return finish_w(Err(e), st);
+                            return finish_w(io, "expand", Err(e), st);
                         }
                         obuf.clear();
                     }
@@ -14957,12 +15048,12 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
     }
     if wp > 0 {
         if let Err(e) = out_f.write_all(&wbuf[..wp]) {
-            return finish_w(Err(e), st);
+            return finish_w(io, "expand", Err(e), st);
         }
     }
     if !obuf.is_empty() {
         if let Err(e) = out_f.write_all(&obuf) {
-            return finish_w(Err(e), st);
+            return finish_w(io, "expand", Err(e), st);
         }
     }
     st

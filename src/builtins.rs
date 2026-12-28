@@ -665,6 +665,9 @@ fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i3
     } else if out.is_empty() || io.write(1, &out) {
         0
     } else {
+        if !crate::shell::PIPE_BROKEN.with(|b| b.get()) {
+            io.err("echo: write error on standard output\n");
+        }
         1
     }
 }
@@ -3016,7 +3019,7 @@ fn cd_allows_cdpath(target: &str) -> bool {
 }
 
 fn cd_logical_path(cwd: &Path, target: &str) -> Result<PathBuf, &'static str> {
-    let raw = path::resolve(cwd, target);
+    let raw = path::resolve_lexical(cwd, target);
     let mut cur = PathBuf::new();
     for comp in raw.components() {
         use std::path::Component::*;
@@ -3915,6 +3918,35 @@ fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     Ok(0)
 }
 
+fn shopt_slot<'a>(opts: &'a mut crate::shell::Opts, n: &str) -> Option<&'a mut bool> {
+    match n {
+        "nullglob" => Some(&mut opts.nullglob),
+        "dotglob" => Some(&mut opts.dotglob),
+        "globstar" => Some(&mut opts.globstar),
+        "nocasematch" => Some(&mut opts.nocasematch),
+        "failglob" => Some(&mut opts.failglob),
+        "nocaseglob" => Some(&mut opts.nocaseglob),
+        "inherit_errexit" => Some(&mut opts.inherit_errexit),
+        "lastpipe" => Some(&mut opts.lastpipe),
+        "localvar_unset" => Some(&mut opts.localvar_unset),
+        "varredir_close" => Some(&mut opts.varredir_close),
+        "xpg_echo" => Some(&mut opts.xpg_echo),
+        "expand_aliases" => Some(&mut opts.expand_aliases),
+        _ => None,
+    }
+}
+
+pub fn import_shopt(opts: &mut crate::shell::Opts, name: &str) {
+    if let Some(slot) = shopt_slot(opts, name) {
+        *slot = true;
+    } else if SHOPT_MISC.split(' ').any(|e| e.starts_with('-') && &e[1..] == name)
+        && !opts.misc_shopt.iter().any(|s| s == name)
+    {
+        opts.misc_shopt.push(name.into());
+        if name == "extglob" { crate::parser::EXTGLOB.store(true, std::sync::atomic::Ordering::Relaxed); }
+    }
+}
+
 #[inline(never)]
 pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut on = None;
@@ -4029,21 +4061,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     let mut st = 0;
     for n in names {
-        let slot: Option<&mut bool> = match n {
-            "nullglob" => Some(&mut sh.opts.nullglob),
-            "dotglob" => Some(&mut sh.opts.dotglob),
-            "globstar" => Some(&mut sh.opts.globstar),
-            "nocasematch" => Some(&mut sh.opts.nocasematch),
-            "failglob" => Some(&mut sh.opts.failglob),
-            "nocaseglob" => Some(&mut sh.opts.nocaseglob),
-            "inherit_errexit" => Some(&mut sh.opts.inherit_errexit),
-            "lastpipe" => Some(&mut sh.opts.lastpipe),
-            "localvar_unset" => Some(&mut sh.opts.localvar_unset),
-            "varredir_close" => Some(&mut sh.opts.varredir_close),
-            "xpg_echo" => Some(&mut sh.opts.xpg_echo),
-            "expand_aliases" => Some(&mut sh.opts.expand_aliases),
-            _ => None,
-        };
+        let slot = shopt_slot(&mut sh.opts, n);
         let v = if let Some(s) = slot {
             if let Some(v) = on {
                 *s = v;
@@ -4964,10 +4982,7 @@ fn try_read_line_from_win(f: &crate::shell::Fd, dst: &mut [u8]) -> Option<usize>
         } else if win.os_at > start {
             return None;
         }
-        let mut end = rel;
-        if path::IS_WIN && end > 0 && avail[end - 1] == b'\r' {
-            end -= 1;
-        }
+        let end = rel;
         if end > dst.len() {
             return None;
         }
@@ -5016,10 +5031,7 @@ pub(crate) fn drain_read_win_chunk<F: FnMut(&[u8]) -> bool>(io: &Io, fd: usize, 
             } else if os_at > win.start {
                 break;
             }
-            let mut end = rel;
-            if path::IS_WIN && end > 0 && avail[end - 1] == b'\r' {
-                end -= 1;
-            }
+            let end = rel;
             if !on_line(&avail[..end]) {
                 break;
             }
@@ -5983,7 +5995,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
     let mut escaped_positions: Vec<usize> = Vec::new();
     if let Some(in_bytes) = inline_input {
         buf.clear();
-        let skip_nul = delim != Some(0);
+        let skip_nul = exact || delim != Some(0);
         if !exact && nchars.is_none() {
             if let Some(d) = delim {
                 if raw {
@@ -6143,7 +6155,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
         // character yet; retrying a speculative pipe read resets both counters.
         let mut chars = 0;
         let mut start = 0;
-        let skip_nul = delim != Some(0);
+        let skip_nul = exact || delim != Some(0);
         while nchars != Some(chars) {
             if let Some(d) = deadline.filter(|_| !src.buffered()) {
                 src.settle_before_wait();
@@ -6214,10 +6226,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
         || exact
         || eff_ifs.chars().all(|c| matches!(c, ' ' | '\t' | '\n'));
     if arr.is_none() && total_extra == 0 && escaped_positions.is_empty() && fast_ifs_ok {
-        let mut slice_end = buf.len();
-        if got_delim && delim == Some(b'\n') && path::IS_WIN && slice_end > 0 && buf[slice_end - 1] == b'\r' {
-            slice_end -= 1;
-        }
+        let slice_end = buf.len();
         let r = {
             let line_cow = crate::shell::encode_raw_cow(&buf[..slice_end]);
             let line_s: &str = &line_cow;
@@ -6280,9 +6289,6 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
             }
         };
         if !matches!(fast_ifs, FastIfs::Other) {
-            if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
-                buf.pop();
-            }
             let total = 1 + total_extra;
             let mut err_ret: Option<R<i32>> = None;
             {
@@ -6381,9 +6387,6 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
     }
 
     // General path: multiple variables, -a array, or backslash-escaped positions.
-    if got_delim && delim == Some(b'\n') && buf.last() == Some(&b'\r') && path::IS_WIN {
-        buf.pop();
-    }
     let (line, esc) = if memchr::memchr(0xF4, &buf).is_none() {
         match String::from_utf8(buf) {
             Ok(s) => {
@@ -6524,7 +6527,12 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
             }
         }
         let is_int = sh.lookup(a).is_some_and(|v| v.integer);
-        let mut fields: Vec<String> = split_ifs_esc(&line, &esc, &ifs, usize::MAX);
+        let mut fields = if exact {
+            // -N ignores IFS for both scalar and array assignments.
+            if line.is_empty() { Vec::new() } else { vec![line] }
+        } else {
+            split_ifs_esc(&line, &esc, &ifs, usize::MAX)
+        };
         if is_int {
             for f in &mut fields {
                 match crate::arith::eval(f, sh) {
@@ -6664,10 +6672,15 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
         }
         out.push(cs[st..i].iter().collect());
         // consume separator: ws* [nonws] ws*
+        let sep_start = i;
         while i < cs.len() && is_ws_at(i) {
             i += 1;
         }
         if i < cs.len() && is_sep_at(i) && !is_ws_at(i) {
+            if max == usize::MAX && i > sep_start && !cs[i].is_ascii() {
+                // Same byte boundary as unquoted expansion in split_field.
+                for _ in 1..cs[i].len_utf8() { out.push(String::new()); }
+            }
             i += 1;
             while i < cs.len() && is_ws_at(i) {
                 i += 1;
@@ -7001,14 +7014,9 @@ fn format_func_entry(name: &str, entry: &crate::shell::FuncEntry) -> String {
                 s.push('\n');
             }
         } else {
-            for line in inner.lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    s.push_str("    ");
-                    s.push_str(t);
-                    s.push('\n');
-                }
-            }
+            // Quoted newlines and here-document delimiters must survive
+            // re-sourcing. Only the parser knows which lines can be indented.
+            return format!("{} () \n{}\n", name, raw);
         }
         s.push_str("}\n");
         return s;

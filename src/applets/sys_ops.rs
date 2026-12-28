@@ -2409,7 +2409,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         cmd.env_remove("FLASH_SH_APPLET");
         cmd.env_remove("FLASH_SH_ENCODED");
     }
-    match crate::proc::status(&mut cmd) {
+    match crate::proc::status_with_io(&mut cmd, io) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -2431,7 +2431,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
             if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
                 fb.env("FLASH_SH_NO_HOME", "1");
             }
-            match crate::proc::status(&mut fb) {
+            match crate::proc::status_with_io(&mut fb, io) {
                 Ok(s) => s.code().unwrap_or(1),
                 Err(e2) => {
                     io.errf(format_args!("env: '{}': {}\n", prog, crate::shell::io_err_text(&e2)));

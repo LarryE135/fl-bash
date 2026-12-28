@@ -1995,17 +1995,17 @@ struct Opts {
 }
 
 /// Run grep with the given file descriptors and working directory (process or in-process).
-pub fn run(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf) -> i32 {
+pub fn run(args: Vec<String>, io: &crate::shell::Io, cwd: std::path::PathBuf, c_locale: bool) -> i32 {
     CWD.with(|c| *c.borrow_mut() = cwd);
     ERR.with(|e| *e.borrow_mut() = io.fds[2].clone());
-    let st = run_inner(args, io, None);
+    let st = run_inner(args, io, c_locale, None);
     ERR.with(|e| *e.borrow_mut() = None);
     st
 }
 
 /// Zero-pipe / zero-thread in-memory `grep`/`egrep`/`fgrep` for stdin-only pipelines.
 /// Returns `None` if file operands, `-r`, or `-f` appear (caller falls back to `run`).
-pub fn run_in_mem(args: Vec<String>, input: &[u8], io: &crate::shell::Io, cwd: std::path::PathBuf) -> Option<(Vec<u8>, i32)> {
+pub fn run_in_mem(args: Vec<String>, input: &[u8], io: &crate::shell::Io, cwd: std::path::PathBuf, c_locale: bool) -> Option<(Vec<u8>, i32)> {
     if args.iter().any(|a| {
         a == "-f"
             || a.starts_with("-f")
@@ -2021,7 +2021,7 @@ pub fn run_in_mem(args: Vec<String>, input: &[u8], io: &crate::shell::Io, cwd: s
     CWD.with(|c| *c.borrow_mut() = cwd);
     ERR.with(|e| *e.borrow_mut() = io.fds[2].clone());
     let mut out_vec = Vec::with_capacity(input.len().min(4096));
-    let st = run_inner(args, io, Some((input, &mut out_vec)));
+    let st = run_inner(args, io, c_locale, Some((input, &mut out_vec)));
     ERR.with(|e| *e.borrow_mut() = None);
     if st == i32::MIN {
         None
@@ -2032,11 +2032,11 @@ pub fn run_in_mem(args: Vec<String>, input: &[u8], io: &crate::shell::Io, cwd: s
 
 thread_local! {
     #[allow(clippy::type_complexity)]
-    static GREP_RE_CACHE: std::cell::RefCell<Vec<((String, char, u8), std::sync::Arc<GrepRegex>)>> =
+    static GREP_RE_CACHE: std::cell::RefCell<Vec<((String, char, u16), std::sync::Arc<GrepRegex>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut Vec<u8>)>) -> i32 {
+fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Option<(&[u8], &mut Vec<u8>)>) -> i32 {
     let mut o = Opts { mode: 'G', group_sep: Some("--".to_string()), ..Default::default() };
     let mut mode_set: Option<char> = None;
     let mut patterns = Vec::new();
@@ -2387,7 +2387,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
     } else {
         None
     };
-    let cache_key: Option<(String, char, u8)> = if !use_backref
+    let cache_key: Option<(String, char, u16)> = if !use_backref
         && fast_reset_k.is_none()
         && pcre_word_brs.is_none()
         && patterns.len() == 1
@@ -2402,7 +2402,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             | ((o.only as u8) << 5)
             | ((o.color as u8) << 6)
             | ((o.initial_tab as u8) << 7);
-        Some((patterns[0].clone(), o.mode, fb))
+        Some((patterns[0].clone(), o.mode, u16::from(fb) | ((c_locale as u16) << 8)))
     } else {
         None
     };
@@ -2472,7 +2472,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         }
         if first { src.push_str(r"\b\B"); }
         if o.line { src.push_str(")$"); }
-        let bytes_only = !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
+        let bytes_only = c_locale || !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
             && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
         let is_plain_lit = |p: &str| {
             !p.is_empty()
@@ -2658,7 +2658,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         };
         let m = match grep_stream(&re, &mut inp, stdin_label, true, show_name, &o, &mut any_printed, mem_out, &mut err_sink) {
             Ok(m) => m,
-            Err(()) => return 141,
+            Err(code) => return code,
         };
         return if m { 0 } else { 1 };
     }
@@ -2678,7 +2678,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
     } else {
         None
     };
-    let mut out = std::io::BufWriter::with_capacity(64 * 1024, &*out_fd);
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, super::CheckedOutput::new(&out_fd));
     let mut any = false;
     let mut any_printed = false;
     let mut err = false;
@@ -2759,7 +2759,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                             re, &mut file, p, *known_len, f, show_name, o, &mut loc_printed,
                             &mut loc_out, &mut loc_err, &mut small_buf,
                         );
-                        if let Ok(true) = m { loc_any = true; }
+                        match m { Ok(true) => loc_any = true, Err(_) => loc_err_flag = true, _ => {} }
                     }
                     (loc_out, loc_err, loc_any, loc_err_flag)
                 }));
@@ -2768,7 +2768,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
         });
         for (loc_out, loc_err, loc_any, loc_err_flag) in chunks {
             if !loc_out.is_empty() && out.write_all(&loc_out).is_err() {
-                return 141;
+                return super::CheckedOutput::finish(&mut out, io, "grep", 141, 2);
             }
             if !loc_err.is_empty() {
                 let _ = out.flush();
@@ -2801,7 +2801,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
                     err = true;
                     continue;
                 }
-                let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, fd));
+                let mut inp = Input::Buf(std::io::BufReader::with_capacity(read_capacity(&o), fd));
                 grep_stream(&re, &mut inp, stdin_label, true, show_name, &o, &mut any_printed, &mut out, &mut err_sink)
             } else {
                 let p = p_opt.unwrap_or_else(|| rp(&f));
@@ -2825,7 +2825,8 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             };
             let m = match res {
                 Ok(m) => m,
-                Err(()) => return 141, // reader of our output went away (SIGPIPE in bash)
+                Err(141) => return super::CheckedOutput::finish(&mut out, io, "grep", 141, 2),
+                Err(_) => { err = true; continue; }
             };
             if m {
                 any = true;
@@ -2836,19 +2837,8 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, mem: Option<(&[u8], &mut 
             }
         }
     }
-    if let Err(e) = out.flush() {
-        if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
-            return 141;
-        }
-    }
-    if err && !(o.quiet && any) {
-        return 2;
-    }
-    if any {
-        0
-    } else {
-        1
-    }
+    let status = if err && !(o.quiet && any) { 2 } else { i32::from(!any) };
+    super::CheckedOutput::finish(&mut out, io, "grep", status, 2)
 }
 
 fn walk(
@@ -3162,26 +3152,22 @@ fn scan_regular_file(
     out: &mut dyn Write,
     err_out: &mut dyn Write,
     small_buf: &mut Vec<u8>,
-) -> Result<bool, ()> {
+) -> Result<bool, i32> {
     let meta_len = known_len.or_else(|| file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()));
     if let Some(len) = meta_len {
         if !o.quiet && o.max.is_none() && len <= 64 * 1024 {
             let n_expect = len as usize;
             small_buf.resize(n_expect, 0);
             let mut got = 0usize;
-            let mut read_ok = true;
             while got < n_expect {
                 match file.read(&mut small_buf[got..]) {
                     Ok(0) => break,
                     Ok(k) => got += k,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        read_ok = false;
-                        break;
-                    }
+                    Err(e) => return Err(grep_read_error(o, name, err_out, e)),
                 }
             }
-            if read_ok {
+            {
                 small_buf.truncate(got);
                 // Fast whole-file rejection (and direct `-l` acceptance) for small files:
                 // skips binary check, StreamState setup, and line splitting when needle is
@@ -3208,7 +3194,7 @@ fn scan_regular_file(
                             }
                             let term = if o.null { b"\0".as_slice() } else { b"\n".as_slice() };
                             if out.write_all(name.as_bytes()).is_err() || out.write_all(term).is_err() {
-                                return Err(());
+                                return Err(141);
                             }
                             return Ok(true);
                         }
@@ -3233,7 +3219,6 @@ fn scan_regular_file(
                 let mut inp = Input::Slice(std::io::Cursor::new(&small_buf[..]));
                 return grep_stream(re, &mut inp, name, false, show_name, o, any_printed, out, err_out);
             }
-            small_buf.clear();
         }
         if len >= 4 * 1024 * 1024
             && o.count
@@ -3252,14 +3237,19 @@ fn scan_regular_file(
                 let sep = if o.null { "\0" } else { ":" };
                 let r = if show_name { writeln!(out, "{}{}{}", name, sep, cnt) } else { writeln!(out, "{}", cnt) };
                 if r.is_err() {
-                    return Err(());
+                    return Err(141);
                 }
                 return Ok(cnt > 0);
             }
         }
     }
-    let mut inp = Input::Buf(std::io::BufReader::with_capacity(256 * 1024, &*file));
+    let mut inp = Input::Buf(std::io::BufReader::with_capacity(read_capacity(o), &*file));
     grep_stream(re, &mut inp, name, false, show_name, o, any_printed, out, err_out)
+}
+
+fn read_capacity(o: &Opts) -> usize {
+    // A match can finish the command before a later locked range is reached.
+    if cfg!(windows) && (o.quiet || o.list || o.list_non || o.max.is_some()) { 64 * 1024 } else { 256 * 1024 }
 }
 
 fn is_broken(e: &std::io::Error) -> bool {
@@ -3402,7 +3392,15 @@ fn push_usize_dec(dst: &mut Vec<u8>, mut n: usize) {
     dst.extend_from_slice(&tmp[i..]);
 }
 
-/// Grep one input. Ok(matched) or Err(()) when writing hit a closed pipe.
+#[cold]
+fn grep_read_error(o: &Opts, name: &str, err: &mut dyn Write, e: std::io::Error) -> i32 {
+    if !o.nomsg {
+        let _ = writeln!(err, "grep: {}: {}", name, crate::shell::io_err_text(&e));
+    }
+    2
+}
+
+/// A read failure (2) is distinct from both a miss and a closed output pipe (141).
 #[allow(clippy::too_many_arguments)]
 fn grep_stream(
     re: &GrepRegex,
@@ -3414,11 +3412,12 @@ fn grep_stream(
     any_printed: &mut bool,
     out: &mut dyn Write,
     err_out: &mut dyn Write,
-) -> Result<bool, ()> {
+) -> Result<bool, i32> {
     let delim = if o.zero { 0 } else { b'\n' };
-    let binary = !o.zero && o.bin_mode != BinMode::Text && rd.fill_buf()
-        .map(|b| memchr::memchr(0, &b[..b.len().min(8192)]).is_some())
-        .unwrap_or(false);
+    let binary = !o.zero && o.bin_mode != BinMode::Text && {
+        let b = rd.fill_buf().map_err(|e| grep_read_error(o, name, err_out, e))?;
+        memchr::memchr(0, &b[..b.len().min(8192)]).is_some()
+    };
     let sep = if o.null { "\0" } else { ":" };
     let mut state = StreamState {
         binary,
@@ -3456,7 +3455,7 @@ fn grep_stream(
             let avail = match rd.fill_buf() {
                 Ok([]) => break,
                 Ok(b) => b,
-                Err(_) => break,
+                Err(e) => return Err(grep_read_error(o, name, err_out, e)),
             };
             // Check ASCII once per buffer (skipped altogether for literal or byte-only patterns).
             let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail.is_ascii();
@@ -3705,7 +3704,7 @@ fn grep_stream(
                             }
                             rd.consume(pos);
                             if let Some(Err(())) = stop {
-                                return Err(());
+                                return Err(141);
                             }
                             continue;
                         }
@@ -3883,7 +3882,7 @@ fn grep_stream(
                                 match res {
                                     Ok(true) => return Ok(true),
                                     Ok(false) => break,
-                                    Err(()) => return Err(()),
+                                    Err(()) => return Err(141),
                                 }
                             }
                             continue;
@@ -4007,7 +4006,7 @@ fn grep_stream(
                                 match res {
                                     Ok(true) => return Ok(true),
                                     Ok(false) => break,
-                                    Err(()) => return Err(()),
+                                    Err(()) => return Err(141),
                                 }
                             }
                             continue;
@@ -4075,7 +4074,7 @@ fn grep_stream(
                 match res {
                     Ok(true) => return Ok(true),
                     Ok(false) => break,
-                    Err(()) => return Err(()),
+                    Err(()) => return Err(141),
                 }
             }
         }
@@ -4084,7 +4083,7 @@ fn grep_stream(
         let nread = carry.len();
         match state.feed_line(&carry, nread, carry_ascii, re, name, show_name, o, any_printed, out, err_out) {
             Ok(LineAct::Return(v)) => return Ok(v),
-            Err(()) => return Err(()),
+            Err(()) => return Err(141),
             _ => {}
         }
     }
@@ -4111,7 +4110,7 @@ fn grep_stream(
     })();
     if let Err(e) = r {
         if is_broken(&e) {
-            return Err(());
+            return Err(141);
         }
     }
     Ok(count > 0)

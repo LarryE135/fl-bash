@@ -16,6 +16,7 @@ fn awk_needs_shell_env(args: &[String]) -> bool {
     args.iter().any(|a| {
         a.contains("ENVIRON")
             || a.contains("system")
+            || a.contains("strftime") || a.contains("mktime")
             || a.contains('|')
             || a == "-f"
             || a.starts_with("-f")
@@ -164,7 +165,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "mv" => Some(fs_ops::mv_with_ctx(args, io, cwd, tz)),
         "touch" => Some(fs_ops::touch_with_tz(args, io, cwd, tz)),
         "ls" => Some(fs_ops::ls_with_ctx(args, io, cwd, tz)),
-        "ln" => Some(fs_ops::ln(args, io, cwd)),
+        "ln" => Some(fs_ops::ln_with_ctx(args, io, cwd, tz)),
         "readlink" => Some(fs_ops::readlink(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
         "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
@@ -182,9 +183,9 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
                 "fgrep" => a.insert(0, "-F".into()),
                 _ => {}
             }
-            Some(crate::applets::grep::run(a, io, cwd.to_path_buf()))
+            Some(crate::applets::grep::run(a, io, cwd.to_path_buf(), tz == Some("C")))
         }
-        "awk" | "gawk" if !awk_needs_shell_env(args) => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf())),
+        "awk" | "gawk" if !awk_needs_shell_env(args) => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf())),
         "jq" if !jq_needs_shell_env(args) => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
         "cygpath" => Some(crate::path::cygpath(args, io)),
@@ -196,7 +197,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
             Some(crate::applets::find::run_inproc_with_ctx(args.to_vec(), io, cwd.to_path_buf(), tz))
         }
         "xargs" if crate::applets::xargs::is_inproc_eligible(args) => {
-            Some(crate::applets::xargs::run_inproc(args.to_vec(), io, cwd.to_path_buf()))
+            Some(crate::applets::xargs::run_inproc(args.to_vec(), io, cwd.to_path_buf(), tz))
         }
         _ => None,
     }
@@ -233,7 +234,7 @@ fn shell_locale_cat(sh: &Shell, cat: &str, temps: &[(String, String)]) -> Option
 
 pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<String> {
     match name {
-        "date" | "touch" => sh.get_exported("TZ", temps).or_else(|| sh.get_str("TZ")),
+        "date" | "touch" => sh.get_exported("TZ", temps),
         "du" => ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| {
             temps.iter().rev().find(|(tk, _)| tk == k).map(|(_, v)| v.clone()).or_else(|| sh.get_str(k))
         }),
@@ -268,18 +269,19 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
         }
         "find" => {
             let c = sh.is_c_locale(temps);
-            let tz = sh.get_exported("TZ", temps).or_else(|| sh.get_str("TZ"));
+            let tz = sh.get_exported("TZ", temps);
             match (c, tz) {
                 (false, None) => None,
                 (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
             }
         }
-        "sed" | "expr" | "cut" | "nl" | "expand" | "join" | "cmp" => {
+        "cut" => text::byte_offsets_locale(shell_locale_cat(sh, "LC_CTYPE", temps).as_deref()).then(|| "C".into()),
+        "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "ls" => {
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
-            let tz = sh.get_exported("TZ", temps).or_else(|| sh.get_str("TZ"));
+            let tz = sh.get_exported("TZ", temps);
             match (posix, tz) {
                 (false, None) => None,
                 (p, t) => Some(format!("{}\0{}", if p { "P" } else { "" }, t.unwrap_or_default())),
@@ -289,7 +291,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
             if posix { Some("P".to_string()) } else { None }
         }
-        "cp" | "mv" => {
+        "cp" | "mv" | "ln" => {
             let vc = sh.get_exported("VERSION_CONTROL", temps).unwrap_or_default();
             let suf = sh.get_exported("SIMPLE_BACKUP_SUFFIX", temps).unwrap_or_default();
             Some(format!("{}\0{}", vc, suf))
@@ -330,7 +332,7 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             } else {
                 None
             };
-            Some(crate::applets::awk::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev))
+            Some(crate::applets::awk::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev, sh.is_c_locale(temps)))
         }
         "jq" => {
             let ev = if jq_needs_shell_env(args) || !temps.is_empty() {
@@ -341,11 +343,9 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             Some(crate::applets::jq::run_with_env(args.to_vec(), io, sh.cwd.clone(), ev))
         }
         "xargs" => {
-            if !temps.is_empty() || !crate::applets::xargs::is_inproc_eligible(args) {
-                None
-            } else {
-                Some(crate::applets::xargs::run_inproc(args.to_vec(), io, sh.cwd.clone()))
-            }
+            let name = crate::applets::xargs::inproc_command(args)?;
+            let ctx = applet_ctx(sh, name, temps);
+            Some(crate::applets::xargs::run_inproc(args.to_vec(), io, sh.cwd.clone(), ctx.as_deref()))
         }
         name => {
             let ctx = applet_ctx(sh, name, temps);

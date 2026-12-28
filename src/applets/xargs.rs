@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), char> {
+fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), (char, Vec<String>)> {
     let mut out = vec![];
     let mut cur = String::new();
     let mut has = false;
@@ -17,7 +17,7 @@ fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), char
                 if c == qc {
                     q = None;
                 } else if c == '\n' {
-                    return Err(qc);
+                    return Err((qc, out));
                 } else {
                     cur.push(c);
                 }
@@ -47,7 +47,7 @@ fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), char
         }
     }
     if let Some(qc) = q {
-        return Err(qc);
+        return Err((qc, out));
     }
     if has || !cur.is_empty() {
         if !has && eof == Some(cur.as_str()) {
@@ -212,8 +212,22 @@ fn arg_utf16_cost(s: &str) -> usize {
 /// True when `xargs` can safely run in-process on a shell/pipeline thread (target command is
 /// a pure stateless built-in/applet with no path separator and not templated by `-I`).
 pub fn is_inproc_eligible(args: &[String]) -> bool {
+    inproc_command(args).is_some()
+}
+
+// Compute the child's applet context once, in the invoking shell, before
+// handing batches to worker threads. Never mutate the process environment.
+pub fn context_name(argv: &[String]) -> &str {
+    if argv[0] == "xargs" {
+        inproc_command(&argv[1..]).unwrap_or("xargs")
+    } else {
+        &argv[0]
+    }
+}
+
+pub(crate) fn inproc_command(args: &[String]) -> Option<&str> {
     if std::env::var_os("FLASH_SH_NO_APPLETS").is_some() {
-        return false;
+        return None;
     }
     let mut i = 0;
     let mut repl: Option<&str> = None;
@@ -254,7 +268,7 @@ pub fn is_inproc_eligible(args: &[String]) -> bool {
             } else if a == "--max-procs" || a.starts_with("--max-procs=") {
                 if long_takes_next(a, "--max-procs") { i += 1; }
             } else {
-                return false;
+                return None;
             }
             i += 1;
             continue;
@@ -274,7 +288,7 @@ pub fn is_inproc_eligible(args: &[String]) -> bool {
                         repl = Some(rest);
                     } else {
                         i += 1;
-                        let Some(v) = args.get(i) else { return false };
+                        let Some(v) = args.get(i) else { return None };
                         repl = Some(v.as_str());
                     }
                     break;
@@ -304,19 +318,19 @@ pub fn is_inproc_eligible(args: &[String]) -> bool {
                     }
                     break;
                 }
-                _ => return false,
+                _ => return None,
             }
         }
         i += 1;
     }
     let cmd0 = args.get(i).map_or("echo", String::as_str);
     if cmd0.contains('/') || (crate::path::IS_WIN && cmd0.contains('\\')) {
-        return false;
+        return None;
     }
     if repl.is_some_and(|r| !r.is_empty() && cmd0.contains(r)) {
-        return false;
+        return None;
     }
-    match cmd0 {
+    let eligible = match cmd0 {
         ":" | "true" | "false" | "echo" => true,
         "grep" | "egrep" | "fgrep" | "wc" | "sed" | "cat" | "head" | "tail" | "cut" | "tr"
         | "sort" | "uniq" | "tee" | "tac" | "paste" | "comm" | "nl" | "fold" | "join" | "split"
@@ -326,7 +340,8 @@ pub fn is_inproc_eligible(args: &[String]) -> bool {
             crate::applets::has(cmd0) && !crate::applets::path_first(cmd0)
         }
         _ => false,
-    }
+    };
+    eligible.then_some(cmd0)
 }
 
 fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
@@ -360,7 +375,7 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
         return None;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let tz = crate::applets::env_applet_ctx(name);
+    let tz = crate::applets::env_applet_ctx(context_name(argv));
     let io = crate::shell::Io::from_std();
     let res = crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), &io);
     if res.is_some() {
@@ -369,42 +384,42 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
     res
 }
 
-/// Run a batch command through in-process fastpath or a child `flash-sh` with `FLASH_SH_ENCODED=1`
-/// so non-UTF-8 raw bytes round-trip losslessly into builtins, applets, and external programs.
+/// Launch a real command directly. Only shell builtins and exported
+/// functions need a wrapper. This distinguishes failure to start a program
+/// from a successful launch followed by exit 126 or 127.
 fn run_cmd_xargs(argv: &[String]) -> i32 {
     if let Some(code) = try_run_cmd_inproc(argv) {
         return code;
     }
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("{}: {}", argv.first().map_or("xargs", String::as_str), crate::shell::io_err_text(&e));
-            return 127;
+    let Some(name) = argv.first() else { return 0 };
+    let sh = crate::shell::Shell::new("xargs", vec![]);
+    let cmd = if sh.is_builtin_enabled(name) || sh.funcs.contains_key(name) {
+        let mut args = vec!["bash".into(), "-c".into(), "\"$@\"".into(), "flash-sh".into()];
+        args.extend_from_slice(argv);
+        sh.build_resolved(&args, &[], crate::shell::Resolved::SelfShell)
+    } else {
+        sh.build_command(argv, &[])
+    };
+    let mut cmd = match cmd {
+        Ok(cmd) => cmd,
+        Err((code, msg)) => {
+            eprintln!("xargs: {}", msg);
+            return code;
         }
     };
-    let mut c = crate::proc::inherited_command(exe);
-    c.arg("-c").arg("\"$@\"").arg("flash-sh");
-    crate::umask::apply_to_command(&mut c);
-    if !crate::shell::INHERITED_ENCODED.load(Ordering::Relaxed) {
-        for (k, v) in std::env::vars_os() {
-            c.env(k, crate::shell::encode_os_str(&v, false));
-        }
-    }
-    c.env_remove("FLASH_SH_APPLET");
-    c.env("FLASH_SH_ENCODED", "1");
-    for a in argv {
-        c.arg(a);
-    }
-    match crate::proc::status(&mut c) {
-        Ok(s) => crate::proc::status_code(s),
+    match crate::proc::status(&mut cmd) {
+        Ok(s) => match crate::proc::status_code(s) {
+            126 | 127 => 123,
+            code => code,
+        },
         Err(e) => {
-            eprintln!("{}: {}", argv.first().map_or("xargs", String::as_str), crate::shell::io_err_text(&e));
+            eprintln!("xargs: {}: {}", name, crate::shell::io_err_text(&e));
             if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
         }
     }
 }
 
-fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io) -> i32 {
+fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io, ctx: Option<&str>) -> i32 {
     let Some(name) = argv.first().map(String::as_str) else {
         return 0;
     };
@@ -418,22 +433,21 @@ fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io) ->
         }
         _ => {}
     }
-    let tz = crate::applets::env_applet_ctx(name);
-    let r = crate::fast::try_run_stateless(argv, cwd, tz.as_deref(), child_io)
+    let r = crate::fast::try_run_stateless(argv, cwd, ctx, child_io)
         .unwrap_or_else(|| run_cmd_xargs(argv));
     crate::shell::flush_out();
     r
 }
 
-pub fn run_inproc(args: Vec<String>, io: &crate::shell::Io, cwd: PathBuf) -> i32 {
-    run_impl(args, Some((io, &cwd)))
+pub fn run_inproc(args: Vec<String>, io: &crate::shell::Io, cwd: PathBuf, ctx: Option<&str>) -> i32 {
+    run_impl(args, Some((io, &cwd)), ctx)
 }
 
 pub fn main(args: Vec<String>) -> i32 {
-    run_impl(args, None)
+    run_impl(args, None, None)
 }
 
-fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i32 {
+fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: Option<&str>) -> i32 {
     let write_err = |msg: &str| {
         if let Some((io, _)) = inproc {
             io.err(msg);
@@ -661,15 +675,17 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
                 return 1;
             }
         }
-    } else if let Some((io, _)) = inproc {
-        let mut buf = vec![];
-        if let Some(ref f) = io.fds[0] {
-            let _ = (&**f).read_to_end(&mut buf);
-        }
-        buf
     } else {
         let mut buf = vec![];
-        let _ = std::io::stdin().read_to_end(&mut buf);
+        let read = match inproc {
+            Some((io, _)) => io.fds[0].as_deref().ok_or(std::io::ErrorKind::NotConnected.into())
+                .and_then(|mut f| f.read_to_end(&mut buf)),
+            None => std::io::stdin().read_to_end(&mut buf),
+        };
+        if let Err(e) = read {
+            write_err(&format!("xargs: standard input: {}", crate::shell::io_err_text(&e)));
+            return 1;
+        }
         buf
     };
     let child_io: Option<(crate::shell::Io, &Path)> = inproc.map(|(io, cwd)| {
@@ -688,7 +704,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
     let parallel = maxp != 1;
     let exec_argv = |argv: &[String]| -> i32 {
         match &child_io {
-            Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio),
+            Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
             None => run_cmd_xargs(argv),
         }
     };
@@ -754,7 +770,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
                         write_err_ref(&argv.join(" "));
                     }
                     let r = match child_io_ref {
-                        Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio),
+                        Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
                         None => run_cmd_xargs(argv),
                     };
                     if r == 127 || r == 126 {
@@ -856,7 +872,8 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
         write_err("xargs: argument line too long");
         return 1;
     }
-    let items: Vec<String> = match delim {
+    let mut bad_quote = None;
+    let mut items: Vec<String> = match delim {
         Some(d) => {
             let mut v: Vec<String> = input.split(d).map(|s| s.to_string()).collect();
             if v.last().map_or(false, |s| s.is_empty()) {
@@ -909,7 +926,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
                     while li < lines.len() && line_cnt < l {
                         let (parsed, hit_eof) = match split_default(&lines[li], eof_str.as_deref()) {
                             Ok(v) => v,
-                            Err(qc) => {
+                            Err((qc, _)) => {
                                 if line_cnt > 0 {
                                     dispatch(&mut queued, argv, &mut st);
                                 }
@@ -978,11 +995,24 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
             }
             match split_default(&input, eof_str.as_deref()) {
                 Ok((v, _)) => v,
-                Err(qc) => return quote_err(qc),
+                Err((qc, mut v)) => {
+                    // Only complete -n batches would already have been dispatched.
+                    let n = maxn.unwrap_or(usize::MAX).max(1);
+                    v.truncate(v.len() / n * n);
+                    bad_quote = Some(qc);
+                    v
+                }
             }
         }
     };
+    if delim != Some('\0') && input.as_bytes().contains(&0) {
+        write_err("xargs: WARNING: a NUL character occurred in the input; use -0");
+        for item in &mut items {
+            if let Some(n) = item.find('\0') { item.truncate(n); }
+        }
+    }
     if items.is_empty() {
+        if let Some(qc) = bad_quote { return quote_err(qc); }
         if !noempty {
             dispatch(&mut queued, cmd.clone(), &mut st);
         }
@@ -1018,5 +1048,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>) -> i3
             break;
         }
     }
-    finish(queued, &mut st)
+    let code = finish(queued, &mut st);
+    if let Some(qc) = bad_quote { return quote_err(qc); }
+    code
 }

@@ -170,9 +170,13 @@ impl Table {
         let mut entry = self.list.remove(i);
         let result = (entry.pid, entry.finish());
         if matches!(entry.kind, Kind::Inherited) { return result; }
-        if self.done.len() == 4096 { self.done.remove(0); }
-        self.done.push(result);
+        self.remember(result.0, result.1);
         result
+    }
+
+    pub fn remember(&mut self, pid: u32, status: i32) {
+        if self.done.len() == 4096 { self.done.remove(0); }
+        self.done.push((pid, status));
     }
 
     pub fn completed(&self, spec: &str) -> Option<(u32, i32)> {

@@ -112,7 +112,7 @@ fn skip_cmp_in(f: &mut std::fs::File, skip: u64) -> std::io::Result<()> {
     if skip == 0 {
         return Ok(());
     }
-    if f.metadata().is_ok_and(|m| m.is_file()) {
+    if crate::builtins::is_seekable_file(f) {
         f.seek(std::io::SeekFrom::Current(skip as i64))?;
         return Ok(());
     }
@@ -328,6 +328,19 @@ pub fn cmp_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         err_io(io, "cmp", &n2, &e);
         return 2;
     }
+    if silent {
+        // Different remaining lengths settle a silent comparison without
+        // reading either file. A pipe has no usable length.
+        let remaining = |f: &mut std::fs::File| -> Option<u64> {
+            use std::io::Seek;
+            if !crate::builtins::is_seekable_file(f) { return None; }
+            let len = f.metadata().ok()?.len();
+            Some(len.saturating_sub(f.stream_position().ok()?).min(limit.unwrap_or(u64::MAX)))
+        };
+        if let (Some(a), Some(b)) = (remaining(&mut i1), remaining(&mut i2)) {
+            if a != b { return 1; }
+        }
+    }
     cmp_readers(&mut i1, &mut i2, &n1, &n2, silent, verbose, bytes, limit, c_locale, io)
 }
 
@@ -364,23 +377,23 @@ fn cmp_readers(
     let mut out = String::new();
     let (mut byte, mut line) = (0u64, 1u64);
     let mut differ = false;
-    let (mut b1, mut b2) = (vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]);
+    let cap = if cfg!(windows) { 64 * 1024 } else { 128 * 1024 };
+    let (mut b1, mut b2) = (vec![0u8; cap], vec![0u8; cap]);
     let (mut p1, mut l1, mut p2, mut l2) = (0usize, 0usize, 0usize, 0usize);
     let mut last = 0u8;
     loop {
-        if limit.is_some_and(|m| byte >= m) {
-            break;
-        }
+        let want = (limit.unwrap_or(u64::MAX) - byte).min(cap as u64) as usize;
+        if want == 0 { break; }
         if p1 == l1 {
             p1 = 0;
-            l1 = match r1.read(&mut b1) {
+            l1 = match r1.read(&mut b1[..want]) {
                 Ok(n) => n,
                 Err(e) => { err_io(io, "cmp", n1, &e); return 2; }
             };
         }
         if p2 == l2 {
             p2 = 0;
-            l2 = match r2.read(&mut b2) {
+            l2 = match r2.read(&mut b2[..want]) {
                 Ok(n) => n,
                 Err(e) => { err_io(io, "cmp", n2, &e); return 2; }
             };
@@ -407,10 +420,7 @@ fn cmp_readers(
             }
             return 1;
         }
-        let mut take = (l1 - p1).min(l2 - p2);
-        if let Some(m) = limit {
-            take = take.min((m - byte) as usize);
-        }
+        let take = (l1 - p1).min(l2 - p2);
         let s1 = &b1[p1..p1 + take];
         let s2 = &b2[p2..p2 + take];
         if s1 == s2 {

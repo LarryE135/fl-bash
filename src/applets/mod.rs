@@ -106,6 +106,66 @@ pub fn err_io(io: &crate::shell::Io, cmd: &str, path: &str, e: &std::io::Error) 
 }
 
 #[cold]
+pub(super) fn output_error(io: &crate::shell::Io, cmd: &str, e: &std::io::Error, code: i32) -> i32 {
+    if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
+        return 141;
+    }
+    err_io(io, cmd, "write error", e);
+    code
+}
+
+// Some streaming paths can only report "stop writing". Preserve the first
+// actual error below the buffer, including failures of a direct large write.
+pub(super) struct CheckedOutput<'a> {
+    file: &'a std::fs::File,
+    error: Option<std::io::Error>,
+}
+
+impl<'a> CheckedOutput<'a> {
+    pub fn new(file: &'a std::fs::File) -> Self {
+        Self { file, error: None }
+    }
+
+    pub fn finish(out: &mut std::io::BufWriter<Self>, io: &crate::shell::Io, cmd: &str, status: i32, flush_code: i32) -> i32 {
+        // grep and awk report an error during processing as 2. At normal
+        // shutdown gawk reports 1 for a failure flushing its last buffer.
+        if let Some(e) = &out.get_ref().error {
+            return output_error(io, cmd, e, 2);
+        }
+        if let Err(e) = std::io::Write::flush(out) {
+            return output_error(io, cmd, out.get_ref().error.as_ref().unwrap_or(&e), flush_code);
+        }
+        status
+    }
+
+    fn record<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        result.map_err(|e| {
+            let kind = e.kind();
+            if kind != std::io::ErrorKind::Interrupted && self.error.is_none() {
+                self.error = Some(e);
+            }
+            kind.into()
+        })
+    }
+}
+
+impl std::io::Write for CheckedOutput<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(e) = &self.error { return Err(e.kind().into()); }
+        let result = self.file.write(buf);
+        self.record(match result {
+            Ok(0) if !buf.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
+            other => other,
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let result = self.file.flush();
+        self.record(result)
+    }
+}
+
+#[cold]
 #[inline(never)]
 pub fn err_msg(io: &crate::shell::Io, cmd: &str, msg: &str) {
     io.errf(format_args!("{}: {}\n", cmd, msg));
@@ -178,7 +238,9 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
             (false, None) => None,
             (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
         }
-    } else if matches!(name, "sed" | "expr" | "cut" | "nl" | "expand" | "join" | "cmp") && text::is_c_locale_env() {
+    } else if name == "cut" {
+        text::byte_offsets_locale(env_locale_cat("LC_CTYPE").as_deref()).then(|| "C".into())
+    } else if matches!(name, "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if name == "ls" {
         let p = std::env::var_os("POSIXLY_CORRECT").is_some();
@@ -199,11 +261,12 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
 }
 
 /// Entry point in the applet process. `args[0]` is the applet name.
-pub fn run(args: Vec<String>) -> i32 {
+pub fn run(args: Vec<String>, extra_fds: Option<&str>) -> i32 {
     let name = args[0].as_str();
-    let io = crate::shell::Io::from_std();
+    let mut io = crate::shell::Io::from_std();
+    if name == "env" { io.adopt_inherited_extra_fds(extra_fds); }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let tz = env_applet_ctx(name);
+    let tz = env_applet_ctx(xargs::context_name(&args));
     if let Some(code) = crate::fast::try_run_stateless(&args, &cwd, tz.as_deref(), &io) {
         return code;
     }

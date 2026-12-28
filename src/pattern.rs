@@ -124,6 +124,17 @@ fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool, extglob: bool
     (toks, i)
 }
 
+/// File utilities use fnmatch without Bash extended globs or its extra classes.
+pub fn compile_fnmatch(s: &str) -> Pattern {
+    let mut p = compile_str_ext(s, false);
+    for tok in &mut p.toks {
+        if let P::Class(_, items) = tok {
+            items.retain(|i| !matches!(i, ClassItem::Named(n) if matches!(n.as_str(), "ascii" | "word")));
+        }
+    }
+    p
+}
+
 pub fn compile_str(s: &str) -> Pattern {
     compile_str_ext(s, true)
 }
@@ -248,6 +259,29 @@ impl Pattern {
         }
         let v: Vec<char> = s.chars().collect();
         self.match_chars(&v)
+    }
+
+    // C locale wildcards consume bytes. Keep multibyte literals intact by
+    // expanding their UTF-8 bytes on the pattern side as well.
+    pub fn matches_bytes(&self, s: &str) -> bool {
+        let raw = crate::shell::decode_raw_bytes(s);
+        let mut pat = self.clone();
+        pat.c_locale = true;
+        if self.toks.iter().any(|p| matches!(p, P::Lit(c) if !c.is_ascii())) {
+            pat.toks.clear();
+            for tok in &self.toks {
+                if let P::Lit(c) = tok {
+                    pat.toks.extend(c.encode_utf8(&mut [0; 4]).bytes().map(|b| P::Lit(b as char)));
+                } else {
+                    pat.toks.push(tok.clone());
+                }
+            }
+        }
+        if pat.has_ext() {
+            pat.match_chars(&raw.iter().map(|&b| b as char).collect::<Vec<_>>())
+        } else {
+            pat.match_ascii_bytes(&raw)
+        }
     }
 
     fn match_ascii_bytes(&self, s: &[u8]) -> bool {

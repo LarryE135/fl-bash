@@ -370,8 +370,22 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     return 2;
                 }
             }
+        } else if a == "--exclude-from" || a.starts_with("--exclude-from=") {
+            o.raw_opts.push(a.clone());
+            let path = if let Some(v) = a.strip_prefix("--exclude-from=") {
+                v
+            } else {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    crate::applets::err_opt_arg(io, "diff", a);
+                    return 2;
+                };
+                o.raw_opts.push(v.clone());
+                v
+            };
+            if !load_excludes(&mut o, path, io, &cwd) { return 2; }
         } else if let Some(pat) = a.strip_prefix("--exclude=") {
-            o.excludes.push(crate::pattern::compile_str(pat));
+            o.excludes.push(crate::pattern::compile_fnmatch(pat));
             o.raw_opts.push(a.clone());
         } else if a == "-x" || a == "--exclude" {
             i += 1;
@@ -379,11 +393,11 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 crate::applets::err_opt_arg(io, "diff", a);
                 return 2;
             };
-            o.excludes.push(crate::pattern::compile_str(v));
+            o.excludes.push(crate::pattern::compile_fnmatch(v));
             o.raw_opts.push(a.clone());
             o.raw_opts.push(v.clone());
         } else if a.starts_with("-x") && a.len() > 2 {
-            o.excludes.push(crate::pattern::compile_str(&a[2..]));
+            o.excludes.push(crate::pattern::compile_fnmatch(&a[2..]));
             o.raw_opts.push(a.clone());
         } else if let Some(sf) = a.strip_prefix("--starting-file=") {
             o.starting_file = Some(sf.to_string());
@@ -449,7 +463,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     'E' => o.ignore_tab_expansion = true,
                     'Z' => o.ignore_trailing_space = true,
                     'p' => { o.show_c_func = true; show_func_pat = None; }
-                    'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'S' => {
+                    'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'X' | 'S' => {
                         o.raw_opts.push(a.clone());
                         pushed_raw = true;
                         let val: String = if k + 1 < bs.len() {
@@ -491,7 +505,8 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                             'L' => o.labels.push(val),
                             'I' => ignore_re_pats.push(val),
                             'F' => { o.show_c_func = false; show_func_pat = Some(val); }
-                            'x' => o.excludes.push(crate::pattern::compile_str(&val)),
+                            'x' => o.excludes.push(crate::pattern::compile_fnmatch(&val)),
+                            'X' => if !load_excludes(&mut o, &val, io, &cwd) { return 2; },
                             'S' => o.starting_file = Some(val),
                             _ => {}
                         }
@@ -546,9 +561,10 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let mut out: Vec<u8> = Vec::new();
     let st = diff_paths(&files[0], &files[1], &o, io, &cwd, &mut out, true);
     if !out.is_empty() {
-        if let Some(mut f) = io.fds[1].as_deref() {
-            let _ = f.write_all(&out);
-            let _ = f.flush();
+        let result = io.fds[1].as_deref().ok_or(std::io::ErrorKind::NotConnected.into())
+            .and_then(|mut f| f.write_all(&out).and_then(|_| f.flush()));
+        if let Err(e) = result {
+            return super::output_error(io, "diff", &e, 2);
         }
     }
     st
@@ -593,19 +609,23 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         || o.ignore_blank
         || !o.ignore_re.is_empty();
     if o.brief && o.ignore_re.is_empty() {
-        if !has_norm {
-            if let Some(rc) = brief_files_fast(&a, &b, o, io, cwd, out) {
-                if rc == 0 && o.report_identical {
-                    let _ = writeln!(out, "Files {} and {} are identical", a, b);
+        let rc = brief_compare(&a, &b, o, io, cwd, has_norm);
+        if rc == 1 {
+            // GNU diff consumes redirected regular stdin even after an early
+            // mismatch. A later read error takes precedence. Never drain a pipe.
+            if is_dev_stdin(&a) || is_dev_stdin(&b) {
+                if let Some(mut f) = io.fds[0].as_deref().filter(|f| crate::builtins::is_seekable_file(f)) {
+                    if let Err(e) = std::io::copy(&mut f, &mut std::io::sink()) {
+                        super::err_io(io, "diff", if is_dev_stdin(&a) { &a } else { &b }, &e);
+                        return 2;
+                    }
                 }
-                return rc;
             }
-        } else if let Some(rc) = brief_norm_stream(&a, &b, o, io, cwd, out) {
-            if rc == 0 && o.report_identical {
-                let _ = writeln!(out, "Files {} and {} are identical", a, b);
-            }
-            return rc;
+            let _ = writeln!(out, "Files {} and {} differ", a, b);
+        } else if rc == 0 && o.report_identical {
+            let _ = writeln!(out, "Files {} and {} are identical", a, b);
         }
+        return rc;
     }
     let (ta, a_missing) = match read_input(&a, io, cwd) {
         Ok(t) => (t, false),
@@ -1254,24 +1274,27 @@ fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Optio
 }
 
 #[inline(never)]
-fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
+fn brief_compare(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, has_norm: bool) -> i32 {
     let (mut fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
         Ok(f) => { let miss = f.is_none() && !is_dev_stdin(a); (f, miss) }
         Err((_, e)) => {
             io.errf(format_args!("diff: {}: {}\n", a, e));
-            return Some(2);
+            return 2;
         }
     };
-    let (mut fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(b); (f, miss) }
+    let mut fb = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
+        Ok(f) => f,
         Err((_, e)) => {
             if a_miss {
                 io.errf(format_args!("diff: {}: No such file or directory\n", a));
             }
             io.errf(format_args!("diff: {}: {}\n", b, e));
-            return Some(2);
+            return 2;
         }
     };
+    if has_norm {
+        return brief_norm_stream(a, b, o, io, fa, fb);
+    }
     let read_chunk = |opt: &mut Option<std::fs::File>, buf: &mut [u8]| -> Result<usize, std::io::Error> {
         let Some(f) = opt.as_mut() else { return Ok(0); };
         let mut got = 0;
@@ -1292,47 +1315,29 @@ fn brief_files_fast(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut V
             Ok(n) => n,
             Err(e) => {
                 io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e)));
-                return Some(2);
+                return 2;
             }
         };
         let nb = match read_chunk(&mut fb, &mut bb) {
             Ok(n) => n,
             Err(e) => {
                 io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e)));
-                return Some(2);
+                return 2;
             }
         };
         if na != nb || ba[..na] != bb[..nb] {
-            let _ = writeln!(out, "Files {} and {} differ", a, b);
-            return Some(1);
+            return 1;
         }
         if na == 0 {
-            return Some(0);
+            return 0;
         }
     }
 }
 
 /// Streaming constant-memory `diff -q` when line-normalization flags (`-i`/`-b`/`-w`/`-B`/`--strip-trailing-cr`) are active.
 #[inline(never)]
-fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>) -> Option<i32> {
+fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, fa: Option<std::fs::File>, fb: Option<std::fs::File>) -> i32 {
     use std::io::BufRead;
-    let (fa, a_miss) = match open_brief_side(a, o.new_file, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(a); (f, miss) }
-        Err((_, e)) => {
-            io.errf(format_args!("diff: {}: {}\n", a, e));
-            return Some(2);
-        }
-    };
-    let (fb, _b_miss) = match open_brief_side(b, o.new_file && !a_miss, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(b); (f, miss) }
-        Err((_, e)) => {
-            if a_miss {
-                io.errf(format_args!("diff: {}: No such file or directory\n", a));
-            }
-            io.errf(format_args!("diff: {}: {}\n", b, e));
-            return Some(2);
-        }
-    };
     let mut ra = fa.map(|f| std::io::BufReader::with_capacity(64 * 1024, f));
     let mut rb = fb.map(|f| std::io::BufReader::with_capacity(64 * 1024, f));
     if !o.text {
@@ -1356,13 +1361,12 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut 
                 Ok(got)
             };
             loop {
-                let na = match read_r(&mut ra, &mut ba) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return Some(2); } };
-                let nb = match read_r(&mut rb, &mut bb) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return Some(2); } };
+                let na = match read_r(&mut ra, &mut ba) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return 2; } };
+                let nb = match read_r(&mut rb, &mut bb) { Ok(n) => n, Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return 2; } };
                 if na != nb || ba[..na] != bb[..nb] {
-                    let _ = writeln!(out, "Files {} and {} differ", a, b);
-                    return Some(1);
+                    return 1;
                 }
-                if na == 0 { return Some(0); }
+                if na == 0 { return 0; }
             }
         }
     }
@@ -1382,7 +1386,7 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut 
             } else {
                 true
             };
-            if o.strip_trailing_cr && raw.last() == Some(&b'\r') {
+            if !no_nl && o.strip_trailing_cr && raw.last() == Some(&b'\r') {
                 raw.pop();
             }
             if o.ignore_blank && is_blank_line(raw, ws_blank) {
@@ -1399,26 +1403,36 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut 
     loop {
         let la = match next_line(&mut ra, &mut raw_a, &mut norm_a) {
             Ok(v) => v,
-            Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return Some(2); }
+            Err(e) => { io.errf(format_args!("diff: {}: {}\n", a, crate::shell::io_err_text(&e))); return 2; }
         };
         let lb = match next_line(&mut rb, &mut raw_b, &mut norm_b) {
             Ok(v) => v,
-            Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return Some(2); }
+            Err(e) => { io.errf(format_args!("diff: {}: {}\n", b, crate::shell::io_err_text(&e))); return 2; }
         };
         match (la, lb) {
-            (None, None) => return Some(0),
+            (None, None) => return 0,
             (Some(na_nl), Some(nb_nl)) => {
                 let sa = if transform { norm_a.as_slice() } else { raw_a.as_slice() };
                 let sb = if transform { norm_b.as_slice() } else { raw_b.as_slice() };
-                if na_nl != nb_nl || sa != sb {
-                    let _ = writeln!(out, "Files {} and {} differ", a, b);
-                    return Some(1);
+                if (!ws_blank && na_nl != nb_nl) || sa != sb {
+                    return 1;
                 }
             }
-            _ => {
-                let _ = writeln!(out, "Files {} and {} differ", a, b);
-                return Some(1);
-            }
+            _ => return 1,
+        }
+    }
+}
+
+fn load_excludes(o: &mut Opts, path: &str, io: &Io, cwd: &Path) -> bool {
+    match read_input(path, io, cwd) {
+        Ok(input) => {
+            let text = crate::shell::encode_raw_bytes(&input);
+            o.excludes.extend(text.split_terminator('\n').map(crate::pattern::compile_fnmatch));
+            true
+        }
+        Err((_, msg)) => {
+            io.errf(format_args!("diff: {}: {}\n", path, msg));
+            false
         }
     }
 }
@@ -1428,7 +1442,7 @@ fn read_input(p: &str, io: &Io, cwd: &Path) -> Result<Vec<u8>, (bool, String)> {
         let mut v = vec![];
         if let Some(f) = io.fds[0].as_deref() {
             let mut f = f;
-            let _ = f.read_to_end(&mut v);
+            f.read_to_end(&mut v).map_err(|e| (false, crate::shell::io_err_text(&e)))?;
         }
         return Ok(v);
     }
@@ -1457,11 +1471,7 @@ fn split_lines<'a>(b: &'a [u8], strip_cr: bool) -> Vec<Line<'a>> {
         start = nl + 1;
     }
     if start < b.len() {
-        let mut s = &b[start..];
-        if strip_cr {
-            s = s.strip_suffix(b"\r").unwrap_or(s);
-        }
-        v.push(Line { text: s, no_nl: true });
+        v.push(Line { text: &b[start..], no_nl: true });
     }
     v
 }
@@ -1684,14 +1694,17 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     // Intern side A first; when interning side B, check the aligned line in A (tracking any
     // insertion/deletion offset) to skip hashing and L3 hash probes on identical lines (returns
     // the exact same interned ID).
+    // -b, -w and -Z ignore a missing newline for comparison only.
+    let check_nl = !(o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space);
     for (idx, l) in la.iter().enumerate() {
+        let no_nl = check_nl && l.no_nl;
         let bytes: &[u8] = if transform {
             normalize_into(l.text, o, &mut scratch);
             &scratch
         } else {
             l.text
         };
-        let h = hash_key(bytes, l.no_nl);
+        let h = hash_key(bytes, no_nl);
         let mut slot = (h as usize) & mask;
         loop {
             let cur = buckets[slot];
@@ -1700,10 +1713,10 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                 if transform {
                     let start = pool.len();
                     pool.extend_from_slice(bytes);
-                    entries.push((h, start, bytes.len(), l.no_nl, 2));
+                    entries.push((h, start, bytes.len(), no_nl, 2));
                     entry_first_a.push(idx as u32);
                 } else {
-                    entries.push((h, idx, 0, l.no_nl, 0));
+                    entries.push((h, idx, 0, no_nl, 0));
                 }
                 buckets[slot] = id;
                 ids_a.push(id);
@@ -1713,7 +1726,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                 break;
             }
             let (eh, es, el, eno, eside) = entries[cur as usize];
-            if eh == h && eno == l.no_nl {
+            if eh == h && eno == no_nl {
                 let existing: &[u8] = if eside == 0 { la[es].text } else { &pool[es..es + el] };
                 if existing == bytes {
                     ids_a.push(cur);
@@ -1725,11 +1738,12 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     }
     let mut shift: isize = 0;
     for (idx, l) in lb.iter().enumerate() {
+        let no_nl = check_nl && l.no_nl;
         let ai = idx as isize + shift;
         let aligned_a = if ai >= 0 && (ai as usize) < la.len() { Some(ai as usize) } else { None };
         if let Some(aidx) = aligned_a {
             let al = &la[aidx];
-            if al.no_nl == l.no_nl {
+            if !check_nl || al.no_nl == no_nl {
                 if al.text == l.text {
                     ids_b.push(ids_a[aidx]);
                     continue;
@@ -1753,7 +1767,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
             if let Some(aidx) = aligned_a {
                 let aid = ids_a[aidx];
                 let (_, es, el, eno, _) = entries[aid as usize];
-                if eno == l.no_nl && &pool[es..es + el] == scratch.as_slice() {
+                if eno == no_nl && &pool[es..es + el] == scratch.as_slice() {
                     ids_b.push(aid);
                     continue;
                 }
@@ -1762,7 +1776,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
         } else {
             l.text
         };
-        let h = hash_key(bytes, l.no_nl);
+        let h = hash_key(bytes, no_nl);
         let mut slot = (h as usize) & mask;
         loop {
             let cur = buckets[slot];
@@ -1771,10 +1785,10 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                 if transform {
                     let start = pool.len();
                     pool.extend_from_slice(bytes);
-                    entries.push((h, start, bytes.len(), l.no_nl, 3));
+                    entries.push((h, start, bytes.len(), no_nl, 3));
                     entry_first_a.push(u32::MAX);
                 } else {
-                    entries.push((h, idx, 0, l.no_nl, 1));
+                    entries.push((h, idx, 0, no_nl, 1));
                 }
                 buckets[slot] = id;
                 ids_b.push(id);
@@ -1784,7 +1798,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
                 break;
             }
             let (eh, es, el, eno, eside) = entries[cur as usize];
-            if eh == h && eno == l.no_nl {
+            if eh == h && eno == no_nl {
                 let existing: &[u8] = match eside {
                     0 => la[es].text,
                     1 => lb[es].text,

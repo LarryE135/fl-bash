@@ -389,8 +389,16 @@ impl Shell {
                     acc.push_str(text, true, false);
                 }
                 WordPart::DQ(inner) => {
-                    let only_at = matches!(inner.as_slice(), [WordPart::Param(pe)] if self.is_at_list(pe));
-                    if !only_at {
+                    // A sequence of empty @ expansions can disappear even with
+                    // an adjacent empty default for an unset parameter.
+                    let mut has_at = false;
+                    let only_lists = inner.iter().all(|p| match p {
+                        WordPart::Param(pe) if self.is_at_list(pe) => { has_at = true; true }
+                        WordPart::Param(pe) => matches!(&pe.op, ParamOp::Default(_, w)
+                            if w.parts.is_empty() && matches!(pe.sub, Subscript::None) && !self.is_set(&pe.name)),
+                        _ => false,
+                    });
+                    if !only_lists || !has_at {
                         acc.cur_q = true;
                     }
                     self.expand_parts(inner, true, acc, io)?;
@@ -483,9 +491,18 @@ impl Shell {
             let _um = crate::umask::scope(sub.umask);
             let mut io2 = io.clone();
             io2.fds[1] = Some(std::sync::Arc::new(f));
-            let _ = sub.run_program(prog, &mut io2);
+            let st = match sub.run_program(prog, &mut io2) {
+                Ok(s) | Err(Flow::Exit(s) | Flow::Return(s) | Flow::CmdAbort(s) | Flow::ArithAbort(s) | Flow::IntArith(s)) => s,
+                Err(_) => 0,
+            };
+            sub.status = st;
+            let st = sub.run_exit_trap(&mut io2).unwrap_or(st);
             crate::shell::flush_out();
             sub.finish_procsub_jobs(&mut io2);
+            // File-backed <(...) has already finished, but its status is
+            // still observable through $! and wait just like a pipe job.
+            self.last_bg = Some(sub.bashpid);
+            self.jobs.remember(sub.bashpid, st);
         } else {
             drop(f);
             crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.clone(), io.clone());
@@ -667,7 +684,7 @@ impl Shell {
             argv.push(cmd.to_string());
             argv.extend(args);
             let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
-            let ctx = crate::fast::applet_ctx(self, cmd, &[]);
+            let ctx = crate::fast::applet_ctx(self, crate::applets::xargs::context_name(&argv), &[]);
             let st_opt = crate::fast::try_run_stateless(&argv, &self.cwd, ctx.as_deref(), &io2);
             crate::shell::flush_out();
             crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
@@ -902,7 +919,7 @@ impl Shell {
         argv.push(cmd1.to_string());
         argv.extend(args1);
         let broken = crate::shell::PIPE_BROKEN.with(|b| b.replace(false));
-        let ctx = crate::fast::applet_ctx(self, cmd1, &[]);
+        let ctx = crate::fast::applet_ctx(self, crate::applets::xargs::context_name(&argv), &[]);
         let st_opt = crate::fast::try_run_stateless(&argv, &self.cwd, ctx.as_deref(), &io2);
         crate::shell::flush_out();
         crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
@@ -1402,7 +1419,7 @@ impl Shell {
                 match &pe.op {
                     ParamOp::Default(..) => {
                         if missing {
-                            if dq && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
+                            if dq && !w.parts.is_empty() && !matches!(w.parts.as_slice(), [WordPart::Param(p)] if self.is_at_list(p)) {
                                 acc.cur_q = true;
                             }
                             let prev = acc.split_lit;
@@ -1422,6 +1439,9 @@ impl Shell {
                             let r = self.expand_parts(&w.parts, dq, acc, io);
                             acc.split_lit = prev;
                             return r;
+                        }
+                        if dq && matches!(&val, PVal::List(l, _) if l.len() == 1) {
+                            acc.cur_q = true;
                         }
                         return Ok(());
                     }
@@ -1537,6 +1557,12 @@ impl Shell {
                             None => iter.collect(),
                         }
                     };
+                    if !dq && star != 0 && !self.ifs_str().is_empty() && acc.fast.is_none() {
+                        let mut tmp = [0; 4];
+                        let sep = self.ifs_str().chars().next().unwrap().encode_utf8(&mut tmp);
+                        acc.push_str(&sl.join(sep), false, true);
+                        return Ok(());
+                    }
                     PVal::List(sl, star)
                 } else {
                     let mut out = vec![];
@@ -1847,7 +1873,7 @@ impl Shell {
         acc.push_str_list(&joined);
     }
 
-    fn shell_is_c_locale(&self) -> bool {
+    pub(crate) fn shell_is_c_locale(&self) -> bool {
         for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
             if let Some(v) = self.get_str(k) {
                 if !v.is_empty() {
@@ -2272,7 +2298,6 @@ impl Shell {
         let mut results: Vec<String> = vec![if absolute { "/".to_string() } else { String::new() }];
         let start = if absolute { 1 } else { 0 };
         let ncomp = comps.len();
-        let globignore_set = self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty());
         let mut ci = start;
         while ci < ncomp {
             let comp = decode_comp(&comps[ci]);
@@ -2303,7 +2328,7 @@ impl Shell {
                     let mut np = pattern::compile_ext(&nc, extglob);
                     np.nocase = self.opts.nocaseglob;
                     np.c_locale = c_locale;
-                    let dot_ok_next = nc.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob || globignore_set;
+                    let dot_ok_next = nc.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob;
                     Some((np, dot_ok_next))
                 } else {
                     None
@@ -2332,10 +2357,9 @@ impl Shell {
                         continue;
                     }
                     if let Some((ref np, dot_ok_next)) = fused_next {
-                        let dot_dir = self.opts.dotglob || globignore_set;
+                        let dot_dir = self.opts.dotglob;
                         let mut visited: Vec<std::path::PathBuf> = Vec::new();
                         let mut stack = vec![(base.clone(), root_native, 0usize)];
-                        let mut sym_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
                         while let Some((d, d_native, depth)) = stack.pop() {
                             if depth >= 256 {
                                 continue;
@@ -2356,8 +2380,7 @@ impl Shell {
                                     continue;
                                 }
                                 let ft = entry.file_type().ok();
-                                let is_sym = ft.as_ref().is_some_and(|t| t.is_symlink());
-                                let is_real_dir = ft.as_ref().is_some_and(|t| t.is_dir() && !t.is_symlink());
+                                let is_real_dir = ft.is_some_and(|t| globstar_directory(&entry, t));
                                 if match_leaf {
                                     next.push(join_glob(&d, &escape_disk_name(&name)));
                                 }
@@ -2381,26 +2404,6 @@ impl Shell {
                                         if ok_rec {
                                             stack.push((join_glob(&d, &name), child_native, depth + 1));
                                         }
-                                    } else if is_sym {
-                                        let child_native = d_native.join(&os_name);
-                                        if child_native.is_dir() {
-                                            // Bash 5.2+: `**` includes symlink-to-dir itself (so `**/PAT`
-                                            // scans 1 level inside it), without recursing deeper through symlinks.
-                                            sym_dirs.push((join_glob(&d, &name), child_native));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        for (sd, sd_native) in sym_dirs {
-                            if let Ok(rd) = std::fs::read_dir(&sd_native) {
-                                for entry in rd.flatten() {
-                                    let name = entry.file_name().to_string_lossy().into_owned();
-                                    if name == "." || name == ".." || (name.starts_with('.') && !dot_ok_next) {
-                                        continue;
-                                    }
-                                    if np.matches(&name) {
-                                        next.push(join_glob(&sd, &escape_disk_name(&name)));
                                     }
                                 }
                             }
@@ -2423,12 +2426,11 @@ impl Shell {
                         for entry in rd.flatten() {
                             let os_name = entry.file_name();
                             let name = os_name.to_string_lossy();
-                            if name == "." || name == ".." || (name.starts_with('.') && !(self.opts.dotglob || globignore_set)) {
+                            if name == "." || name == ".." || (name.starts_with('.') && !self.opts.dotglob) {
                                 continue;
                             }
                             let ft = entry.file_type().ok();
-                            let is_sym = ft.as_ref().is_some_and(|t| t.is_symlink());
-                            let is_real_dir = ft.as_ref().is_some_and(|t| t.is_dir() && !t.is_symlink());
+                            let is_real_dir = ft.is_some_and(|t| globstar_directory(&entry, t));
                             if is_real_dir {
                                 let full = join_glob(&d, &name);
                                 acc.push(full.clone());
@@ -2450,14 +2452,6 @@ impl Shell {
                                 if ok_recurse {
                                     stack.push((full, child_native, depth + 1));
                                 }
-                            } else if is_sym {
-                                let child_native = d_native.join(&os_name);
-                                if child_native.is_dir() {
-                                    // Bash 5.2+: globstar `**` does NOT descend through symbolic links to directories.
-                                    acc.push(join_glob(&d, &name));
-                                } else if last {
-                                    acc.push(join_glob(&d, &name));
-                                }
                             } else if last {
                                 acc.push(join_glob(&d, &name));
                             }
@@ -2468,11 +2462,11 @@ impl Shell {
                     continue;
                 }
                 let explicit_dot = comp.first().map_or(false, |x| x.0 == '.');
-                let dot_ok = explicit_dot || self.opts.dotglob || globignore_set;
+                let dot_ok = explicit_dot || self.opts.dotglob;
                 let dir_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                 if let Ok(rd) = std::fs::read_dir(&dir_native) {
                     let mut matched: Vec<String> = Vec::new();
-                    if explicit_dot && !self.opts.globskipdots() && !globignore_set {
+                    if explicit_dot && !self.opts.globskipdots() && !self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty()) {
                         for dot_entry in [".", ".."] {
                             if p.matches(dot_entry) {
                                 matched.push(join_glob(base, dot_entry));
@@ -2550,6 +2544,19 @@ fn indirect_shown(pe: &ParamExp) -> String {
         Subscript::Index(_) => s.push_str("[...]"),
     }
     s
+}
+
+// A globstar may match a link itself, but implicit traversal must not
+// reach its target. Windows junctions are reparse points, not symlinks.
+fn globstar_directory(_entry: &std::fs::DirEntry, ty: std::fs::FileType) -> bool {
+    if !ty.is_dir() || ty.is_symlink() { return false; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return _entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0);
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 fn join_glob(base: &str, name: &str) -> String {
@@ -3056,6 +3063,9 @@ fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]
         let has_field = i > start || x.empty_before;
         if has_field || (!ws && !after_ws) {
             out.push(&f[start..i]);
+        } else if !ws && after_ws && !x.c.is_ascii() {
+            // Bash consumes only the first byte after IFS whitespace.
+            for _ in 1..x.c.len_utf8() { out.push(&f[i..i]); }
         }
         // Adjacent IFS whitespace and a non-whitespace separator count as
         // one delimiter. Two non-whitespace separators yield an empty field.

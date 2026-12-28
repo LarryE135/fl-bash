@@ -12410,6 +12410,17 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
     run_core(&args, io, cwd, env_override, None, None)
 }
 
+fn stdin_data(io: &Io) -> Result<Vec<u8>, i32> {
+    let mut data = Vec::new();
+    if let Some(mut h) = io.fds[0].as_deref() {
+        h.read_to_end(&mut data).map_err(|e| {
+            crate::applets::err_io(io, "jq", "<stdin>", &e);
+            2
+        })?;
+    }
+    Ok(data)
+}
+
 fn is_dev_stdin(p: &str) -> bool {
     matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
 }
@@ -12555,11 +12566,7 @@ fn run_core(
                     if let Some(mi) = mem_in {
                         mi.to_vec()
                     } else {
-                        let mut d = Vec::new();
-                        if let Some(mut h) = io.fds[0].as_deref() {
-                            let _ = h.read_to_end(&mut d);
-                        }
-                        d
+                        match stdin_data(io) { Ok(d) => d, Err(st) => return st }
                     }
                 } else {
                     let p = crate::path::resolve(&cwd, fname);
@@ -12606,11 +12613,7 @@ fn run_core(
                 let fname = &args[i + 1];
                 i += 2;
                 let data = if matches!(fname.as_str(), "/dev/stdin" | "/dev/fd/0") {
-                    let mut d = Vec::new();
-                    if let Some(mut h) = io.fds[0].as_deref() {
-                        let _ = h.read_to_end(&mut d);
-                    }
-                    d
+                    match stdin_data(io) { Ok(d) => d, Err(st) => return st }
                 } else {
                     let p = crate::path::resolve(&cwd, fname);
                     match std::fs::read(&p) {
@@ -12714,11 +12717,7 @@ fn run_core(
                                 if let Some(mi) = mem_in {
                                     mi.to_vec()
                                 } else {
-                                    let mut d = Vec::new();
-                                    if let Some(mut h) = io.fds[0].as_deref() {
-                                        let _ = h.read_to_end(&mut d);
-                                    }
-                                    d
+                                    match stdin_data(io) { Ok(d) => d, Err(st) => return st }
                                 }
                             } else {
                                 let p = crate::path::resolve(&cwd, fname);
@@ -15524,11 +15523,10 @@ fn run_core(
                 if let Some(mi) = mem_in {
                     mi
                 } else {
-                    let mut d = vec![];
-                    if let Some(mut h) = io.fds[0].as_deref() {
-                        let _ = h.read_to_end(&mut d);
-                    }
-                    owned_data = d;
+                    owned_data = match stdin_data(io) {
+                        Ok(d) => d,
+                        Err(_) => { open_err = true; continue; }
+                    };
                     &owned_data
                 }
             } else {
@@ -15754,11 +15752,10 @@ fn run_core(
                 if let Some(mi) = mem_in {
                     (disp, mi)
                 } else {
-                    let mut d = vec![];
-                    if let Some(mut h) = io.fds[0].as_deref() {
-                        let _ = h.read_to_end(&mut d);
-                    }
-                    owned_data = d;
+                    owned_data = match stdin_data(io) {
+                        Ok(d) => d,
+                        Err(_) => { open_err = true; continue; }
+                    };
                     (disp, &owned_data)
                 }
             } else {
@@ -18196,18 +18193,18 @@ fn run_core(
     if let Some(hc) = halt_code {
         if let Some(dst) = mem_out.as_deref_mut() {
             *dst = out.into_bytes();
-        } else if !out.is_empty() {
-            let _ = io.write(1, out.as_bytes());
+        } else if !out.is_empty() && !io.write(1, out.as_bytes()) {
+            return output_failure(io);
         }
         return hc;
     }
     if broken {
-        return 141;
+        return output_failure(io);
     }
     if let Some(dst) = mem_out.as_deref_mut() {
         *dst = out.into_bytes();
     } else if !out.is_empty() && !io.write(1, out.as_bytes()) {
-        return 141;
+        return output_failure(io);
     }
     if parse_failed || last_err {
         return 5;
@@ -18223,6 +18220,13 @@ fn run_core(
         };
     }
     0
+}
+
+#[cold]
+fn output_failure(io: &Io) -> i32 {
+    if crate::shell::PIPE_BROKEN.with(|b| b.get()) { return 141; }
+    io.err("jq: write error on standard output\n");
+    2
 }
 
 /// Write pending stdout before an error message, so the two interleave like jq's.

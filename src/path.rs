@@ -287,12 +287,8 @@ pub fn to_posix(p: &Path) -> String {
 
 #[cfg(windows)]
 fn has_win_trailing_space_or_dot(p: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     p.components().any(|c| match c {
-        std::path::Component::Normal(s) => s
-            .encode_wide()
-            .last()
-            .is_some_and(|u| u == b' ' as u16 || u == b'.' as u16),
+        std::path::Component::Normal(s) => matches!(s.as_encoded_bytes().last(), Some(b' ' | b'.')),
         _ => false,
     })
 }
@@ -352,7 +348,69 @@ pub fn win_verbatim_if_trailing(p: PathBuf) -> PathBuf {
     p
 }
 
+// Win32 collapses ".." and a final "." before it asks the filesystem. For
+// file I/O each prefix must be a directory, and junctions must be followed
+// before stepping up. Do no extra I/O for ordinary names.
+#[cfg(windows)]
+#[inline(never)]
+fn resolve_win_dots(cwd: &Path, n: &str, final_dot: bool) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(n);
+    let mut cur = cwd.to_path_buf();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur = win_verbatim_if_trailing(cur);
+                if !cur.is_dir() {
+                    return None;
+                }
+                cur = std::fs::canonicalize(cur).ok()?;
+                cur.pop();
+            }
+            _ => cur.push(part.as_os_str()),
+        }
+    }
+    let mut out = win_verbatim_if_trailing(cur);
+    if final_dot {
+        if !out.is_dir() {
+            return None;
+        }
+        if out.is_symlink() {
+            out = std::fs::canonicalize(out).ok()?;
+        }
+    }
+    if n.ends_with(['/', '\\']) {
+        out.push("");
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+const INVALID_PREFIX: &str = "\0";
+
+pub fn invalid_prefix(p: &Path) -> bool {
+    #[cfg(windows)]
+    { p.as_os_str() == INVALID_PREFIX }
+    #[cfg(not(windows))]
+    { let _ = p; false }
+}
+
 fn resolve_native(cwd: &Path, n: &str) -> PathBuf {
+    #[cfg(windows)]
+    if n.as_bytes().contains(&b'.') {
+        let trimmed = n.trim_end_matches(['/', '\\']);
+        let final_dot = trimmed.ends_with("/.") || trimmed.ends_with(r"\.");
+        if final_dot || (n.contains("..") && n.split(['/', '\\']).any(|c| c == "..")) {
+            // Preserve failure even if a caller appends a child name. An empty
+            // PathBuf would make that child relative to the process directory.
+            return resolve_win_dots(cwd, n, final_dot).unwrap_or_else(|| PathBuf::from(INVALID_PREFIX));
+        }
+    }
+    join_native(cwd, n)
+}
+
+fn join_native(cwd: &Path, n: &str) -> PathBuf {
     // POSIX 4.13: an empty pathname shall never resolve to `cwd`; return an empty PathBuf
     // so filesystem syscalls consistently fail with ENOENT (`No such file or directory`).
     if n.is_empty() {
@@ -428,6 +486,14 @@ pub fn resolve(cwd: &Path, s: &str) -> PathBuf {
     }
     let n = to_native(s);
     resolve_native(cwd, &n)
+}
+
+/// Logical cd and realpath interpret "." and ".." themselves.
+pub fn resolve_lexical(cwd: &Path, s: &str) -> PathBuf {
+    if IS_WIN && s.contains('.') {
+        return join_native(cwd, &to_native(s));
+    }
+    resolve(cwd, s)
 }
 
 fn looks_posix_path(s: &str) -> bool {

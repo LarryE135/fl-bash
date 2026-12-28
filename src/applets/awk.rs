@@ -2784,7 +2784,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
     let pre = awk_expand_num_escapes(src);
     let conv = awk_ere_to_rust_inner(&pre);
     let re = regex::RegexBuilder::new(&conv)
-        .case_insensitive(icase)
+        .dot_matches_new_line(true).case_insensitive(icase)
         .build()
         .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
     let (posix_alts, anchored_alts) = if pre.contains('|') {
@@ -2793,7 +2793,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                 .iter()
                 .map(|(a, map)| {
                     let rpat = awk_ere_to_rust_inner(a);
-                    let bre = regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()?;
+                    let bre = regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()?;
                     if bre.captures_len() != map.len() {
                         return None;
                     }
@@ -2812,7 +2812,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                             && !a.contains("\\y");
                         let are = if safe {
                             let rpat = format!(r"\A(?:{})", awk_ere_to_rust_inner(a));
-                            regex::RegexBuilder::new(&rpat).case_insensitive(icase).build().ok()
+                            regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()
                         } else {
                             None
                         };
@@ -4168,6 +4168,34 @@ enum Ctl {
 
 type EResult<T> = Result<T, Ctl>;
 
+// Explicit getline can handle a read error itself. Open failures and control
+// flow from BEGINFILE/ENDFILE still propagate via EResult in either mode.
+enum MainRecord {
+    Row(String),
+    Eof,
+    ReadError(std::io::Error),
+}
+
+#[cold]
+fn write_failure(e: std::io::Error) -> Ctl {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        Ctl::Exit(141)
+    } else {
+        Ctl::Err(format!("fatal: write error: {}", crate::shell::io_err_text(&e)))
+    }
+}
+
+#[cold]
+fn read_failure(e: std::io::Error) -> Ctl {
+    Ctl::Err(format!("fatal: read error: {}", crate::shell::io_err_text(&e)))
+}
+
+#[cold]
+fn read_status(io: &Io, e: std::io::Error) -> i32 {
+    crate::applets::err_io(io, "awk", "read error", &e);
+    2
+}
+
 enum OutTarget {
     Stdout,
     Stderr,
@@ -4179,8 +4207,25 @@ enum OutStream {
     Cmd(crate::proc::Child, std::fs::File),
 }
 
+struct AwkFile(std::fs::File);
+
+impl std::io::Read for AwkFile {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.0.read(buf);
+        // Windows rejects the whole request if a later byte is locked.
+        // Only on a lock, retry with gawk's 64 KiB read size so the same
+        // complete blocks reach the output before the failure.
+        #[cfg(windows)]
+        if buf.len() > 64 * 1024 && matches!(&result, Err(e) if e.raw_os_error() == Some(33)) {
+            return self.0.read(&mut buf[..64 * 1024]);
+        }
+        result
+    }
+}
+
 enum AwkRd {
-    File(std::io::BufReader<std::fs::File>),
+    File(std::io::BufReader<AwkFile>),
     Mem(std::io::Cursor<Vec<u8>>),
 }
 
@@ -4212,7 +4257,7 @@ impl std::io::BufRead for AwkRd {
 }
 
 enum AwkOut<'a> {
-    File(std::io::BufWriter<&'a std::fs::File>),
+    File(std::io::BufWriter<super::CheckedOutput<'a>>),
     Mem(Vec<u8>),
 }
 
@@ -4351,7 +4396,7 @@ struct AwkInput {
 impl AwkInput {
     fn new(f: std::fs::File, cap: usize) -> Self {
         Self {
-            rd: AwkRd::File(std::io::BufReader::with_capacity(cap, f)),
+            rd: AwkRd::File(std::io::BufReader::with_capacity(cap, AwkFile(f))),
             pending: String::new(),
             pos: 0,
             eof: false,
@@ -4401,6 +4446,8 @@ struct Interp<'a> {
     span_cursor: usize,
     span_fs: Option<u8>,
     span_done: bool,
+    c_locale: bool,
+    track_field_mode: bool,
     field_mode: u8, // 0 = FS, 1 = FPAT, 2 = FIELDWIDTHS
     nf: usize,
     out: Option<AwkOut<'a>>,
@@ -4425,7 +4472,6 @@ struct Interp<'a> {
     fs_cache: Option<(String, bool, Rc<AwkRegex>, Option<(Box<[bool; 256]>, bool)>)>,
     patsplit_cache: Option<(String, bool, Rc<AwkRegex>, Option<(Box<[bool; 256]>, bool)>)>,
     fw_cache: Option<(String, Vec<(usize, Option<usize>)>)>,
-    rs_cache: Option<(String, bool, Rc<Regex>)>,
     /// Active `for (k in arr)` hint: `(var_raw_slot, frame_depth, arr_ptr, entries_idx)`.
     forin_hint: Option<(u32, usize, usize, usize)>,
     range_on: Vec<bool>,
@@ -4467,9 +4513,30 @@ impl<'a> Interp<'a> {
             if !self.fields_valid && !self.fields.is_empty() {
                 self.split_fields();
             }
-            self.field_mode = if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 };
-            self.span_fs = None;
+            self.select_field_mode(if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 });
         }
+    }
+
+    fn select_field_mode(&mut self, mode: u8) {
+        self.field_mode = mode;
+        self.span_fs = None;
+        if self.track_field_mode {
+            if let Cell::Array(info) = &self.globals.vals[self.sp.procinfo] {
+                let name = match mode { 0 => "FS", 1 => "FPAT", _ => "FIELDWIDTHS" };
+                info.borrow_mut().set_str("FS", val_str_ref(name));
+            }
+        }
+    }
+
+    fn flush_outputs(&mut self) -> EResult<()> {
+        if self.flush_out_buf().is_err() {
+            self.broken = true;
+            return Err(Ctl::Exit(2));
+        }
+        for (_, stream) in &mut self.outs {
+            if let OutStream::File(f) = stream { f.flush().map_err(write_failure)?; }
+        }
+        Ok(())
     }
 
     fn flush_out_buf(&mut self) -> std::io::Result<()> {
@@ -4589,6 +4656,9 @@ impl<'a> Interp<'a> {
             return Ok(());
         }
         let i = raw as usize;
+        if i == self.sp.fs || i == self.sp.rs || i == self.sp.fpat || i == self.sp.fieldwidths {
+            self.validate_rule(name, &v)?;
+        }
         if i == self.sp.ofs && !self.record_valid {
             self.rebuild_record();
         }
@@ -4600,8 +4670,7 @@ impl<'a> Interp<'a> {
             if !self.fields_valid && !self.fields.is_empty() {
                 self.split_fields();
             }
-            self.field_mode = if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 };
-            self.span_fs = None;
+            self.select_field_mode(if i == self.sp.fs { 0 } else if i == self.sp.fpat { 1 } else { 2 });
         }
         self.globals.vals[i] = Cell::Scalar(v);
         Ok(())
@@ -4651,6 +4720,36 @@ impl<'a> Interp<'a> {
         }
     }
 
+    // Validate at assignment time, even when the input is empty or the
+    // program later overwrites the rule without ever referencing a field.
+    fn validate_rule(&mut self, name: &str, v: &Val) -> EResult<()> {
+        if !matches!(name, "FS" | "RS" | "FPAT" | "FIELDWIDTHS") { return Ok(()); }
+        let text = str_of(v, &self.convfmt());
+        if name == "FIELDWIDTHS" {
+            let mut parts = text.split_whitespace().peekable();
+            while let Some(tok) = parts.next() {
+                let (skip, width) = tok.split_once(':').unwrap_or(("0", tok));
+                if skip.parse::<u32>().is_err()
+                    || !(width.parse::<u32>().is_ok_and(|n| n > 0) || width == "*" && parts.peek().is_none())
+                {
+                    return Err(Ctl::Err(format!("fatal: invalid FIELDWIDTHS value '{}'", tok)));
+                }
+            }
+        } else if name == "FPAT" || text.chars().nth(1).is_some() {
+            self.regex(&text)?;
+        }
+        Ok(())
+    }
+
+    fn apply_assignments(&mut self, assigns: Vec<(String, String)>) -> EResult<()> {
+        for (k, v) in assigns {
+            let val = strnum(&v);
+            self.validate_rule(&k, &val)?;
+            self.set_var(&k, val);
+        }
+        Ok(())
+    }
+
     fn set_var(&mut self, name: &str, v: Val) {
         if name == "NF" {
             self.split_fields();
@@ -4681,12 +4780,11 @@ impl<'a> Interp<'a> {
             if !self.fields_valid && !self.fields.is_empty() {
                 self.split_fields();
             }
-            self.field_mode = match name {
+            self.select_field_mode(match name {
                 "FS" => 0,
                 "FPAT" => 1,
                 _ => 2,
-            };
-            self.span_fs = None;
+            });
         }
         if let Some(c) = self.globals.get_mut(name) {
             *c = Cell::Scalar(v);
@@ -4950,18 +5048,6 @@ impl<'a> Interp<'a> {
         let has_lut = lut.is_some();
         self.patsplit_cache = Some((pat.to_string(), ic, re.clone(), lut));
         Ok((re, has_lut))
-    }
-
-    #[inline]
-    fn get_cached_rs(&mut self, rs: &str, ic: bool) -> Option<Rc<Regex>> {
-        if let Some((ref cr, cic, ref re)) = self.rs_cache {
-            if cic == ic && cr == rs {
-                return Some(re.clone());
-            }
-        }
-        let re = Rc::new(compile_re(rs, ic).ok()?);
-        self.rs_cache = Some((rs.to_string(), ic, re.clone()));
-        Some(re)
     }
 
     #[inline]
@@ -5496,7 +5582,11 @@ impl<'a> Interp<'a> {
             return vec![];
         }
         if fs.is_empty() {
-            let parts: Vec<String> = s.chars().map(|c| c.to_string()).collect();
+            let parts: Vec<String> = if self.c_locale && !s.is_ascii() {
+                crate::shell::decode_raw_bytes(s).chunks(1).map(crate::shell::encode_raw_bytes).collect()
+            } else {
+                s.chars().map(|c| c.to_string()).collect()
+            };
             if let Some(se) = seps {
                 for idx in 1..parts.len() {
                     se.push((idx, String::new()));
@@ -6160,7 +6250,7 @@ impl<'a> Interp<'a> {
             Expr::Plus(a) => self.eval_num(a),
             Expr::Group(x) => self.eval_num(x),
             Expr::Call(name, args, slot) if name != "\u{0}list" => self.call_num(name, args, slot),
-            Expr::Builtin(bname, bargs) if bname == "length" => {
+            Expr::Builtin(bname, bargs) if bname == "length" && !self.c_locale => {
                 if bargs.is_empty() {
                     self.ensure_record();
                     let s = &self.fields[0];
@@ -7016,7 +7106,8 @@ impl<'a> Interp<'a> {
 
     fn builtin(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
         if name == "length" {
-            let char_len = |s: &str| crate::shell::logical_char_count(s);
+            let bytes = self.c_locale;
+            let char_len = |s: &str| if bytes { crate::shell::decode_raw_bytes(s).len() } else { crate::shell::logical_char_count(s) };
             if args.is_empty() {
                 self.ensure_record();
                 return Ok(Val::Num(char_len(&self.fields[0]) as f64));
@@ -7115,7 +7206,14 @@ impl<'a> Interp<'a> {
                 } else {
                     f64::INFINITY
                 };
+                let bytes = self.c_locale;
                 let slice_fn = |st: &str| {
+                    if bytes && !st.is_ascii() {
+                        let raw = crate::shell::decode_raw_bytes(st);
+                        let skip = (start as usize - 1).min(raw.len());
+                        let end = skip.saturating_add(len as usize).min(raw.len());
+                        return val_str(crate::shell::encode_raw_bytes(&raw[skip..end]));
+                    }
                     if st.is_ascii() {
                         let n = st.len();
                         if start > n as f64 {
@@ -7465,7 +7563,14 @@ impl<'a> Interp<'a> {
                     }
                 } else {
                     let fs = if args.len() > 2 { s!(2) } else { (*self.sget_slot(self.sp.fs)).clone() };
-                    self.split_with_seps(&st, &fs, false, seps_opt)
+                    // An invalid dynamic separator is fatal even if no fields
+                    // are consumed. A single character is always literal.
+                    if fs.chars().nth(1).is_some() {
+                        let re = self.regex(&fs)?;
+                        if st.is_empty() { vec![] } else { Self::split_regex_parts(&re, &st, seps_opt) }
+                    } else {
+                        self.split_with_seps(&st, &fs, false, seps_opt)
+                    }
                 };
                 let a = self.get_array_at(arr_name, arr_slot)?;
                 let mut m = a.borrow_mut();
@@ -8424,12 +8529,7 @@ impl<'a> Interp<'a> {
             }
             "system" => {
                 let cmd = s!(0);
-                let _ = self.flush_out_buf();
-                for (_, o) in &mut self.outs {
-                    if let OutStream::File(f) = o {
-                        let _ = f.flush();
-                    }
-                }
+                self.flush_outputs()?;
                 let st = match self.shell_cmd(&cmd).and_then(|mut c| {
                     crate::shell::spawn_with_io(&mut c, self.io, crate::proc::CommandKind::External)
                 }) {
@@ -8450,7 +8550,7 @@ impl<'a> Interp<'a> {
                     let (_, o) = self.outs.remove(pos);
                     r = match o {
                         OutStream::File(mut f) => {
-                            let _ = f.flush();
+                            f.flush().map_err(write_failure)?;
                             0.0
                         }
                         OutStream::Cmd(mut c, writer) => {
@@ -8478,12 +8578,7 @@ impl<'a> Interp<'a> {
                 Val::Num(r)
             }
             "fflush" => {
-                let _ = self.flush_out_buf();
-                for (_, o) in &mut self.outs {
-                    if let OutStream::File(f) = o {
-                        let _ = f.flush();
-                    }
-                }
+                self.flush_outputs()?;
                 Val::Num(0.0)
             }
             "systime" => {
@@ -8613,12 +8708,17 @@ impl<'a> Interp<'a> {
         Ok(c)
     }
 
+    fn getline_error(&mut self, e: std::io::Error) -> EResult<Val> {
+        self.set_var("ERRNO", val_str(crate::shell::io_err_text(&e)));
+        Ok(Val::Num(-1.0))
+    }
+
     fn getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, is_cmd: bool) -> EResult<Val> {
         match src {
             None => {
                 // from the main input
                 match self.read_main_record()? {
-                    Some(rec) => {
+                    MainRecord::Row(rec) => {
                         self.bump_nr();
                         match var {
                             Some(v) => {
@@ -8628,7 +8728,8 @@ impl<'a> Interp<'a> {
                         }
                         Ok(Val::Num(1.0))
                     }
-                    None => Ok(Val::Num(0.0)),
+                    MainRecord::Eof => Ok(Val::Num(0.0)),
+                    MainRecord::ReadError(e) => self.getline_error(e),
                 }
             }
             Some(e) => {
@@ -8708,7 +8809,8 @@ impl<'a> Interp<'a> {
                                         InStream::File(inp) | InStream::Cmd(_, inp) => inp,
                                     };
                                     match inp.rd.fill_buf() {
-                                        Ok([]) | Err(_) => {
+                                        Err(e) => return self.getline_error(e),
+                                        Ok([]) => {
                                             self.rec_buf = rec_buf;
                                             return Ok(Val::Num(0.0));
                                         }
@@ -8733,7 +8835,8 @@ impl<'a> Interp<'a> {
                                         InStream::File(inp) | InStream::Cmd(_, inp) => inp,
                                     };
                                     match inp.rd.read_until(d, &mut rec_buf) {
-                                        Ok(0) | Err(_) => {
+                                        Err(e) => return self.getline_error(e),
+                                        Ok(0) => {
                                             self.rec_buf = rec_buf;
                                             return Ok(Val::Num(0.0));
                                         }
@@ -8751,8 +8854,9 @@ impl<'a> Interp<'a> {
                                     InStream::File(inp) | InStream::Cmd(_, inp) => inp,
                                 };
                                 match read_para_into_buf(&mut inp.rd, &mut rec_buf) {
-                                    Some(nls) => (true, Some(nls), false),
-                                    None => (false, None, false),
+                                    Ok(Some(nls)) => (true, Some(nls), false),
+                                    Ok(None) => (false, None, false),
+                                    Err(e) => return self.getline_error(e),
                                 }
                             }
                         };
@@ -8814,8 +8918,7 @@ impl<'a> Interp<'a> {
                 }
                 let rs = self.sget_slot(self.sp.rs);
                 let rs_re = if rs.len() > 1 {
-                    let ic = self.icase();
-                    self.get_cached_rs(&rs, ic)
+                    Some(self.regex(&rs)?)
                 } else {
                     None
                 };
@@ -8823,7 +8926,8 @@ impl<'a> Interp<'a> {
                     InStream::File(r) | InStream::Cmd(_, r) => r,
                 };
                 match read_record_stream(inp, &rs, rs_re.as_deref()) {
-                    Some((rec, rt)) => {
+                    Err(e) => return self.getline_error(e),
+                    Ok(Some((rec, rt))) => {
                         self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
                         match var {
                             Some(v) => {
@@ -8835,7 +8939,7 @@ impl<'a> Interp<'a> {
                         }
                         Ok(Val::Num(1.0))
                     }
-                    None => Ok(Val::Num(0.0)),
+                    Ok(None) => Ok(Val::Num(0.0)),
                 }
             }
         }
@@ -9497,12 +9601,12 @@ impl<'a> Interp<'a> {
                             let line = &self.fields[0];
                             match &mut self.outs[idx].1 {
                                 OutStream::File(f) => {
-                                    let _ = write_awk_str(f, line);
-                                    let _ = write_awk_str(f, &ors);
+                                    write_awk_str(f, line).map_err(write_failure)?;
+                                    write_awk_str(f, &ors).map_err(write_failure)?;
                                 }
                                 OutStream::Cmd(_, writer) => {
-                                    let _ = write_awk_str(writer, line);
-                                    let _ = write_awk_str(writer, &ors);
+                                    write_awk_str(writer, line).map_err(write_failure)?;
+                                    write_awk_str(writer, &ors).map_err(write_failure)?;
                                 }
                             }
                         }
@@ -9664,7 +9768,7 @@ impl<'a> Interp<'a> {
                             break;
                         }
                     }
-                    if all_const_f && max_k >= 1 {
+                    if all_const_f && max_k >= 1 && !self.c_locale {
                         let rs_nonempty = matches!(
                             &self.globals.vals[self.sp.rs],
                             Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if !s.is_empty()
@@ -9856,7 +9960,7 @@ impl<'a> Interp<'a> {
                         })?;
                     }
                 }
-                "substr" => {
+                "substr" if !self.c_locale => {
                     if let Some(e0) = bargs.first() {
                         let e0_owned = if expr_can_mutate(e0, self.prog) {
                             Some(self.with_expr_str(e0, |s| s.to_string())?)
@@ -10314,12 +10418,12 @@ impl<'a> Interp<'a> {
                     }
                     OutTarget::Stream(idx) => match &mut self.outs[idx].1 {
                         OutStream::File(f) => {
-                            let _ = write_awk_str(f, s);
-                            let _ = write_awk_str(f, ors);
+                            write_awk_str(f, s).map_err(write_failure)?;
+                            write_awk_str(f, ors).map_err(write_failure)?;
                         }
                         OutStream::Cmd(_, writer) => {
-                            let _ = write_awk_str(writer, s);
-                            let _ = write_awk_str(writer, ors);
+                            write_awk_str(writer, s).map_err(write_failure)?;
+                            write_awk_str(writer, ors).map_err(write_failure)?;
                         }
                     },
                 }
@@ -10398,7 +10502,8 @@ impl<'a> Interp<'a> {
             let act = {
                 let rd = &mut self.cur.as_mut().unwrap().rd;
                 match rd.fill_buf() {
-                    Ok([]) | Err(_) => ChunkAct::Eof,
+                    Ok([]) => ChunkAct::Eof,
+                    Err(e) => return Err(read_failure(e)),
                     Ok(avail) => match memchr::memrchr(b'\n', avail) {
                         None => ChunkAct::Fallback,
                         Some(last_nl) => {
@@ -10517,10 +10622,7 @@ impl<'a> Interp<'a> {
                                         None
                                     }
                                 }
-                                Err(_) => {
-                                    self.cur = None;
-                                    continue;
-                                }
+                                Err(e) => return Err(read_failure(e)),
                             };
                             let got_delim = match fast {
                                 Some(gd) => gd,
@@ -10528,7 +10630,8 @@ impl<'a> Interp<'a> {
                                     self.rec_buf.clear();
                                     let rd = &mut self.cur.as_mut().unwrap().rd;
                                     match rd.read_until(d, &mut self.rec_buf) {
-                                        Ok(0) | Err(_) => {
+                                        Err(e) => return Err(read_failure(e)),
+                                        Ok(0) => {
                                             self.cur = None;
                                             continue;
                                         }
@@ -10566,7 +10669,7 @@ impl<'a> Interp<'a> {
                         }
                         None => {
                             let rd = &mut self.cur.as_mut().unwrap().rd;
-                            match read_para_into_buf(rd, &mut self.rec_buf) {
+                            match read_para_into_buf(rd, &mut self.rec_buf).map_err(read_failure)? {
                                 Some(nls) => {
                                     Self::put_rec_bytes(&mut self.fields, &self.rec_buf);
                                     self.set_rt_newlines(nls);
@@ -10583,36 +10686,36 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            let Some(rec) = self.read_main_record()? else {
-                return Ok(false);
-            };
-            self.set_record(rec);
+            match self.read_main_record()? {
+                MainRecord::Row(rec) => self.set_record(rec),
+                MainRecord::Eof => return Ok(false),
+                MainRecord::ReadError(e) => return Err(read_failure(e)),
+            }
             return Ok(true);
         }
     }
 
-    fn read_main_record(&mut self) -> EResult<Option<String>> {
+    fn read_main_record(&mut self) -> EResult<MainRecord> {
         loop {
-            if self.cur.is_none() {
-                if !self.open_next_file()? {
-                    return Ok(None);
-                }
+            if self.cur.is_none() && !self.open_next_file()? {
+                return Ok(MainRecord::Eof);
             }
             let rs = self.sget_slot(self.sp.rs);
             let rs_re = if rs.len() > 1 {
-                let ic = self.icase();
-                self.get_cached_rs(&rs, ic)
+                Some(self.regex(&rs)?)
             } else {
                 None
             };
             let inp = self.cur.as_mut().unwrap();
             match read_record_stream(inp, &rs, rs_re.as_deref()) {
-                Some((r, rt)) => {
+                Ok(Some((r, rt))) => {
                     self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
-                    return Ok(Some(r));
+                    return Ok(MainRecord::Row(r));
                 }
-                None => {
+                Ok(None) => self.cur = None,
+                Err(e) => {
                     self.cur = None;
+                    return Ok(MainRecord::ReadError(e));
                 }
             }
         }
@@ -10674,7 +10777,9 @@ impl<'a> Interp<'a> {
                 if is_assign_operand(&f) {
                     let (k, v) = f.split_once('=').unwrap();
                     let v = unescape(v);
-                    self.set_var(k, strnum(&v));
+                    let val = strnum(&v);
+                    self.validate_rule(k, &val)?;
+                    self.set_var(k, val);
                     continue;
                 }
                 self.any_file_opened = true;
@@ -10719,6 +10824,7 @@ impl<'a> Interp<'a> {
                 Cell::Scalar(val_str_ref(err_text.as_deref().unwrap_or(""))),
             );
             if !prog.beginfile.is_empty() {
+                self.set_record(String::new());
                 let mut skip = false;
                 for b in &prog.beginfile {
                     match self.exec(b) {
@@ -11081,7 +11187,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Some(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -11096,7 +11202,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Some(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -11131,11 +11238,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        let mut code = if self.open_err { 2 } else { 0 };
-        if self.flush_out_buf().is_err() && code == 0 {
-            code = 141;
-        }
-        Some(code)
+        Some(if self.open_err { 2 } else { 0 })
     }
 
     /// Streaming 256 KiB chunked field-projection / `printf` fast path for single-rule awk
@@ -11144,6 +11247,7 @@ impl<'a> Interp<'a> {
     /// `String` record copies, full field splitting, `NR`/`FNR` updates, and AST dispatch.
     #[inline(never)]
     fn try_fast_field_emit(&mut self) -> Option<i32> {
+        let c_locale = self.c_locale;
         const F_MINUS: u8 = 1;
         const F_PLUS: u8 = 2;
         const F_SPACE: u8 = 4;
@@ -12023,7 +12127,7 @@ impl<'a> Interp<'a> {
                         } else {
                             b""
                         };
-                        let len = if fb.is_ascii() {
+                        let len = if c_locale || fb.is_ascii() {
                             fb.len()
                         } else if let Ok(s) = std::str::from_utf8(fb) {
                             s.chars().count()
@@ -12256,7 +12360,7 @@ impl<'a> Interp<'a> {
                             EmitOp::SubstrEmpty => {}
                             EmitOp::Substr(k, skip, len_opt) => {
                                 let fb = get_f(*k);
-                                if fb.is_ascii() {
+                                if c_locale || fb.is_ascii() {
                                     if *skip < fb.len() {
                                         let end = match len_opt {
                                             Some(l) => skip.saturating_add(*l).min(fb.len()),
@@ -12280,7 +12384,7 @@ impl<'a> Interp<'a> {
                             }
                             EmitOp::Lower(k) => {
                                 let fb = get_f(*k);
-                                if fb.is_ascii() {
+                                if c_locale || fb.is_ascii() {
                                     let start = out_buf.len();
                                     out_buf.extend_from_slice(fb);
                                     out_buf[start..].make_ascii_lowercase();
@@ -12294,7 +12398,7 @@ impl<'a> Interp<'a> {
                             }
                             EmitOp::Upper(k) => {
                                 let fb = get_f(*k);
-                                if fb.is_ascii() {
+                                if c_locale || fb.is_ascii() {
                                     let start = out_buf.len();
                                     out_buf.extend_from_slice(fb);
                                     out_buf[start..].make_ascii_uppercase();
@@ -12308,7 +12412,7 @@ impl<'a> Interp<'a> {
                             }
                             EmitOp::Len(k) => {
                                 let fb = get_f(*k);
-                                let n = if fb.is_ascii() {
+                                let n = if c_locale || fb.is_ascii() {
                                     fb.len()
                                 } else if let Ok(s) = std::str::from_utf8(fb) {
                                     s.chars().count()
@@ -12444,7 +12548,7 @@ impl<'a> Interp<'a> {
                     EmitOp::SubstrEmpty => {}
                     EmitOp::Substr(k, skip, len_opt) => {
                         let fb = get_f(*k);
-                        if fb.is_ascii() {
+                        if c_locale || fb.is_ascii() {
                             if *skip < fb.len() {
                                 let end = match len_opt {
                                     Some(l) => skip.saturating_add(*l).min(fb.len()),
@@ -12468,7 +12572,7 @@ impl<'a> Interp<'a> {
                     }
                     EmitOp::Lower(k) => {
                         let fb = get_f(*k);
-                        if fb.is_ascii() {
+                        if c_locale || fb.is_ascii() {
                             let start = out_buf.len();
                             out_buf.extend_from_slice(fb);
                             out_buf[start..].make_ascii_lowercase();
@@ -12482,7 +12586,7 @@ impl<'a> Interp<'a> {
                     }
                     EmitOp::Upper(k) => {
                         let fb = get_f(*k);
-                        if fb.is_ascii() {
+                        if c_locale || fb.is_ascii() {
                             let start = out_buf.len();
                             out_buf.extend_from_slice(fb);
                             out_buf[start..].make_ascii_uppercase();
@@ -12496,7 +12600,7 @@ impl<'a> Interp<'a> {
                     }
                     EmitOp::Len(k) => {
                         let fb = get_f(*k);
-                        let n = if fb.is_ascii() {
+                        let n = if c_locale || fb.is_ascii() {
                             fb.len()
                         } else if let Ok(s) = std::str::from_utf8(fb) {
                             s.chars().count()
@@ -12744,7 +12848,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Some(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -12759,7 +12863,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Some(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -12795,11 +12900,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        let mut code = if self.open_err { 2 } else { 0 };
-        if self.flush_out_buf().is_err() && code == 0 {
-            code = 141;
-        }
-        Some(code)
+        Some(if self.open_err { 2 } else { 0 })
     }
 
     fn has_pending_argv_assign(&mut self) -> bool {
@@ -12999,7 +13100,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Some(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -13014,7 +13115,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Some(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -13048,11 +13150,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        let mut code = if self.open_err { 2 } else { 0 };
-        if self.flush_out_buf().is_err() && code == 0 {
-            code = 141;
-        }
-        Some(code)
+        Some(if self.open_err { 2 } else { 0 })
     }
 
     /// Streaming 256 KiB chunked two-file hash-join fast path for classic awk join idioms:
@@ -13370,7 +13468,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Some(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -13385,7 +13483,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Some(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -13420,11 +13519,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        let mut code = if self.open_err { 2 } else { 0 };
-        if self.flush_out_buf().is_err() && code == 0 {
-            code = 141;
-        }
-        Some(code)
+        Some(if self.open_err { 2 } else { 0 })
     }
 
     /// Streaming 256 KiB chunked scalar aggregation fast path for single-rule awk programs
@@ -13850,7 +13945,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Err(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -13865,7 +13960,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Err(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -14316,7 +14412,7 @@ impl<'a> Interp<'a> {
                                 Some(0)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => return Err(read_status(self.io, e)),
                     }
                 };
                 match consumed {
@@ -14331,7 +14427,8 @@ impl<'a> Interp<'a> {
                         self.rec_buf.clear();
                         let rd = &mut self.cur.as_mut().unwrap().rd;
                         match rd.read_until(b'\n', &mut self.rec_buf) {
-                            Ok(0) | Err(_) => {
+                            Err(e) => return Err(read_status(self.io, e)),
+                            Ok(0) => {
                                 self.cur = None;
                                 break;
                             }
@@ -14618,13 +14715,13 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        if self.flush_out_buf().is_err() && code == 0 {
-            code = 141;
-        }
         for (_, o) in self.outs.drain(..) {
             match o {
                 OutStream::File(mut f) => {
-                    let _ = f.flush();
+                    if let Err(e) = f.flush() {
+                        crate::applets::err_io(self.io, "awk", "write error", &e);
+                        code = 2;
+                    }
                 }
                 OutStream::Cmd(mut c, writer) => {
                     drop(writer);
@@ -15308,7 +15405,7 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
     crate::shell::encode_raw_vec(buf)
 }
 
-fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Option<(String, String)> {
+fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&AwkRegex>) -> std::io::Result<Option<(String, String)>> {
     // Drain any buffered remainder from an earlier regex-RS read first if RS changed mid-stream.
     if inp.pos < inp.pending.len() && rs.len() <= 1 {
         let slice = &inp.pending[inp.pos..];
@@ -15328,7 +15425,7 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
                     }
                     let rt = s[rel..end].to_string();
                     inp.pos += end;
-                    return Some((rec, rt));
+                    return Ok(Some((rec, rt)));
                 } else if inp.eof {
                     let mut rec = s.to_string();
                     let mut rt = String::new();
@@ -15338,7 +15435,7 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
                     }
                     inp.pending.clear();
                     inp.pos = 0;
-                    return if rec.is_empty() { None } else { Some((rec, rt)) };
+                    return Ok(if rec.is_empty() { None } else { Some((rec, rt)) });
                 }
             }
         } else {
@@ -15347,12 +15444,12 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
                 let rec = slice[..rel].to_string();
                 let rt = rs.to_string();
                 inp.pos += rel + 1;
-                return Some((rec, rt));
+                return Ok(Some((rec, rt)));
             } else if inp.eof {
                 let rec = slice.to_string();
                 inp.pending.clear();
                 inp.pos = 0;
-                return Some((rec, String::new()));
+                return Ok(Some((rec, String::new())));
             }
         }
     }
@@ -15360,7 +15457,8 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
     let mut buf = Vec::new();
     if rs == "\n" {
         match rd.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => return None,
+            Err(e) => return Err(e),
+            Ok(0) => return Ok(None),
             Ok(_) => {}
         }
         let rt = if buf.last() == Some(&b'\n') {
@@ -15369,17 +15467,18 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
         } else {
             String::new()
         };
-        return Some((bytes_to_string(buf), rt));
+        return Ok(Some((bytes_to_string(buf), rt)));
     }
     if rs.is_empty() {
         let mut buf = Vec::new();
-        let nls = read_para_into_buf(rd, &mut buf)?;
-        return Some((bytes_to_string(buf), "\n".repeat(nls)));
+        let Some(nls) = read_para_into_buf(rd, &mut buf)? else { return Ok(None); };
+        return Ok(Some((bytes_to_string(buf), "\n".repeat(nls))));
     }
     if rs.len() == 1 {
         let d = rs.as_bytes()[0];
         match rd.read_until(d, &mut buf) {
-            Ok(0) | Err(_) => return None,
+            Err(e) => return Err(e),
+            Ok(0) => return Ok(None),
             Ok(_) => {}
         }
         let rt = if buf.last() == Some(&d) {
@@ -15388,13 +15487,13 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
         } else {
             String::new()
         };
-        return Some((bytes_to_string(buf), rt));
+        return Ok(Some((bytes_to_string(buf), rt)));
     }
     // regex RS (gawk): read remaining stream once into per-stream buffer and advance `pos` cursor in O(1)
-    let re = rs_re?;
+    let Some(re) = rs_re else { return Ok(None); };
     if !inp.eof {
         let mut all = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut inp.rd, &mut all);
+        std::io::Read::read_to_end(&mut inp.rd, &mut all)?;
         inp.eof = true;
         if !all.is_empty() {
             if inp.pending.is_empty() {
@@ -15405,43 +15504,31 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Regex>) -> Op
             }
         }
     }
-    if inp.pos >= inp.pending.len() {
-        return None;
-    }
-    let slice = &inp.pending[inp.pos..];
-    let mut search_pos = 0usize;
-    let mut found = None;
-    while search_pos < slice.len() {
-        let Some(m) = re.find_at(slice, search_pos) else {
-            break;
-        };
-        if m.end() > m.start() {
-            found = Some((m.start(), m.end()));
-            break;
+    // Search in the original string so ^ only matches at the file start.
+    let s = &inp.pending;
+    if inp.pos == s.len() { return Ok(None); }
+    let mut search = inp.pos;
+    while search < s.len() {
+        let Some((ms, me)) = re.find_at_posix(s, search) else { break; };
+        if ms < me {
+            let first = s[inp.pos..ms].to_string();
+            inp.pos = me;
+            return Ok(Some((first, s[ms..me].to_string())));
         }
-        search_pos = next_char_boundary(slice, m.end());
+        if me == s.len() { break; }
+        search = next_char_boundary(s, me);
     }
-    match found {
-        Some((ms, me)) => {
-            let first = slice[..ms].to_string();
-            let rt = slice[ms..me].to_string();
-            inp.pos += me;
-            Some((first, rt))
-        }
-        None => {
-            let first = slice.to_string();
-            inp.pos = inp.pending.len();
-            Some((first, String::new()))
-        }
-    }
+    let first = s[inp.pos..].to_string();
+    inp.pos = s.len();
+    Ok(Some((first, String::new())))
 }
 
 #[inline(never)]
-fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
+fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
     loop {
-        let avail = rd.fill_buf().ok()?;
+        let avail = rd.fill_buf()?;
         if avail.is_empty() {
-            return None;
+            return Ok(None);
         }
         if avail[0] == b'\n' {
             let skip = avail.iter().position(|&b| b != b'\n').unwrap_or(avail.len());
@@ -15453,7 +15540,8 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
     rec_buf.clear();
     loop {
         let avail = match rd.fill_buf() {
-            Ok([]) | Err(_) => break,
+            Ok([]) => break,
+            Err(e) => return Err(e),
             Ok(b) => b,
         };
         if rec_buf.last() == Some(&b'\n') && avail[0] == b'\n' {
@@ -15462,7 +15550,8 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
             let skip = avail.iter().position(|&b| b != b'\n').unwrap_or(avail.len());
             rd.consume(skip);
             rt_nls += skip;
-            while let Ok(more) = rd.fill_buf() {
+            loop {
+                let more = rd.fill_buf()?;
                 if more.is_empty() || more[0] != b'\n' {
                     break;
                 }
@@ -15470,7 +15559,7 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
                 rd.consume(s);
                 rt_nls += s;
             }
-            return Some(rt_nls);
+            return Ok(Some(rt_nls));
         }
         if let Some(rel) = memchr::memmem::find(avail, b"\n\n") {
             rec_buf.extend_from_slice(&avail[..rel]);
@@ -15482,7 +15571,8 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
             let at_chunk_end = end == avail.len();
             rd.consume(end);
             if at_chunk_end {
-                while let Ok(more) = rd.fill_buf() {
+                loop {
+                    let more = rd.fill_buf()?;
                     if more.is_empty() || more[0] != b'\n' {
                         break;
                     }
@@ -15491,29 +15581,21 @@ fn read_para_into_buf(rd: &mut AwkRd, rec_buf: &mut Vec<u8>) -> Option<usize> {
                     rt_nls += s;
                 }
             }
-            return Some(rt_nls);
+            return Ok(Some(rt_nls));
         }
         rec_buf.extend_from_slice(avail);
         let n = avail.len();
         rd.consume(n);
     }
     if rec_buf.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut rt_nls = 0usize;
     while rec_buf.last() == Some(&b'\n') {
         rec_buf.pop();
         rt_nls += 1;
     }
-    Some(rt_nls)
-}
-
-fn compile_re(src: &str, icase: bool) -> Result<Regex, String> {
-    let conv = awk_ere_to_rust(src);
-    regex::RegexBuilder::new(&conv)
-        .case_insensitive(icase)
-        .build()
-        .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))
+    Ok(Some(rt_nls))
 }
 
 #[inline]
@@ -16444,14 +16526,13 @@ fn arith(op: &str, x: f64, y: f64) -> Result<f64, Ctl> {
 
 pub fn main(args: Vec<String>) -> i32 {
     let io = Io::from_std();
-    run(args, &io, std::env::current_dir().unwrap_or_default())
+    run(args, &io, std::env::current_dir().unwrap_or_default(), crate::applets::text::is_c_locale_env())
 }
 
 /// Zero-pipe / zero-thread in-memory `awk` for stdin-only `$(echo/printf ... | awk ...)`:
 /// skips `std::env::vars_os()`, 256 KiB `BufReader`, 64 KiB `BufWriter`, OS pipes, and threads.
 /// Returns `None` if files, `-f`, `ENVIRON`, `system`, `getline`, `|`, or `ARGV` appear (caller falls back).
-pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBuf) -> Option<(Vec<u8>, i32)> {
-    let mut fs: Option<String> = None;
+pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBuf, c_locale: bool) -> Option<(Vec<u8>, i32)> {
     let mut assigns: Vec<(String, String)> = vec![];
     let mut i = 0usize;
     while i < args.len() {
@@ -16461,12 +16542,11 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
             break;
         }
         if let Some(rest) = a.strip_prefix("-F") {
-            if rest.is_empty() {
+            let value = if rest.is_empty() {
                 i += 1;
-                fs = Some(args.get(i)?.clone());
-            } else {
-                fs = Some(rest.to_string());
-            }
+                args.get(i)?.as_str()
+            } else { rest };
+            assigns.push(("FS".into(), unescape(value)));
         } else if let Some(rest) = a.strip_prefix("-v") {
             let kv = if rest.is_empty() {
                 i += 1;
@@ -16498,6 +16578,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
     if src.contains("ENVIRON")
         || src.contains("system")
         || src.contains("getline")
+        || src.contains("strftime") || src.contains("mktime")
         || src.contains("ARGV")
         || src.contains('|')
     {
@@ -16525,6 +16606,8 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         span_cursor: 0,
         span_fs: None,
         span_done: false,
+        c_locale,
+        track_field_mode: src.contains("PROCINFO"),
         field_mode: 0,
         nf: 0,
         out: Some(AwkOut::Mem(Vec::with_capacity(64))),
@@ -16548,7 +16631,6 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         fs_cache: None,
         patsplit_cache: None,
         fw_cache: None,
-        rs_cache: None,
         forin_hint: None,
         range_on: vec![false; prog.rules.len()],
         rand_seed: 0.0,
@@ -16590,12 +16672,10 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         rlength: g.slot_of("RLENGTH"),
         procinfo: g.slot_of("PROCINFO"),
     };
-    if let Some(f) = fs {
-        let f = if f == "t" { "\t".to_string() } else { unescape(&f) };
-        it.globals.insert("FS".into(), Cell::Scalar(val_str(f)));
-    }
-    for (k, v) in assigns {
-        it.set_var(&k, strnum(&v));
+    if it.track_field_mode { it.select_field_mode(0); }
+    if let Err(Ctl::Err(e)) = it.apply_assignments(assigns) {
+        it.err(&e);
+        return Some((Vec::new(), 2));
     }
     let st = it.run();
     let out_bytes = match it.out.take() {
@@ -16606,12 +16686,11 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
 }
 
 /// `awk [-F fs] [-v var=val]... [-f progfile | 'prog'] [file|var=val]...`
-pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf) -> i32 {
-    run_with_env(args, io, cwd, None)
+pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, c_locale: bool) -> i32 {
+    run_with_env(args, io, cwd, None, c_locale)
 }
 
-pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>) -> i32 {
-    let mut fs: Option<String> = None;
+pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool) -> i32 {
     let mut assigns: Vec<(String, String)> = vec![];
     let mut progfiles: Vec<String> = vec![];
     let mut i = 0;
@@ -16626,12 +16705,15 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             return 0;
         }
         if let Some(rest) = a.strip_prefix("-F") {
-            if rest.is_empty() {
+            let value = if rest.is_empty() {
                 i += 1;
-                fs = args.get(i).cloned();
-            } else {
-                fs = Some(rest.to_string());
-            }
+                let Some(value) = args.get(i) else {
+                    io.err("awk: -F requires an argument\n");
+                    return 2;
+                };
+                value.as_str()
+            } else { rest };
+            assigns.push(("FS".into(), unescape(value)));
         } else if let Some(rest) = a.strip_prefix("-v") {
             let kv = if rest.is_empty() {
                 i += 1;
@@ -16746,7 +16828,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             }
         }
     }
-    let out = io.fds[1].as_deref().map(|f| AwkOut::File(std::io::BufWriter::with_capacity(64 * 1024, f)));
+    let out = io.fds[1].as_deref().map(|f| AwkOut::File(std::io::BufWriter::with_capacity(64 * 1024, super::CheckedOutput::new(f))));
     let mut it = Interp {
         prog: &prog,
         regs,
@@ -16762,6 +16844,8 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         span_cursor: 0,
         span_fs: None,
         span_done: false,
+        c_locale,
+        track_field_mode: src.contains("PROCINFO"),
         field_mode: 0,
         nf: 0,
         out,
@@ -16785,7 +16869,6 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         fs_cache: None,
         patsplit_cache: None,
         fw_cache: None,
-        rs_cache: None,
         forin_hint: None,
         range_on: vec![false; prog.rules.len()],
         rand_seed: 0.0,
@@ -16848,13 +16931,15 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         rlength: g.slot_of("RLENGTH"),
         procinfo: g.slot_of("PROCINFO"),
     };
-    let g = &mut it.globals;
-    if let Some(f) = fs {
-        let f = if f == "t" { "\t".to_string() } else { unescape(&f) };
-        g.insert("FS".into(), Cell::Scalar(val_str(f)));
+    if it.track_field_mode { it.select_field_mode(0); }
+    if let Err(Ctl::Err(e)) = it.apply_assignments(assigns) {
+        it.err(&e);
+        return 2;
     }
-    for (k, v) in assigns {
-        it.set_var(&k, strnum(&v));
+    let status = it.run();
+    if let Some(AwkOut::File(out)) = &mut it.out {
+        super::CheckedOutput::finish(out, io, "awk", status, 1)
+    } else {
+        status
     }
-    it.run()
 }

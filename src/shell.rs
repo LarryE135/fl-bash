@@ -993,7 +993,7 @@ pub enum Resolved {
 }
 
 /// `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`: the descriptor they name.
-fn dev_std_fd(target: &str) -> Option<usize> {
+pub(crate) fn dev_std_fd(target: &str) -> Option<usize> {
     match target {
         "/dev/stdin" => Some(0),
         "/dev/stdout" => Some(1),
@@ -1127,6 +1127,14 @@ impl Shell {
             let mut var = Var::new(v);
             var.exported = true;
             sh.globals.insert(k, var);
+        }
+        // Read the inherited value, before get_str starts synthesizing the
+        // live option list. Command-line flags still take precedence.
+        if let Some(opts) = sh.globals.get("SHELLOPTS").and_then(Var::scalar) {
+            for opt in opts.split(':') { builtins::set_opt(&mut sh, opt, true); }
+        }
+        if let Some(opts) = sh.globals.get("BASHOPTS").and_then(Var::scalar) {
+            for opt in opts.split(':') { builtins::import_shopt(&mut sh.opts, opt); }
         }
         let no_auto_home = sh.globals.remove("FLASH_SH_NO_HOME").is_some();
         if path::IS_WIN {
@@ -1451,6 +1459,12 @@ impl Shell {
                 self.rare.get_or_insert_with(Default::default).seconds_base = Some((std::time::Instant::now(), base));
                 Some(Ok(()))
             }
+            "GLOBIGNORE" => {
+                if !val.is_empty() && !self.lookup_raw(name).is_some_and(|v| v.readonly) {
+                    self.opts.dotglob = true;
+                }
+                None
+            }
             "FUNCNEST" => {
                 self.has_funcnest = true;
                 None
@@ -1464,7 +1478,7 @@ impl Shell {
         if !global && self.is_circular_ref(name) {
             return Err(format!("warning: {}: circular name reference", name));
         }
-        if name.len() >= 4 && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S') {
+        if name.len() >= 4 && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S') {
             if let Some(r) = self.handle_special_write(name, &val, append) {
                 return r;
             }
@@ -1567,8 +1581,8 @@ impl Shell {
     /// loops so 1M-line reads allocate zero `String`s per iteration).
     pub fn set_var_str(&mut self, name: &str, val: &str) -> Result<(), String> {
         let is_special = name.len() >= 4
-            && matches!(name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
-            && matches!(name, "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S')
+            && matches!(name, "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
         if !is_special && !self.has_nref {
             let allexport = self.opts.allexport;
             if let Some(Var { val: Value::Str(s), readonly: false, integer: false, case: 0, unset, exported, .. }) = self.lookup_mut(name) {
@@ -1590,8 +1604,8 @@ impl Shell {
 
     pub fn set_var_int_scoped(&mut self, name: &str, v: i64, global: bool) -> Result<(), String> {
         let is_special = name.len() >= 3
-            && matches!(name.as_bytes()[0], b'B' | b'F' | b'I' | b'O' | b'P' | b'R' | b'S')
-            && matches!(name, "PIPESTATUS" | "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST");
+            && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'I' | b'O' | b'P' | b'R' | b'S')
+            && matches!(name, "PIPESTATUS" | "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
         if !is_special && !self.has_nref {
             let allexport = self.opts.allexport;
             if let Some(var) = self.binding_mut(name, global) {
@@ -1742,6 +1756,7 @@ impl Shell {
         if name == "PIPESTATUS" {
             self.pipestatus_zero = false;
         }
+        if name == "GLOBIGNORE" { self.opts.dotglob = false; }
         let current = self.locals.len();
         for (i, slot) in self.locals.iter_mut().enumerate().rev() {
             let Some(frame) = slot.as_mut() else { continue };
@@ -1842,6 +1857,11 @@ impl Shell {
                 if h.starts_with('/') {
                     *h = path::to_native(h);
                 }
+            }
+        }
+        for key in ["SHELLOPTS", "BASHOPTS"] {
+            if self.lookup_raw(key).is_some_and(|v| v.exported) {
+                if let Some(s) = self.get_str(key) { seen.insert(key.into(), s); }
             }
         }
         for (name, entry) in &self.funcs {
@@ -2320,7 +2340,16 @@ impl Shell {
         let h = std::thread::spawn(move || {
             crate::jobs::set_current(Some(ctl2));
             let _um = crate::umask::scope(sub.umask);
-            let st = match sub.run_andor(&ao, &mut io2) {
+            // The asynchronous list itself succeeds. Its child still runs ERR
+            // for commands inside the group, and wait handles the job status.
+            let result = if ao.rest.is_empty() && ao.first.cmds.len() == 1
+                && !ao.first.negate && ao.first.time.is_none()
+            {
+                sub.run_command(&ao.first.cmds[0], &mut io2)
+            } else {
+                sub.run_andor(&ao, &mut io2)
+            };
+            let st = match result {
                 Ok(s) => s,
                 Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
                 Err(_) => 0,
@@ -2601,7 +2630,7 @@ impl Shell {
         if !crate::fast::is_stateless_applet(name, &argv[1..]) {
             return Ok(None);
         }
-        let tz = crate::fast::applet_ctx(self, name.as_str(), &[]);
+        let tz = crate::fast::applet_ctx(self, applets::xargs::context_name(&argv), &[]);
         Ok(Some((argv, tz)))
     }
 
@@ -2620,7 +2649,7 @@ impl Shell {
             "head" => crate::applets::text::head_in_mem(args, input),
             "tail" => crate::applets::text::tail_in_mem(args, input),
             "sed" => crate::applets::sed::run_in_mem(args, input, ctx.as_deref() == Some("C"), io, self.cwd.clone()),
-            "awk" | "gawk" => crate::applets::awk::run_in_mem(args, input, io, self.cwd.clone()),
+            "awk" | "gawk" => crate::applets::awk::run_in_mem(args, input, io, self.cwd.clone(), ctx.as_deref() == Some("C")),
             "jq" => crate::applets::jq::run_in_mem(args, input, io, self.cwd.clone()),
             "grep" | "egrep" | "fgrep" => {
                 let mut a: Vec<String> = Vec::with_capacity(args.len() + 1);
@@ -2630,7 +2659,7 @@ impl Shell {
                     _ => {}
                 }
                 a.extend_from_slice(args);
-                crate::applets::grep::run_in_mem(a, input, io, self.cwd.clone())
+                crate::applets::grep::run_in_mem(a, input, io, self.cwd.clone(), ctx.as_deref() == Some("C"))
             }
             _ => None,
         }
@@ -4854,7 +4883,7 @@ impl Shell {
                             if let Some(m) = fast_case_lit_match(subject, ps, extglob, nocase) {
                                 m
                             } else {
-                                cond_glob_get(ps, nocase).matches(subject)
+                                shell_glob_matches(self, &cond_glob_get(ps, nocase), subject)
                             }
                         }
                         [WordPart::SQ(ps)] if !nocase => subject == ps.as_str(),
@@ -4862,7 +4891,7 @@ impl Shell {
                         _ => {
                             let mut pat = self.expand_pattern(p, io)?;
                             pat.nocase = nocase;
-                            pat.matches(subject)
+                            shell_glob_matches(self, &pat, subject)
                         }
                     };
                     if matched {
@@ -5104,7 +5133,7 @@ impl Shell {
             || !(vb[0].is_ascii_alphabetic() || vb[0] == b'_')
             || !vb[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
             || may_be_special_read(var)
-            || matches!(var, "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "SHELLOPTS" | "BASHOPTS")
+            || matches!(var, "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS")
         {
             return None;
         }
@@ -5492,7 +5521,7 @@ impl Shell {
                             if let Some(Var { val: Value::Str(l), unset: false, .. }) = self.lookup_raw(&pe.name) {
                                 match b.parts.as_slice() {
                                     [WordPart::Lit(ps)] => {
-                                        let m = cond_glob_get(ps, self.opts.nocasematch).matches(l);
+                                        let m = shell_glob_matches(self, &cond_glob_get(ps, self.opts.nocasematch), l);
                                         return Ok(Some(if op == "!=" { !m } else { m }));
                                     }
                                     [WordPart::SQ(ps)] if !self.opts.nocasematch => {
@@ -5606,13 +5635,13 @@ impl Shell {
                 match op.as_str() {
                     "==" | "=" | "!=" => {
                         let m = match b.parts.as_slice() {
-                            [WordPart::Lit(ps)] => cond_glob_get(ps, self.opts.nocasematch).matches(&l),
+                            [WordPart::Lit(ps)] => shell_glob_matches(self, &cond_glob_get(ps, self.opts.nocasematch), &l),
                             [WordPart::SQ(ps)] if !self.opts.nocasematch => l.as_str() == ps.as_str(),
                             [WordPart::SQ(ps)] if l.is_ascii() && ps.is_ascii() => l.eq_ignore_ascii_case(ps),
                             _ => {
                                 let mut pat = self.expand_pattern(b, io)?;
                                 pat.nocase = self.opts.nocasematch;
-                                pat.matches(&l)
+                                shell_glob_matches(self, &pat, &l)
                             }
                         };
                         if op == "!=" {
@@ -6595,7 +6624,7 @@ impl Shell {
                     || k == "LANG"
                     || (matches!(name, "date" | "touch" | "ls") && k == "TZ")
                     || (name == "du" && matches!(k.as_str(), "DU_BLOCK_SIZE" | "BLOCK_SIZE" | "BLOCKSIZE"))
-                    || (matches!(name, "cp" | "mv") && matches!(k.as_str(), "SIMPLE_BACKUP_SUFFIX" | "VERSION_CONTROL"))
+                    || (matches!(name, "cp" | "mv" | "ln") && matches!(k.as_str(), "SIMPLE_BACKUP_SUFFIX" | "VERSION_CONTROL"))
                     || (matches!(name, "ls" | "basename" | "dirname") && k == "POSIXLY_CORRECT")
             })
         {
@@ -7084,7 +7113,7 @@ impl Shell {
         self.build_resolved(argv, temps, self.resolve_command_with_path(&argv[0], temp_path(temps)))
     }
 
-    fn build_resolved(&self, argv: &[String], temps: &[(String, String)], resolved: Resolved) -> Result<std::process::Command, (i32, String)> {
+    pub(crate) fn build_resolved(&self, argv: &[String], temps: &[(String, String)], resolved: Resolved) -> Result<std::process::Command, (i32, String)> {
         self.build_resolved_opts(argv, temps, resolved, false, None)
     }
 
@@ -7622,7 +7651,7 @@ impl Shell {
                     }
                 }
                 RedirOp::In => {
-                    let p = path::resolve(&self.cwd, &target);
+                    let p = self.redirection_path(&target)?;
                     let f = File::open(&p).map_err(|e| err_target_io(&target, &e))?;
                     let f = Arc::new(f);
                     builtins::register_owned(&f);
@@ -7635,7 +7664,7 @@ impl Shell {
                 }
                 RedirOp::InOut => {
                     builtins::note_write_open();
-                    let p = path::resolve(&self.cwd, &target);
+                    let p = self.redirection_path(&target)?;
                     let mut oo = std::fs::OpenOptions::new();
                     oo.read(true).write(true).create(true).truncate(false);
                     let f = crate::umask::open_create(&p, &oo)
@@ -7724,6 +7753,14 @@ impl Shell {
         }
     }
 
+    fn redirection_path(&self, target: &str) -> Result<PathBuf, String> {
+        let p = path::resolve(&self.cwd, target);
+        if path::invalid_prefix(&p) {
+            return Err(err_target_io(target, &std::io::ErrorKind::NotFound.into()));
+        }
+        Ok(p)
+    }
+
     /// Open an output redirection target. `/dev/stdout`, `/dev/stderr` and `/dev/fd/N` are the
     /// shell's *current* descriptors (`cur`), as with bash: `{ echo x >/dev/stdout; } >f` writes
     /// to f, and `x=$(echo y >/dev/stdout)` captures y. (Before 1.0.3 they were the descriptors
@@ -7733,7 +7770,7 @@ impl Shell {
         if let Some(n) = dev_std_fd(target) {
             return cur.get_fd(n).cloned().ok_or_else(|| err_bad_fd(target));
         }
-        let p = path::resolve(&self.cwd, target);
+        let p = self.redirection_path(target)?;
         if self.opts.noclobber && !append && !clobber && p.is_file() {
             return Err(format!("{}: cannot overwrite existing file", target));
         }
@@ -8255,10 +8292,10 @@ impl Shell {
                     };
                     if let Some(lit) = lit_opt {
                         let is_special = a.name.len() >= 4
-                            && matches!(a.name.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
+                            && matches!(a.name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S')
                             && matches!(
                                 a.name.as_str(),
-                                "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "SHELLOPTS" | "BASHOPTS"
+                                "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS"
                             );
                         if !is_special && !self.has_nref {
                             let allexport = self.opts.allexport;
@@ -8594,7 +8631,12 @@ impl Shell {
             }
             let st = self.status;
             self.rare.get_or_insert_with(Default::default).exit_trap_status = Some(st);
+            // The job already observed termination. A pending cancellation
+            // must not abort each command in the EXIT handler a second time.
+            let cancelled = crate::jobs::cancelled().and_then(|_| crate::jobs::current());
+            if cancelled.is_some() { crate::jobs::set_current(None); }
             let r = self.run_source(&t, io);
+            if cancelled.is_some() { crate::jobs::set_current(cancelled); }
             if let Some(rare) = self.rare.as_mut() {
                 rare.exit_trap_status = None;
             }
@@ -9004,6 +9046,10 @@ fn fmt_i64_bytes(n: i64, dst: &mut [u8]) -> usize {
     len
 }
 
+fn shell_glob_matches(sh: &Shell, pat: &crate::pattern::Pattern, s: &str) -> bool {
+    if !s.is_ascii() && sh.shell_is_c_locale() { pat.matches_bytes(s) } else { pat.matches(s) }
+}
+
 fn cond_glob_get(raw: &str, nocase: bool) -> std::rc::Rc<crate::pattern::Pattern> {
     COND_GLOB_CACHE.with(|c| {
         if let Some(hit) = c.borrow().get(raw, nocase) {
@@ -9244,6 +9290,21 @@ fn posix_spans_better(cand: &[Option<(usize, usize)>], best: &[Option<(usize, us
 }
 
 fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool) -> Option<bool> {
+    if !l.is_ascii() && sh.shell_is_c_locale() {
+        let pat = crate::applets::grep::ere_to_rust(re_raw);
+        let Ok(re) = regex::bytes::RegexBuilder::new(&pat).unicode(false).case_insensitive(nocase).build() else {
+            sh.errf(io, format_args!("[[: invalid regular expression '{}'", re_raw));
+            return None;
+        };
+        let raw = decode_raw_bytes(l);
+        if let Some(caps) = re.captures(&raw) {
+            let values = caps.iter().map(|m| m.map(|m| encode_raw_bytes(m.as_bytes())).unwrap_or_default()).collect();
+            let _ = sh.set_array("BASH_REMATCH", values);
+            return Some(true);
+        }
+        clear_rematch(sh);
+        return Some(false);
+    }
     match cond_regex_get(re_raw, nocase) {
         Some(cr) => {
             if let Some((total_caps, ref alts)) = cr.posix_alts {
@@ -9910,8 +9971,10 @@ pub fn quote_for_trace(s: &str) -> String {
 #[inline]
 fn may_be_special_read(name: &str) -> bool {
     let b = name.as_bytes();
-    if b.len() == 1 {
-        b[0] == b'_'
+    if b.first().is_some_and(u8::is_ascii_digit) {
+        true
+    } else if b.len() == 1 {
+        !b[0].is_ascii_alphabetic()
     } else {
         b.len() >= 6 && matches!(b[0], b'B' | b'D' | b'E' | b'F' | b'L' | b'R' | b'S')
     }

@@ -13,13 +13,12 @@ enum Cmp {
 
 impl Cmp {
     fn parse(s: &str) -> Option<Cmp> {
-        if let Some(r) = s.strip_prefix('+') {
-            r.parse().ok().map(Cmp::Gt)
-        } else if let Some(r) = s.strip_prefix('-') {
-            r.parse().ok().map(Cmp::Lt)
-        } else {
-            s.parse().ok().map(Cmp::Eq)
-        }
+        let (num, cmp): (&str, fn(f64) -> Cmp) = match s.as_bytes().first() {
+            Some(b'+') => (&s[1..], Cmp::Gt),
+            Some(b'-') => (&s[1..], Cmp::Lt),
+            _ => (s, Cmp::Eq),
+        };
+        num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(cmp)
     }
     fn test(&self, v: f64) -> bool {
         match self {
@@ -34,7 +33,7 @@ impl Cmp {
 enum PermMatch {
     Exact, // mode == target
     All,   // (mode & target) == target   (-MODE)
-    Any,   // target == 0 || (mode & target) != 0  (/MODE, legacy +MODE)
+    Any,   // target == 0 || (mode & target) != 0  (/MODE)
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +215,19 @@ impl Ctx<'_> {
     fn errf(&self, args: std::fmt::Arguments<'_>) {
         self.io.errf(args);
     }
+    #[cold]
+    fn output_failed(&mut self, e: std::io::Error) {
+        self.status = super::output_error(self.io, "find", &e, 1);
+        self.quit = true;
+        self.plus_batches.clear();
+    }
+    fn flush_output(&mut self) -> bool {
+        if let Err(e) = self.out.flush() {
+            self.output_failed(e);
+            return false;
+        }
+        true
+    }
     fn follow_at(&self, depth: usize) -> bool {
         match self.follow {
             FollowMode::Always => true,
@@ -231,7 +243,7 @@ impl Ctx<'_> {
         }
     }
     fn confirm(&mut self, prompt: std::fmt::Arguments<'_>) -> bool {
-        let _ = self.out.flush();
+        if !self.flush_output() { return false; }
         crate::shell::flush_out();
         self.io.errf(prompt);
         let mut line = Vec::new();
@@ -269,17 +281,11 @@ fn emacs_to_ere(pat: &str) -> String {
     while i < bs.len() {
         let c = bs[i];
         if in_bracket {
-            if c == b'[' && bs.get(i + 1) == Some(&b':') {
-                out.extend_from_slice(b"[:");
-                i += 2;
-                while i + 1 < bs.len() && !(bs[i] == b':' && bs[i + 1] == b']') {
-                    out.push(bs[i]);
-                    i += 1;
-                }
-                if i + 1 < bs.len() {
-                    out.extend_from_slice(b":]");
-                    i += 2;
-                }
+            // The default Emacs dialect treats an inner '[' literally,
+            // even when the text resembles a POSIX named class.
+            if c == b'[' {
+                out.extend_from_slice(b"[.[.]");
+                i += 1;
                 continue;
             }
             out.push(c);
@@ -445,6 +451,9 @@ fn parse_perm_arg(v: &str) -> Result<(PermMatch, u32, u32), String> {
         let (fm, dm) = parse_perm_spec_bits(rest).map_err(|_| err())?;
         Ok((PermMatch::Any, fm, dm))
     } else if let Some(rest) = v.strip_prefix('+') {
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return Err(err());
+        }
         if let Ok((fm, dm)) = parse_perm_spec_bits(rest) {
             Ok((PermMatch::Any, fm, dm))
         } else {
@@ -534,6 +543,8 @@ struct Parser<'a> {
     maxdepth: Option<usize>,
     mindepth: usize,
     depth_first: bool,
+    explicit_depth: bool,
+    has_prune: bool,
     has_action: bool,
     follow: FollowMode,
     xdev: bool,
@@ -614,14 +625,14 @@ impl<'a> Parser<'a> {
             }
             "-name" | "-iname" => {
                 let v = self.arg(&t)?;
-                let mut p = pattern::compile_str(&v);
+                let mut p = pattern::compile_fnmatch(&v);
                 p.nocase = t == "-iname";
                 p.c_locale = self.c_locale;
                 E::Name(p, false)
             }
             "-path" | "-ipath" | "-wholename" | "-iwholename" => {
                 let v = self.arg(&t)?;
-                let mut p = pattern::compile_str(&v);
+                let mut p = pattern::compile_fnmatch(&v);
                 p.nocase = t.starts_with("-i");
                 p.c_locale = self.c_locale;
                 E::Path(p, false)
@@ -643,7 +654,26 @@ impl<'a> Parser<'a> {
                     RegexType::Bre => crate::applets::grep::bre_to_ere(&v),
                     RegexType::Ere => v,
                 };
-                let body = crate::applets::grep::ere_to_rust(&ere);
+                let mut body = crate::applets::grep::ere_to_rust(&ere);
+                // GNU find has no Perl \d or \D shorthand.
+                if body.contains('\\') {
+                    let mut out = String::with_capacity(body.len());
+                    let mut chars = body.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            if let Some(x) = chars.next() {
+                                if !matches!(x, 'd' | 'D') { out.push(c); }
+                                out.push(x);
+                                continue;
+                            }
+                        }
+                        out.push(c);
+                    }
+                    body = out;
+                }
+                if !self.c_locale && body.contains("[:alpha:]") {
+                    body = body.replace("[:alpha:]", r"[\w&&[^\d_]]");
+                }
                 let flags = match (t == "-iregex", self.c_locale) {
                     (true, true) => "(?i-u)",
                     (true, false) => "(?i)",
@@ -735,7 +765,7 @@ impl<'a> Parser<'a> {
                 self.depth_first = true;
                 E::Delete
             }
-            "-prune" => E::Prune,
+            "-prune" => { self.has_prune = true; E::Prune },
             "-quit" => E::Quit,
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
                 self.has_action = true;
@@ -765,7 +795,7 @@ impl<'a> Parser<'a> {
             }
             "-maxdepth" | "-mindepth" => {
                 let v = self.arg(&t)?;
-                let n: usize = v.parse().map_err(|_| format!("Expected a positive decimal integer argument to {}, but got `{}'", t, v))?;
+                let n: usize = v.parse().ok().filter(|_| v.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| format!("Expected a positive decimal integer argument to {}, but got `{}'", t, v))?;
                 if t == "-maxdepth" {
                     self.maxdepth = Some(n);
                 } else {
@@ -774,6 +804,7 @@ impl<'a> Parser<'a> {
                 E::True
             }
             "-depth" | "-d" => {
+                self.explicit_depth = true;
                 self.depth_first = true;
                 E::True
             }
@@ -849,7 +880,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         paths.push(".".into());
     }
     let rest = &args[i..];
-    let mut p = Parser { a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, has_action: false, follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
+    let mut p = Parser { a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, explicit_depth: false, has_prune: false, has_action: false, follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
     let mut expr = if rest.is_empty() {
         E::True
     } else {
@@ -863,6 +894,10 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
     };
     if p.i < rest.len() {
         io.errf(format_args!("find: paths must precede expression: `{}'\n", rest[p.i]));
+        return 1;
+    }
+    if p.depth_first && !p.explicit_depth && p.has_prune {
+        io.err("find: -delete implies -depth, so -prune cannot protect subdirectories; use -depth explicitly to proceed\n");
         return 1;
     }
     if !p.has_action {
@@ -907,7 +942,9 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
             break;
         }
     }
-    let _ = ctx.out.flush();
+    if !ctx.quit || ctx.status == 0 {
+        ctx.flush_output();
+    }
     let batches = std::mem::take(&mut ctx.plus_batches);
     for (cmd, files, dir_opt) in batches {
         if files.is_empty() {
@@ -1158,13 +1195,17 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
                 Ok(d) => d.as_secs_f64(),
                 Err(e) => -e.duration().as_secs_f64(),
             };
-            let v = if *unit == 60 {
-                // -mmin/-amin/-cmin: GNU rounds positive ages up, negative (future) ages strictly < 0.
-                if age < 0.0 { (age / 60.0).floor() } else { (age / 60.0).ceil() }
-            } else {
-                (age / 86400.0).floor()
+            // Signed tests compare the actual age against a threshold. Only
+            // equality selects a whole unit, ending at n for minutes and
+            // starting at n for days. Keep fractional arguments intact.
+            let age = age / *unit as f64;
+            let minute = *unit == 60;
+            let yes = match *cmp {
+                Cmp::Lt(n) => age < n,
+                Cmp::Gt(n) => if minute { age > n } else { age >= n + 1.0 },
+                Cmp::Eq(n) => if minute { age > n - 1.0 && age <= n } else { age >= n && age < n + 1.0 },
             };
-            (cmp.test(v), false)
+            (yes, false)
         }
         E::Newer(kind, ref_ts) => {
             let ts = info.meta(native, depth, ctx).ok().and_then(|m| meta_time_epoch(m, *kind));
@@ -1236,13 +1277,20 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
             }
         }
         E::Print(zero) => {
-            let _ = ctx.out.write_all(disp.as_bytes());
-            let _ = ctx.out.write_all(if *zero { b"\0" } else { b"\n" });
+            if let Err(e) = ctx.out.write_all(disp.as_bytes())
+                .and_then(|_| ctx.out.write_all(if *zero { b"\0" } else { b"\n" }))
+            {
+                ctx.output_failed(e);
+                return (false, false);
+            }
             (true, false)
         }
         E::Printf(fmt) => {
             let bytes = find_printf(fmt, root, disp, native, depth, info, ctx);
-            let _ = ctx.out.write_all(&bytes);
+            if let Err(e) = ctx.out.write_all(&bytes) {
+                ctx.output_failed(e);
+                return (false, false);
+            }
             (true, false)
         }
         E::Delete => {
@@ -1295,7 +1343,7 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
                 }
                 return (true, false);
             }
-            let _ = ctx.out.flush();
+            if !ctx.flush_output() { return (false, false); }
             if *in_dir {
                 let p = Path::new(native);
                 let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -1636,7 +1684,7 @@ fn try_run_cmd_inproc(argv: &[String], dir: Option<&Path>) -> Option<i32> {
         return None;
     }
     let cwd = dir.map(|d| d.to_path_buf()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let tz = crate::applets::env_applet_ctx(name);
+    let tz = crate::applets::env_applet_ctx(crate::applets::xargs::context_name(argv));
     let io = crate::shell::Io::from_std();
     let res = crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), &io);
     if res.is_some() {

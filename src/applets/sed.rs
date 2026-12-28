@@ -24,17 +24,15 @@ struct FastRegex {
 }
 
 impl FastRegex {
-    fn new(rust_pat: String, icase: bool, multiline: bool) -> Result<Self, String> {
-        Self::new_with_alts(rust_pat, icase, multiline, None)
-    }
-
     fn new_with_alts(
         rust_pat: String,
         icase: bool,
         multiline: bool,
         posix_alts: Option<(usize, Vec<(FastRegex, Vec<usize>)>)>,
+        c_locale: bool,
     ) -> Result<Self, String> {
         let utf8 = RegexBuilder::new(&rust_pat)
+            .unicode(!c_locale)
             .case_insensitive(icase)
             .multi_line(multiline)
             .dot_matches_new_line(true)
@@ -2146,7 +2144,7 @@ enum Action {
     Label(String),
     WriteFile(String),
     WriteFirst(String),
-    ReadFile(String),
+    ReadFile(String, bool /* before the first line */),
     ReadLine(String),
     Exec(Option<String>),
     List(Option<usize>),
@@ -2194,7 +2192,7 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
             let mut v = Vec::with_capacity(alts.len());
             for (a, map) in alts {
                 let ar = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust(&a));
-                let fr = FastRegex::new(ar, icase, multiline).ok()?;
+                let fr = FastRegex::new_with_alts(ar, icase, multiline, None, c_locale).ok()?;
                 if fr.utf8.captures_len() != map.len() {
                     return None;
                 }
@@ -2205,7 +2203,7 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
     } else {
         None
     };
-    let fast = FastRegex::new_with_alts(r, icase, multiline, posix_alts)
+    let fast = FastRegex::new_with_alts(r, icase, multiline, posix_alts, c_locale)
         .map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
     if !c_locale && has_unicode_posix_class(&e) {
         if let Ok(br) = BrParser::parse(&e, icase, multiline, false) {
@@ -2551,6 +2549,9 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
             *pos += 1;
             '/'
         };
+        if !delim.is_ascii() {
+            return Err("delimiter character is not a single-byte character".into());
+        }
         let pat = parse_delimited(chars, pos, delim)?;
         let mut icase = false;
         let mut multiline = false;
@@ -2563,6 +2564,9 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
             }
         }
         let re = if pat.is_empty() {
+            if icase || multiline {
+                return Err("cannot specify modifiers on empty regexp".into());
+            }
             None
         } else {
             Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale)?)
@@ -2680,14 +2684,14 @@ fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
     s.trim_end().to_string()
 }
 
-fn read_filename_arg(chars: &[char], pos: &mut usize) -> String {
+fn read_filename_arg(chars: &[char], pos: &mut usize) -> Result<String, String> {
     skip_spaces(chars, pos);
     let mut s = String::new();
     while *pos < chars.len() && !matches!(chars[*pos], '\n' | '\r') {
         s.push(chars[*pos]);
         *pos += 1;
     }
-    s.trim_end_matches(|c| c == ' ' || c == '\t').to_string()
+    if s.is_empty() { Err("missing filename".into()) } else { Ok(s) }
 }
 
 fn read_exec_arg(chars: &[char], pos: &mut usize) -> Option<String> {
@@ -2752,7 +2756,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 return Err("unexpected `}'".into());
             }
         }
-        let start = parse_addr(chars, pos, ere, c_locale)?;
+        let mut start = parse_addr(chars, pos, ere, c_locale)?;
         skip_spaces(chars, pos);
         let end = if start.is_some() && *pos < chars.len() && chars[*pos] == ',' {
             *pos += 1;
@@ -2771,7 +2775,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 while *pos < chars.len() && chars[*pos].is_ascii_digit() {
                     *pos += 1;
                 }
-                let n: usize = chars[s..*pos].iter().collect::<String>().parse().unwrap_or(1);
+                let n: usize = chars[s..*pos].iter().collect::<String>().parse().unwrap_or(0);
                 Some(AddrEnd::MultStep(n))
             } else {
                 Some(AddrEnd::Addr(parse_addr(chars, pos, ere, c_locale)?.ok_or("missing second address")?))
@@ -2794,6 +2798,10 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
         }
         // GNU's 0,/re/ is already active before line one. Once closed it
         // cannot reopen: no actual input line has the address zero.
+        let prepend = matches!(start, Some(Addr::Line(0))) && end.is_none() && chars[*pos] == 'r';
+        if prepend {
+            start = Some(Addr::Line(1));
+        }
         let in_range = matches!(start, Some(Addr::Line(0)));
         if in_range && !matches!(end, Some(AddrEnd::Addr(Addr::Regex(_)))) {
             return Err("invalid usage of line address 0".into());
@@ -2852,14 +2860,26 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 if end.is_some() {
                     return Err("command only uses one address".into());
                 }
-                let arg = read_word_arg(chars, pos);
-                let code = if arg.is_empty() { 0 } else { arg.parse::<i32>().unwrap_or(0) };
+                skip_spaces(chars, pos);
+                let begin = *pos;
+                while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+                let code = if *pos == begin { 0 } else {
+                    chars[begin..*pos].iter().collect::<String>().parse::<i32>().map_err(|_| "invalid exit status")?
+                };
                 Action::Quit(code, cmd_ch == 'q')
             }
             'a' => Action::Append(read_text_arg(chars, pos)),
             'i' => Action::Insert(read_text_arg(chars, pos)),
             'c' => Action::Change(read_text_arg(chars, pos)),
-            ':' => Action::Label(read_word_arg(chars, pos)),
+            ':' => {
+                let label = read_word_arg(chars, pos);
+                if label.is_empty() || start.is_some() {
+                    return Err("invalid label".into());
+                }
+                Action::Label(label)
+            }
             'b' => {
                 let l = read_word_arg(chars, pos);
                 Action::Branch(if l.is_empty() { None } else { Some(l) })
@@ -2868,17 +2888,17 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 let l = read_word_arg(chars, pos);
                 Action::BranchIf(if l.is_empty() { None } else { Some(l) }, cmd_ch == 't')
             }
-            'w' => Action::WriteFile(read_filename_arg(chars, pos)),
-            'W' => Action::WriteFirst(read_filename_arg(chars, pos)),
-            'r' => Action::ReadFile(read_filename_arg(chars, pos)),
-            'R' => Action::ReadLine(read_filename_arg(chars, pos)),
+            'w' => Action::WriteFile(read_filename_arg(chars, pos)?),
+            'W' => Action::WriteFirst(read_filename_arg(chars, pos)?),
+            'r' => Action::ReadFile(read_filename_arg(chars, pos)?, prepend),
+            'R' => Action::ReadLine(read_filename_arg(chars, pos)?),
             'e' => Action::Exec(read_exec_arg(chars, pos)),
             'y' => {
                 if *pos >= chars.len() {
                     return Err("unterminated `y' command".into());
                 }
                 let delim = chars[*pos];
-                if matches!(delim, '\n' | '\r' | '\\') {
+                if !delim.is_ascii() || matches!(delim, '\n' | '\r' | '\\') {
                     return Err("delimiter character is not a single-byte character".into());
                 }
                 *pos += 1;
@@ -2896,7 +2916,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                     return Err("unterminated `s' command".into());
                 }
                 let delim = chars[*pos];
-                if matches!(delim, '\n' | '\r' | '\\') {
+                if !delim.is_ascii() || matches!(delim, '\n' | '\r' | '\\') {
                     return Err("delimiter character is not a single-byte character".into());
                 }
                 *pos += 1;
@@ -2945,10 +2965,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             in_num = false;
                         }
                         'w' => {
-                            let f = read_filename_arg(chars, pos);
-                            if !f.is_empty() {
-                                wfile = Some(f);
-                            }
+                            wfile = Some(read_filename_arg(chars, pos)?);
                             break;
                         }
                         ' ' | '\t' => {
@@ -2961,6 +2978,9 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                     return Err("number option to `s' command may not be zero".into());
                 }
                 let re = if pat.is_empty() {
+                    if icase || multiline {
+                        return Err("cannot specify modifiers on empty regexp".into());
+                    }
                     None
                 } else {
                     let compiled = compile_sed_regex(&pat, ere, icase, multiline, c_locale)?;
@@ -2969,9 +2989,16 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 };
                 Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, exec, wfile })
             }
-            ';' | '\n' | '\r' => Action::Nop,
             other => return Err(format!("unknown command: `{}'", other)),
         };
+        // a/i/c/e consume their terminating newline. Other commands need a
+        // real separator, even when the next byte is another valid command.
+        if !matches!(cmd_ch, 'a' | 'i' | 'c' | 'e') {
+            skip_spaces(chars, pos);
+            if *pos < chars.len() && !matches!(chars[*pos], ';' | '\n' | '\r' | '}' | '#') {
+                return Err("extra characters after command".into());
+            }
+        }
         cmds.push(Cmd {
             addr: AddrSpec { start, end, negate, in_range, start_line: 0 },
             action,
@@ -3044,26 +3071,18 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
         (Some(st), None) => addr_matches(st, line_no, is_last, pat, last_re)?,
         (Some(st), Some(end)) => {
             if !spec.in_range {
-                let mut entered = addr_matches(st, line_no, is_last, pat, last_re)?;
-                let mut start_ln = line_no;
-                if !entered {
-                    if let Addr::Line(sn) = st {
-                        if line_no > *sn {
-                            let within = match end {
-                                AddrEnd::Addr(Addr::Line(en)) => line_no <= *en,
-                                AddrEnd::RelLines(n) => line_no <= sn.saturating_add(*n),
-                                _ => false,
-                            };
-                            if within {
-                                entered = true;
-                                start_ln = *sn;
-                            }
-                        }
-                    }
-                }
+                // A numeric start can be passed by d, n or a branch. Enter
+                // once, on the first visit at or after it. Relative bounds
+                // count from that visit, while numeric ends remain absolute.
+                let entered = if let Addr::Line(sn) = st {
+                    *sn != 0 && spec.start_line == 0 && line_no >= *sn
+                        && !(line_no > *sn && matches!(end, AddrEnd::Addr(Addr::Line(en)) if line_no > *en))
+                } else {
+                    addr_matches(st, line_no, is_last, pat, last_re)?
+                };
                 if entered {
                     spec.in_range = true;
-                    spec.start_line = start_ln;
+                    spec.start_line = line_no;
                     match end {
                         AddrEnd::Addr(Addr::Line(en)) if line_no >= *en => spec.in_range = false,
                         AddrEnd::Addr(Addr::Step(first, step))
@@ -3072,7 +3091,7 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
                         {
                             spec.in_range = false;
                         }
-                        AddrEnd::RelLines(n) if line_no >= start_ln.saturating_add(*n) => spec.in_range = false,
+                        AddrEnd::RelLines(0) => spec.in_range = false,
                         AddrEnd::MultStep(0) => spec.in_range = false,
                         AddrEnd::Addr(Addr::Last) if is_last => spec.in_range = false,
                         _ => {}
@@ -3087,16 +3106,12 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
                         spec.in_range = false;
                         false
                     }
-                    AddrEnd::RelLines(n) if line_no > spec.start_line.saturating_add(*n) => {
-                        spec.in_range = false;
-                        false
-                    }
                     _ => {
                         let done = match end {
                             AddrEnd::Addr(Addr::Line(en)) => line_no >= *en,
                             AddrEnd::Addr(ea) => addr_matches(ea, line_no, is_last, pat, last_re)?,
                             AddrEnd::RelLines(n) => line_no >= spec.start_line.saturating_add(*n),
-                            AddrEnd::MultStep(m) => *m == 0 || line_no % *m == 0,
+                            AddrEnd::MultStep(m) => *m == 0 || line_no >= spec.start_line.saturating_add(m - spec.start_line % m),
                         };
                         if done {
                             spec.in_range = false;
@@ -3481,6 +3496,7 @@ struct LineSource<'a> {
     io: &'a Io,
     abort_on_read_err: bool,
     had_read_err: bool,
+    capacity: usize,
 }
 
 impl<'a> LineSource<'a> {
@@ -3495,12 +3511,13 @@ impl<'a> LineSource<'a> {
             io,
             abort_on_read_err: false,
             had_read_err: false,
+            capacity: 0,
         };
         s.fill_peek(None)?;
         Ok(s)
     }
 
-    fn new(files: Vec<(String, Option<PathBuf>)>, sep: u8, stdin: Option<File>, io: &'a Io, abort_on_read_err: bool) -> Result<Self, String> {
+    fn new(files: Vec<(String, Option<PathBuf>)>, sep: u8, stdin: Option<File>, io: &'a Io, abort_on_read_err: bool, unbuffered: bool) -> Result<Self, String> {
         let mut s = LineSource {
             files,
             idx: 0,
@@ -3511,9 +3528,9 @@ impl<'a> LineSource<'a> {
             io,
             abort_on_read_err,
             had_read_err: false,
+            capacity: if unbuffered { 1 } else { 64 * 1024 },
         };
         s.open_next(stdin)?;
-        s.fill_peek(None)?;
         Ok(s)
     }
 
@@ -3523,9 +3540,9 @@ impl<'a> LineSource<'a> {
             self.idx += 1;
             match entry {
                 None => {
-                    if let Some(f) = stdin.take() {
+                    if let Some(f) = stdin.take().or_else(|| self.io.get_fd(0)?.try_clone().ok()) {
                         self.cur_name = name;
-                        self.cur = Some(Box::new(BufReader::with_capacity(64 * 1024, f)));
+                        self.cur = Some(Box::new(BufReader::with_capacity(self.capacity, f)));
                         return Ok(true);
                     }
                 }
@@ -3535,7 +3552,7 @@ impl<'a> LineSource<'a> {
                             match fd.try_clone() {
                                 Ok(f) => {
                                     self.cur_name = name;
-                                    self.cur = Some(Box::new(BufReader::with_capacity(64 * 1024, f)));
+                                    self.cur = Some(Box::new(BufReader::with_capacity(self.capacity, f)));
                                     return Ok(true);
                                 }
                                 Err(e) => {
@@ -3561,7 +3578,7 @@ impl<'a> LineSource<'a> {
                     match sed_open_file(&p) {
                         Ok(f) => {
                             self.cur_name = name;
-                            self.cur = Some(Box::new(BufReader::with_capacity(64 * 1024, f)));
+                            self.cur = Some(Box::new(BufReader::with_capacity(self.capacity, f)));
                             return Ok(true);
                         }
                         Err((true, msg)) => return Err(msg),
@@ -3586,7 +3603,7 @@ impl<'a> LineSource<'a> {
         loop {
             if let Some(ref mut rd) = self.cur {
                 let mut buf = Vec::new();
-                let n = rd.read_until(self.sep, &mut buf).map_err(|e| crate::shell::io_err_text(&e))?;
+                let n = rd.read_until(self.sep, &mut buf).map_err(sed_read_error)?;
                 if n > 0 {
                     let had_sep = buf.last() == Some(&self.sep);
                     if had_sep {
@@ -3603,20 +3620,39 @@ impl<'a> LineSource<'a> {
         }
     }
 
-    fn next_line(&mut self) -> Result<Option<(Vec<u8>, bool, bool /* is_last */, String /* filename */)>, String> {
-        let cur = match self.peeked.take() {
-            Some(v) => v,
-            None => return Ok(None),
-        };
-        self.fill_peek(None)?;
-        let is_last = self.peeked.is_none();
-        Ok(Some((cur.0, cur.1, is_last, cur.2)))
+    fn next_line(&mut self) -> Result<Option<(Vec<u8>, bool, String)>, String> {
+        if self.peeked.is_none() {
+            self.fill_peek(None)?;
+        }
+        Ok(self.peeked.take())
+    }
+
+    // Only $ needs lookahead. In particular, -u 1q must leave the next
+    // record with the caller, even when input comes from a pipe.
+    fn at_end(&mut self) -> Result<bool, String> {
+        if self.peeked.is_none() {
+            self.fill_peek(None)?;
+        }
+        Ok(self.peeked.is_none())
     }
 }
 
 enum PendingAppend {
     Line(Vec<u8>),
     Raw(Vec<u8>),
+    File(File),
+}
+
+fn copy_aux(mut f: File, buf: &mut Vec<u8>, out: &mut dyn Write) -> Result<(), String> {
+    if buf.is_empty() { buf.resize(64 * 1024, 0); }
+    loop {
+        match f.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.write_all(&buf[..n]).map_err(sed_write_error)?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(sed_read_error(e)),
+        }
+    }
 }
 
 enum Flow {
@@ -3625,6 +3661,15 @@ enum Flow {
     RestartCycle,
     Branch(Option<String>),
     Quit(i32, bool),
+    EndInput,
+}
+
+#[derive(Default)]
+struct SedRun {
+    // The file offsets and pending separators survive -s/-i file boundaries.
+    wfiles: Vec<(String, BufWriter<File>, bool)>,
+    quit: bool,
+    unbuffered: bool,
 }
 
 struct ExecState<'a> {
@@ -3635,13 +3680,13 @@ struct ExecState<'a> {
     hold_had_sep: bool,
     line_no: usize,
     filename: String,
-    is_last: bool,
     subst_made: bool,
     quiet: bool,
     sep: u8,
     last_re: Option<SedRegex>,
     appends: Vec<PendingAppend>,
-    wfiles: Vec<(String, BufWriter<File>)>,
+    aux_buf: Vec<u8>,
+    run: &'a mut SedRun,
     rfiles: Vec<(String, Option<BufReader<File>>)>,
     out: &'a mut dyn Write,
     src: &'a mut LineSource<'a>,
@@ -3666,22 +3711,23 @@ impl<'a> ExecState<'a> {
         Ok(())
     }
 
-    fn flush_appends(&mut self) -> std::io::Result<()> {
+    fn flush_appends(&mut self) -> Result<(), String> {
         if self.appends.is_empty() {
             return Ok(());
         }
         if self.unterminated_out {
-            self.out.write_all(&[self.sep])?;
+            self.out.write_all(&[self.sep]).map_err(sed_write_error)?;
             self.unterminated_out = false;
         }
         for a in self.appends.drain(..) {
             match a {
+                PendingAppend::File(file) => copy_aux(file, &mut self.aux_buf, self.out)?,
                 PendingAppend::Line(bytes) => {
-                    self.out.write_all(&bytes)?;
-                    self.out.write_all(&[self.sep])?;
+                    self.out.write_all(&bytes).map_err(sed_write_error)?;
+                    self.out.write_all(&[self.sep]).map_err(sed_write_error)?;
                 }
                 PendingAppend::Raw(bytes) => {
-                    self.out.write_all(&bytes)?;
+                    self.out.write_all(&bytes).map_err(sed_write_error)?;
                 }
             }
         }
@@ -3689,43 +3735,33 @@ impl<'a> ExecState<'a> {
     }
 
     fn ensure_wfile(&mut self, fname: &str) -> Result<usize, String> {
-        match self.wfiles.iter().position(|(k, _)| k == fname) {
+        match self.run.wfiles.iter().position(|(k, _, _)| k == fname) {
             Some(i) => Ok(i),
             None => {
-                let p = path::resolve(&self.cwd, fname);
-                let f = crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).truncate(true))
-                    .map_err(|e| format!("couldn't open file {}: {}", fname, crate::shell::io_err_text(&e)))?;
-                self.wfiles.push((fname.to_string(), BufWriter::new(f)));
-                Ok(self.wfiles.len() - 1)
+                let fd = sed_dev_fd(fname);
+                let f = if let Some(file) = fd.and_then(|n| self.io.get_fd(n)) {
+                    file.try_clone()
+                } else if fd.is_some_and(|n| cfg!(windows) || n <= 2) {
+                    return Err(format!("couldn't open file {}: Bad file descriptor", fname));
+                } else {
+                    let p = path::resolve(&self.cwd, fname);
+                    crate::umask::open_create(&p, OpenOptions::new().create(true).write(true).truncate(true))
+                }.map_err(|e| format!("couldn't open file {}: {}", fname, crate::shell::io_err_text(&e)))?;
+                let buf = if self.run.unbuffered || fd.is_some() { BufWriter::with_capacity(0, f) } else { BufWriter::new(f) };
+                self.run.wfiles.push((fname.to_string(), buf, false));
+                Ok(self.run.wfiles.len() - 1)
             }
         }
-    }
-
-    fn check_wfile(&mut self, fname: &str) -> Result<(), String> {
-        if let Some(fd_num) = sed_dev_fd(fname) {
-            if self.io.get_fd(fd_num).is_some() {
-                return Ok(());
-            }
-            if cfg!(windows) || fd_num <= 2 {
-                return Err(format!("couldn't open file {}: Bad file descriptor", fname));
-            }
-        }
-        let _ = self.ensure_wfile(fname)?;
-        Ok(())
     }
 
     fn preopen_wfiles(&mut self, cmds: &[Cmd]) -> Result<(), String> {
         for c in cmds {
             match &c.action {
                 Action::Block(inner) => self.preopen_wfiles(inner)?,
-                Action::WriteFile(f) | Action::WriteFirst(f) if !f.is_empty() => {
-                    self.check_wfile(f)?;
-                }
+                Action::WriteFile(f) | Action::WriteFirst(f) => { self.ensure_wfile(f)?; }
                 Action::Subst(sc) => {
                     if let Some(ref wf) = sc.wfile {
-                        if !wf.is_empty() {
-                            self.check_wfile(wf)?;
-                        }
+                        self.ensure_wfile(wf)?;
                     }
                 }
                 _ => {}
@@ -3734,26 +3770,36 @@ impl<'a> ExecState<'a> {
         Ok(())
     }
 
-    fn write_to_file(&mut self, fname: &str, text: &[u8]) -> Result<(), String> {
-        let sep = self.sep;
-        if let Some(fd_num) = sed_dev_fd(fname) {
-            if let Some(fd) = self.io.get_fd(fd_num) {
-                if fd_num == 1 || fd_num == 2 {
-                    let _ = self.out.flush();
-                }
-                let mut w = &**fd;
-                let _ = w.write_all(text);
-                let _ = w.write_all(&[sep]);
-                return Ok(());
-            } else if cfg!(windows) || fd_num <= 2 {
-                return Err(format!("couldn't open file {}: Bad file descriptor", fname));
-            }
+    fn write_to_file(&mut self, fname: &str, first: bool) -> Result<(), String> {
+        if matches!(sed_dev_fd(fname), Some(1 | 2)) {
+            self.out.flush().map_err(sed_write_error)?;
         }
         let idx = self.ensure_wfile(fname)?;
-        let w = &mut self.wfiles[idx].1;
-        let _ = w.write_all(text);
-        let _ = w.write_all(&[sep]);
+        let (_, w, pending) = &mut self.run.wfiles[idx];
+        let end = if first { memchr::memchr(self.sep, &self.pat) } else { None };
+        if *pending {
+            w.write_all(&[self.sep]).map_err(sed_write_error)?;
+        }
+        w.write_all(&self.pat[..end.unwrap_or(self.pat.len())]).map_err(sed_write_error)?;
+        *pending = !self.had_sep && end.is_none();
+        if !*pending {
+            w.write_all(&[self.sep]).map_err(sed_write_error)?;
+        }
         Ok(())
+    }
+
+    // GNU sed ignores an unavailable r/R input. Once opened, an I/O error
+    // is fatal and must never be treated as an empty file or clean EOF.
+    fn open_aux(&self, f: &str) -> Option<File> {
+        if let Some(n) = sed_dev_fd(f) {
+            if let Some(fd) = self.io.get_fd(n) {
+                return fd.try_clone().ok();
+            }
+            if cfg!(windows) || n <= 2 {
+                return None;
+            }
+        }
+        File::open(path::resolve(&self.cwd, f)).ok()
     }
 
     fn exec_block(&mut self, cmds: &mut [Cmd], seek_label: &mut Option<String>) -> Result<Flow, String> {
@@ -3785,7 +3831,10 @@ impl<'a> ExecState<'a> {
                     }
                 }
             }
-            if !check_addr(&mut cmds[idx].addr, self.line_no, self.is_last, &self.pat, &mut self.last_re)? {
+            let addr = &mut cmds[idx].addr;
+            let is_last = (matches!(addr.start, Some(Addr::Last)) || matches!(addr.end, Some(AddrEnd::Addr(Addr::Last))))
+                && self.src.at_end()?;
+            if !check_addr(addr, self.line_no, is_last, &self.pat, &mut self.last_re)? {
                 idx += 1;
                 continue;
             }
@@ -3812,11 +3861,10 @@ impl<'a> ExecState<'a> {
                         if sc.print {
                             let p = self.pat.clone();
                             let hs = self.had_sep;
-                            self.write_line(&p, hs).map_err(|e| e.to_string())?;
+                            self.write_line(&p, hs).map_err(sed_write_error)?;
                         }
                         if let Some(ref wf) = sc.wfile {
-                            let p = self.pat.clone();
-                            self.write_to_file(wf, &p)?;
+                            self.write_to_file(wf, false)?;
                         }
                     }
                 }
@@ -3832,14 +3880,14 @@ impl<'a> ExecState<'a> {
                 Action::Print => {
                     let p = self.pat.clone();
                     let hs = self.had_sep;
-                    self.write_line(&p, hs).map_err(|e| e.to_string())?;
+                    self.write_line(&p, hs).map_err(sed_write_error)?;
                 }
                 Action::PrintFirst => {
                     let (first, add_sep) = match self.pat.iter().position(|&b| b == self.sep) {
                         Some(end) => (self.pat[..end].to_vec(), true),
                         None => (self.pat.clone(), self.had_sep),
                     };
-                    self.write_line(&first, add_sep).map_err(|e| e.to_string())?;
+                    self.write_line(&first, add_sep).map_err(sed_write_error)?;
                 }
                 Action::Append(t) => match t {
                     Some(bytes) => self.appends.push(PendingAppend::Line(bytes.clone())),
@@ -3848,14 +3896,14 @@ impl<'a> ExecState<'a> {
                 Action::Insert(t) => {
                     if let Some(bytes) = t {
                         let s = bytes.clone();
-                        self.write_line(&s, true).map_err(|e| e.to_string())?;
+                        self.write_line(&s, true).map_err(sed_write_error)?;
                     }
                 }
                 Action::Change(t) => {
                     if !cmds[idx].addr.in_range {
                         if let Some(bytes) = t {
                             let s = bytes.clone();
-                            self.write_line(&s, true).map_err(|e| e.to_string())?;
+                            self.write_line(&s, true).map_err(sed_write_error)?;
                         }
                     }
                     return Ok(Flow::DeleteCycle);
@@ -3863,11 +3911,11 @@ impl<'a> ExecState<'a> {
                 Action::Quit(code, print_pat) => return Ok(Flow::Quit(*code, *print_pat)),
                 Action::LineNum => {
                     let s = format!("{}", self.line_no);
-                    self.write_line(s.as_bytes(), true).map_err(|e| e.to_string())?;
+                    self.write_line(s.as_bytes(), true).map_err(sed_write_error)?;
                 }
                 Action::Filename => {
                     let s = self.filename.as_bytes().to_vec();
-                    self.write_line(&s, true).map_err(|e| e.to_string())?;
+                    self.write_line(&s, true).map_err(sed_write_error)?;
                 }
                 Action::Trans(map) => {
                     self.pat = translate_bytes(&self.pat, map);
@@ -3876,25 +3924,24 @@ impl<'a> ExecState<'a> {
                     if !self.quiet {
                         let p = self.pat.clone();
                         let hs = self.had_sep;
-                        self.write_line(&p, hs).map_err(|e| e.to_string())?;
+                        self.write_line(&p, hs).map_err(sed_write_error)?;
                     }
-                    self.flush_appends().map_err(|e| e.to_string())?;
+                    self.flush_appends()?;
                     match self.src.next_line()? {
-                        Some((nl, hs, last, fname)) => {
+                        Some((nl, hs, fname)) => {
                             self.pat = nl;
                             self.had_sep = hs;
-                            self.is_last = last;
                             self.filename = fname;
                             self.line_no += 1;
                             self.subst_made = false;
                         }
-                        None => return Ok(Flow::Quit(0, false)),
+                        None => return Ok(Flow::EndInput),
                     }
                 }
                 Action::NextAppend => {
                     match self.src.next_line()? {
-                        Some((nl, hs, last, fname)) => {
-                            self.flush_appends().map_err(|e| e.to_string())?;
+                        Some((nl, hs, fname)) => {
+                            self.flush_appends()?;
                             const MAX_SED_SPACE: usize = 64 * 1024 * 1024;
                             if self.pat.len().saturating_add(1).saturating_add(nl.len()) > MAX_SED_SPACE {
                                 return Err("pattern space size limit exceeded".into());
@@ -3902,7 +3949,6 @@ impl<'a> ExecState<'a> {
                             self.pat.push(self.sep);
                             self.pat.extend_from_slice(&nl);
                             self.had_sep = hs;
-                            self.is_last = last;
                             self.filename = fname;
                             self.line_no += 1;
                             self.subst_made = false;
@@ -3911,10 +3957,10 @@ impl<'a> ExecState<'a> {
                             if !self.quiet {
                                 let p = self.pat.clone();
                                 let hs = self.had_sep;
-                                self.write_line(&p, hs).map_err(|e| e.to_string())?;
+                                self.write_line(&p, hs).map_err(sed_write_error)?;
                             }
-                            self.flush_appends().map_err(|e| e.to_string())?;
-                            return Ok(Flow::Quit(0, false));
+                            self.flush_appends()?;
+                            return Ok(Flow::EndInput);
                         }
                     }
                 }
@@ -3956,36 +4002,14 @@ impl<'a> ExecState<'a> {
                         return Ok(Flow::Branch(lbl.clone()));
                     }
                 }
-                Action::WriteFile(f) => {
-                    let p = self.pat.clone();
-                    self.write_to_file(f, &p)?;
-                }
-                Action::WriteFirst(f) => {
-                    let first = match memchr::memchr(self.sep, &self.pat) {
-                        Some(end) => self.pat[..end].to_vec(),
-                        None => self.pat.clone(),
-                    };
-                    self.write_to_file(f, &first)?;
-                }
-                Action::ReadFile(f) => {
-                    if let Some(fd_num) = sed_dev_fd(f) {
-                        if let Some(fd) = self.io.get_fd(fd_num) {
-                            let mut bytes = Vec::new();
-                            let mut r = &**fd;
-                            let _ = r.read_to_end(&mut bytes);
-                            if !bytes.is_empty() {
-                                self.appends.push(PendingAppend::Raw(bytes));
-                            }
-                        } else if !cfg!(windows) && fd_num > 2 {
-                            let p = path::resolve(&self.cwd, f);
-                            if let Ok(bytes) = std::fs::read(&p) {
-                                self.appends.push(PendingAppend::Raw(bytes));
-                            }
-                        }
-                    } else {
-                        let p = path::resolve(&self.cwd, f);
-                        if let Ok(bytes) = std::fs::read(&p) {
-                            self.appends.push(PendingAppend::Raw(bytes));
+                Action::WriteFile(f) => self.write_to_file(f, false)?,
+                Action::WriteFirst(f) => self.write_to_file(f, true)?,
+                Action::ReadFile(f, prepend) => {
+                    if let Some(reader) = self.open_aux(f) {
+                        if *prepend {
+                            copy_aux(reader, &mut self.aux_buf, self.out)?;
+                        } else {
+                            self.appends.push(PendingAppend::File(reader));
                         }
                     }
                 }
@@ -3993,36 +4017,17 @@ impl<'a> ExecState<'a> {
                     let ridx = match self.rfiles.iter().position(|(k, _)| k == f) {
                         Some(i) => i,
                         None => {
-                            let reader = if let Some(fd_num) = sed_dev_fd(f) {
-                                if let Some(fd) = self.io.get_fd(fd_num) {
-                                    fd.try_clone().ok().map(BufReader::new)
-                                } else if !cfg!(windows) && fd_num > 2 {
-                                    File::open(path::resolve(&self.cwd, f)).ok().map(BufReader::new)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                File::open(path::resolve(&self.cwd, f)).ok().map(BufReader::new)
-                            };
+                            let reader = self.open_aux(f).map(BufReader::new);
                             self.rfiles.push((f.clone(), reader));
                             self.rfiles.len() - 1
                         }
                     };
                     if let Some(ref mut br) = self.rfiles[ridx].1 {
                         let mut line = Vec::new();
-                        match br.read_until(b'\n', &mut line) {
-                            Ok(0) => {
-                                self.rfiles[ridx].1 = None;
-                            }
-                            Ok(_) => {
-                                if line.last() == Some(&b'\n') {
-                                    line.pop();
-                                }
-                                self.appends.push(PendingAppend::Line(line));
-                            }
-                            Err(_) => {
-                                self.rfiles[ridx].1 = None;
-                            }
+                        if br.read_until(self.sep, &mut line).map_err(sed_read_error)? == 0 {
+                            self.rfiles[ridx].1 = None;
+                        } else {
+                            self.appends.push(PendingAppend::Raw(line));
                         }
                     }
                 }
@@ -4035,10 +4040,10 @@ impl<'a> ExecState<'a> {
                     if cmd_opt.is_some() {
                         if !out_b.is_empty() {
                             if self.unterminated_out {
-                                self.out.write_all(&[self.sep]).map_err(|e| e.to_string())?;
+                                self.out.write_all(&[self.sep]).map_err(sed_write_error)?;
                                 self.unterminated_out = false;
                             }
-                            self.out.write_all(&out_b).map_err(|e| e.to_string())?;
+                            self.out.write_all(&out_b).map_err(sed_write_error)?;
                         }
                     } else {
                         let mut out_b = out_b;
@@ -4088,7 +4093,7 @@ impl<'a> ExecState<'a> {
                         out_s.push_str("\\\n");
                     }
                     out_s.push('$');
-                    self.write_line(out_s.as_bytes(), true).map_err(|e| e.to_string())?;
+                    self.write_line(out_s.as_bytes(), true).map_err(sed_write_error)?;
                 }
                 Action::Zap => self.pat.clear(),
             }
@@ -4098,7 +4103,7 @@ impl<'a> ExecState<'a> {
     }
 
     fn run_sed_exec(&mut self, cmd_str: &str) -> Result<Vec<u8>, String> {
-        let _ = self.out.flush();
+        self.out.flush().map_err(sed_write_error)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut c = crate::proc::inherited_command(exe);
         c.arg("-c").arg(cmd_str).current_dir(&self.cwd);
@@ -4140,9 +4145,10 @@ fn run_stream(
     abort_on_read_err: bool,
     unterminated_out: &mut bool,
     env_override: Option<&[(String, String)]>,
+    run: &mut SedRun,
 ) -> Result<i32, String> {
-    let mut src = LineSource::new(files, sep, stdin, io, abort_on_read_err)?;
-    run_stream_src(cmds, quiet, sep, &mut src, out, cwd, io, unterminated_out, env_override)
+    let mut src = LineSource::new(files, sep, stdin, io, abort_on_read_err, run.unbuffered)?;
+    run_stream_src(cmds, quiet, sep, &mut src, out, cwd, io, unterminated_out, env_override, run)
 }
 
 fn run_stream_src<'a>(
@@ -4155,6 +4161,7 @@ fn run_stream_src<'a>(
     io: &'a Io,
     unterminated_out: &mut bool,
     env_override: Option<&'a [(String, String)]>,
+    run: &'a mut SedRun,
 ) -> Result<i32, String> {
     let mut st = ExecState {
         pat: Vec::new(),
@@ -4164,13 +4171,13 @@ fn run_stream_src<'a>(
         hold_had_sep: true,
         line_no: 0,
         filename: "-".to_string(),
-        is_last: false,
         subst_made: false,
         quiet,
         sep,
         last_re: None,
         appends: Vec::new(),
-        wfiles: Vec::new(),
+        aux_buf: Vec::new(),
+        run,
         rfiles: Vec::new(),
         out,
         src,
@@ -4179,10 +4186,10 @@ fn run_stream_src<'a>(
         env_override,
     };
     st.preopen_wfiles(cmds)?;
-    while let Some((line, had_sep, is_last, fname)) = st.src.next_line()? {
+    let mut status = 0;
+    'input: while let Some((line, had_sep, fname)) = st.src.next_line()? {
         st.pat = line;
         st.had_sep = had_sep;
-        st.is_last = is_last;
         st.filename = fname;
         st.line_no += 1;
         st.subst_made = false;
@@ -4194,75 +4201,52 @@ fn run_stream_src<'a>(
                 return Err("branch loop limit exceeded".into());
             }
             match st.exec_block(cmds, &mut seek)? {
-                Flow::Next => {
+                Flow::Next | Flow::Branch(None) => {
                     if !st.quiet {
-                        let p = st.pat.clone();
-                        let hs = st.had_sep;
-                        if let Err(e) = st.write_line(&p, hs) {
-                            if is_broken_pipe(&e) {
-                                return Ok(141);
-                            }
-                            return Err(e.to_string());
-                        }
+                        let p = std::mem::take(&mut st.pat);
+                        st.write_line(&p, st.had_sep).map_err(sed_write_error)?;
                     }
-                    if let Err(e) = st.flush_appends() {
-                        if is_broken_pipe(&e) {
-                            return Ok(141);
-                        }
-                        return Err(e.to_string());
-                    }
+                    st.flush_appends()?;
                     break 'cycle;
                 }
                 Flow::DeleteCycle => {
-                    let _ = st.flush_appends();
+                    st.flush_appends()?;
                     break 'cycle;
                 }
-                Flow::RestartCycle => {
-                    seek = None;
-                    continue 'cycle;
-                }
-                Flow::Branch(None) => {
-                    if !st.quiet {
-                        let p = st.pat.clone();
-                        let hs = st.had_sep;
-                        let _ = st.write_line(&p, hs);
-                    }
-                    let _ = st.flush_appends();
-                    break 'cycle;
-                }
-                Flow::Branch(Some(lbl)) => {
-                    seek = Some(lbl);
-                    continue 'cycle;
-                }
+                Flow::RestartCycle => seek = None,
+                Flow::Branch(Some(lbl)) => seek = Some(lbl),
+                Flow::EndInput => break 'input,
                 Flow::Quit(code, print_pat) => {
                     if print_pat && !st.quiet {
-                        let p = st.pat.clone();
-                        let _ = st.write_line(&p, true);
+                        let p = std::mem::take(&mut st.pat);
+                        st.write_line(&p, true).map_err(sed_write_error)?;
                     }
                     if print_pat {
-                        let _ = st.flush_appends();
+                        st.flush_appends()?;
                     }
-                    *unterminated_out = st.unterminated_out;
-                    for (_, mut wf) in st.wfiles.drain(..) {
-                        let _ = wf.flush();
-                    }
-                    let _ = st.out.flush();
-                    return Ok(if code == 0 && st.src.had_read_err { 2 } else { code });
+                    st.run.quit = true;
+                    status = code;
+                    break 'input;
                 }
             }
         }
     }
     *unterminated_out = st.unterminated_out;
-    for (_, mut wf) in st.wfiles.drain(..) {
-        let _ = wf.flush();
+    for (_, wf, _) in &mut st.run.wfiles {
+        wf.flush().map_err(sed_write_error)?;
     }
-    if let Err(e) = st.out.flush() {
-        if is_broken_pipe(&e) {
-            return Ok(141);
-        }
-        return Err(e.to_string());
-    }
-    Ok(if st.src.had_read_err { 2 } else { 0 })
+    st.out.flush().map_err(sed_write_error)?;
+    Ok(if status == 0 && st.src.had_read_err { 2 } else { status })
+}
+
+#[cold]
+fn sed_read_error(e: std::io::Error) -> String {
+    format!("read error: {}", crate::shell::io_err_text(&e))
+}
+
+#[cold]
+fn sed_write_error(e: std::io::Error) -> String {
+    if is_broken_pipe(&e) { "Broken pipe".into() } else { format!("write error: {}", crate::shell::io_err_text(&e)) }
 }
 
 fn is_broken_pipe(e: &std::io::Error) -> bool {
@@ -6008,11 +5992,11 @@ fn try_fast_trans(
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                    Err(e) => return Some(Err(sed_read_error(e))),
                 };
                 if unterminated_out {
                     if let Err(e) = out.write_all(b"\n") {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        return Some(Err(sed_write_error(e)));
                     }
                     unterminated_out = false;
                 }
@@ -6021,7 +6005,7 @@ fn try_fast_trans(
                 }
                 last_byte = Some(buf[n - 1]);
                 if let Err(e) = out.write_all(&buf[..n]) {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
             }
             if last_byte.is_some_and(|b| b != b'\n') {
@@ -6031,7 +6015,7 @@ fn try_fast_trans(
         return Some(match out.flush() {
             Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
             Err(e) if is_broken_pipe(&e) => Ok(141),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(sed_write_error(e)),
         });
     }
     // UTF-8 chunked `y///`: UTF-8 is self-synchronizing (lead bytes never appear as continuation
@@ -6088,7 +6072,7 @@ fn try_fast_trans(
                     Ok(0) => eof = true,
                     Ok(n) => valid += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                    Err(e) => return Some(Err(sed_read_error(e))),
                 }
             }
             if valid == 0 {
@@ -6108,7 +6092,7 @@ fn try_fast_trans(
             };
             if unterminated_out {
                 if let Err(e) = out.write_all(b"\n") {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
                 unterminated_out = false;
             }
@@ -6145,7 +6129,7 @@ fn try_fast_trans(
                 out.write_all(&out_chunk)
             };
             if let Err(e) = wr {
-                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                return Some(Err(sed_write_error(e)));
             }
             if !chunk.is_empty() {
                 last_byte = Some(chunk[chunk.len() - 1]);
@@ -6162,7 +6146,7 @@ fn try_fast_trans(
     Some(match out.flush() {
         Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
         Err(e) if is_broken_pipe(&e) => Ok(141),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(sed_write_error(e)),
     })
 }
 
@@ -6383,7 +6367,7 @@ fn try_fast_subst(
                                     Ok(0) => eof = true,
                                     Ok(n) => valid += n,
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                                    Err(e) => return Some(Err(sed_read_error(e))),
                                 }
                             }
                             if valid == 0 {
@@ -6418,7 +6402,7 @@ fn try_fast_subst(
                             }
                             if !scratch.is_empty() {
                                 if let Err(e) = out.write_all(&scratch) {
-                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    return Some(Err(sed_write_error(e)));
                                 }
                             }
                             if cut < valid {
@@ -6430,7 +6414,7 @@ fn try_fast_subst(
                     return Some(match out.flush() {
                         Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
                         Err(e) if is_broken_pipe(&e) => Ok(141),
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(sed_write_error(e)),
                     });
                     }
                 }
@@ -6705,7 +6689,7 @@ fn try_fast_subst(
                                     Ok(0) => eof = true,
                                     Ok(n) => valid += n,
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                                    Err(e) => return Some(Err(sed_read_error(e))),
                                 }
                             }
                             if valid == 0 {
@@ -6724,7 +6708,7 @@ fn try_fast_subst(
                             }
                             if unterminated_out {
                                 if let Err(e) = out.write_all(b"\n") {
-                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    return Some(Err(sed_write_error(e)));
                                 }
                                 unterminated_out = false;
                             }
@@ -6743,7 +6727,7 @@ fn try_fast_subst(
                                 out.write_all(&scratch)
                             };
                             if let Err(e) = wr {
-                                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                return Some(Err(sed_write_error(e)));
                             }
                             if eof && cut == valid {
                                 unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -6810,7 +6794,7 @@ fn try_fast_subst(
                                     Ok(0) => eof = true,
                                     Ok(n) => valid += n,
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                    Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                                    Err(e) => return Some(Err(sed_read_error(e))),
                                 }
                             }
                             if valid == 0 {
@@ -6832,7 +6816,7 @@ fn try_fast_subst(
                                 DirectMode::LitFirst(finder, pat, rep) => {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -6858,7 +6842,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -6867,7 +6851,7 @@ fn try_fast_subst(
                                 DirectMode::LitIcase(pat, lo0, hi0, rep) if chunk.is_ascii() => {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -6907,7 +6891,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -6916,7 +6900,7 @@ fn try_fast_subst(
                                 DirectMode::LitIcase(_, _, _, rep) => {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -6932,7 +6916,7 @@ fn try_fast_subst(
                                         unterminated_out = true;
                                     }
                                     if let Err(e) = out.write_all(&scratch) {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                 }
                                 DirectMode::ChunkAsciiClassPlus(ref lut, rep)
@@ -6940,7 +6924,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -6990,7 +6974,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7001,7 +6985,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7033,7 +7017,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7044,7 +7028,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7053,7 +7037,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7064,7 +7048,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7073,7 +7057,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7084,7 +7068,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7093,7 +7077,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7104,7 +7088,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7113,7 +7097,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7126,7 +7110,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7135,7 +7119,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7148,7 +7132,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7157,7 +7141,7 @@ fn try_fast_subst(
                                     );
                                     let wr = if changed { out.write_all(&scratch) } else { out.write_all(chunk) };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7168,7 +7152,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7200,7 +7184,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7211,7 +7195,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7243,7 +7227,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7254,7 +7238,7 @@ fn try_fast_subst(
                                 {
                                     if unterminated_out {
                                         if let Err(e) = out.write_all(b"\n") {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                         unterminated_out = false;
                                     }
@@ -7290,7 +7274,7 @@ fn try_fast_subst(
                                         out.write_all(&scratch)
                                     };
                                     if let Err(e) = wr {
-                                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                        return Some(Err(sed_write_error(e)));
                                     }
                                     if eof && cut == valid {
                                         unterminated_out = chunk.last().copied().is_some_and(|b| b != b'\n');
@@ -7315,7 +7299,7 @@ fn try_fast_subst(
                                     }
                                     if !scratch.is_empty() {
                                         if let Err(e) = out.write_all(&scratch) {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                     }
                                 }
@@ -7339,7 +7323,7 @@ fn try_fast_subst(
                                     }
                                     if !scratch.is_empty() {
                                         if let Err(e) = out.write_all(&scratch) {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                     }
                                 }
@@ -7363,7 +7347,7 @@ fn try_fast_subst(
                                     }
                                     if !scratch.is_empty() {
                                         if let Err(e) = out.write_all(&scratch) {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                     }
                                 }
@@ -7451,7 +7435,7 @@ fn try_fast_subst(
                                     }
                                     if !scratch.is_empty() {
                                         if let Err(e) = out.write_all(&scratch) {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                     }
                                 }
@@ -7532,7 +7516,7 @@ fn try_fast_subst(
                                     }
                                     if !scratch.is_empty() {
                                         if let Err(e) = out.write_all(&scratch) {
-                                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                            return Some(Err(sed_write_error(e)));
                                         }
                                     }
                                 }
@@ -7550,7 +7534,7 @@ fn try_fast_subst(
                         match rd.read_until(b'\n', &mut line_buf) {
                             Ok(0) => break,
                             Ok(_) => {}
-                            Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                            Err(e) => return Some(Err(sed_read_error(e))),
                         }
                         let had_nl = line_buf.last() == Some(&b'\n');
                         if had_nl {
@@ -7581,7 +7565,7 @@ fn try_fast_subst(
                                     Ok(())
                                 })();
                                 if let Err(e) = res {
-                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    return Some(Err(sed_write_error(e)));
                                 }
                             }
                             continue;
@@ -7639,7 +7623,7 @@ fn try_fast_subst(
                                 Ok(())
                             })();
                             if let Err(e) = res {
-                                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                return Some(Err(sed_write_error(e)));
                             }
                         } else {
                             scratch.clear();
@@ -7704,7 +7688,7 @@ fn try_fast_subst(
                                     Ok(())
                                 })();
                                 if let Err(e) = res {
-                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    return Some(Err(sed_write_error(e)));
                                 }
                             }
                             if !quiet {
@@ -7722,7 +7706,7 @@ fn try_fast_subst(
                                     Ok(())
                                 })();
                                 if let Err(e) = res {
-                                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                                    return Some(Err(sed_write_error(e)));
                                 }
                             }
                         }
@@ -7731,7 +7715,7 @@ fn try_fast_subst(
                 return Some(match out.flush() {
                     Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
                     Err(e) if is_broken_pipe(&e) => Ok(141),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(sed_write_error(e)),
                 });
             }
         }
@@ -7867,7 +7851,7 @@ fn try_fast_subst(
                         Ok(0) => eof = true,
                         Ok(n) => valid += n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                        Err(e) => return Some(Err(sed_read_error(e))),
                     }
                 }
                 if valid == 0 {
@@ -7886,7 +7870,7 @@ fn try_fast_subst(
                 }
                 if unterminated_out {
                     if let Err(e) = out.write_all(b"\n") {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        return Some(Err(sed_write_error(e)));
                     }
                     unterminated_out = false;
                 }
@@ -8111,7 +8095,7 @@ fn try_fast_subst(
                     ChunkBuf::B => &buf_b,
                 };
                 if let Err(e) = out.write_all(final_chunk) {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
                 if eof && cut == valid {
                     unterminated_out = line_buf[..cut].last().copied().is_some_and(|b| b != b'\n');
@@ -8125,7 +8109,7 @@ fn try_fast_subst(
         return Some(match out.flush() {
             Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
             Err(e) if is_broken_pipe(&e) => Ok(141),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(sed_write_error(e)),
         });
     }
 
@@ -8207,7 +8191,7 @@ fn try_fast_subst(
                         Ok(0) => eof = true,
                         Ok(n) => valid += n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                        Err(e) => return Some(Err(sed_read_error(e))),
                     }
                 }
                 if valid == 0 {
@@ -8477,7 +8461,7 @@ fn try_fast_subst(
                     }
                     if out_batch.len() >= 64 * 1024 {
                         if let Err(e) = out.write_all(&out_batch) {
-                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                            return Some(Err(sed_write_error(e)));
                         }
                         out_batch.clear();
                     }
@@ -8490,20 +8474,20 @@ fn try_fast_subst(
         }
         if !out_batch.is_empty() {
             if let Err(e) = out.write_all(&out_batch) {
-                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                return Some(Err(sed_write_error(e)));
             }
         }
         Some(match out.flush() {
             Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
             Err(e) if is_broken_pipe(&e) => Ok(141),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(sed_write_error(e)),
         })
     }
 }
 
 /// Fast path for `sed -n 'A,Bp'` / `'Np'` / `'A,+Np'` / `'A,$p'` (single Print command,
 /// newline-delimited, no negation). Scans 128 KiB chunks with SIMD `memchr`, writes matching
-/// ranges in bulk, and stops reading early after line `end` when reading regular files.
+/// ranges in bulk. Without an explicit quit, still check the remaining input for errors.
 fn try_fast_range_print(
     cmds: &[Cmd],
     quiet: bool,
@@ -8575,17 +8559,13 @@ fn try_fast_range_print(
                 }
             },
         };
-        if cur_line > end_line && is_file && quit_spec.map_or(true, |(_, qc)| qc == 0) {
-            // Regular file after range end: already verified openable; no need to read it.
-            continue;
-        }
         let mut line_has_bytes = false;
-        'read_file: loop {
+        loop {
             let n = match rd.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                Err(e) => return Some(Err(sed_read_error(e))),
             };
             if cur_line > end_line {
                 if let Some((qline, qcode)) = quit_spec {
@@ -8627,23 +8607,26 @@ fn try_fast_range_print(
             // Now cur_line is in start_line..=end_line and pos < n.
             if unterminated_out {
                 if let Err(e) = out.write_all(b"\n") {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
                 unterminated_out = false;
             }
             let emit_start = pos;
-            let mut hit_end = false;
-            let mut emit_end = n;
-            for rel in memchr::memchr_iter(b'\n', &buf[emit_start..n]) {
-                cur_line += 1;
-                if cur_line > end_line {
-                    emit_end = emit_start + rel + 1;
-                    hit_end = true;
-                    break;
-                }
-            }
+            // Count whole blocks in bulk. Only the block containing the end
+            // of the range needs the byte offset of a particular newline.
+            let chunk = &buf[emit_start..n];
+            let remaining = end_line - cur_line;
+            let lines = memchr::memchr_iter(b'\n', chunk).count();
+            let hit_end = lines > remaining;
+            let emit_end = if hit_end {
+                cur_line = end_line + 1;
+                emit_start + memchr::memchr_iter(b'\n', chunk).nth(remaining).unwrap() + 1
+            } else {
+                cur_line += lines;
+                n
+            };
             if let Err(e) = out.write_all(&buf[emit_start..emit_end]) {
-                return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                return Some(Err(sed_write_error(e)));
             }
             if hit_end {
                 line_has_bytes = false;
@@ -8669,8 +8652,6 @@ fn try_fast_range_print(
                         }
                         line_has_bytes = buf[n - 1] != b'\n';
                     }
-                } else if is_file {
-                    break 'read_file;
                 }
             } else {
                 line_has_bytes = buf[n - 1] != b'\n';
@@ -8699,7 +8680,7 @@ fn try_fast_range_print(
             0
         }),
         Err(e) if is_broken_pipe(&e) => Ok(141),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(sed_write_error(e)),
     })
 }
 
@@ -8768,18 +8749,18 @@ fn try_fast_range_delete(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                Err(e) => return Some(Err(sed_read_error(e))),
             };
             if cur_line > end_line {
                 // Past deleted range: copy raw chunks straight to output without scanning newlines.
                 if unterminated_out {
                     if let Err(e) = out.write_all(b"\n") {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        return Some(Err(sed_write_error(e)));
                     }
                     unterminated_out = false;
                 }
                 if let Err(e) = out.write_all(&buf[..n]) {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
                 last_emitted_unterm = buf[n - 1] != b'\n';
                 line_has_bytes = last_emitted_unterm;
@@ -8802,12 +8783,12 @@ fn try_fast_range_delete(
                 if emit_end > 0 {
                     if unterminated_out {
                         if let Err(e) = out.write_all(b"\n") {
-                            return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                            return Some(Err(sed_write_error(e)));
                         }
                         unterminated_out = false;
                     }
                     if let Err(e) = out.write_all(&buf[..emit_end]) {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        return Some(Err(sed_write_error(e)));
                     }
                     last_emitted_unterm = buf[emit_end - 1] != b'\n';
                 }
@@ -8847,12 +8828,12 @@ fn try_fast_range_delete(
             if pos < n {
                 if unterminated_out {
                     if let Err(e) = out.write_all(b"\n") {
-                        return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                        return Some(Err(sed_write_error(e)));
                     }
                     unterminated_out = false;
                 }
                 if let Err(e) = out.write_all(&buf[pos..n]) {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
                 last_emitted_unterm = buf[n - 1] != b'\n';
                 line_has_bytes = last_emitted_unterm;
@@ -8872,7 +8853,7 @@ fn try_fast_range_delete(
     Some(match out.flush() {
         Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
         Err(e) if is_broken_pipe(&e) => Ok(141),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(sed_write_error(e)),
     })
 }
 
@@ -8953,7 +8934,7 @@ fn try_fast_regex_filter(
             match rd.read_until(b'\n', &mut line_buf) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(e) => return Some(Err(crate::shell::io_err_text(&e))),
+                Err(e) => return Some(Err(sed_read_error(e))),
             }
             let had_nl = line_buf.last() == Some(&b'\n');
             let sb = if had_nl { &line_buf[..line_buf.len() - 1] } else { &line_buf[..] };
@@ -8976,7 +8957,7 @@ fn try_fast_regex_filter(
                     Ok(())
                 })();
                 if let Err(e) = res {
-                    return Some(if is_broken_pipe(&e) { Ok(141) } else { Err(e.to_string()) });
+                    return Some(Err(sed_write_error(e)));
                 }
             }
         }
@@ -8984,7 +8965,7 @@ fn try_fast_regex_filter(
     Some(match out.flush() {
         Ok(()) => Ok(if had_read_err { 2 } else { 0 }),
         Err(e) if is_broken_pipe(&e) => Ok(141),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(sed_write_error(e)),
     })
 }
 
@@ -9068,7 +9049,7 @@ fn cmds_has_side_io(cmds: &[Cmd]) -> bool {
         match &c.action {
             Action::WriteFile(_)
             | Action::WriteFirst(_)
-            | Action::ReadFile(_)
+            | Action::ReadFile(..)
             | Action::ReadLine(_)
             | Action::Exec(_) => return true,
             Action::Subst(sc) if sc.exec || sc.wfile.is_some() => return true,
@@ -9173,7 +9154,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
             return None;
         }
     };
-    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None);
+    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None, &mut SedRun::default());
     return_cached_sed_cmds(full_script, ere, c_locale, cmds);
     match res {
         Ok(code) => Some((out_buf, code)),
@@ -9200,6 +9181,7 @@ pub fn run_with_env(
     let mut quiet = false;
     let mut ere = false;
     let mut separate = false;
+    let mut run = SedRun::default();
     let mut sep = b'\n';
     let mut in_place: Option<String> = None;
     let mut scripts: Vec<String> = Vec::new();
@@ -9227,7 +9209,7 @@ pub fn run_with_env(
         } else if a == "--separate" || a == "-s" {
             separate = true;
         } else if a == "--unbuffered" || a == "-u" {
-            // accepted
+            run.unbuffered = true;
         } else if a == "--in-place" {
             in_place = Some(String::new());
         } else if let Some(suf) = a.strip_prefix("--in-place=") {
@@ -9250,7 +9232,7 @@ pub fn run_with_env(
                     Ok(s) => scripts.push(s),
                     Err(e) => {
                         io.errf(format_args!("sed: {}\n", e));
-                        return 1;
+                        return 4;
                     }
                 },
                 None => {
@@ -9263,7 +9245,7 @@ pub fn run_with_env(
                 Ok(s) => scripts.push(s),
                 Err(e) => {
                     io.errf(format_args!("sed: {}\n", e));
-                    return 1;
+                    return 4;
                 }
             }
         } else if a == "--version" {
@@ -9281,7 +9263,7 @@ pub fn run_with_env(
                     b'E' | b'r' => ere = true,
                     b'z' => sep = 0,
                     b's' => separate = true,
-                    b'u' => {}
+                    b'u' => run.unbuffered = true,
                     b'i' => {
                         in_place = Some(a[k + 1..].to_string());
                         break;
@@ -9318,7 +9300,7 @@ pub fn run_with_env(
                             Ok(s) => scripts.push(s),
                             Err(e) => {
                                 io.errf(format_args!("sed: {}\n", e));
-                                return 1;
+                                return 4;
                             }
                         }
                         break;
@@ -9369,79 +9351,58 @@ pub fn run_with_env(
         let mut exit_code = 0;
         for fname in &files {
             let p = path::resolve(&cwd, fname);
-            let orig_perms = std::fs::symlink_metadata(&p).ok().map(|m| m.permissions());
-            let mut out_buf: Vec<u8> = Vec::new();
-            reset_cmds(&mut cmds);
-            let mut unterminated = false;
-            let r = match try_fast_subst(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true)
-                .or_else(|| try_fast_trans(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
-                .or_else(|| try_fast_range_print(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
-                .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
-                .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &[Some(p.clone())], None, &mut out_buf, io, true))
-            {
-                Some(res) => res,
-                None => run_stream(&mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None, &mut out_buf, cwd.clone(), io, true, &mut unterminated, env_override.as_deref()),
-            };
-            match r {
+            let meta = match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() => m,
                 Ok(_) => {
-                    if !suf.is_empty() {
-                        let bak = PathBuf::from(format!("{}{}", p.to_string_lossy(), suf));
-                        if let Err(e) = std::fs::copy(&p, &bak) {
-                            io.errf(format_args!("sed: couldn't create backup {}: {}\n", bak.display(), crate::shell::io_err_text(&e)));
-                            exit_code = 2;
-                            continue;
-                        }
-                    }
-                    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-                    let mut tmp_path = None;
-                    let mut tmp_file = None;
-                    for _ in 0..64 {
-                        let cand = parent.join(format!(".sed-{}-{}.tmp", std::process::id(), crate::shell::random_alnum(10)));
-                        match crate::shell::open_private_temp_file(&cand) {
-                            Ok(f) => {
-                                tmp_path = Some(cand);
-                                tmp_file = Some(f);
-                                break;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                            Err(e) => {
-                                io.errf(format_args!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
-                                exit_code = 2;
-                                break;
-                            }
-                        }
-                    }
-                    let (Some(tp), Some(mut tf)) = (tmp_path, tmp_file) else {
-                        if exit_code == 0 {
-                            io.errf(format_args!("sed: couldn't create temp file for {}\n", fname));
-                            exit_code = 2;
-                        }
-                        continue;
-                    };
-                    let write_res = tf.write_all(&out_buf).and_then(|_| tf.flush());
-                    drop(tf);
-                    if let Err(e) = write_res {
-                        let _ = std::fs::remove_file(&tp);
-                        io.errf(format_args!("sed: couldn't write {}: {}\n", fname, crate::shell::io_err_text(&e)));
-                        exit_code = 2;
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    if let Some(perms) = orig_perms {
-                        let _ = std::fs::set_permissions(&tp, perms);
-                    }
-                    #[cfg(not(unix))]
-                    let _ = orig_perms;
-                    if let Err(e) = std::fs::rename(&tp, &p) {
-                        let _ = std::fs::remove_file(&tp);
-                        io.errf(format_args!("sed: couldn't replace {}: {}\n", fname, crate::shell::io_err_text(&e)));
-                        exit_code = 2;
-                        continue;
-                    }
+                    io.errf(format_args!("sed: couldn't edit {}: not a regular file\n", fname));
+                    return 4;
                 }
                 Err(e) => {
-                    io.errf(format_args!("sed: {}\n", e));
-                    exit_code = sed_err_code(&e);
+                    io.errf(format_args!("sed: {}\n", sed_cant_read(&p, &e)));
+                    exit_code = 2;
+                    continue;
+                }
+            };
+            let (tmp, file) = match sed_temp(&p) {
+                Ok(pair) => pair,
+                Err(e) => return report_sed_error(io, &sed_write_error(e)),
+            };
+            reset_cmds(&mut cmds);
+            let mut out = BufWriter::with_capacity(64 * 1024, file);
+            let inputs = [Some(p.clone())];
+            // A range-print fast path can consume q without telling the outer
+            // loop. Keep explicit quits on the interpreter for separate files.
+            let fast = if run.unbuffered { None } else {
+                try_fast_subst(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
+                    .or_else(|| try_fast_trans(&cmds, quiet, sep, &inputs, None, &mut out, io, true))
+                    .or_else(|| if cmds.len() == 1 {
+                        try_fast_range_print(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
+                    } else { None })
+                    .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &inputs, None, &mut out, io, true))
+                    .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &inputs, None, &mut out, io, true))
+            };
+            let result = fast.unwrap_or_else(|| run_stream(
+                &mut cmds, quiet, sep, vec![(fname.clone(), Some(p.clone()))], None,
+                &mut out, cwd.clone(), io, true, &mut false, env_override.as_deref(), &mut run,
+            ));
+            let result = result.and_then(|code| {
+                out.flush().map_err(sed_write_error)?;
+                out.get_ref().set_permissions(meta.permissions()).map_err(sed_write_error)?;
+                Ok(code)
+            });
+            drop(out);
+            let result = result.and_then(|code| {
+                sed_replace(&cwd, &p, &tmp, fname, suf)?;
+                Ok(code)
+            });
+            match result {
+                Ok(c) if run.quit => return if c != 0 { c } else { exit_code },
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    let status = report_sed_error(io, &e);
+                    if status != 2 { return status; }
+                    exit_code = status;
                 }
             }
         }
@@ -9473,7 +9434,7 @@ pub fn run_with_env(
         Some(f) => f,
         None => return 1,
     };
-    let mut out = BufWriter::with_capacity(64 * 1024, out_fd);
+    let mut out = BufWriter::with_capacity(if run.unbuffered { 0 } else { 64 * 1024 }, out_fd);
 
     // -s / --separate: treat each input file independently (reset line_no, ranges, $ EOF)
     if separate && inputs.len() > 1 {
@@ -9483,23 +9444,19 @@ pub fn run_with_env(
         for inp in inputs {
             reset_cmds(&mut cmds);
             let this_stdin = if inp.1.is_none() { stdin_opt.take() } else { None };
-            let r = run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false, &mut unterminated_out, env_override.as_deref());
+            let r = run_stream(&mut cmds, quiet, sep, vec![inp], this_stdin, &mut out, cwd.clone(), io, false, &mut unterminated_out, env_override.as_deref(), &mut run);
             match r {
-                Ok(141) => return 141,
+                Ok(c) if run.quit => return if c != 0 { c } else { exit_code },
                 Ok(c) if c != 0 => exit_code = c,
                 Ok(_) => {}
-                Err(e) => {
-                    io.errf(format_args!("sed: {}\n", e));
-                    exit_code = sed_err_code(&e);
-                }
+                Err(e) => return report_sed_error(io, &e),
             }
         }
-        let _ = out.flush();
         return exit_code;
     }
 
     let mut unterminated_out = false;
-    let r = match if has_non_stdin_dev_fd {
+    let r = match if has_non_stdin_dev_fd || run.unbuffered {
         None
     } else {
         try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
@@ -9509,29 +9466,68 @@ pub fn run_with_env(
             .or_else(|| try_fast_regex_filter(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
     } {
         Some(res) => res,
-        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out, env_override.as_deref()),
+        None => run_stream(&mut cmds, quiet, sep, inputs, stdin_f, &mut out, cwd, io, false, &mut unterminated_out, env_override.as_deref(), &mut run),
     };
     let rc = match r {
         Ok(code) => code,
-        Err(e) => {
-            let _ = out.flush();
-            io.errf(format_args!("sed: {}\n", e));
-            sed_err_code(&e)
-        }
+        Err(e) => report_sed_error(io, &e),
     };
     return_cached_sed_cmds(full_script, ere, c_locale, cmds);
     rc
 }
 
+fn sed_temp(p: &std::path::Path) -> std::io::Result<(PathBuf, File)> {
+    for _ in 0..64 {
+        let tmp = p.with_file_name(format!(".sed-{}-{}.tmp", std::process::id(), crate::shell::random_alnum(10)));
+        match crate::shell::open_private_temp_file(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn sed_replace(cwd: &std::path::Path, p: &std::path::Path, tmp: &std::path::Path, fname: &str, suffix: &str) -> Result<(), String> {
+    use crate::applets::fs_ops::{commit_replace_entry, same_file_id, StagedBackup};
+    let mut backup = None;
+    if !suffix.is_empty() && suffix != "*" {
+        let name = if suffix.contains('*') { suffix.replace('*', fname) } else { format!("{}{}", fname, suffix) };
+        let bak = path::resolve(cwd, &name);
+        // A hard-linked backup already names the original inode. Otherwise
+        // rename the directory entry, never copy over an existing peer.
+        if p != bak && !same_file_id(p, &bak, false, false) {
+            backup = Some(StagedBackup::stage(p, &bak, fname).map_err(|msg| format!("write error: {}", msg))?);
+        }
+    }
+    if let Err(e) = commit_replace_entry(tmp, p) {
+        if let Some(b) = backup { b.rollback(); }
+        return Err(sed_write_error(e));
+    }
+    if let Some(b) = backup { b.commit(); }
+    Ok(())
+}
+
 #[inline]
 fn sed_err_code(e: &str) -> i32 {
-    if e.starts_with("read error on ") {
+    if e == "Broken pipe" {
+        141
+    } else if e.starts_with("read error") || e.starts_with("write error") || e.starts_with("couldn't open file ") {
         4
     } else if e.starts_with("can't read ") {
         2
     } else {
         1
     }
+}
+
+#[cold]
+fn report_sed_error(io: &Io, msg: &str) -> i32 {
+    let code = sed_err_code(msg);
+    if code != 141 {
+        io.errf(format_args!("sed: {}\n", msg));
+    }
+    code
 }
 
 fn sed_open_file(p: &std::path::Path) -> Result<File, (bool, String)> {

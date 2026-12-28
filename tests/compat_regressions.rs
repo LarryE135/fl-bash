@@ -957,7 +957,7 @@ fn downstream_a1cdea4_regressions() {
         "0\na,a,\ncD=1\na|a||b|b|\n|a|a||b||\n",
     );
     w.check(
-        &["-c", r#"printf 'éx\nèx\n' | uniq -w 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -w 1 | wc -l; printf 'éx\nèx\n' | uniq -s 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -s 1 | wc -l; printf 'a\nx\0b\nx\0' | uniq -z -f 1 | tr '\0' '|'; echo; printf 'x 1\ny 1\n' | uniq --skip-fields=1 | wc -l; uniq a b c 2>/dev/null; echo "extra=$?""#],
+        &["-c", r#"export LC_ALL=en_US.UTF-8; printf 'éx\nèx\n' | uniq -w 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -w 1 | wc -l; printf 'éx\nèx\n' | uniq -s 1 | wc -l; printf 'éx\nèx\n' | LC_ALL=C uniq -s 1 | wc -l; printf 'a\nx\0b\nx\0' | uniq -z -f 1 | tr '\0' '|'; echo; printf 'x 1\ny 1\n' | uniq --skip-fields=1 | wc -l; uniq a b c 2>/dev/null; echo "extra=$?""#],
         0,
         "2\n1\n1\n2\na\nx|\n1\nextra=1\n",
     );
@@ -1132,7 +1132,7 @@ fn v106_f938ce1_compat_regressions() {
     w.check(
         &["-c", r#"printf '\351\n' >dL; printf '\350\n' >dR; diff -q dL dR >/dev/null; echo "dq=$?"; printf 'x\0\n' >nL; printf 'x' >nR; diff -aq nL nR >/dev/null; echo "daq=$?"; mkdir -p cD cE; cmp -s cD cE 2>/dev/null; echo "cd=$?"; printf abc | cmp - -; echo "css=$?"; mkdir --mode=bad bdir 2>/dev/null; echo "mk=$?"; mkdir -p r1/r2 && rmdir -pv r1/r2; printf 'AB==YQ==' | base64 -d 2>/dev/null | wc -c; printf 'a\nc\n' >cmL; printf 'b\nc\n' >cmR; comm --output-delimiter '|' cmL cmR | tr '\n' ','; echo; printf abcd | od -An -j0x2 -tx1 | tr -s ' '; mkdir -p duD; du -as duD 2>/dev/null; echo "du=$?""#],
         0,
-        "dq=1\ndaq=1\ncd=2\ncss=0\nmk=1\nrmdir: removing directory, 'r1/r2'\nrmdir: removing directory, 'r1'\n1\na,|b,||c,\n 63 64\ndu=1\n",
+        "dq=1\ndaq=1\ncd=2\ncss=0\nmk=1\nrmdir: removing directory, 'r1/r2'\nrmdir: removing directory, 'r1'\n2\na,|b,||c,\n 63 64\ndu=1\n",
     );
 }
 
@@ -2075,13 +2075,14 @@ for s in "" "a" "ab" "abc" "abcd" "hello world 0123456789"; do
 done
 printf '\n'
 printf 'aGVs!@#bG8=\r\n' | base64 -di; printf '\n'
-printf 'AB==' | base64 -d >/dev/null 2>&1; echo "bad1=$?"
-printf 'YWJ=' | base64 -d >/dev/null 2>&1; echo "bad2=$?"
+printf 'AB==' | base64 -d | od -An -tx1 | tr -d ' '; printf 'YWJ=' | base64 -d; echo
+printf 'AB=' | base64 -d >/dev/null 2>&1; echo "bad1=$?"
+printf 'YWJ==' | base64 -d >/dev/null 2>&1; echo "bad2=$?"
 printf 'A' | base64 -d >/dev/null 2>&1; echo "bad3=$?"
 "#,
         ],
         0,
-        "|a|ab|abc|abcd|hello world 0123456789|\nhello\nbad1=1\nbad2=1\nbad3=1\n",
+        "|a|ab|abc|abcd|hello world 0123456789|\nhello\n00\nab\nbad1=1\nbad2=1\nbad3=1\n",
     );
 
     // 3. tr specialized loops (translate-only, single-byte -d, multi-byte -d, squeeze-only, combined)
@@ -2244,7 +2245,7 @@ printf 'k1,10\nk2,5\nk1,7\n' | awk -F, '{a[$1]+=$2} END{print a["k1"], a["k2"]}'
         &[
             "-c",
             r#"
-printf 'abcdefg\n中文测试123\n' | cut -c2-4
+export LC_ALL=en_US.UTF-8; printf 'abcdefg\n中文测试123\n' | cut -c2-4
 printf '1\n2\n3\n' > h1.txt
 printf 'a\nb\nc\n' > h2.txt
 head -q -n 2 h1.txt h2.txt | tr '\n' ','; echo
@@ -2906,7 +2907,7 @@ cat < <(printf 'line1\nline2\n')
         &[
             "-c",
             r#"
-printf '你好世界abcdef\nshort\ncafé résumé' | cut -c1-4,7-9 --output-delimiter='|'
+export LC_ALL=en_US.UTF-8; printf '你好世界abcdef\nshort\ncafé résumé' | cut -c1-4,7-9 --output-delimiter='|'
 printf 'a,b,c,d\nno_delim\ne,f,g\n' | cut -d, -f1,3 -s
 printf 'abcdefghij\n12345' | fold -w 4
 printf 'hello world foo bar\n' | fold -s -w 10
@@ -10545,5 +10546,446 @@ rm -rf srcd dstd; echo "rm_rf_dirs=$? exists=$([ -e srcd ] || [ -e dstd ] && ech
         let s = String::from_utf8_lossy(&out.stdout);
         assert!(s.contains("-> ../file"), "expected forward-slash symlink target in ls -l, got: {s}");
         assert!(!s.contains("..\\file"), "unexpected backslash in ls -l symlink target: {s}");
+    }
+}
+
+#[test]
+fn issue31_find_rejects_unsafe_or_invalid_expressions_before_traversal() {
+    let w = Work::new();
+    fs::create_dir_all(w.0.join("tree/keep")).unwrap();
+    w.write("tree/keep/x.old", "protected");
+    w.write("tree/y.old", "ordinary");
+    for expr in [
+        "-name keep -prune -o -name '*.old' -delete",
+        "-type f -delete -o -prune",
+        "-maxdepth +1 -delete",
+        "-perm +644 -delete",
+    ] {
+        let out = w.check(&["-c", &format!("find tree {expr}")], 1, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(fs::read(w.0.join("tree/keep/x.old")).unwrap(), b"protected");
+        assert_eq!(fs::read(w.0.join("tree/y.old")).unwrap(), b"ordinary");
+    }
+    w.check(
+        &[
+            "-c",
+            "find tree -depth -name keep -prune -o -name '*.old' -delete",
+        ],
+        0,
+        "",
+    );
+    assert!(!w.0.join("tree/keep/x.old").exists());
+    assert!(!w.0.join("tree/y.old").exists());
+}
+
+#[test]
+fn issue31_minutes_and_pattern_selection() {
+    let w = Work::new();
+    for (name, age) in [("new.log", 3550), ("old.log", 3650)] {
+        let file = fs::File::create(w.0.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+    w.check(&["-c", "find new.log old.log -mmin -60"], 0, "new.log\n");
+    w.check(&["-c", "find new.log old.log ! -mmin -60"], 0, "old.log\n");
+    w.check(&["-c", "find new.log -name '[[:word:]]*'"], 0, "");
+    w.check(&["-c", "find new.log -name '[[:alpha:]]*'"], 0, "new.log\n");
+    w.write(".hidden.log", "hidden");
+    w.check(
+        &[
+            "-c",
+            "GLOBIGNORE=old.log; shopt -u dotglob; printf '%s\\n' *.log",
+        ],
+        0,
+        "new.log\n",
+    );
+    w.check(
+        &[
+            "-c",
+            "GLOBIGNORE=old.log; shopt -q dotglob && echo on; unset GLOBIGNORE; shopt -q dotglob",
+        ],
+        1,
+        "on\n",
+    );
+}
+
+#[test]
+fn issue31_diff_strips_cr_only_when_part_of_crlf() {
+    let w = Work::new();
+    w.write("left", "a\r\nb\r");
+    w.write("right", "a\nb");
+    w.check(
+        &["-c", "diff --strip-trailing-cr left right >/dev/null"],
+        1,
+        "",
+    );
+    w.write("left", "a\r\nb");
+    w.check(&["-c", "diff --strip-trailing-cr left right"], 0, "");
+    w.write("left", "a\r\nb\r\n");
+    w.write("right", "a\nb\n");
+    w.check(&["-c", "diff --strip-trailing-cr left right"], 0, "");
+    w.write("right", "a\nb");
+    w.check(&["-c", "diff -qw left right"], 0, "");
+    for dir in ["a", "b"] {
+        fs::create_dir(w.0.join(dir)).unwrap();
+    }
+    w.write("a/test.log", "ignored");
+    w.write("omit", "*.log");
+    w.check(&["-c", "diff -rqX omit a b"], 0, "");
+    w.write("omit", "@(test|other).log\n");
+    w.check(&["-c", "diff -rq --exclude-from=omit a b >/dev/null"], 1, "");
+    w.check(&["-c", "diff -rqX no_such_file a b"], 2, "");
+}
+
+#[test]
+fn issue31_xargs_passes_exported_context_and_keeps_completed_batches() {
+    let w = Work::new();
+    for flags in ["", "-P 2", "-I@"] {
+        w.write("src", "new");
+        w.write("dest", "old");
+        w.write("dest~", "keep");
+        let operands = if flags == "-I@" { " @" } else { "" };
+        let cmd = format!("unset VERSION_CONTROL; export SIMPLE_BACKUP_SUFFIX=.bak; echo dest | xargs {flags} cp -b src{operands}");
+        w.check(&["-c", &cmd], 0, "");
+        for (name, expected) in [("dest", "new"), ("dest.bak", "old"), ("dest~", "keep")] {
+            assert_eq!(fs::read_to_string(w.0.join(name)).unwrap(), expected);
+        }
+    }
+    w.write("queue", "ok bad 'unfinished\n");
+    let out = w.check(&["-c", "xargs -n1 echo <queue"], 1, "ok\nbad\n");
+    assert!(!out.stderr.is_empty());
+    w.write("queue", "a\0b\nc\n");
+    let out = w.check(&["-c", "xargs -n1 echo <queue"], 0, "a\nc\n");
+    assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn issue31_xargs_distinguishes_child_exit_from_launch_failure() {
+    let w = Work::new();
+    for code in [126, 127] {
+        let cmd = format!(r#"echo one two | xargs -n1 bash -c 'echo "$1"; exit {code}' worker"#);
+        w.check_env(
+            &["-c", &cmd],
+            &[("FLASH_SH_SELF_SH", "1")],
+            123,
+            "one\ntwo\n",
+        );
+    }
+    w.check(&["-c", "echo one | xargs ./does-not-exist"], 127, "");
+}
+
+#[test]
+fn issue31_awk_field_settings_order_validation_and_file_cycle() {
+    let w = Work::new();
+    w.write("rows", "a,keep,b\nx,keep,y\n");
+    for cmd in [
+        "awk -v FS=: -F, '$2==\"keep\" {print NF}' rows",
+        "cat rows | awk -F: -v FS=, '{print NF}'",
+    ] {
+        w.check(&["-c", cmd], 0, "3\n3\n");
+    }
+    w.check(&["-c", "echo cat | awk -Ft '{print NF}'"], 0, "2\n");
+    w.check(
+        &[
+            "-c",
+            "awk -F, 'BEGINFILE {print NF,length($0)} {n=NF}' rows rows",
+        ],
+        0,
+        "0 0\n0 0\n",
+    );
+    w.check(
+        &[
+            "-c",
+            r#"awk -F, 'BEGIN { print PROCINFO["FS"]; FPAT="[^,]+"; print PROCINFO["FS"]; FIELDWIDTHS="1 1:1 *"; print PROCINFO["FS"] }' rows"#,
+        ],
+        0,
+        "FS\nFPAT\nFIELDWIDTHS\n",
+    );
+    w.check(
+        &[
+            "-c",
+            r#"export TZ=EST5; echo row | awk '{print strftime("%H:%M",0),mktime("1970 01 01 00 00 00")}'"#,
+        ],
+        0,
+        "19:00 18000\n",
+    );
+    for cmd in [
+        "awk '{print split($0,a,\"[x\")}' rows",
+        "awk -v RS='[x' '1' rows",
+        "awk 'BEGIN {FS=\"[x\"} 1' rows",
+        "awk -v FIELDWIDTHS='2 0' '1' rows",
+        "awk 'BEGIN {FPAT=\"(unclosed\"} 1' rows",
+    ] {
+        let out = w.check(&["-c", &format!("{cmd} >stage && mv stage rows")], 2, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(fs::read(w.0.join("rows")).unwrap(), b"a,keep,b\nx,keep,y\n");
+    }
+}
+
+#[test]
+fn issue31_awk_record_separators_are_anchored_and_leftmost_longest() {
+    let w = Work::new();
+    w.write("recs", "AxyBxyC");
+    w.check(
+        &["-c", "awk -v RS='x|xy' '{print NR,RT,$0}' recs"],
+        0,
+        "1 xy A\n2 xy B\n3  C\n",
+    );
+    w.write("recs", "ABCDend");
+    w.check(
+        &["-c", "awk -v RS='^[A-Z]' '{print NR,$0}' recs"],
+        0,
+        "1 \n2 BCDend\n",
+    );
+}
+
+#[test]
+fn issue31_c_locale_counts_bytes_in_commands_and_patterns() {
+    let w = Work::new();
+    w.write("u", "é\n");
+    let script = r#"export LC_ALL=C
+awk '{print length($0),split($0,a,"")}' u
+awk '{print substr($0,2,1)}' u >last
+echo u | xargs wc -m
+grep -c '^..$' u
+s=é
+[[ $s =~ ^(.)(.)$ ]] && echo regex
+[[ $s == ?? ]] && echo glob
+case é in ??) echo case;; esac
+export LC_ALL=C.UTF-8
+awk '{print length($0)}' u
+[[ $s == ? ]] && echo char"#;
+    w.check(
+        &["-c", script],
+        0,
+        "2 2\n3 u\n1\nregex\nglob\ncase\n1\nchar\n",
+    );
+    assert_eq!(fs::read(w.0.join("last")).unwrap(), [0xa9, b'\n']);
+}
+
+#[test]
+fn issue31_read_preserves_exact_bytes_and_array_boundaries() {
+    let w = Work::new();
+    let cmd = r#"printf 'A::B:' | { IFS=: read -r -N 5 -a a; echo "${#a[@]}:${a[0]}"; }
+printf 'A::B:' | { IFS=: read -r -n 5 -a a; echo "${#a[@]}:${a[0]}"; }
+printf 'a\0bcd' | { read -r -N 2 x; read -r -N 2 y; echo "$x/$y"; }
+printf '\r\n' | { read -r x; printf '<%s>\n' "$x"; }"#;
+    w.check(&["-c", cmd], 0, "1:A::B:\n3:A\nab/cd\n<\r>\n");
+}
+
+#[test]
+fn issue31_quoted_lists_and_multibyte_ifs_preserve_argument_counts() {
+    let w = Work::new();
+    let script = r#"export LC_ALL=C.UTF-8
+count() { echo "$#"; }
+unset missing
+set --
+count "$@$@"
+count "${missing-}$@"
+count "${missing-}"
+a=(a '' b)
+count "${a[@]:1:0}${a[@]:7:1}"
+count "${a[@]:1:0}${missing-}"
+printf '\n' | { mapfile -t a; count "${a[@]:+present}"; }
+IFS=' 、'; value='A 、B'; count $value
+printf 'A 、、B\n' | { read -r -a a; count "${a[@]}"; }
+IFS=': '; set -- start ' ' B end; count ${*:2:2}"#;
+    w.check(&["-c", script], 0, "0\n0\n1\n0\n0\n1\n4\n5\n2\n");
+}
+
+#[test]
+fn issue31_regex_uses_real_positional_values_and_captures() {
+    let w = Work::new();
+    let script = r#"set -- '^ok$' 'abc' '^([a-z]+)$'
+[[ bad =~ $1 ]]; echo $?
+[[ $2 =~ $3 ]]; echo "$?:${BASH_REMATCH[1]}"
+[[ $2 =~ ^abc$ ]]; echo $?
+[[ ok =~ $1 ]]; echo $?"#;
+    w.check(&["-c", script], 0, "1\n0:abc\n0\n0\n");
+}
+
+#[test]
+fn issue31_self_shell_inherits_options_fds_and_script_args() {
+    let w = Work::new();
+    let env = &[("FLASH_SH_SELF_SH", "1")];
+    w.write("record", "original");
+    w.check_env(
+        &["-c", "set -C; export SHELLOPTS; bash -c 'echo new >record'"],
+        env,
+        1,
+        "",
+    );
+    assert_eq!(fs::read(w.0.join("record")).unwrap(), b"original");
+    w.check_env(
+        &[
+            "-c",
+            "shopt -s nullglob; export BASHOPTS; bash -c 'shopt -q nullglob'",
+        ],
+        env,
+        0,
+        "",
+    );
+    w.write("program", "echo arg=$1\n");
+    w.check_env(
+        &["-c", "bash /dev/fd/3 hello 3<program"],
+        env,
+        0,
+        "arg=hello\n",
+    );
+    w.check_env(
+        &["-c", "env LABEL=ok bash -c 'echo $LABEL >&4' 4>&1"],
+        env,
+        0,
+        "ok\n",
+    );
+}
+
+#[test]
+fn issue31_function_reload_and_asynchronous_status() {
+    let w = Work::new();
+    let cmd = r#"f() {
+cat <<'END'
+  literal $x
+
+  end
+END
+}
+declare -f f >func; unset -f f; . ./func && f
+cat <(echo left; exit 3) <(echo right; exit 5)
+wait "$!"; echo "$?"
+set -E; trap 'echo err-$?' ERR; (exit 7) & j=$!; wait "$j"; echo end"#;
+    w.check(
+        &["-c", cmd],
+        0,
+        "  literal $x\n\n  end\nleft\nright\n5\nerr-7\nend\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn issue31_locked_input_is_not_eof_or_a_clean_miss() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+
+    let w = Work::new();
+    let rows = "{\"key\":1234567}\n".repeat(12288);
+    w.write("src", &rows);
+    w.write("empty", "");
+    w.write("next", "next\n");
+    w.write("prefix", "{");
+    for offset in [0, 98304] {
+        let lock = fs::File::open(w.0.join("src")).unwrap();
+        assert_ne!(
+            unsafe { LockFile(lock.as_raw_handle(), offset, 0, 1, 0) },
+            0
+        );
+        for (cmd, code) in [
+            ("awk '{print}' src >stage && mv stage src", 2),
+            ("grep -q missing src", 2),
+            ("diff - empty <src >stage", 2),
+            ("diff -q - empty <src", 2),
+            ("diff -qw empty /dev/stdin <src", 2),
+            ("xargs -r echo <src >stage && rm src", 1),
+            ("jq -c . <src >stage && mv stage src", 2),
+            ("jq -cs . <src >stage && mv stage src", 2),
+        ] {
+            let out = w.check(&["-c", cmd], code, "");
+            assert!(!out.stderr.is_empty(), "{cmd}");
+            if cmd.starts_with("awk ") {
+                let emitted = if offset == 0 { 0 } else { 64 * 1024 };
+                assert_eq!(fs::read(w.0.join("stage")).unwrap(), &rows.as_bytes()[..emitted]);
+            }
+        }
+        for input in ["src", "<src"] {
+            let cmd = format!(r#"awk 'BEGIN {{while ((r=getline row)>0) {{}} if (r<0 && ERRNO!="") exit 9}}' {input}"#);
+            let out = w.check(&["-c", &cmd], 9, "");
+            assert!(out.stderr.is_empty(), "{cmd}");
+        }
+        let retry = r#"awk 'BEGIN {while ((r=getline)>0) {} print r, (ERRNO!=""); r=getline; print r, $0, FNR, (ERRNO!="")}' src next"#;
+        w.check(&["-c", retry], 0, "-1 1\n1 next 1 0\n");
+        let out = w.check(&["-c", "cmp -s - empty <src"], 1, "");
+        assert!(out.stderr.is_empty());
+        if offset > 0 {
+            w.check(&["-c", "awk '{print; exit}' src"], 0, "{\"key\":1234567}\n");
+            w.check(&["-c", "grep -q key src"], 0, "");
+            w.check(&["-c", "grep -q key <src"], 0, "");
+            w.check(&["-c", "grep -m1 key <src"], 0, "{\"key\":1234567}\n");
+            w.check(&["-c", "cmp -s -n1 - prefix <src"], 0, "");
+        }
+        drop(lock);
+        assert_eq!(fs::read(w.0.join("src")).unwrap(), rows.as_bytes());
+    }
+    w.check(&["-c", "grep -q missing src"], 1, "");
+    w.check(&["-c", "{ diff -q - empty >/dev/null; echo $?; wc -c; } <src"], 0, "1\n0\n");
+    // A Windows pipe may report the number of currently buffered bytes as its length.
+    w.check(&["-c", "cat src | cmp -s -i1 - src"], 0, "");
+    w.check(&["-c", "cat src | { diff -qw - empty >/dev/null; echo $?; test $(wc -c) -gt 0; }"], 0, "1\n");
+    w.check(&["-c", "awk '{print}' src >stage && mv stage src"], 0, "");
+    assert_eq!(fs::read(w.0.join("src")).unwrap(), rows.as_bytes());
+}
+
+#[cfg(windows)]
+#[test]
+fn issue31_awk_internal_output_failure_stops_replacement() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+
+    let w = Work::new();
+    w.write("src", "original\n");
+    w.write("out", "existing\n");
+    let lock = fs::File::open(w.0.join("out")).unwrap();
+    assert_ne!(unsafe { LockFile(lock.as_raw_handle(), 0, 0, 1, 0) }, 0);
+    for flush in ["", "; close(\"out\")", "; fflush(\"out\")"] {
+        let script = format!("awk '{{print >\"out\"{flush}}}' src >stage && mv stage src");
+        let out = w.check(&["-c", &script], 2, "");
+        assert!(!out.stderr.is_empty());
+        assert_eq!(fs::read(w.0.join("src")).unwrap(), b"original\n");
+    }
+}
+
+#[test]
+fn issue31_stdout_errors_block_the_next_command() {
+    let w = Work::new();
+    w.write("short", "{\"key\":10}\n");
+    w.write("large", &"{\"key\":10}\n".repeat(20_000));
+    w.write("original", "keep\n");
+    #[cfg(windows)]
+    let target = "stage";
+    #[cfg(unix)]
+    let target = {
+        use std::os::unix::fs::FileTypeExt;
+        if !fs::metadata("/dev/full").is_ok_and(|m| m.file_type().is_char_device()) {
+            return;
+        }
+        "/dev/full"
+    };
+    #[cfg(windows)]
+    let _lock = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        w.write(target, "previous\n");
+        let lock = fs::File::open(w.0.join(target)).unwrap();
+        assert_ne!(unsafe { LockFile(lock.as_raw_handle(), 0, 0, 1, 0) }, 0);
+        lock
+    };
+    for (cmd, code) in [
+        ("grep -c key short", 2),
+        ("grep key large", 2),
+        ("awk '1' short", 1),
+        ("awk '{print}' large", 2),
+        ("awk 'BEGIN {print 1; fflush()}'", 2),
+        ("xargs echo <short", 123),
+        ("find short -print", 1),
+        ("find short -printf '%p'", 1),
+        ("diff -s short short", 2),
+        ("diff short large", 2),
+        ("jq -c . short", 2),
+        ("jq -c . large", 2),
+        ("jq -n '1, halt'", 2),
+    ] {
+        let script = format!("{cmd} >{target} && echo replaced >original");
+        let out = w.check(&["-c", &script], code, "");
+        assert!(!out.stderr.is_empty(), "{cmd}");
+        assert_eq!(fs::read(w.0.join("original")).unwrap(), b"keep\n");
     }
 }
