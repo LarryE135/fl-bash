@@ -103,23 +103,95 @@ pub(crate) fn same_file_id(a: &Path, b: &Path, follow_a: bool, follow_b: bool) -
     }
 }
 
+// Ask the directory for the stored name. A case variant or DOS short name can
+// address the same entry, while two hard links to one file are distinct entries.
+// Unlike canonicalize(), this does not follow a final symlink or junction.
+#[cfg(windows)]
+fn win_entry_names(p: &Path) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    if p.file_name()?.as_encoded_bytes().iter().any(|b| matches!(b, b'*' | b'?')) {
+        return None;
+    }
+    // FindFirstFileW does not get std::fs's automatic long-path prefix.
+    let long;
+    let p = if p.as_os_str().as_encoded_bytes().len() >= 260 {
+        long = path::win_verbatim(p.to_owned());
+        &long
+    } else {
+        p
+    };
+    let wide: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: wide is NUL terminated, data is writable, and a successful
+    // search handle is closed exactly once before we inspect the result.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(handle) };
+    let name = |buf: &[u16]| {
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        std::ffi::OsString::from_wide(&buf[..n])
+    };
+    Some((name(&data.cFileName), name(&data.cAlternateFileName)))
+}
+
 fn same_dir_entry(a: &Path, b: &Path) -> bool {
     let na = path::normalize(a);
     let nb = path::normalize(b);
     let (Some(fa), Some(fb)) = (na.file_name(), nb.file_name()) else {
         return false;
     };
-    let name_eq = if path::IS_WIN {
-        fa.to_string_lossy().eq_ignore_ascii_case(&fb.to_string_lossy())
-    } else {
-        fa == fb
-    };
-    if !name_eq {
+    if fa != fb {
+        #[cfg(not(windows))]
         return false;
+        #[cfg(windows)]
+        {
+            // Check the (often absent) destination first. With one link the
+            // ID is unambiguous. For hard links also compare stored names.
+            let Some((dev, ino, links)) = file_id_nlink(b, false) else { return false };
+            if !file_id_nlink(a, false).is_some_and(|(d, i, _)| (d, i) == (dev, ino)) {
+                return false;
+            }
+            if links == 1 { return true; }
+            if let (Some((x, _)), Some((y, _))) = (win_entry_names(&na), win_entry_names(&nb)) {
+                if x != y { return false; }
+            }
+        }
     }
     let pa = na.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let pb = nb.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     same_file_id(pa, pb, true, true)
+}
+
+#[cfg(windows)]
+fn win_case_eq(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    if x.as_encoded_bytes().is_ascii() && y.as_encoded_bytes().is_ascii() {
+        return x.eq_ignore_ascii_case(y);
+    }
+    // Avoid expanding a single filename character such as ß into two.
+    let a: Vec<_> = x.encode_wide().collect();
+    let b: Vec<_> = y.encode_wide().collect();
+    // SAFETY: both buffers live through the call and lengths are in UTF-16 units.
+    !a.is_empty() && a.len() == b.len() && unsafe {
+        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == CSTR_EQUAL
+    }
+}
+
+// An 8.3 alias must never enable the case-only rename exception.
+fn win_case_rename(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    if let (Some(x), Some(y)) = (a.file_name(), b.file_name()) {
+        return x != y && win_case_eq(x, y) && same_dir_entry(a, b)
+            && win_entry_names(a).is_some_and(|(stored, _)| win_case_eq(x, &stored));
+    }
+    #[cfg(not(windows))]
+    let _ = (a, b);
+    false
 }
 
 // ========================================================================= mkdir
@@ -860,25 +932,54 @@ type HardlinkMap = Vec<((u64, u64), PathBuf)>;
 
 // Only multi-source operations need this table. Numbered backups retain
 // all earlier outputs and recursive directory operands are allowed to merge.
-#[derive(Default)]
-struct Outputs(rustc_hash::FxHashMap<std::ffi::OsString, usize>);
+struct Outputs {
+    written: rustc_hash::FxHashMap<std::ffi::OsString, usize>,
+    // Keep source indices stable. Append successful outputs so a later
+    // simple backup cannot silently replace one (e.g. mv -b a/x~ b/x dir).
+    protected: Vec<PathBuf>,
+}
 
 impl Outputs {
+    fn new(cwd: &Path, sources: &[String]) -> Self {
+        Self {
+            written: Default::default(),
+            protected: sources.iter().map(|s| path::resolve(cwd, s)).collect(),
+        }
+    }
+
     fn key(path: &Path, track: bool, backup: BackupMode) -> Option<std::ffi::OsString> {
         if !track || backup == BackupMode::Numbered {
             return None;
         }
         let name = path.file_name()?;
-        Some(if path::IS_WIN { name.to_string_lossy().to_uppercase().into() } else { name.into() })
+        #[cfg(windows)]
+        // New outputs cannot be aliases of an earlier entry. A negative
+        // metadata lookup is cheaper than opening a directory search.
+        if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            if let Some((stored, _)) = win_entry_names(path) {
+                return Some(stored);
+            }
+        }
+        Some(name.into())
     }
 
     fn previous(&self, key: &Option<std::ffi::OsString>) -> Option<usize> {
-        self.0.get(key.as_ref()?).copied()
+        self.written.get(key.as_ref()?).copied()
     }
 
-    fn record(&mut self, key: Option<std::ffi::OsString>, idx: usize) {
+    fn record(&mut self, key: Option<std::ffi::OsString>, dst: &Path, idx: usize, backup: BackupMode) {
+        // Also protect explicit --parents outputs, which have no basename key.
+        if self.protected.len() > 1 && matches!(backup, BackupMode::Simple | BackupMode::Existing) {
+            self.protected.push(dst.to_owned());
+        }
         if let Some(key) = key {
-            self.0.insert(key, idx);
+            // A replacement can change the spelling of an existing entry.
+            if path::IS_WIN && dst.file_name() != Some(key.as_os_str()) {
+                if let Some(name) = dst.file_name() {
+                    self.written.insert(name.into(), idx);
+                }
+            }
+            self.written.insert(key, idx);
         }
     }
 }
@@ -934,10 +1035,25 @@ fn compute_backup_path(dst: &Path, mode: BackupMode, suffix: &str) -> Result<Pat
 
 // Renaming a different hard link to a temporary name does not change the
 // source. Protect the source entry itself, including paths through aliases.
-fn backup_conflicts_source(src: Option<&Path>, dst: &Path, bp: &Path, extra_sources: &[PathBuf]) -> bool {
-    same_dir_entry(dst, bp)
-        || src.is_some_and(|s| same_dir_entry(s, bp))
-        || extra_sources.iter().any(|s| same_dir_entry(s, bp))
+pub(super) fn backup_conflicts_with_paths(bp: &Path, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() { return false; }
+    // Filter the remaining operands against both spellings before doing
+    // any more directory lookups. A batch can contain thousands of sources.
+    #[cfg(windows)]
+    let aliases = win_entry_names(bp);
+    paths.iter().any(|s| {
+        #[cfg(not(windows))]
+        if s.file_name() != bp.file_name() { return false; }
+        #[cfg(windows)]
+        if let Some(name) = s.file_name() {
+            let hit = match &aliases {
+                Some((long, short)) => win_case_eq(name, long) || (!short.is_empty() && win_case_eq(name, short)),
+                None => bp.file_name().is_some_and(|leaf| win_case_eq(name, leaf)),
+            };
+            if !hit { return false; }
+        }
+        same_dir_entry(s, bp)
+    })
 }
 
 pub(crate) struct StagedBackup {
@@ -1088,7 +1204,9 @@ fn stage_backup(
         return Ok(None);
     }
     let bp = compute_backup_path(dst, mode, suffix)?;
-    if backup_conflicts_source(src, dst, &bp, sources)
+    if same_dir_entry(dst, &bp)
+        || src.is_some_and(|s| same_dir_entry(s, &bp))
+        || backup_conflicts_with_paths(&bp, sources)
         || (copying && same_file_id(dst, &bp, false, false))
     {
         return Err(format!("backing up '{}' might destroy source", dst_disp));
@@ -1767,10 +1885,10 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
     let mut hlinks = if opts.preserve_links && !opts.hard_link { Some(HardlinkMap::default()) } else { None };
     let top_deref = matches!(opts.deref, CpDeref::Always | CpDeref::CmdLine);
     let dst_dev_fd = if into_dir { None } else { cp_dst_dev_fd(&dst_str) };
-    let resolved_sources: Vec<PathBuf> = sources.iter().map(|s| path::resolve(cwd, s)).collect();
     let track = sources.len() > 1 && !parents && opts.inter != CpInter::No && opts.upd != CpUpd::None;
-    let mut outputs = Outputs::default();
+    let mut outputs = Outputs::new(cwd, &sources);
     'sources: for (src_idx, s) in sources.into_iter().enumerate() {
+        let resolved_sources = &outputs.protected;
         let src_dev_fd = cp_src_dev_fd(&s);
         let sp = resolved_sources[src_idx].clone();
         let mut parent_depth = 0;
@@ -1879,7 +1997,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             (Some(sfd), Some(dfd)) => copy_fd_to_fd(sfd, dfd, &s, &dst_disp, &opts, io),
             (None, Some(dfd)) if src_is_win_null => copy_reader_to_fd(std::io::empty(), dfd, &s, &dst_disp, &opts, io),
             (None, Some(dfd)) => copy_file_to_fd(&sp, dfd, &s, &dst_disp, &opts, top_deref, io),
-            (Some(sfd), None) => copy_fd_to_file(sfd, &dp, &s, &dst_disp, &opts, io, &resolved_sources),
+            (Some(sfd), None) => copy_fd_to_file(sfd, &dp, &s, &dst_disp, &opts, io, resolved_sources),
             (None, None) if src_is_win_null && dst_is_win_null => {
                 if opts.verbose {
                     io.outf(format_args!("'{}' -> '{}'\n", s, dst_disp));
@@ -1887,7 +2005,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 Ok(())
             }
             (None, None) if src_is_win_null => {
-                copy_reader_to_file(None, &dp, &s, &dst_disp, &opts, io, &resolved_sources)
+                copy_reader_to_file(None, &dp, &s, &dst_disp, &opts, io, resolved_sources)
             }
             (None, None) if dst_is_win_null => {
                 // Verify source is a readable non-directory, then sink to NUL.
@@ -1920,7 +2038,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                     st = 1;
                     continue;
                 }
-                copy_one(&sp, &dp, &s, &dst_disp, &opts, true, io, &mut hlinks, &resolved_sources)
+                copy_one(&sp, &dp, &s, &dst_disp, &opts, true, io, &mut hlinks, resolved_sources)
             }
         };
         if let Err(e) = res {
@@ -1929,7 +2047,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             }
             st = 1;
         } else {
-            outputs.record(key, src_idx);
+            outputs.record(key, &dp, src_idx, opts.backup);
             if parent_depth != 0 && (opts.preserve_times || opts.preserve_mode) {
                 for (from, to) in sp.ancestors().zip(dp.ancestors()).skip(1).take(parent_depth) {
                     if let Err(e) = fs::metadata(from).and_then(|m| preserve_dir(to, &m, &opts)) {
@@ -2166,11 +2284,8 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         let dst_p = path::resolve(cwd, &dst);
         // On case-insensitive Windows NTFS, `mv readme README` is a case-only rename of the same
         // directory entry, NOT moving `readme` into `README/readme`.
-        let win_case_rename_top = path::IS_WIN && ops.len() == 1 && {
-            let sp0 = path::resolve(cwd, &ops[0]);
-            same_dir_entry(&sp0, &dst_p)
-                && path::normalize(&sp0).file_name() != path::normalize(&dst_p).file_name()
-        };
+        let win_case_rename_top = path::IS_WIN && ops.len() == 1
+            && win_case_rename(&path::resolve(cwd, &ops[0]), &dst_p);
         let into = !no_target_dir && !win_case_rename_top && (ops.len() > 1 || dst_p.is_dir());
         (ops, dst, into)
     };
@@ -2181,7 +2296,6 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
     }
     let mut st = 0;
     let track = sources.len() > 1 && inter != Inter::No && upd != Upd::None;
-    let mut outputs = Outputs::default();
     let mut sources = sources;
     if strip_slashes {
         for s in &mut sources {
@@ -2190,10 +2304,9 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             }
         }
     }
-    let resolved_sources: Vec<PathBuf> = sources.iter().map(|s| path::resolve(cwd, s)).collect();
+    let mut outputs = Outputs::new(cwd, &sources);
     for (src_idx, s) in sources.into_iter().enumerate() {
-        let sp = resolved_sources[src_idx].clone();
-        let rem_sources = &resolved_sources[src_idx + 1..];
+        let sp = outputs.protected[src_idx].clone();
         let dot_comp = trailing_dot_component(&s);
         let (dp, dst_disp) = if into_dir {
             if let Some(dc) = dot_comp {
@@ -2231,11 +2344,7 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             st = 1;
             continue;
         }
-        let win_case_rename = path::IS_WIN
-            && !into_dir
-            && same_dir_entry(&sp, &dp)
-            && same_file_id(&sp, &dp, false, false)
-            && path::normalize(&sp).file_name() != path::normalize(&dp).file_name();
+        let win_case_rename = !into_dir && win_case_rename(&sp, &dp);
         // GNU: a directory cannot go below itself. Without this check the rename failed and
         // the copy fallback copied the directory into itself until paths grew too long.
         if sp_meta.is_dir() && !win_case_rename && is_inside(&dp, &sp) {
@@ -2305,7 +2414,8 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         }
         let mut staged_backup: Option<StagedBackup> = None;
         if do_backup {
-            match stage_backup(Some(&sp), &dp, &dst_disp, backup, &backup_suffix, rem_sources, false) {
+            // Earlier operands that failed or were skipped are still inputs.
+            match stage_backup(Some(&sp), &dp, &dst_disp, backup, &backup_suffix, &outputs.protected, false) {
                 Ok(staged) => {
                     staged_backup = staged;
                     dp_existed = false;
@@ -2369,7 +2479,7 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         });
         match r {
             Ok(()) => {
-                outputs.record(key, src_idx);
+                outputs.record(key, &dp, src_idx, backup);
                 if let Some(sb) = staged_backup {
                     sb.commit();
                 }
@@ -2960,10 +3070,9 @@ pub fn ln_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
     }
     let mut st = 0;
     let track = targets.len() > 1;
-    let mut outputs = Outputs::default();
-    let sources: Vec<_> = targets.iter().map(|t| path::resolve(cwd, t)).collect();
+    let mut outputs = Outputs::new(cwd, &targets);
     for (idx, t) in targets.into_iter().enumerate() {
-        let tp = &sources[idx];
+        let tp = &outputs.protected[idx];
         let (lp, lp_disp) = if into_dir {
             let name = ln_basename(&t, tp);
             (path::win_verbatim_if_trailing(link_base.join(&name)), join_disp(&link_disp_base, &name))
@@ -3043,7 +3152,7 @@ pub fn ln_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 // Build the new link before touching an existing entry or backup.
                 let tmp = unique_sibling_path(&lp, "ln");
                 make_at(&tmp, &mut shown_target).map_err(|e| io_err(&e)).and_then(|_| {
-                    let staged = stage_backup(tp_opt.map(PathBuf::as_path), &lp, &lp_disp, backup, &backup_suffix, &sources, false);
+                    let staged = stage_backup(tp_opt.map(PathBuf::as_path), &lp, &lp_disp, backup, &backup_suffix, &outputs.protected, false);
                     install_output(&tmp, &lp, &lp_disp, staged)
                 })
             }
@@ -3052,7 +3161,7 @@ pub fn ln_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         };
         match res {
             Ok(()) => {
-                outputs.record(key, idx);
+                outputs.record(key, &lp, idx, backup);
                 if verbose {
                     let arrow = if sym { "->" } else { "=>" };
                     io.outf(format_args!("'{}' {} '{}'\n", lp_disp, arrow, shown_target));

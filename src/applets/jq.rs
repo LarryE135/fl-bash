@@ -12400,6 +12400,16 @@ fn is_dev_stdin(p: &str) -> bool {
     matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
 }
 
+// Windows jq reads named files in text mode. A CR at EOF is data, even
+// if earlier records in the same file ended in CRLF. Stdin stays binary.
+fn raw_line_end(bytes: &[u8], start: usize, end: usize, strip_cr: bool) -> usize {
+    if strip_cr && end < bytes.len() && end > start && bytes[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    }
+}
+
 /// Zero-pipe / zero-thread in-memory `jq` for stdin-only `$(echo/printf ... | jq ...)` pipelines.
 /// Returns `None` if files, `--rawfile`, `--slurpfile`, or `ENV` appear (caller falls back to `run`).
 pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
@@ -15501,8 +15511,9 @@ fn run_core(
             };
             if o.raw_input {
                 let strip_cr = cfg!(windows) && !is_dev_stdin(f);
-                for line in String::from_utf8_lossy(data).split_terminator('\n') {
-                    let line = if strip_cr { line.strip_suffix('\r').unwrap_or(line) } else { line };
+                for record in String::from_utf8_lossy(data).split_inclusive('\n') {
+                    let end = record.len() - usize::from(record.ends_with('\n'));
+                    let line = &record[..raw_line_end(record.as_bytes(), 0, end, strip_cr)];
                     q.push_back(J::Str(line.into()));
                 }
             } else {
@@ -15750,7 +15761,7 @@ fn run_core(
                     let mut pos = 0usize;
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
-                        let line_end = if strip_cr && end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+                        let line_end = raw_line_end(bytes, pos, end, strip_cr);
                         let lb = &bytes[pos..line_end];
                         let n_parts: usize;
                         if plan.needs_all {
@@ -15961,7 +15972,7 @@ fn run_core(
                     let bytes = s.as_bytes();
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
-                        let line_end = if strip_cr && end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+                        let line_end = raw_line_end(bytes, pos, end, strip_cr);
                         let v = J::Str(s[pos..line_end].into());
                         if !run_one(v, &loc_fn, &mut out, RunMode::Normal).0 {
                             broken = true;

@@ -327,11 +327,16 @@ fn has_win_trailing_space_or_dot(p: &Path) -> bool {
 /// exact `\\?\` verbatim path after lexically normalizing `.` / `..` so NTFS addresses the exact name.
 #[cfg(windows)]
 pub fn win_verbatim_if_trailing(p: PathBuf) -> PathBuf {
-    use std::ffi::OsString;
-    use std::path::{Component, Prefix};
     if !has_win_trailing_space_or_dot(&p) {
         return p;
     }
+    win_verbatim(p)
+}
+
+#[cfg(windows)]
+pub(crate) fn win_verbatim(p: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
     let norm = normalize(&p);
     let mut comps = norm.components();
     let Some(Component::Prefix(pr)) = comps.next() else {

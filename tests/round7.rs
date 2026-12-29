@@ -66,6 +66,49 @@ impl Drop for Work {
 }
 
 #[test]
+fn simple_backups_never_consume_an_earlier_output() {
+    for cmd in ["cp", "mv", "ln -f"] {
+        let w = Work::new();
+        w.put("a/item~", "first");
+        w.put("b/item", "second");
+        w.put("last", "third");
+        w.put("out/item", "original");
+        let r = w.run(&format!("{cmd} -b a/item~ b/item last out"), 1);
+        assert!(!r.stderr.is_empty());
+        w.check("out/item~", "first");
+        w.check("out/item", "original");
+        w.check("b/item", "second");
+        w.check("out/last", "third");
+        assert_eq!(w.0.join("a/item~").exists(), cmd != "mv");
+        assert_eq!(fs::read_dir(w.0.join("out")).unwrap().count(), 3);
+        // An existing numbered backup selects the next free number.
+        w.put("out/item.~1~", "archive");
+        w.output(&format!("{cmd} -b b/item out"), b"");
+        w.check("out/item.~1~", "archive");
+        w.check("out/item.~2~", "original");
+        w.check("out/item", "second");
+        w.check("out/item~", "first");
+    }
+}
+
+#[test]
+fn sed_in_place_protects_other_operands_in_both_orders() {
+    let w = Work::new();
+    w.put("config", "before");
+    w.put("config.bak", "prior");
+    let r = w.run("sed -i.bak s/before/after/ config ./config.bak", 4);
+    assert!(!r.stderr.is_empty());
+    w.check("config", "before");
+    w.check("config.bak", "prior");
+    assert_eq!(fs::read_dir(&w.0).unwrap().count(), 2);
+    w.run("sed -i.bak s/prior/edited/ config.bak config", 4);
+    w.check("config", "before");
+    w.check("config.bak", "edited");
+    w.check("config.bak.bak", "prior");
+    assert_eq!(fs::read_dir(&w.0).unwrap().count(), 3);
+}
+
+#[test]
 fn retrying_link_copy_keeps_the_original_backup_independent() {
     for (args, backup) in [("-lb", "dst~"), ("-l --backup=numbered", "dst.~1~")] {
         let w = Work::new();
@@ -456,6 +499,54 @@ fn jq_projected_rows_reuse_plain_fields_and_decode_escapes_once() {
     w.output(
         r#"jq -r '"\(.a)-\(.k)-\(.a)"' d"#,
         "x-蓝-x\nx-\0\"-x\ny--y\n".as_bytes(),
+    );
+}
+
+#[test]
+fn grep_distinguishes_a_final_cr_from_a_record_terminator() {
+    let w = Work::new();
+    w.put("lines", "key\nkey\r");
+    w.put("patterns", "key\r");
+    w.output("grep -xnbF key lines", b"1:0:key\n");
+    w.output("grep -xF -f patterns lines", b"key\r\n");
+    w.output("grep -xF -f - lines <patterns", b"key\r\n");
+    w.output("grep -xv key lines", b"key\r\n");
+    w.run("grep -xq key patterns", 1);
+    // Put the final CR just beyond the 256 KiB input buffer.
+    w.put("big", &format!("{}\nkey\r", "z".repeat(262_140)));
+    w.output("grep -xF -f patterns big", b"key\r\n");
+    w.run("grep -xc key big", 1);
+    // Eligible for parallel counting, with a newline near each split.
+    let block = "z".repeat(1023) + "\n";
+    w.put("large", &format!("key\n{}key\r", block.repeat(4096)));
+    w.output("grep -xcF key large", b"1\n");
+    w.output("grep -xcF -f patterns large", b"1\n");
+}
+
+#[test]
+fn jq_raw_files_keep_unpaired_carriage_returns() {
+    let w = Work::new();
+    w.put("data", "a,b\r\nx,y\r");
+    let lines: &[u8] = if cfg!(windows) {
+        b"\"a,b\"\n\"x,y\\r\"\n"
+    } else {
+        b"\"a,b\\r\"\n\"x,y\\r\"\n"
+    };
+    w.output("jq -Rc . data", lines);
+    w.output("jq -Rnc inputs data", lines);
+    w.output(
+        r#"jq -Rr 'split(",") | [.[0],.[1]] | @tsv' data"#,
+        if cfg!(windows) {
+            b"a\tb\nx\ty\\r\n"
+        } else {
+            b"a\tb\\r\nx\ty\\r\n"
+        },
+    );
+    w.put("part", "\r");
+    w.put("next", "\nlast\r");
+    w.output(
+        "jq -Rnc '[inputs]' part next",
+        b"[\"\\r\",\"\",\"last\\r\"]\n",
     );
 }
 

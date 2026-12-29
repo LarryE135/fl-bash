@@ -1892,7 +1892,7 @@ impl GrepRegex {
                         let ls = memchr::memrchr(b'\n', &buf[p..hit]).map_or(p, |r| p + r + 1);
                         let le = memchr::memchr(b'\n', &buf[hit..]).map_or(buf.len(), |r| hit + r);
                         let raw = &buf[ls..le];
-                        let line = if strip_cr { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
+                        let line = if strip_cr && le < buf.len() { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
                         if self.is_backref_match(brs, line) {
                             return Some((ls, le));
                         }
@@ -1937,7 +1937,7 @@ impl GrepRegex {
                 let left_ok = ms == 0 || buf[ms - 1] == b'\n';
                 let right_ok = me == buf.len()
                     || buf[me] == b'\n'
-                    || (strip_cr && buf[me] == b'\r' && (me + 1 == buf.len() || buf[me + 1] == b'\n'));
+                    || (strip_cr && buf[me..].starts_with(b"\r\n"));
                 if left_ok && right_ok {
                     return Some((ms, me));
                 }
@@ -2231,16 +2231,13 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                             };
                             match read_res {
                                 Ok(raw) => {
-                                    if !raw.is_empty() {
-                                        let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
-                                        for line in trimmed.split(|&b| b == b'\n') {
-                                            let p = if cfg!(windows) && !o.binary_raw {
-                                                line.strip_suffix(b"\r").unwrap_or(line)
-                                            } else {
-                                                line
-                                            };
-                                            patterns.push(crate::shell::encode_raw_bytes(p));
-                                        }
+                                    for record in raw.split_inclusive(|&b| b == b'\n') {
+                                        let p = match record.strip_suffix(b"\n") {
+                                            Some(line) if cfg!(windows) && !o.binary_raw => line.strip_suffix(b"\r").unwrap_or(line),
+                                            Some(line) => line,
+                                            None => record,
+                                        };
+                                        patterns.push(crate::shell::encode_raw_bytes(p));
                                     }
                                 }
                                 Err(e) => {
@@ -3120,11 +3117,8 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
                         carry.extend_from_slice(slice);
                     }
                 }
-                if !carry.is_empty() {
-                    let line = if strip_cr { carry.strip_suffix(b"\r").unwrap_or(&carry) } else { &carry };
-                    if re.is_match_ascii(line, carry_ascii) {
-                        count += 1;
-                    }
+                if !carry.is_empty() && re.is_match_ascii(&carry, carry_ascii) {
+                    count += 1;
                 }
                 Ok(count)
             }));
@@ -3294,7 +3288,8 @@ impl StreamState {
         self.offset += nread as u64;
         let cur = self.ln;
         self.ln += 1;
-        let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero;
+        // Only a consumed LF makes the preceding CR part of a line ending.
+        let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero && nread > raw.len();
         let line = if strip_cr { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
         let is_match = if self.binary && !o.zero && memchr::memchr(0, line).is_some() {
             line.split(|&b| b == 0).any(|seg| re.is_match_ascii(seg, ascii_hint) != o.invert)
@@ -3350,7 +3345,7 @@ impl StreamState {
                     *any_printed = true;
                 }
             } else if !o.only {
-                let hl = if o.color && !o.invert { Some(re) } else { None };
+                let hl = if o.color && !o.invert { Some((re, line)) } else { None };
                 print_line(out, name, show_name, o, cur + 1, line_offset, raw, ':', hl).map_err(|_| ())?;
                 *any_printed = true;
             }
@@ -4126,7 +4121,7 @@ fn print_line(
     off: u64,
     line: &[u8],
     sepc: char,
-    color_re: Option<&GrepRegex>,
+    color_re: Option<(&GrepRegex, &[u8])>,
 ) -> std::io::Result<()> {
     if show_name {
         write!(out, "{}{}", name, if o.null { '\0' } else { sepc })?;
@@ -4136,9 +4131,8 @@ fn print_line(
     if o.initial_tab && (show_name || o.number || o.byte_offset) {
         out.write_all(b"\t")?;
     }
-    if let Some(re) = color_re {
+    if let Some((re, body)) = color_re {
         let mut last = 0usize;
-        let body = if cfg!(windows) && !o.binary_raw && !o.zero { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
         for (ms, me) in re.find_spans(body) {
             if ms == me {
                 continue;

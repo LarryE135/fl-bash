@@ -9357,21 +9357,21 @@ pub fn run_with_env(
             return 1;
         }
         let mut exit_code = 0;
-        for fname in &files {
-            let p = path::resolve(&cwd, fname);
-            let meta = match std::fs::metadata(&p) {
+        let paths: Vec<_> = files.iter().map(|f| path::resolve(&cwd, f)).collect();
+        for (fname, p) in files.iter().zip(&paths) {
+            let meta = match std::fs::metadata(p) {
                 Ok(m) if m.is_file() => m,
                 Ok(_) => {
                     io.errf(format_args!("sed: couldn't edit {}: not a regular file\n", fname));
                     return 4;
                 }
                 Err(e) => {
-                    io.errf(format_args!("sed: {}\n", sed_cant_read(&p, &e)));
+                    io.errf(format_args!("sed: {}\n", sed_cant_read(p, &e)));
                     exit_code = 2;
                     continue;
                 }
             };
-            let (tmp, file) = match sed_temp(&p) {
+            let (tmp, file) = match sed_temp(p) {
                 Ok(pair) => pair,
                 Err(e) => return report_sed_error(io, &sed_write_error(e)),
             };
@@ -9400,7 +9400,7 @@ pub fn run_with_env(
             });
             drop(out);
             let result = result.and_then(|code| {
-                sed_replace(&cwd, &p, &tmp, fname, suf)?;
+                sed_replace(&cwd, p, &tmp, fname, suf, &paths)?;
                 Ok(code)
             });
             match result {
@@ -9496,8 +9496,8 @@ fn sed_temp(p: &std::path::Path) -> std::io::Result<(PathBuf, File)> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-fn sed_replace(cwd: &std::path::Path, p: &std::path::Path, tmp: &std::path::Path, fname: &str, suffix: &str) -> Result<(), String> {
-    use crate::applets::fs_ops::{commit_replace_entry, same_file_id, StagedBackup};
+fn sed_replace(cwd: &std::path::Path, p: &std::path::Path, tmp: &std::path::Path, fname: &str, suffix: &str, inputs: &[PathBuf]) -> Result<(), String> {
+    use crate::applets::fs_ops::{backup_conflicts_with_paths, commit_replace_entry, same_file_id, StagedBackup};
     let mut backup = None;
     if !suffix.is_empty() && suffix != "*" {
         let name = if suffix.contains('*') { suffix.replace('*', fname) } else { format!("{}{}", fname, suffix) };
@@ -9505,6 +9505,11 @@ fn sed_replace(cwd: &std::path::Path, p: &std::path::Path, tmp: &std::path::Path
         // A hard-linked backup already names the original inode. Otherwise
         // rename the directory entry, never copy over an existing peer.
         if p != bak && !same_file_id(p, &bak, false, false) {
+            // Wildcard edits may include both a file and its backup. Protect
+            // pending inputs as well as results written earlier in this run.
+            if inputs.len() > 1 && backup_conflicts_with_paths(&bak, inputs) {
+                return Err(format!("write error: backing up '{}' might destroy another input", fname));
+            }
             backup = Some(StagedBackup::stage(p, &bak, fname).map_err(|msg| format!("write error: {}", msg))?);
         }
     }
