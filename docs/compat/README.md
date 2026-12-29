@@ -1,13 +1,13 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
-> 当前最新版本为 **`v1.2.5`**（Windows x64 正式版 `flash-sh.exe` SHA-256：`35e3017c57abb23c9e196387b8fbb31d2bb967d19c2b1d1cebb373ec686b44d6`，`3,311,616 B`）；历史基线日志完整保留于 [logs/v1.0.5/](logs/v1.0.5/)（`v1.0.5` 快照）与 [logs/main/](logs/main/)（`v1.0.6` JSON / `v1.0.10` `suite-runs.log` 历史基线快照）。
+> [**v1.2.5 测试报告与日志**](logs/v1.2.5/) 收录 [908 项边界基线](logs/v1.2.5/compat-edge-all-diffs.json)、[第七轮逐例结果](logs/v1.2.5/round7-cases.csv)、[跨平台差异](logs/v1.2.5/conformance-diffs.json)和[性能样本与分析](logs/v1.2.5/performance.md)。Windows x64 正式版 `flash-sh.exe` 为 3,311,616 字节，SHA-256 为 `35e3017c57abb23c9e196387b8fbb31d2bb967d19c2b1d1cebb373ec686b44d6`。
 >
-> 本文档及 [logs/main/](logs/main/)、[logs/v1.0.5/](logs/v1.0.5/) 内的脱敏历史基线快照用于记录各阶段兼容性检查结果、剩余已知差异和标准化复跑方法，便于在任意 Windows / Linux / WSL 设备上直接接续测试与对比基线。
+> 早期快照保留在 [logs/v1.0.5/](logs/v1.0.5/) 和 [logs/main/](logs/main/)。后者的 JSON 来自 `v1.0.6`，`suite-runs.log` 来自 `v1.0.10`。
 
 **续测与修复更新**：
 1. 在 `v1.0.5` 发布时的 708 项之外，[新增 200 条深度组合](deep-v1.0.5.md)，`--suite all` 固定为 **908 项 / 2,680 次比较**。`v1.0.5` 正式版上检出的 **61 条**双参照确认行为差异（[增量基线](logs/v1.0.5/compat-edge-deep-diffs.json)）已在 `4e11255` 全部清零（`61 → 0`）。
 2. 首轮下游 Linux x86_64 反馈的 **10 套定向边界套件 + `jq` 24 项定向集**（共 61 项问题），[已在 `ed28a48` 修复 58/61 项](downstream-0e52f2f.md)（保留 `ENV-05`、`TXT-07`、`SED-03` 3 项既有/版本边界）。
-3. 第二轮下游 Linux x86_64 反馈的 **10 个内置工具模块**（`head`/`tail`、`cat`/`tac`/`fold`、`uniq`、`paste`、`nl`、`sed`、`md5sum`/`sha256sum`、`find`、`ls`、`realpath`）已在 `7e49830` 全部修复并随 **`v1.0.6`**（提交 `dbc4fa2`）正式发布：聚焦集与 396/396 矩阵历史失败去重组 0 残留差异，`compat-edge --suite all` 908 项保持 **860 全同 · 37 仅 stderr 文本 · 1 仅 stderr 有无 · 10 原有/参照分歧差异**（0 回归），Rust 回归增至 **72/72**，`jq` 181/181 + 定向 24/24，解压后 MCP 自测 **38/38**，Linux/Windows CI 全绿，Windows 精简版体积维持 **`1,804,288 B`（`-1,024 B` vs `v1.0.5`）**、Stable **`2,258,432 B`（`-8,704 B`）**，配对 A/B 性能与 `v1.0.5` 持平或更优。最新脱敏日志归档在 [logs/main/](logs/main/)（含 [908 项基线](logs/main/compat-edge-all-diffs.json)、[禁用加速对照](logs/main/compat-edge-noinproc-diffs.json)、[conformance](logs/main/conformance-win.json)、[wintest](logs/main/wintest-win.json)、[winsuite](logs/main/winsuite-win.json)、[配对 A/B 性能](logs/main/ab-bench-vs-v1.0.5.json) 与 [suite-runs.log](logs/main/suite-runs.log)）。
+3. 第二轮下游 Linux x86_64 反馈的 **10 个内置工具模块**（`head`/`tail`、`cat`/`tac`/`fold`、`uniq`、`paste`、`nl`、`sed`、`md5sum`/`sha256sum`、`find`、`ls`、`realpath`）已在 `7e49830` 全部修复并随 **`v1.0.6`**（提交 `dbc4fa2`）正式发布：聚焦集与 396/396 矩阵历史失败去重组 0 残留差异，`compat-edge --suite all` 908 项保持 **860 全同 · 37 仅 stderr 文本 · 1 仅 stderr 有无 · 10 原有/参照分歧差异**（0 回归），Rust 回归增至 **72/72**，`jq` 181/181 + 定向 24/24，解压后 MCP 自测 **38/38**，Linux/Windows CI 全绿，Windows 精简版体积维持 **`1,804,288 B`（`-1,024 B` vs `v1.0.5`）**、Stable **`2,258,432 B`（`-8,704 B`）**，配对 A/B 性能与 `v1.0.5` 持平或更优。这一阶段的脱敏日志归档在 [logs/main/](logs/main/)（含 [908 项基线](logs/main/compat-edge-all-diffs.json)、[禁用加速对照](logs/main/compat-edge-noinproc-diffs.json)、[conformance](logs/main/conformance-win.json)、[wintest](logs/main/wintest-win.json)、[winsuite](logs/main/winsuite-win.json)、[配对 A/B 性能](logs/main/ab-bench-vs-v1.0.5.json) 与 [suite-runs.log](logs/main/suite-runs.log)）。
 4. **`v1.0.7`** 针对上游反馈完成 **`ls`/`find`/`du` 目录遍历性能弱侧优化**（Windows 复用 `WIN32_FIND_DATAW` / `DirEntry::file_type()` 消除逐项重复 `stat`，3,000 文件目录较 `v1.0.6` Dist 全面提速 **4.66×–12.91×**、为 Git Bash 耗时的 **0.05×–0.24×**，并新增 [bench/dir_enum_bench.py](../../bench/dir_enum_bench.py)），同时修复 `7e49830` `LC_ALL=C find -regex` 回归、下游 **FL-01 ~ FL-15** 全部 15 组问题与 `f938ce1` 历史 11 组问题；`compat-edge --suite all` 908 项与 `--no-inproc` 886 项相对 `v1.0.6` 基线均为 **0 回归**，Rust 回归增至 **73/73**，Linux Conformance 达 **485/490（99.0%）**，Windows 精简版体积为 **`1,882,624 B`（1.80 MiB）**。
 5. **`v1.0.8`**（提交 `52a043c`）针对 `v1.0.7`（`6234198`）增量审计修复全部 **3 项优先回归（F01 `tee`、F02 `cmp`、F03 `base64`）** 及 20 余组 Shell/Applet 边界差异（POSIX 重定向花括号展开、`unset`、`mv`、`realpath -s/-L`、`test -ef`、`paste`、`EXIT` trap、`touch -h/-r+-d`、`nproc`/`uname`/`sleep`、`type`/`command`/`hash`、`wait`、`printf -v`/`%Q`、`getopts`、`mapfile`、`umask`、`nl`/`comm`/`od`/`cut`/`tr`）；同时通过冷路径去重与 `cmp` 分块比较，核心长循环较 `v1.0.7` 提速 **1.3%–5.3%**，`cmp` 5 MB 提速 **50.8%**；`compat-edge --suite all` 908 项（Dist == Stable 908/908 一致）与 `--no-inproc` 886 项均为 **0 回归**，Rust 回归增至 **74/74**，WinSuite **772/785**（`new_fail: 0`），Windows CI Conformance **462/490（94.3%）**，Linux Conformance **485/490（99.0%）**，解压后 MCP 自测 **38/38**，Windows 精简版体积为 **`1,892,352 B`（1.80 MiB）**。
 6. **`v1.0.9`**（正式版，提交 `7d5dce3`，CI 全绿 `49974162440`）完成两轮重大改进：
@@ -154,7 +154,7 @@
 **Windows（PowerShell，仓库根目录）：**
 
 ```powershell
-# 1. 构建 release（或直接指向已下载的 v1.0.5 flash-sh.exe）
+# 1. 构建 release（也可将 $exe 指向下载的 flash-sh.exe）
 cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target/gnu
 $exe = 'target/gnu/release/flash-sh.exe'
 $ref = 'C:/Program Files/Git/bin/bash.exe'
@@ -163,7 +163,11 @@ $ref = 'C:/Program Files/Git/bin/bash.exe'
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite all --modes c --no-inproc --json target/edge-new-noinproc.json
 
-# 3. 与历史基线快照直接对比（logs/main/ 为 v1.0.6 908 项快照，也可与 v1.0.5 历史基线对比）
+# 3. 与 v1.2.5 同模式的 Windows 基线对比
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.2.5/compat-edge-all-diffs.json target/edge-new.json
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.2.5/compat-edge-noinproc-diffs.json target/edge-new-noinproc.json
+
+# 如需追溯早期版本，可继续对比历史快照
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-new.json
 python -X utf8 tests/compat-edge/run.py $exe --ref $ref --suite extended --only deep- --json target/edge-deep.json
@@ -186,8 +190,9 @@ cargo build --release --locked
 cargo test --release --locked
 exe=./target/release/flash-sh
 
-# 2. 跑 908 项边界差分并与历史 Windows 基线快照对照（logs/main/ 为 v1.0.6 快照，关注跨平台/参照差异）
+# 2. 跑 908 项边界差分并与 Windows 快照对照，注意平台与参照版本差异
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite all --json target/edge-linux.json
+python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.2.5/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-linux.json
 python3 tests/compat-edge/run.py "$exe" --ref /bin/bash --suite extended --only deep- --json target/edge-deep.json
@@ -222,9 +227,10 @@ python3 tests/compat-edge/run.py "$exe" --suite all --only grammar/parse-increme
 > 注：早期 `v1.0.5` 阶段列出的 Linux/WSL 全量跑分（Linux Conformance 已达 490/490 = 100.0%）以及 7 项非 Windows 基础行为差异（`grammar/parse-incremental`、`scope/alias-parse`、`io/read-timeout-subst`、`test/regex-longest`、`tools/grep-leftmost`、`cli/stdin-read` 等）均已在 `v1.0.6`–`v1.1.8` 闭环解决。以下仅保留尚未关闭的已知边界与持续演进方向：
 
 1. **已知边界与设计取舍**
-   - **`io/read-raw-crlf`**（Windows 文本换行 CR 剥离策略取舍）：`compat-edge` 908 项中唯一保留的 Windows 专属行为差异（非 Windows 行为差异已清零）。
+   - [v1.2.5 边界差分](logs/v1.2.5/) 在 Git Bash 5.3.20 下仍有两个 ID 出现输出差异。`words/unicode` 涉及非 BMP 字符计数，`reader/read-N-backslash` 仅在 `-c` 和预热入口出现。原有 `io/read-raw-crlf` 三种入口均已一致。
+   - [第七轮分歧用例](logs/v1.2.5/round7-splits.json) 中有 6 项与两端参照都不同，可优先复查 `grep -x` 和 `jq -R` 从文件读取回车的行为。
    - **未实现语法 `coproc`**：WinSuite `scope/coproc-basic` 当前不支持协进程语法（返回 2），如未来需补齐可作为独立特性评估。
    - **MCP 适配层冷启动超长命令限制**：详见 [remaining-diffs.md#5-mcp-层已知边界](remaining-diffs.md#5-mcp-层已知边界)；未命中 standby 预热进程时，>32 KiB 命令因走 Windows `-c` 命令行触发 `spawn ENAMETOOLONG`，需在 JS 适配层侧评估冷启动改走 `-s` / 临时脚本文件。
 2. **持续压力与跨平台深化测试**
    - **长时/高并发 `--standby` 与 MCP 压力**：多路并发 standby 进程池、大输出溢写清理、非 UTF-8（GBK/CP936/二进制）穿透与含空格/特殊符号的 Windows/UNC/中文路径回归。
-   - **Bash 5.3 与 GNU 工具新边界扩充**：在现有 908 项 `compat-edge` 与 151 项 Rust 回归之外，持续沉淀真实 Agent 场景触发的新组合边界用例（如多维关联数组与 nameref 交互、复杂 trap/子 shell 继承、Windows 进程树与信号隔离等）。
+   - 在现有 908 项 `compat-edge` 和 Windows 上的 253 项 Rust 测试之外，继续补充 **Bash 5.3 与 GNU 工具** 的边界用例，覆盖关联数组与 nameref 交互、复杂 trap 与子 shell 继承、进程树与信号隔离等场景。

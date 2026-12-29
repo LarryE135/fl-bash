@@ -160,7 +160,7 @@ See [build-dist.sh](./build-dist.sh) and [env.sh.example](./env.sh.example) for 
 
 ## Testing
 
-See the [edge-case suite](tests/compat-edge/README.md) for differential tests of script files, `-c`, CLI flags and the one-shot standby protocol, and [docs/compat/README.md](docs/compat/README.md) for the `v1.2.5` compatibility status, sanitized baseline logs, remaining diffs, and cross-device testing guide.
+The [v1.2.5 test report and logs](docs/compat/logs/v1.2.5/) include case results, regression baselines, known differences and timing samples. See the [edge-case suite](tests/compat-edge/README.md) and the [cross-platform testing guide](docs/compat/README.md) for instructions.
 
 ```bash
 # Rust unit & regression tests

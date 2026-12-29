@@ -13,15 +13,18 @@ python -X utf8 tests/compat-edge/run.py $exe --suite extended --json target/edge
 python -X utf8 tests/compat-edge/run.py $exe --suite all --json target/edge-all.json
 # 单项复测：仅运行命令模式和预热模式
 python -X utf8 tests/compat-edge/run.py $exe --only io/redirect-protect --modes c standby --json target/one.json
-# 与当前 main 908 项最新基线对照（检测回归）
-python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/main/compat-edge-all-diffs.json target/edge-all.json
+# 与 v1.2.5 的 Windows 基线对照（908 项）
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.2.5/compat-edge-all-diffs.json target/edge-all.json
+# 单独对照关闭进程内加速的 886 项
+python -X utf8 tests/compat-edge/run.py $exe --suite all --modes c --no-inproc --json target/edge-noinproc.json
+python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.2.5/compat-edge-noinproc-diffs.json target/edge-noinproc.json
 # 或与 v1.0.5 发布基线 / 200 条深度增量基线对照
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-all-diffs.json target/edge-all.json
 python -X utf8 tests/compat-edge/run.py $exe --suite extended --only deep- --json target/edge-deep.json
 python -X utf8 tests/compat-edge/diff_baseline.py docs/compat/logs/v1.0.5/compat-edge-deep-diffs.json target/edge-deep.json
 ```
 
-最新版本的完整兼容性实测状态、脱敏基线日志、剩余差异清单及跨设备续测指引见 [docs/compat/README.md](../../docs/compat/README.md)。
+[v1.2.5 测试报告](../../docs/compat/logs/v1.2.5/) 记录了两份基线的环境、剩余差异和单项重现方法。历史结果与跨设备续测指引见 [docs/compat/README.md](../../docs/compat/README.md)。
 
 ```sh
 # Linux

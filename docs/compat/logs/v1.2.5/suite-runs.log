@@ -1,0 +1,262 @@
+# fl-bash v1.2.5 | 2026-12-29 | local test excerpts and verified counts
+source 86c7791853a377e7a5d03117dc9c197fb555235b
+release https://github.com/LarryE135/fl-bash/releases/tag/v1.2.5
+ci https://github.com/LarryE135/fl-bash/actions/runs/52505968064
+
+[release / x86_64-pc-windows-gnu]
+rustc 1.103.0-nightly (69d1f356e 2026-12-27)
+BUILD_STD=1 SOURCE_DATE_EPOCH=1798540886
+bytes  v1.2.4=3301376  v1.2.5=3311616  delta=+10240
+checkout build == git archive rebuild == downloaded EXE == binaries in both ZIP files
+Downloaded assets | SHA-256, file, bytes
+9d6c542988d8ef04456f5b49b66260db7adea6e8a11b5d65bb35a6af68af31a6  SHA256SUMS.txt  272
+800defee28670dbc603e686084a59d604e29edfe045f817449e35cb713811513  fl-bash-mcp-1.2.5-win32-x64.zip  1711661
+822d6b9d94b39a944763c3d11cfd8879b2186b5ebb326ca3525a71d8e78f6d44  fl-bash-mcp-1.2.5-win32-x64.zip.sha256  98
+f993f9b1edd60c72caa5794b3284d87bab28b617fb1d044ce83a38a52b0d141f  flash-sh-1.2.5-win32-x64.zip  1649980
+35e3017c57abb23c9e196387b8fbb31d2bb967d19c2b1d1cebb373ec686b44d6  flash-sh.exe  3311616
+b7be77726f83c1267028e2fcb51de1ef0d2f63548b570e06fa31baff881dfbef  flash-sh.exe.sha256  79
+
+[Windows GNU / cargo test --release --locked / 253]
+unit                 test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+compat_regressions   test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.94s
+issue31_fs           test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.32s
+issue31_text         test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+round7               test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.49s
+standby_check        test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+[Windows release EXE / black-box subset of the same suites / 188]
+compat_regressions   test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.23s
+issue31_fs           test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.73s
+issue31_text         test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.20s
+round7               test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.49s
+standby_check        test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+[WSL / x86_64-unknown-linux-musl debug / integration / 169]
+compat_regressions   test result: ok. 104 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.82s
+issue31_fs           test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+issue31_text         test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+round7               test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+standby_check        test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[WSL / musl build warnings]
+src\applets\fs_ops.rs:2508:52: warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+src\applets\sys_ops.rs:447:30: warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+src\applets\sys_ops.rs:447:12: warning: irrefutable `if let` pattern
+
+[WSL / process isolation and built-in jq]
+PASS timeout-124
+PASS timeout-child-killed
+PASS timeout-tree
+PASS sigterm-tree
+PASS sigint-tree
+PASS stdin-script
+PASS script-file-args
+PASS dash-c-args
+PASS stream-separation
+PASS exit-42
+PASS not-found-127
+PASS syntax-2
+PASS big-pipe
+PASS stdin-passthrough
+PASS sigint-no-child
+PASS sigterm-busy-no-child
+PASS sigterm-lazy-helper
+process tests: 17 passed, 0 failed
+jq: 181/181 passed (compared with expected.json)
+
+[Windows / platform, job control and built-in jq]
+PASS path-cd-posix-drive
+PASS path-cd-native
+PASS path-test-f-posix
+PASS path-home-pwd-posix
+PASS path-native-arg-conversion
+PASS path-roundtrip
+PASS path-tmp-mapping
+PASS path-dev-null
+PASS pathext-cmd
+PASS pathext-bat-exitcode
+PASS pathext-command-v
+PASS native-exe-in-path
+PASS job-timeout-124
+PASS job-timeout-tree-killed
+PASS job-timeout-nested-shell
+PASS job-kill-on-close
+PASS ctrl-break-exit-130
+PASS ctrl-break-tree-killed
+PASS ctrl-c-exit-130
+PASS ctrl-c-tree-killed
+PASS shebang-script
+PASS crlf-script-file
+PASS utf8-names-and-content
+PASS big-pipe
+PASS native-output-pipe
+PASS streams-and-exit
+PASS not-found-127
+PASS child-cwd
+PASS child-env-temp-assign
+PASS git-from-path
+
+windows tests: 30/30 passed
+Ran 35 tests in 10.343s
+
+OK
+jq: 181/181 passed (compared with expected.json)
+
+[Windows / Issue 31 / targeted checks]
+PASS NTFS fault-self-direct/free-src
+PASS NTFS fault-self-direct/middle-src
+PASS NTFS fault-observe-quiet/free-src
+PASS NTFS fault-observe-quiet/middle-src
+PASS NTFS fault-verify-extract/free-next
+PASS NTFS fault-verify-extract/first-next
+PASS NTFS compare/short-default-free
+PASS NTFS compare/short-default-first
+PASS NTFS queue/plain-empty-free
+PASS NTFS queue/plain-empty-first
+PASS NTFS insert/short-standalone-free
+PASS NTFS insert/short-standalone-first
+PASS NTFS json/short-identity-free
+PASS NTFS json/short-identity-first
+PASS NTFS attr/pair-rw-copy-f-free
+PASS NTFS attr/pair-ro-copy-f-free
+PASS NTFS held/force-no-delete
+17 public examples checked (native symlink creation denied by local privileges)
+Argument/record boundaries | agreements 160 of 160
+Read locks | Counter({'diff': 48, 'grep': 46, 'awk': 42, 'xargs': 12}) total 148 exceptions 0
+Write locks and controls | 32 pairs, same result
+Large block boundary checks vs Git Bash 44 passed
+jq matrix | matched 55 verified 77 total 77 deny-read 22
+adjacent | 37/37 passed
+seq-cases | 84/84 passed
+jq-rows3 | 102/102 passed
+
+[Windows / compat-edge / full run]
+file words/unicode out
+file: 886 tests, 1 differences, 25 stderr-text only
+c words/unicode out
+c reader/read-N-backslash out
+c: 886 tests, 2 differences, 25 stderr-text only
+standby words/unicode out
+standby reader/read-N-backslash out
+standby: 886 tests, 2 differences, 25 stderr-text only
+cli: 22 tests, 0 differences, 6 stderr-text only
+
+[Windows / compat-edge / module-awk-sed]
+file: 16 tests, 0 differences, 0 stderr-text only
+c: 16 tests, 0 differences, 0 stderr-text only
+standby: 16 tests, 0 differences, 0 stderr-text only
+
+[Windows / compat-edge / supplemental c --no-inproc]
+c words/unicode out
+c reader/read-N-backslash out
+c: 886 tests, 2 differences, 25 stderr-text only
+
+[Windows / v1.2.4 vs v1.2.5 / all]
+Baseline: flash-sh 1.2.4 (bash-compatible subset) on win32 (ref: GNU bash, version 5.3.20(1)-release (x86_64-pc-cygwin), suite=all, no_inproc=False)
+Current : flash-sh 1.2.5 (bash-compatible subset) on win32 (ref: GNU bash, version 5.3.20(1)-release (x86_64-pc-cygwin), suite=all, no_inproc=False)
+Counts baseline: {'total': 908, 'exact': 874, 'stderr-text': 31, 'stderr-presence': 0, 'behavior': 3}
+Counts current : {'total': 908, 'exact': 875, 'stderr-text': 31, 'stderr-presence': 0, 'behavior': 2}
+
+[REGRESSIONS] 0
+
+[IMPROVED / FIXED] (1):
+  + grep/max-adjacent: behavior -> exact | base=(file:out c:out standby:out) cur=(exact)
+
+[Windows / v1.2.4 vs v1.2.5 / noinproc]
+Baseline: flash-sh 1.2.4 (bash-compatible subset) on win32 (ref: GNU bash, version 5.3.20(1)-release (x86_64-pc-cygwin), suite=all, no_inproc=True)
+Current : flash-sh 1.2.5 (bash-compatible subset) on win32 (ref: GNU bash, version 5.3.20(1)-release (x86_64-pc-cygwin), suite=all, no_inproc=True)
+Counts baseline: {'total': 886, 'exact': 858, 'stderr-text': 25, 'stderr-presence': 0, 'behavior': 3}
+Counts current : {'total': 886, 'exact': 859, 'stderr-text': 25, 'stderr-presence': 0, 'behavior': 2}
+
+[REGRESSIONS] 0
+
+[IMPROVED / FIXED] (1):
+  + grep/max-adjacent: behavior -> exact | base=(c:out) cur=(exact)
+
+[Windows / FSH1 execution]
+{"env-cwd": true, "empty-stdin": true, "streams-exit": true, "long-frame": true, "timeout": true}
+
+[Windows / FSC1 vs v1.2.4 CLI / 917 scripts per mode]
+read-only    denied           788
+inspect      denied           788
+read-only    read-only        121
+inspect      read-only        121
+read-only    syntax-error       8
+inspect      syntax-error       8
+JSON + exit code + stderr | 1834 comparisons, 0 mismatches
+Issue 25 follow-up on the downloaded EXE | 7 allowed + 6 denied | CLI and FSC1 verified in both modes
+workspace-write | unsupported, exit 2
+
+[Windows / Issue 31 / round 7 / classifications by entry point]
+cmd            3322  fixed=343  same=2856  split-ref=1  split-same=122
+file           3322  fixed=343  same=2856  split-ref=1  split-same=122
+noinproc       3322  fixed=343  same=2856  split-ref=1  split-same=122
+standby        3322  fixed=343  same=2856  split-ref=1  split-same=122
+mcp-release    3322  fixed=343  same=2856  split-ref=1  split-same=122
+16610 executions | matched across all five entry points
+123 split cases replayed separately from round7-splits.json | 123 reproduced
+
+[MCP / downloaded ZIP / Node.js v24.18.0]
+28/28 manifest entries verified
+1. 基本协议与 flash-sh 1.2.5 安全/功能回归
+  ok  initialize 1.2.5
+  ok  tools/list 只有 fl_bash 且不含 DSH 专属参数提示
+  ok  ping
+  ok  未知方法 -32601
+  ok  echo + 工作区为启动目录
+  ok  1.2.5 安全回归：${!x} 不执行代码
+  ok  1.2.5 回归：子 shell umask 不泄漏
+  ok  1.2.5 回归：cp -r 拒绝拷入自身
+  ok  非零退出码照常返回
+  ok  W-2：仅 stderr 截断写入 stderrSpillPath
+  ok  大输出（约 1.3 MB）不卡死，头尾保留 + 落盘
+  ok  再次调用（走待命进程）
+  ok  超时杀进程树
+  ok  未知参数报错
+  ok  相对 workdir
+  ok  W-5：Windows 拒绝歧义单斜杠 workdir
+  ok  工作区外 rm -rf：不支持确认的客户端直接拒绝
+  ok  写到工作区外：拒绝
+  ok  删除目标无法静态确定：拒绝
+  ok  取消后不再回应
+  ok  取消后服务仍可用
+2. 协议版本协商（2024-11-05 兼容，不发送 outputSchema/structuredContent）
+  ok  2024-11-05 协商成功
+  ok  2024-11-05 tools/list 不含 outputSchema/title
+  ok  2024-11-05 tools/call 不含 structuredContent
+3. MCP roots/list 动态工作区与多根切换（Antigravity / IDE 场景）
+  ok  roots/list 生效为默认工作区
+  ok  未在 roots 内的目录写操作被拦截
+  ok  roots/list_changed 后新工作区立即可写
+4. 支持 elicitation 的客户端（模拟 Codex 确认框）
+  ok  拒绝 → 不执行；确认框里中文路径完整
+  ok  批准 → 只删中文目标，同级目录与工作区都在
+  ok  工作区内普通命令不打扰（risky 模式）
+  ok  取消确认框 → 不执行
+5. FL_BASH_APPROVAL=always / off / FL_BASH_ALLOWED_DIRS
+  ok  always：同类命令只问一次
+  ok  always：新的一类再问
+  ok  FL_BASH_ALLOWED_DIRS 放行额外工作区
+  ok  off：不拦，工作区取 FL_BASH_WORKSPACE
+6. 子进程环境脱敏（含 Antigravity CSRF Token 与 MCP 内部变量）
+  ok  凭据变量与 FL_BASH_* 内部配置不泄漏给子进程
+7. CLI 自检（--check / --version）
+  ok  --version 输出 fl-bash-mcp 1.2.5
+  ok  --check 校验 1.2.5 + SHA-256 + ready
+fl-bash-mcp 自测：全部通过（38）
+
+[MCP / stdio / default approval / isolated working directory]
+PASS set -- abc; [[ "$1" =~ ^abc$ ]] && echo good 0
+PASS mv a sub/a out/ 1
+PASS sed -i.bak 2q src sub/a 0
+PASS echo changed > missing/../peer 1
+PASS export SIMPLE_BACKUP_SUFFIX=.save; echo 'src peer' | xargs cp -b 0
+PASS sort -nuV -o peer peer 2
+PASS cat <(echo hello; exit 7); wait $! 7
+PASS declare -A n=([0]=keep); : "${n[color]:=blue}"; echo "${n[color]} ${n[0]}" 0
+PASS grep -xl a one 1
+PASS grep -m1 -A1 key lines 0
+PASS cp -lb newdata live 0
+PASS cp -lb newdata live 0
+PASS du -cb live newdata | tail -n 1 0
+13/13 fl_bash via stdio

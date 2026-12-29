@@ -160,7 +160,7 @@ BUILD_STD=1 ./build-dist.sh x86_64-pc-windows-gnu
 
 ## 运行测试
 
-脚本文件、`-c`、CLI 参数和单次预热协议的差分与回归测试，见[边界测试说明](tests/compat-edge/README.md)；`v1.2.5` 全套件兼容性实测情况、脱敏日志、剩余差异与跨设备续测指南见 [docs/compat/README.md](docs/compat/README.md)。
+[v1.2.5 测试报告与日志](docs/compat/logs/v1.2.5/) 包含逐例结果、回归基线、已知差异和性能样本。复测方法见[边界测试说明](tests/compat-edge/README.md)和[跨设备续测指南](docs/compat/README.md)。
 
 ```bash
 # Rust 单元与回归测试

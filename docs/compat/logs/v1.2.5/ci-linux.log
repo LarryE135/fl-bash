@@ -1,0 +1,287 @@
+# fl-bash v1.2.5  86c7791853a377e7a5d03117dc9c197fb555235b
+# https://github.com/LarryE135/fl-bash/actions/runs/52505968064/job/162439559649
+# Selected GitHub Actions output. UTC timestamps retained. Build paths and terminal colors removed.
+# See conformance-diffs.json for differing outputs.
+
+2026-12-29T10:58:46.9101127Z Image: ubuntu-26.04
+2026-12-29T10:58:48.7776983Z rustc 1.100.1 (20ddd0171 2026-11-25)
+2026-12-29T10:58:49.4551544Z cargo 1.100.1 (3acc79c0c 2026-11-05)
+2026-12-29T10:58:49.5173780Z Python 3.14.4
+2026-12-29T10:58:49.5206118Z GNU bash, version 5.3.9(1)-release (x86_64-pc-linux-gnu)
+2026-12-29T10:59:09.5355967Z warning: irrefutable `if let` pattern
+2026-12-29T10:59:09.5356757Z --> src/applets/sys_ops.rs:447:12
+2026-12-29T11:00:03.9324306Z flash-sh 1.2.5 (bash-compatible subset)
+2026-12-29T11:00:03.9864545Z warning: irrefutable `if let` pattern
+2026-12-29T11:00:03.9865356Z --> src/applets/sys_ops.rs:447:12
+
+2026-12-29T11:01:16.9919412Z Running unittests src/main.rs
+2026-12-29T11:01:16.9937920Z running 59 tests
+2026-12-29T11:01:16.9946632Z test applets::fs_ops::audit_tests::dot_and_dotdot_are_refused ... ok
+2026-12-29T11:01:16.9948420Z test applets::fs_ops::audit_tests::inside_check ... ok
+2026-12-29T11:01:16.9949480Z test applets::fs_ops::audit_tests::issue_29_ln_symlink_target_normalization ... ok
+2026-12-29T11:01:16.9951282Z test applets::fs_ops::audit_tests::root_is_detected ... ok
+2026-12-29T11:01:16.9953029Z test applets::jq::tests::literals_and_numbers ... ok
+2026-12-29T11:01:16.9959133Z test applets::grep::tests::conv ... ok
+2026-12-29T11:01:16.9964828Z test applets::sys_ops::env_flag_tests::env_resolution_respects_effective_env_list ... ok
+2026-12-29T11:01:16.9965866Z test applets::sums::tests::escape_unescape_filenames ... ok
+2026-12-29T11:01:16.9967890Z test applets::text::r2_unit_tests::base64_decode_avx2_exact_all_256_lanes ... ok
+2026-12-29T11:01:16.9968894Z test applets::text::r2_unit_tests::fold8_ascii_upper_exact_all_256 ... ok
+2026-12-29T11:01:16.9972296Z test applets::text::r2_unit_tests::wc_utf8_chars_only_matches_std_from_utf8 ... ok
+2026-12-29T11:01:16.9973383Z test arith::tests::arith ... ok
+2026-12-29T11:01:16.9974673Z test arith::tests::read_only_refuses_assignment ... ok
+2026-12-29T11:01:16.9976178Z test builtins::builtin_table_tests::is_builtin_matches_list ... ok
+2026-12-29T11:01:16.9977003Z test fast::t::dirname ... ok
+2026-12-29T11:01:16.9977703Z test path::tests::literal_pua_and_utf8_paths ... ok
+2026-12-29T11:01:16.9978422Z test path::tests::norm ... ok
+2026-12-29T11:01:16.9979085Z test path::tests::win_conv ... ok
+2026-12-29T11:01:16.9979766Z test pattern::tests::basics ... ok
+2026-12-29T11:01:16.9985814Z test check::tests::issue_25_acceptance_and_bypasses ... ok
+2026-12-29T11:01:16.9986656Z test pattern::tests::prefix_suffix ... ok
+2026-12-29T11:01:16.9987516Z test shell::raw_byte_codec_tests::concatenation_composability ... ok
+2026-12-29T11:01:16.9989976Z test shell::raw_byte_codec_tests::has_raw_bytes_vs_has_raw_tunnel_and_fast_paths ... ok
+2026-12-29T11:01:16.9991049Z test shell::raw_byte_codec_tests::logical_char_count_and_slice ... ok
+2026-12-29T11:01:16.9992003Z test shell::raw_byte_codec_tests::roundtrip_pua_boundary_and_raw_bytes ... ok
+2026-12-29T11:01:17.0002842Z test applets::diff::tests::linear_myers_matches_dp_oracle ... ok
+2026-12-29T11:01:17.0036770Z test tests::arrays ... ok
+2026-12-29T11:01:17.0063968Z test tests::arithmetic ... ok
+2026-12-29T11:01:17.0311885Z test tests::audit7_regressions ... ok
+2026-12-29T11:01:17.0424084Z test tests::bad_subscript_never_falls_back_to_default_index ... ok
+2026-12-29T11:01:17.0537058Z test tests::audit_019_regressions ... ok
+2026-12-29T11:01:17.0561009Z test tests::audit_018_regressions ... ok
+2026-12-29T11:01:17.0575931Z test tests::command_substitution_and_pipes ... ok
+2026-12-29T11:01:17.0578476Z test tests::control_flow ... ok
+2026-12-29T11:01:17.0595661Z test tests::echo_and_quotes ... ok
+2026-12-29T11:01:17.0610777Z test tests::dev_std_redirections_follow_current_descriptors ... ok
+2026-12-29T11:01:17.0623417Z test tests::bugfix_regressions ... ok
+2026-12-29T11:01:17.0624518Z test tests::errexit_nounset_pipefail_builtins ... ok
+2026-12-29T11:01:17.0633621Z test tests::eval_trap_getopts ... ok
+2026-12-29T11:01:17.0634515Z test tests::functions_and_locals ... ok
+2026-12-29T11:01:17.0648673Z test tests::exit_codes ... ok
+2026-12-29T11:01:17.0661391Z test applets::jq::tests::nesting_limits ... ok
+2026-12-29T11:01:17.0674466Z test tests::indirect_expansion_never_runs_code ... ok
+2026-12-29T11:01:17.0677409Z test tests::indirect_expansion_on_nameref_gives_target_name ... ok
+2026-12-29T11:01:17.0678031Z test tests::indirect_expansion_nounset ... ok
+2026-12-29T11:01:17.0749767Z test tests::indirect_expansion_valid_targets ... ok
+2026-12-29T11:01:17.0779999Z test tests::indirect_subscript_is_read_only ... ok
+2026-12-29T11:01:17.0789911Z test tests::indirect_expansion_with_operators ... ok
+2026-12-29T11:01:17.0791138Z test tests::parse_errors ... ok
+2026-12-29T11:01:17.0791909Z test tests::output_process_substitution_runs_when_its_writer_is_done ... ok
+2026-12-29T11:01:17.0795388Z test tests::parse_ok ... ok
+2026-12-29T11:01:17.0802493Z test tests::printf_builtin ... ok
+2026-12-29T11:01:17.0811291Z test tests::params ... ok
+2026-12-29T11:01:17.0811713Z test tests::test_builtin ... ok
+2026-12-29T11:01:17.0812293Z test tests::time_format_and_dev_names ... ok
+2026-12-29T11:01:17.0814753Z test tests::redirections_and_heredoc ... ok
+2026-12-29T11:01:17.0826869Z test tests::word_splitting_and_brace ... ok
+2026-12-29T11:01:17.1138162Z test tests::indirect_expansion_with_operators_never_runs_code ... ok
+2026-12-29T11:01:17.1364840Z test tests::upstream_and_downstream_compat_regressions ... ok
+2026-12-29T11:01:17.1365574Z test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+2026-12-29T11:01:17.1377296Z Running tests/compat_regressions.rs
+2026-12-29T11:01:17.1389411Z running 104 tests
+2026-12-29T11:01:17.1543815Z test clustered_login_and_interactive_flags_are_accepted ... ok
+2026-12-29T11:01:17.1564628Z test applet_inputs_and_temporary_assignments_are_scoped ... ok
+2026-12-29T11:01:17.1621812Z test common_scenarios_fastpaths_regressions ... ok
+2026-12-29T11:01:17.1822691Z test deep_v105_compat_regressions ... ok
+2026-12-29T11:01:17.1944140Z test env_strips_flash_sh_applet_before_spawning_non_applets ... ok
+2026-12-29T11:01:17.1974612Z test downstream_feedback_regressions ... ok
+2026-12-29T11:01:17.2039362Z test functions_restore_flags_and_target_the_correct_binding ... ok
+2026-12-29T11:01:17.2064824Z test errexit_and_err_apply_at_the_right_boundary ... ok
+2026-12-29T11:01:17.2104771Z test downstream_a1cdea4_regressions ... ok
+2026-12-29T11:01:17.2153973Z test issue31_awk_record_separators_are_anchored_and_leftmost_longest ... ok
+2026-12-29T11:01:17.2169140Z test grep_record_boundaries_and_shared_input ... ok
+2026-12-29T11:01:17.2186655Z test issue31_c_locale_counts_bytes_in_commands_and_patterns ... ok
+2026-12-29T11:01:17.2268134Z test handoff_cp936_path_and_reversible_raw_bytes_regressions ... ok
+2026-12-29T11:01:17.2295825Z test issue31_find_rejects_unsafe_or_invalid_expressions_before_traversal ... ok
+2026-12-29T11:01:17.2334060Z test issue31_function_reload_and_asynchronous_status ... ok
+2026-12-29T11:01:17.2340198Z test issue31_awk_field_settings_order_validation_and_file_cycle ... ok
+2026-12-29T11:01:17.2359121Z test issue31_diff_strips_cr_only_when_part_of_crlf ... ok
+2026-12-29T11:01:17.2360219Z test issue31_quoted_lists_and_multibyte_ifs_preserve_argument_counts ... ok
+2026-12-29T11:01:17.2369956Z test issue31_regex_uses_real_positional_values_and_captures ... ok
+2026-12-29T11:01:17.2411123Z test issue31_read_preserves_exact_bytes_and_array_boundaries ... ok
+2026-12-29T11:01:17.2437855Z test issue31_minutes_and_pattern_selection ... ok
+2026-12-29T11:01:17.2560883Z test issue31_self_shell_inherits_options_fds_and_script_args ... ok
+2026-12-29T11:01:17.2594500Z test issue31_xargs_passes_exported_context_and_keeps_completed_batches ... ok
+2026-12-29T11:01:17.2614454Z test issue31_xargs_distinguishes_child_exit_from_launch_failure ... ok
+2026-12-29T11:01:17.2652984Z test issue_17_regex_grep_awk_sed_regressions ... ok
+2026-12-29T11:01:17.2674344Z test issue_29_relative_and_slash_symlinks ... ok
+2026-12-29T11:01:17.2729174Z test issue31_stdout_errors_block_the_next_command ... ok
+2026-12-29T11:01:17.2796598Z test issues_13_15_16_regressions ... ok
+2026-12-29T11:01:17.3076763Z test issue_25_static_readonly_and_inspect_cli ... ok
+2026-12-29T11:01:17.3130569Z test issues_27_28_regressions ... ok
+2026-12-29T11:01:17.3210042Z test issue_30_regressions ... ok
+2026-12-29T11:01:17.3269041Z test lastpipe_traps_source_and_getopts_control_flow ... ok
+2026-12-29T11:01:17.3319883Z test list_references_and_unset_preserve_array_state ... ok
+2026-12-29T11:01:17.3358139Z test mapfile_callback_sees_previous_writes_and_real_descriptor ... ok
+2026-12-29T11:01:17.3463244Z test nameref_reads_and_writes_the_addressed_element ... ok
+2026-12-29T11:01:17.3494395Z test noclobber_dynamic_fd_and_move_redirects ... ok
+2026-12-29T11:01:17.3603592Z test noexec_checks_syntax_without_expansion_or_side_effects ... ok
+2026-12-29T11:01:17.4051406Z test perf_fastpath_correctness_regressions ... ok
+2026-12-29T11:01:17.4492570Z test perf_streaming_and_linear_diff_regressions ... ok
+2026-12-29T11:01:17.4656629Z test job_views_do_not_transfer_wait_ownership ... ok
+2026-12-29T11:01:17.4765357Z test r14_env_respects_effective_env_list_flags ... ok
+2026-12-29T11:01:17.4859507Z test r14_sed_y_plain_delimiter_no_bracket_mode ... ok
+2026-12-29T11:01:17.4949286Z test r14_awk_find_xargs_raw_byte_and_pua_env_encoding ... ok
+2026-12-29T11:01:17.5056483Z test read_counts_characters_and_preserves_unconsumed_input ... ok
+2026-12-29T11:01:17.5192791Z test r14_sed_exec_inherits_shell_exported_env ... ok
+2026-12-29T11:01:17.5194561Z test read_nul_and_applet_edge_regressions ... ok
+2026-12-29T11:01:17.5238792Z test tracing_uses_the_callers_descriptor_and_pipeline_status_is_dense ... ok
+2026-12-29T11:01:17.5254161Z test sed_zero_range_closes_once_per_input ... ok
+2026-12-29T11:01:17.5280100Z test redirect_requires_exactly_one_field_before_opening ... ok
+2026-12-29T11:01:17.5524164Z test typed_arrays_compound_append_local_export_and_expansion ... ok
+2026-12-29T11:01:17.5608801Z test v106_f938ce1_compat_regressions ... ok
+2026-12-29T11:01:17.6179873Z test v107_6234198_audit_regressions ... ok
+2026-12-29T11:01:17.6421781Z test v109_audit_regressions ... ok
+2026-12-29T11:01:17.6499185Z test v109_post_audit_regressions ... ok
+2026-12-29T11:01:17.6606547Z test v1110_goal_r1_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.6612206Z test v1110_goal_r2_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.6707468Z test v1110_goal_r4_perf_and_edge_regressions ... ok
+2026-12-29T11:01:17.6714589Z test v1110_goal_r3_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.6806749Z test v1110_goal_r6_perf_and_edge_regressions ... ok
+2026-12-29T11:01:17.6830935Z test v1110_goal_r5_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.6963593Z test v111_deep_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.7061118Z test v111_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.7118583Z test v111_r3_compat_and_perf_regressions ... ok
+2026-12-29T11:01:17.7200364Z test v112_perf_goal_regressions ... ok
+2026-12-29T11:01:17.7528819Z test v113_compat_audit_fl01_fl22_regressions ... ok
+2026-12-29T11:01:17.7766890Z test v113_deep_common_perf_regressions ... ok
+2026-12-29T11:01:17.7932135Z test v1010_upstream_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8034816Z test v113_deep_compat_wave2_regressions ... ok
+2026-12-29T11:01:17.8310685Z test v114_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8352058Z test v116_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8401529Z test v116_r2_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8522354Z test v115_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8565250Z test v116_r4_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8616663Z test v116_r5_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8677286Z test v116_r6_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8722060Z test v116_r7_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.8773259Z test v118_compat_audit_regressions ... ok
+2026-12-29T11:01:17.9023491Z test v116_r3_perf_and_compat_regressions ... ok
+2026-12-29T11:01:17.9074157Z test v118_expanded_audit_waves5_9_regressions ... ok
+2026-12-29T11:01:17.9334260Z test v118_goal_r11_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:17.9436076Z test v118_goal_r12_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:17.9474049Z test v118_goal_r10_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:17.9536568Z test v118_goal_r1_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:17.9639679Z test v118_goal_r13_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:17.9962076Z test v118_goal_r3_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0155671Z test v118_goal_r4_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0209364Z test v118_goal_r5_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0233408Z test v118_goal_r2_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0262682Z test v118_goal_r6_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0321929Z test v112_perf_r2_and_compat_regressions ... ok
+2026-12-29T11:01:18.0381401Z test v118_goal_r7_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0541522Z test v119_goal_r1_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0576536Z test v118_goal_r8_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0671881Z test v119_goal_r3_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0673555Z test v119_goal_r2_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0765204Z test v119_goal_r4_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0789249Z test v119_goal_r5_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0890640Z test v119_goal_r6_compat_and_perf_regressions ... ok
+2026-12-29T11:01:18.0934207Z test v118_goal_r9_syntax_and_perf_regressions ... ok
+2026-12-29T11:01:18.0955626Z test variable_and_argument_boundaries ... ok
+2026-12-29T11:01:18.0991590Z test version_and_compound_key_order ... ok
+2026-12-29T11:01:18.0995113Z test wait_consumes_a_job_once_but_remembers_its_status ... ok
+2026-12-29T11:01:18.1085194Z test zero_counts_and_failed_opens_preserve_stream_boundaries ... ok
+2026-12-29T11:01:20.5936729Z test issues_20_21_22_regressions ... ok
+2026-12-29T11:01:20.5937764Z test result: ok. 104 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.45s
+
+2026-12-29T11:01:20.5940959Z Running tests/issue31_fs.rs
+2026-12-29T11:01:20.5951428Z running 15 tests
+2026-12-29T11:01:20.6050566Z test backup_conflicts_protect_inputs_and_distinguish_independent_names ... ok
+2026-12-29T11:01:20.6140490Z test directory_types_are_checked_even_without_children ... ok
+2026-12-29T11:01:20.6170386Z test backup_names_are_siblings_and_numbers_are_not_machine_integers ... ok
+2026-12-29T11:01:20.6198573Z test archive_splits_linked_destinations_but_recreates_input_links ... ok
+2026-12-29T11:01:20.6243968Z test copy_time_is_fresh_by_default_and_preserved_after_children ... ok
+2026-12-29T11:01:20.6245571Z test hard_link_copy_preserves_peers_and_existing_files ... ok
+2026-12-29T11:01:20.6255791Z test interactive_answers_apply_to_the_intended_operand ... ok
+2026-12-29T11:01:20.6351781Z test null_device_uses_its_posix_basename ... ok
+2026-12-29T11:01:20.6372987Z test explicit_and_exported_backup_options_share_the_same_rules ... ok
+2026-12-29T11:01:20.6376556Z test numbered_replacement_does_not_redirect_later_archive_links ... ok
+2026-12-29T11:01:20.6377489Z test null_device_symlink_points_to_the_device ... ok
+2026-12-29T11:01:20.6423855Z test recursive_same_basename_keeps_directory_merge_semantics ... ok
+2026-12-29T11:01:20.6641519Z test only_numbered_backups_allow_a_second_file_with_the_same_basename ... ok
+2026-12-29T11:01:20.6681407Z test option_errors_precede_any_output_or_prompt ... ok
+2026-12-29T11:01:20.6838034Z test invalid_components_do_not_collapse_onto_a_real_file ... ok
+2026-12-29T11:01:20.6840655Z test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+2026-12-29T11:01:20.6841735Z Running tests/issue31_text.rs
+2026-12-29T11:01:20.6852004Z running 14 tests
+2026-12-29T11:01:20.7004045Z test repeated_outputs_tr_and_base64 ... ok
+2026-12-29T11:01:20.7024176Z test sed_backup_renames_and_fatal_errors ... ok
+2026-12-29T11:01:20.7097124Z test cut_empty_final_field_and_byte_offsets ... ok
+2026-12-29T11:01:20.7122260Z test join_validates_operands_and_splits_nul_records ... ok
+2026-12-29T11:01:20.7263845Z test sed_quit_status_and_output_lifetime ... ok
+2026-12-29T11:01:20.7273989Z test sed_unbuffered_emits_without_waiting_for_another_record ... ok
+2026-12-29T11:01:20.7285920Z test sed_numeric_start_survives_skipped_commands ... ok
+2026-12-29T11:01:20.7336561Z test sed_record_boundaries_and_unbuffered_input ... ok
+2026-12-29T11:01:20.7421588Z test sed_invalid_scripts_do_not_start_edits ... ok
+2026-12-29T11:01:20.7510044Z test sort_keys_are_not_trimmed_or_rounded_twice ... ok
+2026-12-29T11:01:20.7930028Z test shared_input_offsets_and_broken_pipe ... ok
+2026-12-29T11:01:20.7957690Z test split_never_truncates_the_input ... ok
+2026-12-29T11:01:20.8122876Z test sort_checks_file_lists_and_empty_files ... ok
+2026-12-29T11:01:20.8150930Z test sort_rejects_invalid_options_before_opening_output ... ok
+2026-12-29T11:01:20.8151673Z test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+2026-12-29T11:01:20.8154397Z Running tests/round7.rs
+2026-12-29T11:01:20.8164530Z running 32 tests
+2026-12-29T11:01:20.8192442Z test associative_defaults_use_string_keys_including_through_namerefs ... ok
+2026-12-29T11:01:20.8197386Z test a_failed_directory_removal_still_prompts_for_siblings ... ok
+2026-12-29T11:01:20.8214491Z test a_skipped_directory_suppresses_ancestors_but_not_siblings ... ok
+2026-12-29T11:01:20.8222879Z test date_fractional_offsets_carry_borrow_and_reject_non_second_units ... ok
+2026-12-29T11:01:20.8242612Z test awk_nullable_rs_retries_and_required_matches ... ok
+2026-12-29T11:01:20.8248512Z test declining_directory_descent_does_not_consume_the_next_operand ... ok
+2026-12-29T11:01:20.8280620Z test background_nested_subshell_propagates_status_without_a_spurious_err ... ok
+2026-12-29T11:01:20.8281810Z test cmp_shared_offsets_preserve_the_descriptor_and_report_trouble ... ok
+2026-12-29T11:01:20.8323408Z test diff_uses_locale_in_brief_and_full_modes_and_honors_labels ... ok
+2026-12-29T11:01:20.8345394Z test duplicate_or_missing_copy_sources_do_not_take_the_next_answer ... ok
+2026-12-29T11:01:20.8383458Z test du_counts_file_identity_across_operand_spellings_and_input_modes ... ok
+2026-12-29T11:01:20.8430086Z test du_deduplicates_directory_entries_even_below_max_depth ... ok
+2026-12-29T11:01:20.8474496Z test grep_trailing_context_does_not_extend_the_match_limit_or_consume_stdin ... ok
+2026-12-29T11:01:20.8477563Z test du_keeps_file_ids_across_directory_read_batches ... ok
+2026-12-29T11:01:20.8496748Z test find_printf_uses_the_operand_and_byte_width_even_for_partial_utf8 ... ok
+2026-12-29T11:01:20.8506201Z test find_links_tests_real_counts_and_rejects_nonintegers ... ok
+2026-12-29T11:01:20.8521680Z test grep_whole_line_listing_does_not_accept_substrings ... ok
+2026-12-29T11:01:20.8532234Z test interactive_collisions_take_one_answer_and_still_protect_earlier_outputs ... ok
+2026-12-29T11:01:20.8547179Z test jq_decimal_spelling_matches_literal_exponents_for_string_keys ... ok
+2026-12-29T11:01:20.8548102Z test interactive_link_to_itself_still_prompts ... ok
+2026-12-29T11:01:20.8589792Z test jq_projected_rows_reuse_plain_fields_and_decode_escapes_once ... ok
+2026-12-29T11:01:20.8593877Z test jq_raw_stdin_preserves_carriage_returns_and_no_phantom_last_row ... ok
+2026-12-29T11:01:20.8608422Z test mapfile_hands_back_read_ahead_before_the_next_reader ... ok
+2026-12-29T11:01:20.8644182Z test pushd_rotation_survives_a_failed_directory_change ... ok
+2026-12-29T11:01:20.8669759Z test jq_row_formats_escape_nul_in_the_interpreter_and_fast_paths ... ok
+2026-12-29T11:01:20.8693741Z test retrying_link_copy_keeps_the_original_backup_independent ... ok
+2026-12-29T11:01:20.8721174Z test sed_quit_and_shell_quoting_preserve_boundaries ... ok
+2026-12-29T11:01:20.8723947Z test ls_handles_backups_nul_records_extensions_and_locale_quoting ... ok
+2026-12-29T11:01:20.8755528Z test shared_stdin_and_regular_file_operands_remain_distinct ... ok
+2026-12-29T11:01:20.8760074Z test zero_patterns_and_zero_sample_leave_the_input_available ... ok
+2026-12-29T11:01:20.8773550Z test require_existing_checks_components_before_dot_dot ... ok
+2026-12-29T11:01:20.8794401Z test seq_decimal_half_steps_match_long_double_rounding ... ok
+2026-12-29T11:01:20.8794955Z test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+2026-12-29T11:01:20.8797966Z Running tests/standby_check.rs
+2026-12-29T11:01:20.8807583Z running 4 tests
+2026-12-29T11:01:20.8881147Z test idle_eof_and_fsh1_execution_still_work ... ok
+2026-12-29T11:01:20.9014137Z test malformed_frames_return_no_verdict ... ok
+2026-12-29T11:01:20.9133423Z test script_limit_is_inclusive_and_counts_utf8_bytes ... ok
+2026-12-29T11:01:20.9288551Z test checks_match_cli_without_running_scripts_or_bash_env ... ok
+2026-12-29T11:01:20.9289407Z test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+2026-12-29T11:01:21.2652095Z jq: 181/181 passed (compared with expected.json)
+2026-12-29T11:01:22.3196987Z PASS timeout-124
+2026-12-29T11:01:22.6357686Z PASS timeout-child-killed
+2026-12-29T11:01:23.9536850Z PASS timeout-tree
+2026-12-29T11:01:24.7734143Z PASS sigterm-tree
+2026-12-29T11:01:25.5928439Z PASS sigint-tree
+2026-12-29T11:01:25.5954362Z PASS stdin-script
+2026-12-29T11:01:25.6007535Z PASS script-file-args
+2026-12-29T11:01:25.6039734Z PASS dash-c-args
+2026-12-29T11:01:25.6091898Z PASS stream-separation
+2026-12-29T11:01:25.6108772Z PASS exit-42
+2026-12-29T11:01:25.6127204Z PASS not-found-127
+2026-12-29T11:01:25.6144350Z PASS syntax-2
+2026-12-29T11:01:25.6198418Z PASS big-pipe
+2026-12-29T11:01:25.6222699Z PASS stdin-passthrough
+2026-12-29T11:01:25.6241347Z PASS sigint-no-child
+2026-12-29T11:01:25.9281750Z PASS sigterm-busy-no-child
+2026-12-29T11:01:27.4479461Z PASS sigterm-lazy-helper
+2026-12-29T11:01:27.4479812Z process tests: 17 passed, 0 failed
+2026-12-29T11:01:49.0984341Z conformance (file mode): 490/490 passed (100.0%)

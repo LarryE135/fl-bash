@@ -1,0 +1,987 @@
+[
+  {
+    "id": "r7-c3-grep-exact/crlf-bytes",
+    "script": "grep -xnb -F key one two >result",
+    "input_files": {"one": "key\r\nkey\nkey\r\n", "two": "key\nlast\r\nkey"},
+    "refs": {"git": {"outputs": {"result": "one:1:0:key\none:2:5:key\none:3:9:key\ntwo:1:0:key\ntwo:3:10:key\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "one:2:5:key\ntwo:1:0:key\ntwo:3:10:key\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "one:1:0:key\r\none:2:5:key\none:3:9:key\r\ntwo:1:0:key\ntwo:3:10:key\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-c3-grep-exact/crlf-lines",
+    "script": "grep -xn -F key one two >result",
+    "input_files": {"one": "key\r\nkey\nkey\r\n", "two": "key\nlast\r\nkey"},
+    "refs": {"git": {"outputs": {"result": "one:1:key\none:2:key\none:3:key\ntwo:1:key\ntwo:3:key\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "one:2:key\ntwo:1:key\ntwo:3:key\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "one:1:key\r\none:2:key\none:3:key\r\ntwo:1:key\ntwo:3:key\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-c3-grep-exact/crlf-reject",
+    "script": "grep -xvn -F key one two >result",
+    "input_files": {"one": "key\r\nkey\nkey\r\n", "two": "key\nlast\r\nkey"},
+    "refs": {"git": {"outputs": {"result": "two:2:last\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "one:1:key\r\none:3:key\r\ntwo:2:last\r\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "two:2:last\r\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-rawlines/len-path-tail",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "a\r\nb\r"},
+    "refs": {"jqlinux": {"outputs": {"result": "2\n2\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "1\n2\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "1\n1\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-rawlines/lines-path-tail",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "a\r\nb\r"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\r\"\n\"b\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\"\n\"b\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\"\n\"b\"\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-rawlines/stream-path-tail",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "a\r\nb\r"},
+    "refs": {"jqlinux": {"outputs": {"result": "a\r\nb\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "a\nb\r\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "a\nb\n"}},
+    "matches": "none"
+  },
+  {
+    "id": "r7-findfmt/width-utf8",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/x y": "z", "box/è": "m", "box/数据": {"dir": true}, "box/数据/日报": "1\n2\n", "box/猫": "cat", "box/表1.csv": "1", "box/表2.csv": "11"},
+    "refs": {"git": {"outputs": {"result": "0001|x y         \u00000001|è          \u00000001|表1.csv    \u00000002|表2.csv    \u00000003|猫         \u00000004|日报      \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   1|x y         \u0000   1|è          \u0000   1|表1.csv    \u0000   2|表2.csv    \u0000   3|猫         \u0000   4|日报      \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0001|x y         \u00000001|è          \u00000001|表1.csv    \u00000002|表2.csv    \u00000003|猫         \u00000004|日报      \u0000"}},
+    "matches": "git",
+    "v1.2.4": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0001|x y         \u00000001|è           \u00000001|表1.csv      \u00000002|表2.csv      \u00000003|猫           \u00000004|日报          \u0000"}}
+  },
+  {
+    "id": "r7-c2-pattern/escaped-backslash",
+    "script": "emit() {\n    printf 'n=%s\\n' \"$#\"\n    for c2word in \"$@\"; do printf '%s:%s\\n' \"${#c2word}\" \"$c2word\"; done\n}\nv='a\\b\\c'\nemit \"${v//\\\\/_}\"",
+    "input_files": {},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": "n=1\n5:a\\b\\c\n"}, "wsl": {"outputs": {}, "rc": 0, "stderr": false, "stdout": "n=1\n5:a_b_c\n"}},
+    "v1.2.5": {"stdout": "n=1\n5:a_b_c\n", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-c2-pattern/escaped-value",
+    "script": "emit() {\n    printf 'n=%s\\n' \"$#\"\n    for c2word in \"$@\"; do printf '%s:%s\\n' \"${#c2word}\" \"$c2word\"; done\n}\nv=a.b.c\nemit \"${v//./\\\\}\"",
+    "input_files": {},
+    "refs": {"git": {"outputs": {}, "rc": 2, "stderr": true, "stdout": ""}, "wsl": {"outputs": {}, "rc": 0, "stderr": false, "stdout": "n=1\n5:a\\b\\c\n"}},
+    "v1.2.5": {"stdout": "n=1\n5:a\\b\\c\n", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-c3-grep-exact/crlf-count",
+    "script": "grep -xc -F key one two >result",
+    "input_files": {"one": "key\r\nkey\nkey\r\n", "two": "key\nlast\r\nkey"},
+    "refs": {"git": {"outputs": {"result": "one:3\ntwo:2\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "one:1\ntwo:2\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "one:3\ntwo:2\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/accent-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "café\n", "second": "CAFÉ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/accent-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "café\n", "second": "CAFÉ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/accent-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "café\n", "second": "CAFÉ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/cyrillic-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "дом\n", "second": "ДОМ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/cyrillic-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "дом\n", "second": "ДОМ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/cyrillic-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "дом\n", "second": "ДОМ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/dot-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "İ\n", "second": "i\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 1, "stderr": false, "outputs": {}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-casefold/dot-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "İ\n", "second": "i\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 1, "stderr": false, "outputs": {}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-casefold/dot-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "İ\n", "second": "i\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 1, "stderr": false, "outputs": {}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-casefold/greek-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "Σ\n", "second": "σ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/greek-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "Σ\n", "second": "σ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/greek-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "Σ\n", "second": "σ\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/kelvin-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "K\n", "second": "K\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/kelvin-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "K\n", "second": "K\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/kelvin-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "K\n", "second": "K\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/multiline-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "id=42\nlabel=é\nok\n", "second": "id=42\nlabel=É\nok\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/multiline-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "id=42\nlabel=é\nok\n", "second": "id=42\nlabel=É\nok\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/multiline-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "id=42\nlabel=é\nok\n", "second": "id=42\nlabel=É\nok\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/onlyaccent-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "é\n", "second": "É\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/onlyaccent-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "é\n", "second": "É\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/onlyaccent-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "é\n", "second": "É\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/pair-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "über-1\n", "second": "ÜBER-1\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/pair-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "über-1\n", "second": "ÜBER-1\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/pair-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "über-1\n", "second": "ÜBER-1\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/scandi-utf-ignore",
+    "script": "export LC_ALL=C.UTF-8\ndiff -qi first second >/dev/null",
+    "input_files": {"first": "Å\n", "second": "å\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/scandi-utf-long",
+    "script": "export LC_ALL=C.UTF-8\ndiff --brief --ignore-case first second >/dev/null",
+    "input_files": {"first": "Å\n", "second": "å\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-casefold/scandi-utf-text",
+    "script": "export LC_ALL=C.UTF-8\ndiff -ai first second >/dev/null",
+    "input_files": {"first": "Å\n", "second": "å\n"},
+    "refs": {"git": {"outputs": {}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {}, "rc": 1, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-hidden",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/..cache": "B", "box/.dir": {"dir": true}, "box/.dir/name": "hidden", "box/.keep": "0", "box/_": "", "box/a": "", "box/sub": {"dir": true}, "box/sub/.old": "123"},
+    "refs": {"git": {"outputs": {"result": "0000|_           \u00000000|a           \u00000001|..cache     \u00000001|.keep       \u00000003|.old        \u00000006|name        \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   0|_           \u0000   0|a           \u0000   1|..cache     \u0000   1|.keep       \u0000   3|.old        \u0000   6|name        \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0000|_           \u00000000|a           \u00000001|..cache     \u00000001|.keep       \u00000003|.old        \u00000006|name        \u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-nest",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/a": {"dir": true}, "box/a/.test": "", "box/a/b": {"dir": true}, "box/a/b/file.txt": "1", "box/a/c": {"dir": true}, "box/a/c/file.txt": "file", "box/c": {"dir": true}, "box/c/file.txt": "top", "box/empty": {"dir": true}},
+    "refs": {"git": {"outputs": {"result": "0000|.test       \u00000001|file.txt    \u00000003|file.txt    \u00000004|file.txt    \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   0|.test       \u0000   1|file.txt    \u0000   3|file.txt    \u0000   4|file.txt    \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0000|.test       \u00000001|file.txt    \u00000003|file.txt    \u00000004|file.txt    \u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-punct",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/-z": "line", "box/file 1": "new", "box/has[brackets]": "[v1]", "box/note~": "old", "box/o'k": "q", "box/semi;name": "abc"},
+    "refs": {"git": {"outputs": {"result": "0001|o'k         \u00000003|file 1      \u00000003|note~       \u00000003|semi;name   \u00000004|-z          \u00000004|has[brackets]\u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   1|o'k         \u0000   3|file 1      \u0000   3|note~       \u0000   3|semi;name   \u0000   4|-z          \u0000   4|has[brackets]\u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0001|o'k         \u00000003|file 1      \u00000003|note~       \u00000003|semi;name   \u00000004|-z          \u00000004|has[brackets]\u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-simple",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/cat": "A", "box/dog": "BB", "box/folder": {"dir": true}, "box/folder/note": "word"},
+    "refs": {"git": {"outputs": {"result": "0001|cat         \u00000002|dog         \u00000004|note        \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   1|cat         \u0000   2|dog         \u0000   4|note        \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0001|cat         \u00000002|dog         \u00000004|note        \u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-size",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/empty": "", "box/large.log": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "box/one.bin": "1", "box/small.log": "BBBBBBBBBBBBB", "box/two.txt": "22"},
+    "refs": {"git": {"outputs": {"result": "0000|empty       \u00000001|one.bin     \u00000002|two.txt     \u00000013|small.log   \u00000135|large.log   \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   0|empty       \u0000   1|one.bin     \u0000   2|two.txt     \u0000  13|small.log   \u0000 135|large.log   \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0000|empty       \u00000001|one.bin     \u00000002|two.txt     \u00000013|small.log   \u00000135|large.log   \u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-findfmt/width-versions",
+    "script": "export LC_ALL=C\nset -o pipefail\nfind box -type f -printf '%04s|%-12f\\0' | sort -z >result",
+    "input_files": {"box": {"dir": true}, "box/f001": "", "box/f1": "", "box/f10": "b", "box/f9": "a", "box/lib-1.0": "xx", "box/lib-1.0.tar": "def", "box/lib-1.0~rc2": "c"},
+    "refs": {"git": {"outputs": {"result": "0000|f001        \u00000000|f1          \u00000001|f10         \u00000001|f9          \u00000001|lib-1.0~rc2 \u00000002|lib-1.0     \u00000003|lib-1.0.tar \u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "   0|f001        \u0000   0|f1          \u0000   1|f10         \u0000   1|f9          \u0000   1|lib-1.0~rc2 \u0000   2|lib-1.0     \u0000   3|lib-1.0.tar \u0000"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0000|f001        \u00000000|f1          \u00000001|f10         \u00000001|f9          \u00000001|lib-1.0~rc2 \u00000002|lib-1.0     \u00000003|lib-1.0.tar \u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-jqstream/raw-file-crlf",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "{\"id\":1}\r\nnull\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"{\\\"id\\\":1}\\r\\nnull\\r\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"{\\\"id\\\":1}\\nnull\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"{\\\"id\\\":1}\\r\\nnull\\r\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-jqstream/rawrows-file-crlf",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "{\"id\":1}\r\nnull\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"{\\\"id\\\":1}\\r\"\n\"null\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"{\\\"id\\\":1}\"\n\"null\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"{\\\"id\\\":1}\"\n\"null\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-parts/record-blanks",
+    "script": "split -n l/3 src piece-",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "\n\n", "piece-ab": "A\n", "piece-ac": "\nB\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "\n\nA\n", "piece-ab": "\nB\n", "piece-ac": "\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "\n\n", "piece-ab": "A\n", "piece-ac": "\nB\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/record-crlf",
+    "script": "split -n l/3 src piece-",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "A\r\nB\r\n", "piece-ab": "C\r\n", "piece-ac": "D"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/record-odd",
+    "script": "split -n l/3 src piece-",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "a\nbb\n", "piece-ab": "ccc\n", "piece-ac": "dddd\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "a\nbb\n", "piece-ab": "ccc\ndddd\n", "piece-ac": ""}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "a\nbb\n", "piece-ab": "ccc\n", "piece-ac": "dddd\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/skipempty-crlf",
+    "script": "split -e -n l/4 src piece-",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\n", "piece-ad": "D"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/skipempty-regular",
+    "script": "split -e -n l/4 src piece-",
+    "input_files": {"src": "aa\nbb\ncc\ndd\nee\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "aa\n", "piece-ab": "bb\n", "piece-ac": "cc\n", "piece-ad": "dd\nee\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "aa\nbb\n", "piece-ab": "cc\n", "piece-ac": "dd\n", "piece-ad": "ee\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "aa\n", "piece-ab": "bb\n", "piece-ac": "cc\n", "piece-ad": "dd\nee\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-blanks",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "\n\n", "piece-ab": "A\n", "piece-ac": "\nB\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "\n\nA", "piece-ab": "\n\nB", "piece-ac": "\n\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "\n\n", "piece-ab": "A\n", "piece-ac": "\nB\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-commas",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "ab,cd,,,,xy,zz"},
+    "refs": {"git": {"outputs": {"piece-aa": "ab,c", "piece-ab": "d,,,", "piece-ac": ",xy,zz"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "ab,cd", "piece-ab": ",,,,x", "piece-ac": "y,zz"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "ab,c", "piece-ab": "d,,,", "piece-ac": ",xy,zz"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-crlf",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "A\r\nB", "piece-ab": "\r\nC", "piece-ac": "\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "A\r\n", "piece-ab": "B\r\n", "piece-ac": "C\r\nD"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-long",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "AAAAAAAAAAAAAAAAAAAAA\nshort\nmid\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "AAAAAAAAAA", "piece-ab": "AAAAAAAAAA", "piece-ac": "A\nshort\nmid\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "AAAAAAAAAAA", "piece-ab": "AAAAAAAAAA\n", "piece-ac": "short\nmid\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "AAAAAAAAAA", "piece-ab": "AAAAAAAAAA", "piece-ac": "A\nshort\nmid\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-nul",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "a\u0000b\u0000\u0000c\u0000d"},
+    "refs": {"git": {"outputs": {"piece-aa": "a\u0000", "piece-ab": "b\u0000", "piece-ac": "\u0000c\u0000d"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "a\u0000b", "piece-ab": "\u0000\u0000c", "piece-ac": "\u0000d"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "a\u0000", "piece-ab": "b\u0000", "piece-ac": "\u0000c\u0000d"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-odd",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"piece-aa": "a\nbb", "piece-ab": "\nccc", "piece-ac": "\ndddd\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "a\nbb\n", "piece-ab": "ccc\nd", "piece-ac": "ddd\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "a\nbb", "piece-ab": "\nccc", "piece-ac": "\ndddd\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/three-wide",
+    "script": "split -n 3 src piece-",
+    "input_files": {"src": "北京\n上海\n南京\n苏州\n"},
+    "refs": {"git": {"outputs": {"piece-aa": {"hex": "e58c97e4baac0ae4b8"}, "piece-ab": {"hex": "8ae6b5b70ae58d97e4"}, "piece-ac": {"hex": "baac0ae88b8fe5b79e0a"}}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "北京\n上", "piece-ab": {"hex": "e6b5b70ae58d97e4ba"}, "piece-ac": {"hex": "ac0ae88b8fe5b79e0a"}}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": {"hex": "e58c97e4baac0ae4b8"}, "piece-ab": {"hex": "8ae6b5b70ae58d97e4"}, "piece-ac": {"hex": "baac0ae88b8fe5b79e0a"}}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-parts/withsep-commas",
+    "script": "split -t , -n l/3 src piece-",
+    "input_files": {"src": "ab,cd,,,,xy,zz"},
+    "refs": {"git": {"outputs": {"piece-aa": "ab,cd,", "piece-ab": ",,", "piece-ac": ",xy,zz"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"piece-aa": "ab,cd,", "piece-ab": ",,,xy,", "piece-ac": "zz"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"piece-aa": "ab,cd,", "piece-ab": ",,", "piece-ac": ",xy,zz"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-rawlines/len-path-emptyline",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "\r\n\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "1\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "0\n0\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "0\n0\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/len-path-mix",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "x\r\ny\nz\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "2\n1\n2\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "1\n1\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "1\n1\n1\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/len-path-nul",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "a\u0000b\r\nc\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "4\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "3\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "3\n1\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/len-path-pc",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "a\r\nb\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "2\n2\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "1\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "1\n1\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/len-path-utf8",
+    "script": "jq -Rc length data >result",
+    "input_files": {"data": "甲\r\n乙\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "2\n2\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "1\n1\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "1\n1\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/lines-path-emptyline",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "\r\n\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"\\r\"\n\"\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"\"\n\"\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"\"\n\"\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/lines-path-mix",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "x\r\ny\nz\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"x\\r\"\n\"y\"\n\"z\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"x\"\n\"y\"\n\"z\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"x\"\n\"y\"\n\"z\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/lines-path-nul",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "a\u0000b\r\nc\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\u0000b\\r\"\n\"c\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\\u0000b\"\n\"c\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\\u0000b\"\n\"c\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/lines-path-pc",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "a\r\nb\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\r\"\n\"b\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\"\n\"b\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\"\n\"b\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/lines-path-utf8",
+    "script": "jq -Rc . data >result",
+    "input_files": {"data": "甲\r\n乙\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"甲\\r\"\n\"乙\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"甲\"\n\"乙\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"甲\"\n\"乙\"\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-emptyline",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "\r\n\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"\\r\\n\\r\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"\\n\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"\\r\\n\\r\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-mix",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "x\r\ny\nz\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"x\\r\\ny\\nz\\r\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"x\\ny\\nz\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"x\\r\\ny\\nz\\r\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-nul",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "a\u0000b\r\nc\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\u0000b\\r\\nc\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\\u0000b\\nc\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\\u0000b\\r\\nc\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-pc",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "a\r\nb\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\r\\nb\\r\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\\nb\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\\r\\nb\\r\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-tail",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "a\r\nb\r"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"a\\r\\nb\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"a\\nb\\r\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"a\\r\\nb\\r\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/slurp-path-utf8",
+    "script": "jq -Rsc . data >result",
+    "input_files": {"data": "甲\r\n乙\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\"甲\\r\\n乙\\r\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\"甲\\n乙\\n\"\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\"甲\\r\\n乙\\r\\n\"\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-emptyline",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "\r\n\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"\\r\",\"\\r\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"\",\"\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"\\r\",\"\\r\",\"\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-mix",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "x\r\ny\nz\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"x\\r\",\"y\",\"z\\r\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"x\",\"y\",\"z\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"x\\r\",\"y\",\"z\\r\",\"\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-nul",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "a\u0000b\r\nc\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"a\\u0000b\\r\",\"c\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"a\\u0000b\",\"c\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"a\\u0000b\\r\",\"c\",\"\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-pc",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "a\r\nb\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"a\\r\",\"b\\r\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"a\",\"b\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"a\\r\",\"b\\r\",\"\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-tail",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "a\r\nb\r"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"a\\r\",\"b\\r\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"a\",\"b\\r\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"a\\r\",\"b\\r\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/split-path-utf8",
+    "script": "jq -Rsc 'split(\"\\n\")' data >result",
+    "input_files": {"data": "甲\r\n乙\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "[\"甲\\r\",\"乙\\r\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "[\"甲\",\"乙\",\"\"]\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "[\"甲\\r\",\"乙\\r\",\"\"]\n"}},
+    "matches": "jqlinux"
+  },
+  {
+    "id": "r7-rawlines/stream-path-emptyline",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "\r\n\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "\r\n\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "\n\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\n\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/stream-path-mix",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "x\r\ny\nz\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "x\r\ny\nz\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "x\ny\nz\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "x\ny\nz\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/stream-path-nul",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "a\u0000b\r\nc\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "a\u0000b\r\nc\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "a\u0000b\nc\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "a\u0000b\nc\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/stream-path-pc",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "a\r\nb\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "a\r\nb\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "a\nb\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "a\nb\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-rawlines/stream-path-utf8",
+    "script": "jq -Rr . data >result",
+    "input_files": {"data": "甲\r\n乙\r\n"},
+    "refs": {"jqlinux": {"outputs": {"result": "甲\r\n乙\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "jqwin": {"outputs": {"result": "甲\n乙\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "甲\n乙\n"}},
+    "matches": "jqwin"
+  },
+  {
+    "id": "r7-selectpart/bytes1-blanks",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\n\nA"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-commas",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "ab,cd,,,,xy,zz"},
+    "refs": {"git": {"outputs": {"result": "ab,c"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "ab,cd"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "ab,c"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-crlf",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "A\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "A\r\nB"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "A\r\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-long",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "AAAAAAAAAAAAAAAAAAAAA\nshort\nmid\n"},
+    "refs": {"git": {"outputs": {"result": "AAAAAAAAAA"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "AAAAAAAAAAA"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "AAAAAAAAAA"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-nul",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "a\u0000b\u0000\u0000c\u0000d"},
+    "refs": {"git": {"outputs": {"result": "a\u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "a\u0000b"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "a\u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-odd",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"result": "a\nbb"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "a\nbb\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "a\nbb"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes1-wide",
+    "script": "split -n 1/3 src >result",
+    "input_files": {"src": "北京\n上海\n南京\n苏州\n"},
+    "refs": {"git": {"outputs": {"result": {"hex": "e58c97e4baac0ae4b8"}}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "北京\n上"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": {"hex": "e58c97e4baac0ae4b8"}}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-blanks",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "A\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\n\nB"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "A\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-commas",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "ab,cd,,,,xy,zz"},
+    "refs": {"git": {"outputs": {"result": "d,,,"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": ",,,,x"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "d,,,"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-crlf",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "B\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\r\nC"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "B\r\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-long",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "AAAAAAAAAAAAAAAAAAAAA\nshort\nmid\n"},
+    "refs": {"git": {"outputs": {"result": "AAAAAAAAAA"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "AAAAAAAAAA\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "AAAAAAAAAA"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-nul",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "a\u0000b\u0000\u0000c\u0000d"},
+    "refs": {"git": {"outputs": {"result": "b\u0000"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\u0000\u0000c"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "b\u0000"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-odd",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"result": "\nccc"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "ccc\nd"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\nccc"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes2-wide",
+    "script": "split -n 2/3 src >result",
+    "input_files": {"src": "北京\n上海\n南京\n苏州\n"},
+    "refs": {"git": {"outputs": {"result": {"hex": "8ae6b5b70ae58d97e4"}}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": {"hex": "e6b5b70ae58d97e4ba"}}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": {"hex": "8ae6b5b70ae58d97e4"}}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-blanks",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "\nB\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\n\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\nB\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-commas",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "ab,cd,,,,xy,zz"},
+    "refs": {"git": {"outputs": {"result": ",xy,zz"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "y,zz"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": ",xy,zz"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-crlf",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "C\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "C\r\nD"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-long",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "AAAAAAAAAAAAAAAAAAAAA\nshort\nmid\n"},
+    "refs": {"git": {"outputs": {"result": "A\nshort\nmid\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "short\nmid\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "A\nshort\nmid\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-nul",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "a\u0000b\u0000\u0000c\u0000d"},
+    "refs": {"git": {"outputs": {"result": "\u0000c\u0000d"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\u0000d"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\u0000c\u0000d"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-odd",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"result": "\ndddd\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "ddd\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\ndddd\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/bytes3-wide",
+    "script": "split -n 3/3 src >result",
+    "input_files": {"src": "北京\n上海\n南京\n苏州\n"},
+    "refs": {"git": {"outputs": {"result": {"hex": "baac0ae88b8fe5b79e0a"}}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": {"hex": "ac0ae88b8fe5b79e0a"}}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": {"hex": "baac0ae88b8fe5b79e0a"}}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines1-blanks",
+    "script": "split -n l/1/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\n\nA\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines1-crlf",
+    "script": "split -n l/1/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "A\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "A\r\nB\r\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "A\r\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines2-blanks",
+    "script": "split -n l/2/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "A\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\nB\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "A\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines2-crlf",
+    "script": "split -n l/2/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "B\r\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "C\r\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "B\r\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines2-odd",
+    "script": "split -n l/2/3 src >result",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"result": "ccc\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "ccc\ndddd\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "ccc\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines3-blanks",
+    "script": "split -n l/3/3 src >result",
+    "input_files": {"src": "\n\nA\n\nB\n\n"},
+    "refs": {"git": {"outputs": {"result": "\nB\n\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "\nB\n\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines3-crlf",
+    "script": "split -n l/3/3 src >result",
+    "input_files": {"src": "A\r\nB\r\nC\r\nD"},
+    "refs": {"git": {"outputs": {"result": "C\r\nD"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "D"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "C\r\nD"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-selectpart/lines3-odd",
+    "script": "split -n l/3/3 src >result",
+    "input_files": {"src": "a\nbb\nccc\ndddd\n"},
+    "refs": {"git": {"outputs": {"result": "dddd\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": ""}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "dddd\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/accent-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "café\n", "second": "CAFÉ\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/cyrillic-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "дом\n", "second": "ДОМ\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/dot-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "İ\n", "second": "i\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "refresh\n"}},
+    "matches": "wsl"
+  },
+  {
+    "id": "r7-usecache/greek-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "Σ\n", "second": "σ\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/kelvin-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "K\n", "second": "K\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/multiline-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "id=42\nlabel=é\nok\n", "second": "id=42\nlabel=É\nok\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/onlyaccent-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "é\n", "second": "É\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/pair-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "über-1\n", "second": "ÜBER-1\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  },
+  {
+    "id": "r7-usecache/scandi-utf",
+    "script": "export LC_ALL=C.UTF-8\nif diff -qi first second >/dev/null; then\n  printf '%s\\n' reuse >result\nelse\n  rc=$?\n  if [ \"$rc\" -eq 1 ]; then printf '%s\\n' refresh >result; else exit \"$rc\"; fi\nfi",
+    "input_files": {"first": "Å\n", "second": "å\n"},
+    "refs": {"git": {"outputs": {"result": "reuse\n"}, "rc": 0, "stderr": false, "stdout": ""}, "wsl": {"outputs": {"result": "refresh\n"}, "rc": 0, "stderr": false, "stdout": ""}},
+    "v1.2.5": {"stdout": "", "rc": 0, "stderr": false, "outputs": {"result": "reuse\n"}},
+    "matches": "git"
+  }
+]
