@@ -38,6 +38,7 @@ options:
   --check=read-only  statically verify script is read-only without executing (0=safe, 1=denied, 2=error)
   --inspect          statically inspect script AST and print JSON summary without executing
   --json             emit JSON output for --check=read-only
+  --standby          accept one FSH1 execution or FSC1 static check over pipes
   --applets          list built-in commands (coreutils/grep/sed/find/xargs)
   --version          print version
 ";
@@ -216,16 +217,7 @@ fn main() {
                 }
             }
         };
-        let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
-        let (rep, code) = check::analyze(src, cmode);
-        if json_out {
-            println!("{}", rep.to_json());
-        } else if !rep.safe {
-            for r in &rep.reasons {
-                eprintln!("flash-sh: check({}): {}", rep.mode, r);
-            }
-        }
-        std::process::exit(code);
+        finish_check(&src, cmode, json_out);
     }
     let mut file_top = false;
     let src = if command {
@@ -268,6 +260,24 @@ fn main() {
     };
     sh.pos.extend(args);
     execute(sh, &src, &mut io, file_top);
+}
+
+/// Both CLI and standby checks terminate here, without entering the execution path.
+fn finish_check(src: &str, mode: check::CheckMode, json: bool) -> ! {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let (rep, code) = check::analyze(src, mode);
+    if json {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        if writeln!(out, "{}", rep.to_json()).and_then(|_| out.flush()).is_err() {
+            std::process::exit(2);
+        }
+    } else if !rep.safe {
+        for r in &rep.reasons {
+            eprintln!("flash-sh: check({}): {}", rep.mode, r);
+        }
+    }
+    std::process::exit(code);
 }
 
 fn run_bash_env(sh: &mut Shell, io: &mut Io) {
@@ -326,7 +336,10 @@ fn execute(mut sh: Shell, src: &str, io: &mut Io, file_top: bool) -> ! {
 ///   1) Worker initializes process/Job state and writes 4-byte readiness magic "FSHR" to stdout
 ///      (flushed immediately) before reading stdin. The plugin waits for "FSHR" before considering
 ///      the standby worker ready, guaranteeing backward compatibility with older binaries.
-///   2) Parent writes one frame on stdin, then closes stdin (EOF):
+///   2) Parent writes one frame on stdin, then closes stdin (EOF).
+///      Static check: "FSC1", u8 mode (0 = read-only, 1 = inspect), u32 LE byte length,
+///      UTF-8 script (at most 1 MiB, no NUL). Return the CLI JSON and exit status.
+///      Execution:
 ///        magic:      4 bytes "FSH1"
 ///        timeout_ms: u64 LE (0 = no timeout)
 ///        cwd:        u32 LE len + UTF-8 bytes
@@ -363,11 +376,12 @@ fn run_standby() -> ! {
     if got == 0 {
         std::process::exit(0);
     }
-    if got < 4 || &magic != b"FSH1" {
+    if got < 4 {
         std::process::exit(2);
     }
 
     const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_CHECK_BYTES: usize = 1024 * 1024;
     const MAX_ENV_BYTES: usize = 4 * 1024 * 1024;
     let mut frame_rem: usize = MAX_FRAME_BYTES;
     let mut env_rem: usize = MAX_ENV_BYTES;
@@ -407,6 +421,32 @@ fn run_standby() -> ! {
         let buf = read_bytes(r, max_len, budget, extra_budget)?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
+
+    match &magic {
+        b"FSH1" => {}
+        b"FSC1" => {
+            // No cwd, environment, shell initialization or execution for static requests.
+            let mut mode = [0u8];
+            if stdin.read_exact(&mut mode).is_err() { std::process::exit(2); }
+            let mode = match mode[0] {
+                0 => check::CheckMode::ReadOnly,
+                1 => check::CheckMode::Inspect,
+                _ => std::process::exit(2),
+            };
+            let Some(bytes) = read_bytes(&mut stdin, MAX_CHECK_BYTES, &mut frame_rem, None) else {
+                std::process::exit(2);
+            };
+            // A short length must never yield a verdict for just a prefix of the script.
+            if !matches!(stdin.read(&mut [0]), Ok(0)) || bytes.contains(&0) {
+                std::process::exit(2);
+            }
+            let src = shell::encode_raw_vec(bytes);
+            // Reject non-UTF-8 bytes while preserving literal Unicode in the raw-byte range.
+            if shell::has_raw_bytes(&src) { std::process::exit(2); }
+            finish_check(&src, mode, true);
+        }
+        _ => std::process::exit(2),
+    }
 
     let Some(timeout_ms) = read_u64(&mut stdin) else { std::process::exit(2); };
     let Some(cwd) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, None) else { std::process::exit(2); };

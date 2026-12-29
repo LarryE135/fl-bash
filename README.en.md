@@ -28,7 +28,7 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
   - When reading **CRLF text** line by line, `read -r`, `sed`, and `awk` keep the `\r` before each newline. To strip just the trailing carriage return, use `sed 's/\r$//'` or `awk -v RS='\r?\n'`.
   - In the `C`, `POSIX`, `C.UTF-8`, and `C.utf8` locales, `cut -c` and `uniq -s/-w` **count bytes** and can split a multibyte character. Use `LC_ALL=en_US.UTF-8` for character offsets. In `C.UTF-8`, `awk` still counts characters in `length()`.
   - By default, `find` rejects the combination of **`-prune` and `-delete`**. Explicit `-depth` visits directory contents first, so `-prune` cannot protect the files inside. To check which paths would be selected, keep `-depth` and replace `-delete` with `-print`.
-  - Pre-warmed one-shot worker mode (`--standby`, with `FSHR` readiness handshake + `FSH1` frame protocol and stdin redirected to `NUL` / `/dev/null`) to cut repeated Windows cold-start latency while preserving full per-command OS process isolation.
+  - Each pre-warmed `--standby` worker emits `FSHR` and accepts one request. `FSH1` runs a command with stdin redirected to `NUL` / `/dev/null`. The new [`FSC1` frame](docs/standby.md) returns a static report. Each request has its own process.
   - Static fail-closed read-only & AST inspection (`--check=read-only [--json]`, `--inspect`): uses the real `flash-sh` parser without executing commands to emit read-only verdicts and structured JSON AST summaries for agent approval layers (advisory classifier only, not an OS sandbox; see [SECURITY.md](./SECURITY.md)).
 
 ---
@@ -122,6 +122,12 @@ Download `flash-sh.exe` or `flash-sh-1.2.4-win32-x64.zip` from [GitHub Releases]
 .\flash-sh.exe --timeout 5 -c 'seq 1 5 | awk "{s+=\$1} END{print s}"'
 .\flash-sh.exe --check=read-only --json -c 'git status && grep -rn foo src | head -n 20'
 ```
+
+### Pre-warmed static checks (source build)
+
+After receiving `FSHR`, write `FSC1`, a one-byte mode, a little-endian 32-bit byte count and up to 1 MiB of UTF-8 script, then close stdin. Mode `0` matches `--check=read-only --json`. Mode `1` matches `--inspect`. Neither runs the script or loads `BASH_ENV`. Exit code `0` in mode `1` only confirms valid syntax.
+
+Workers in v1.2.4 and earlier can also emit `FSHR`. Follow the [protocol guide](docs/standby.md) to probe support first. Never retry a failed check as an execution frame.
 
 ### Use Inside DeepSeek Harness (DSH)
 

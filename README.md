@@ -28,7 +28,7 @@
   - 按行读取 **CRLF 文本**时，`read -r`、`sed` 和 `awk` 都保留换行符前的 `\r`。只想去掉行尾的回车时，可用 `sed 's/\r$//'` 或 `awk -v RS='\r?\n'`。
   - 当生效的区域设置为 `C`、`POSIX`、`C.UTF-8` 或 `C.utf8` 时，`cut -c` 和 `uniq -s/-w` **按字节计数**，可能截断多字节字符。需要按字符处理时可用 `LC_ALL=en_US.UTF-8`。在 `C.UTF-8` 下，`awk` 的 `length()` 仍按字符计数。
   - `find` 默认拒绝同时使用 **`-prune` 和 `-delete`**。显式指定 `-depth` 会先访问子目录内容，此时 `-prune` 无法保护其中的文件。清理前可保留 `-depth`，将 `-delete` 换成 `-print` 核对选中的路径。
-  - 预热待命单次执行模式（`--standby`：`FSHR` 就绪握手 + `FSH1` 帧协议，并将命令 stdin 重定向到 `NUL` / `/dev/null`），在保持每条命令独立 OS 进程隔离的前提下显著压低 Windows 冷启动开销。
+  - `--standby` 预热进程在 `FSHR` 握手后接收一次请求。原有 `FSH1` 执行命令并将 stdin 重定向到 `NUL` / `/dev/null`，新增的 [`FSC1` 静态检查帧](docs/standby.md) 直接返回分析结果。每次请求仍使用独立进程。
   - 静态只读分析与 AST 检查（`--check=read-only [--json]` / `--inspect`）：直接复用真实 `flash-sh` 解析器在不执行命令的前提下提供默认拒绝（fail-closed）的只读判定与结构化 JSON 摘要（供上层 Agent 审批层使用，非 OS 沙箱，边界见 [SECURITY.md](./SECURITY.md)）。
 
 ---
@@ -122,6 +122,12 @@
 .\flash-sh.exe --timeout 5 -c 'seq 1 5 | awk "{s+=\$1} END{print s}"'
 .\flash-sh.exe --check=read-only --json -c 'git status && grep -rn foo src | head -n 20'
 ```
+
+### 预热静态检查（源码版）
+
+宿主收到 `FSHR` 后，写入 `FSC1`、1 字节模式、4 字节小端脚本长度及 UTF-8 脚本，然后关闭 stdin。脚本按字节计，最大 1 MiB。模式 `0` 对应 `--check=read-only --json`，模式 `1` 对应 `--inspect`。检查不执行脚本，也不加载 `BASH_ENV`。模式 `1` 的退出码 `0` 仅表示语法有效，不能据此免审批。
+
+v1.2.4 及更早版本也可能返回 `FSHR`。请先按[协议说明](docs/standby.md)探测能力，检查失败时禁止将请求改为执行帧。
 
 ### 在 DeepSeek Harness（DSH）中使用
 

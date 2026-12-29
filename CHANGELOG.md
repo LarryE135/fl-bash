@@ -2,6 +2,11 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- [Pre-warmed static checks](docs/standby.md) over `flash-sh --standby`. A single `FSC1` frame returns the JSON and exit code of `--check=read-only --json` or `--inspect` without running the script. The existing `FSHR` handshake and `FSH1` execution protocol are unchanged.
+
 ## [1.2.4] - 2026-12-29
 
 ### Fixed
