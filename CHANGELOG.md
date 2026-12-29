@@ -2,6 +2,17 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Windows `cp`, `mv` and `ln` check the stored directory entry when a backup or another output uses a Unicode case variant or an 8.3 alias. Separate hard links and distinct names such as `straße` and `STRASSE` remain independent.
+- Multi-source `cp`, `mv` and `ln` reject backups that would replace earlier outputs. `sed -i` refuses to back up over another input, including one already edited in the same invocation. Earlier successful operations remain in place.
+- `grep` preserves a lone CR at EOF when matching input and reading pattern files. Built-in `jq -R` keeps the final CR in unterminated lines from named files, including `inputs` and optimized field splitting.
+
+### Tests
+- Added [Windows Agent checks](docs/compat/logs/agent-windows-2026-12-29/) for shell workflows, file identity, raw lines and standalone MCP sessions. Windows CI runs the file and shell checks and verifies the bytes of known CRLF differences.
+- Windows timeout and interrupt tests now track their own child processes. Running the suite leaves unrelated ping sessions alone.
+
 ## [1.2.5] - 2026-12-29
 
 ### Added

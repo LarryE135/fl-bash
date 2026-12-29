@@ -1,0 +1,135 @@
+[
+  {
+    "id": "agent-grep/crlf-lines",
+    "script": "printf 'key\\r\\nkey\\nkey\\r\\n' > one\nprintf 'key\\nlast\\r\\nkey' > two\ngrep -xn -F key one two > result\n",
+    "candidate": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:1:key\r\none:2:key\none:3:key\r\ntwo:1:key\ntwo:3:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "git_bash": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:1:key\none:2:key\none:3:key\ntwo:1:key\ntwo:3:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "wsl": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:2:key\ntwo:1:key\ntwo:3:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    }
+  },
+  {
+    "id": "agent-grep/crlf-bytes",
+    "script": "printf 'key\\r\\nkey\\nkey\\r\\n' > one\nprintf 'key\\nlast\\r\\nkey' > two\ngrep -xnb -F key one two > result\n",
+    "candidate": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:1:0:key\r\none:2:5:key\none:3:9:key\r\ntwo:1:0:key\ntwo:3:10:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "git_bash": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:1:0:key\none:2:5:key\none:3:9:key\ntwo:1:0:key\ntwo:3:10:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "wsl": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:2:5:key\ntwo:1:0:key\ntwo:3:10:key\n",
+        "two": "key\nlast\r\nkey"
+      }
+    }
+  },
+  {
+    "id": "agent-grep/crlf-reject",
+    "script": "printf 'key\\r\\nkey\\nkey\\r\\n' > one\nprintf 'key\\nlast\\r\\nkey' > two\ngrep -xvn -F key one two > result\n",
+    "candidate": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "two:2:last\r\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "git_bash": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "two:2:last\n",
+        "two": "key\nlast\r\nkey"
+      }
+    },
+    "wsl": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "",
+      "files": {
+        "one": "key\r\nkey\nkey\r\n",
+        "result": "one:1:key\r\none:3:key\r\ntwo:2:last\r\n",
+        "two": "key\nlast\r\nkey"
+      }
+    }
+  },
+  {
+    "id": "agent-read/patch-crlf",
+    "script": "printf 'key=old\\r\\nother=old\\r\\n' > settings\nsed -i.bak 's/^key=old/key=new/' settings\ncat settings settings.bak\n",
+    "candidate": {
+      "rc": 0,
+      "stdout": "key=new\r\nother=old\r\nkey=old\r\nother=old\r\n",
+      "stderr": "",
+      "files": {
+        "settings": "key=new\r\nother=old\r\n",
+        "settings.bak": "key=old\r\nother=old\r\n"
+      }
+    },
+    "git_bash": {
+      "rc": 0,
+      "stdout": "key=new\nother=old\nkey=old\r\nother=old\r\n",
+      "stderr": "",
+      "files": {
+        "settings": "key=new\nother=old\n",
+        "settings.bak": "key=old\r\nother=old\r\n"
+      }
+    },
+    "wsl": {
+      "rc": 0,
+      "stdout": "key=new\r\nother=old\r\nkey=old\r\nother=old\r\n",
+      "stderr": "",
+      "files": {
+        "settings": "key=new\r\nother=old\r\n",
+        "settings.bak": "key=old\r\nother=old\r\n"
+      }
+    }
+  }
+]

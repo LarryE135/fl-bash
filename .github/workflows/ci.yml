@@ -115,13 +115,23 @@ jobs:
 
       - name: Windows-specific tests (paths, PATHEXT, Job Object kill tree)
         run: |
-          python tests\windows\wintest.py target\release\flash-sh.exe --json wintest-msvc.json 2>&1 | Out-Host
+          python -X utf8 tests\windows\wintest.py target\release\flash-sh.exe --json wintest-msvc.json 2>&1 | Out-Host
           $j = Get-Content wintest-msvc.json -Raw | ConvertFrom-Json
           "- Windows-specific tests: **$($j.passed)/$($j.total)**" >> $env:GITHUB_STEP_SUMMARY
           if ($j.passed -ne $j.total) {
             Write-Error "Windows tests failed: $($j.passed)/$($j.total)"
             exit 1
           }
+
+      - name: Windows Agent workflows, file safety and line endings
+        run: |
+          python -X utf8 tests\windows\agent_check.py target\release\flash-sh.exe --bash "$env:GIT_BASH" --out agent-checks
+          $code = $LASTEXITCODE
+          if (Test-Path agent-checks/summary.json) {
+            $j = Get-Content agent-checks/summary.json -Raw | ConvertFrom-Json
+            "- Windows Agent: $($j.passed) passed, $($j.crlf) known CRLF, $($j.skipped) skipped, $($j.failed) failed" >> $env:GITHUB_STEP_SUMMARY
+          }
+          exit $code
 
       - name: Windows job control & process-tree tests (35 cases)
         env:
@@ -148,6 +158,7 @@ jobs:
           name: flash-sh-windows-reports
           path: |
             wintest-msvc.json
+            agent-checks/*.json
             conformance-msvc.json
           if-no-files-found: ignore
           retention-days: 7

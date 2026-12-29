@@ -1,5 +1,7 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
+> [Windows Agent 专项续测](logs/agent-windows-2026-12-29/) 覆盖 POSIX 工作流、NTFS 长短文件名和备份冲突、回车边界、原生子进程及独立 MCP。结果区分 v1.2.5 发布文件和本地修复构建。
+
 > [**v1.2.5 测试报告与日志**](logs/v1.2.5/) 收录 [908 项边界基线](logs/v1.2.5/compat-edge-all-diffs.json)、[第七轮逐例结果](logs/v1.2.5/round7-cases.csv)、[跨平台差异](logs/v1.2.5/conformance-diffs.json)和[性能样本与分析](logs/v1.2.5/performance.md)。Windows x64 正式版 `flash-sh.exe` 为 3,311,616 字节，SHA-256 为 `35e3017c57abb23c9e196387b8fbb31d2bb967d19c2b1d1cebb373ec686b44d6`。
 >
 > 早期快照保留在 [logs/v1.0.5/](logs/v1.0.5/) 和 [logs/main/](logs/main/)。后者的 JSON 来自 `v1.0.6`，`suite-runs.log` 来自 `v1.0.10`。

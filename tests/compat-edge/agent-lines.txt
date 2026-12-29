@@ -1,0 +1,85 @@
+# Preserve bytes in stdout and on disk. See README for platform differences.
+### agent-grep/lone-cr
+printf 'key\r' > lines
+grep -xF key lines
+### agent-grep/lone-cr-count
+printf 'other\nkey\r' > lines
+grep -xc key lines
+### agent-grep/lone-cr-reject
+printf 'key\r' | grep -xvF key
+### agent-grep/lone-cr-offset
+printf 'key\nx\nkey\r' > lines
+grep -bnx key < lines
+### agent-grep/lone-cr-list
+printf 'key\r' > lines
+grep -xlF key lines
+### agent-grep/lone-cr-only
+printf 'key\r' | grep -xoF key
+### agent-grep/lone-cr-quiet
+printf 'key\r' > lines
+grep -xq key lines && printf unexpected > publish
+### agent-grep/lone-cr-context
+printf 'key\nother\nkey\r' > lines
+grep -nx -B1 -A1 key lines
+### agent-grep/lone-cr-backref
+printf 'abab\r' > lines
+grep -xE '(ab)\1' lines
+### agent-grep/lone-cr-pattern
+printf 'key\r' > lines
+grep -xF $'key\r' lines
+### agent-grep/lone-cr-pattern-file
+printf 'key\r' > lines
+printf 'other\nkey\r' > patterns
+grep -xF -f patterns lines
+### agent-grep/lone-cr-pattern-stdin
+printf 'key\r' > lines
+printf 'key\r' | grep -xcF -f - lines
+### agent-grep/lone-cr-highlight
+printf 'key\r' > lines
+grep --color=always -xF $'key\r' lines
+### agent-grep/lone-cr-empty-pattern
+printf '\r' > patterns
+printf '\nkey\n\r' | grep -xF -f patterns
+### agent-grep/crlf-count
+printf 'key\r\nkey\nkey\r\n' > lines
+grep -xcF key lines
+### agent-grep/crlf-lines
+printf 'key\r\nkey\nkey\r\n' > one
+printf 'key\nlast\r\nkey' > two
+grep -xn -F key one two > result
+### agent-grep/crlf-bytes
+printf 'key\r\nkey\nkey\r\n' > one
+printf 'key\nlast\r\nkey' > two
+grep -xnb -F key one two > result
+### agent-grep/crlf-reject
+printf 'key\r\nkey\nkey\r\n' > one
+printf 'key\nlast\r\nkey' > two
+grep -xvn -F key one two > result
+### agent-grep/crlf-binary
+printf 'key\r\nkey\nkey\r\n' > lines
+grep -UxbnF key lines
+### agent-grep/crlf-binary-pipe
+printf 'key\r\nkey\nkey\r\n' | grep -UvxF key > result
+### agent-grep/crlf-strip-explicit
+printf 'key\r\nkey\nlast\r\n' | tr -d '\r' | grep -xnbF key
+### agent-grep/nul-delimiters
+printf 'key\r\0key\0key\n\0other\0' | grep -zxF key > result
+### agent-read/literal-cr
+printf 'a\r\nb\rc\nlast\r' > lines
+while IFS= read -r line || [ -n "$line" ]; do printf '<%s>\n' "$line"; done < lines
+### agent-read/nul-manifest
+printf 'a b\0\r\n\0x\r\0last' > manifest
+while IFS= read -r -d '' record || [[ -n $record ]]; do printf '[%s]' "$record"; done < manifest
+### agent-read/no-final-newline
+printf 'one\r\ntwo\nthree' > manifest
+mapfile -t rows < manifest
+printf '[%s]\n' "${rows[@]}"
+### agent-read/split-tee
+printf 'a\r\nb\r\nc\r' | tee source | tr -d '\r' | sed -n '2,$p' > tail
+cat source tail
+### agent-read/patch-crlf
+printf 'key=old\r\nother=old\r\n' > settings
+sed -i.bak 's/^key=old/key=new/' settings
+cat settings settings.bak
+### agent-read/awk-tsv
+printf 'id\ttext\r\n1\thello\r\n2\tlast\r' | awk -F '\t' 'NR > 1 { sub(/\r$/, "", $2); print $1, $2 }'

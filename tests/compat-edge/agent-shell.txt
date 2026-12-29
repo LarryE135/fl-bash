@@ -1,0 +1,242 @@
+# Each workflow owns its fixtures. Keep directory enumeration deterministic.
+### agent-args/forward-empty-and-literal
+set -- 'a b' '' '--' '$HOME' 'x;y' 'a&b'
+sh -c 'printf "%s\n" "$#" "$@"' worker "$@"
+### agent-args/shift-wrapper
+dispatch() { action=$1; shift; sh -c 'printf "[%s]\n" "$0" "$@"' "$action" "$@"; }
+dispatch lint '' 'file [1]' '-n'
+### agent-args/option-boundary
+set -- -d 'build here' -- -n 'a=b'
+while getopts ':d:' flag; do printf '%s=%s\n' "$flag" "$OPTARG"; done
+shift "$((OPTIND - 1))"; printf '<%s>\n' "$@"
+### agent-args/quoted-replay
+set -- 'x y' "don't" '' '$(echo bad)' 'a;b'
+printf 'printf "<%%s>\n" %q\n' "$@" > replay.sh
+bash replay.sh
+### agent-args/prefix-suffix
+set -- 'core lib' 'cli' 'docs site'
+printf '<%s>\n' "src/$@.txt"
+### agent-args/build-command
+set -- printf '<%s>\n'
+for path in 'a b' 'c[d]' '-x'; do set -- "$@" "$path"; done
+"$@"
+### agent-env/temporary-worker
+export TASK='parent value'
+TASK='child = value' sh -c 'printf "%s\n" "$TASK"'
+printf '%s\n' "$TASK"
+### agent-env/unset-worker
+export TASK=outer
+env -u TASK sh -c 'printf "%s\n" "${TASK-missing}"'
+printf '%s\n' "$TASK"
+### agent-env/dotenv-literal
+printf '%s\n' 'TITLE=a=b c' 'EMPTY=' 'RAW=$HOME' > settings
+while IFS='=' read -r key value; do export "$key=$value"; done < settings
+sh -c 'printf "<%s>\n" "$TITLE" "${EMPTY-missing}" "$RAW"'
+### agent-env/source-arguments
+printf '%s\n' 'export PROFILE="$1:$2"' 'shift' > config.sh
+set -- keep tail
+. ./config.sh 'dev box' debug
+printf '%s\n' "$PROFILE" "$#" "$@"
+### agent-env/function-local-export
+export TARGET=outer
+build() { local TARGET='inner path'; sh -c 'printf "%s\n" "$TARGET"'; }
+build; printf '%s\n' "$TARGET"
+### agent-env/snapshot-before-assignment
+export LABEL=before
+LABEL=after sh -c 'printf "%s/%s\n" "$LABEL" "$1"' worker "$LABEL"
+### agent-path/leading-dash
+printf data > ./-n
+cp -- -n 'copy [1]' && mv -- 'copy [1]' -e && cat -- -e
+### agent-path/glob-literal-directory
+mkdir 'src[1]' src1
+printf wanted > 'src[1]/a b.txt'; printf other > src1/b.txt
+dir='src[1]'; for f in "$dir"/*.txt; do printf '%s=' "$f"; cat "$f"; done
+### agent-path/quoted-metacharacters
+f="Bob's & (test); #1.txt"
+printf '%s\n' '$(false)' > "$f"; cp "$f" "$f.bak"; cat "$f.bak"
+### agent-path/subshell-output
+mkdir 'job dir'
+(cd 'job dir' && printf done > result && cat result) > summary
+cat summary 'job dir/result'
+### agent-path/derive-sidecar
+mkdir 'pkg.v2'
+f='pkg.v2/a b.test.js'
+printf '%s\n' "${f##*/}" "${f%/*}" > "${f%.*}.map"
+cat 'pkg.v2/a b.test.map'
+### agent-path/hidden-input
+mkdir tree
+printf private > tree/.env; printf public > tree/app
+find tree -type f ! -name '.*' -exec cat {} +
+### agent-batch/nul-worker
+printf '%s\0' 'a b' "don't" '-v' | xargs -0 -n 2 sh -c 'printf "%s:" "$#"; printf "[%s]" "$@"' batch
+### agent-batch/nul-empty-item
+printf 'one\0\0two\0' | xargs -0 -n 3 sh -c 'printf "%s:<%s>\n" "$#" "$2"' batch
+### agent-batch/nul-no-match
+mkdir inputs
+find inputs -type f -print0 | xargs -0 -r sh -c 'printf unexpected > ran' worker
+printf 'rc=%s\n' "$?"
+### agent-batch/nul-copy
+mkdir src dst
+printf x > 'src/a b'; printf y > 'src/[x]'
+find src -type f -print0 | xargs -0 -I{} cp '{}' dst/
+cat 'dst/a b' 'dst/[x]'
+### agent-batch/nul-loop
+printf '%s\0' ' file.txt' 'a[b]' '-n' > queue
+while IFS= read -r -d '' f; do printf '%s\n' "$f" > "./$f"; done < queue
+cat './ file.txt' './a[b]' ./-n
+### agent-batch/worker-failure-continues
+printf '%s\n' a bad c | xargs -n 1 sh -c 'echo "$1"; test "$1" != bad' worker
+printf 'rc=%s\n' "$?"
+### agent-batch/worker-stdin
+printf 'a\nb\n' | xargs -n 1 sh -c 'if read -r line; then echo consumed; else echo "$1"; fi' worker
+### agent-batch/find-worker
+mkdir 'input dir'; printf data > 'input dir/a b'
+find 'input dir' -type f -name "a b" -exec sh -c 'for f do cat "$f" > "$f.out"; done' worker {} +
+### agent-batch/manifest-separate-stdin
+printf '%s\0' 'a b' '-n' > jobs
+printf 'payload\n' | xargs -0 -a jobs sh -c 'read -r data; printf "<%s>\n" "$data" "$@"' worker
+### agent-batch/replacement-multiple-fields
+printf '%s\0' 'a b' 'c&d' | xargs -0 -I@ sh -c 'printf "%s -> %s\n" "$1" "$2"' worker 'src/@' 'dst/@.bak'
+### agent-batch/sorted-nul-array
+mkdir src
+printf A > 'src/a b'; printf B > 'src/-b'
+mapfile -d '' -t paths < <(find src -type f -print0 | sort -z)
+printf '<%s>\n' "${paths[@]}"; cat "${paths[@]}"
+### agent-batch/find-failed-group
+mkdir inputs; printf x > inputs/a
+find inputs -type f -exec sh -c 'printf "%s\n" "$1"; exit 7' worker {} +
+printf 'find=%s\n' "$?"
+### agent-batch/find-failed-predicate
+mkdir inputs; printf x > inputs/a
+find inputs -type f -exec sh -c 'exit 7' worker {} \; -o -type f -print
+printf 'find=%s\n' "$?"
+### agent-pipe/tee-failed-build
+set -o pipefail
+{ printf 'building\n'; exit 7; } | tee build.log | tr a-z A-Z
+printf 'rc=%s stages=%s\n' "$?" "${PIPESTATUS[*]}"
+### agent-pipe/rightmost-failure
+set -o pipefail
+(printf data; exit 4) | (cat; exit 9) | cat > artifact
+printf 'rc=%s stages=%s\n' "$?" "${PIPESTATUS[*]}"
+### agent-pipe/capture-failure
+set -o pipefail
+if result=$(printf 'partial\n' | { cat; exit 5; } | cat); then echo ok; else printf '%s:%s\n' "$?" "$result"; fi
+### agent-pipe/guard-publish
+set -eo pipefail
+{ printf pending; exit 3; } | cat > stage
+mv stage published
+### agent-pipe/loop-failure
+set -o pipefail
+printf 'one\nbad\nthree\n' | while read -r job; do
+  [ "$job" != bad ] || exit 6
+  echo "$job"
+done | tee completed
+printf 'rc=%s\n' "$?"
+### agent-pipe/group-stderr
+{ echo info; echo warning >&2; } 2>&1 | tee combined > mirror
+cat mirror
+### agent-pipe/redirect-before-pipe
+{ echo payload; echo trace >&2; } 2>&1 > data | tr a-z A-Z > log
+cat data log
+### agent-pipe/worker-exit
+set -o pipefail
+printf 'ok\nbad\n' | xargs -n1 sh -c 'echo "$1"; test "$1" = ok' worker | cat > run.log
+printf '%s:%s\n' "$?" "${PIPESTATUS[*]}"
+### agent-pipe/process-substitution-status
+exec 3< <(printf 'item\n'; exit 7)
+producer=$!
+read -r item <&3; exec 3<&-
+wait "$producer"; printf '%s:%s\n' "$item" "$?"
+### agent-io/persistent-log
+exec 3>events
+for job in a b; do printf 'start %s\n' "$job" >&3; printf '%s\n' "$job"; done > results
+exec 3>&-
+cat events results
+### agent-io/independent-input
+printf 'a\nb\n' > jobs; printf '1\n2\n' > answers
+while read -r job <&3; do read -r answer; printf '%s=%s\n' "$job" "$answer"; done 3<jobs <answers
+### agent-io/noclobber-fallback
+set -C
+printf old > state
+if { printf new > state; } 2>/dev/null; then echo replaced; else cat state; fi
+printf forced >| state
+### agent-io/save-stdout
+exec 3>&1 > log
+echo details; echo progress >&3
+exec >&3 3>&-
+echo complete; cat log
+### agent-io/function-append
+run() { echo "out $1"; echo "err $1" >&2; }
+for job in 'a b' c; do run "$job" >> 'job log' 2>&1; done
+cat 'job log'
+### agent-io/unterminated-manifest
+printf ' first \n\nlast' > manifest
+while IFS= read -r line || [ -n "$line" ]; do printf '<%s>\n' "$line"; done < manifest > normalized
+cat normalized
+### agent-io/read-after-child
+printf 'first\nsecond\n' > jobs
+while read -r job; do sh -c 'cat; echo "$1"' worker "$job" </dev/null; done < jobs
+### agent-io/command-substitution-log
+result=$({ echo result; echo trace >&2; exit 4; } 2>>events)
+printf 'rc=%s result=%s\n' "$?" "$result"; cat events
+### agent-script/quoted-template
+cat > 'run job.sh' <<'SCRIPT'
+printf '%s\n' "$1" '$HOME' '$(false)' "$TAG"
+SCRIPT
+TAG='release candidate' sh 'run job.sh' 'pkg [1]'
+### agent-script/stdin-arguments
+sh -s -- 'a b' '' -n <<'SCRIPT'
+printf '%s\n' "$#" "$@"
+SCRIPT
+### agent-script/expanded-template
+name='build output'
+cat > job.sh <<SCRIPT
+printf '%s=%s\n' '$name' "\$1"
+SCRIPT
+sh job.sh 'release 1'
+### agent-script/source-return
+printf '%s\n' 'value=partial' 'return 8' 'value=unreachable' > setup.sh
+. ./setup.sh || printf 'failed=%s\n' "$?"
+printf '%s\n' "$value"
+### agent-script/final-line
+printf '%s' 'printf "<%s>\n" "$1"' > worker.sh
+sh worker.sh 'tail arg'
+### agent-script/patch-and-run
+printf '%s\n' 'echo VERSION' > job.sh
+sed 's/VERSION/v2/' job.sh > job.tmp && mv job.tmp job.sh && sh job.sh
+### agent-script/exit-log
+cat > task.sh <<'SCRIPT'
+trap 'printf "exit=%s\n" "$?" >> events' EXIT
+printf 'begin\n' > events
+exit 12
+SCRIPT
+sh task.sh; printf 'worker=%s\n' "$?"; cat events
+### agent-script/source-with-input
+printf 'read -r version\nexport VERSION="$version"\n' > setup.sh
+printf 'release 2\n' > version
+. ./setup.sh < version
+sh -c 'printf "%s\n" "$VERSION"'
+### agent-text/read-splice-octal
+printf '%b' 'a\0134\nbc\0134d' | { IFS= read -N3 x; printf '%s:<%s>\n' "$?" "$x"; cat; }
+### agent-text/read-splice-raw
+printf '%b' 'a\0134\nbc\0134d' | { IFS= read -r -N3 x; printf '%s:<%s>\n' "$?" "$x"; cat; }
+### agent-text/read-two-blocks
+printf 'ab\ncdef' > chunks
+{ IFS= read -r -N4 first; IFS= read -r -N4 last; printf '%s:<%s>:<%s>\n' "$?" "$first" "$last"; } < chunks
+### agent-text/bmp-length-slice
+s='a中树é'
+printf '%s|%s|%s|%s\n' "${#s}" "${s:1:2}" "${s//?/x}" "${s%?}"
+### agent-text/nonbmp-byte-length
+export LC_ALL=C
+s='a中🌲é'
+printf '%s\n' "${#s}"; printf %s "$s" | wc -c
+### agent-text/nonbmp-spaced-path
+mkdir '源 文件'
+printf '%s\n' '🌲' > '源 文件/🌲.txt'
+cp '源 文件/🌲.txt' '副本 🌲.txt' && cmp '源 文件/🌲.txt' '副本 🌲.txt' && cat '副本 🌲.txt'
+### agent-text/combining-codepoints
+s='é'
+printf '%s|%s|%s\n' "${#s}" "${s:0:1}" "${s:1:1}"
+### agent-text/nonbmp-manifest
+printf '%s\0' '一 🌲' '二 ✅' > queue
+while IFS= read -r -d '' name; do printf '%s\n' "$name"; done < queue

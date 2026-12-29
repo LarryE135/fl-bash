@@ -33,6 +33,31 @@ python3 tests/compat-edge/run.py target/release/flash-sh --ref /bin/bash --json 
 python3 tests/compat-edge/standby.py target/release/flash-sh
 ```
 
+## Windows Agent 工作流与文本边界
+
+这两组增量测试独立运行，不改变 `--suite all` 的历史基线。
+
+- [agent-shell](agent-shell.txt) 覆盖参数转发、临时环境、特殊路径、NUL 清单、子进程退出码、`pipefail`、文件描述符和生成脚本。比较退出状态、双流和临时工作区内的文件。
+- [agent-lines](agent-lines.txt) 覆盖文件末尾的单独 CR、CRLF、模式文件、`grep -x`、`-U`、`-z`、`read` 和 `sed -i`。保留 CRLF 的输出与 Git Bash 写出的 LF 会被报告为差异。请同时检查结果文件的十六进制内容和退出码。
+
+在仓库根目录用 PowerShell 运行。命令中的 `$exe` 指向待测的 Windows 程序。推荐用[统一入口](../windows/agent_check.py)同时检查 NTFS 和这两组差分。它会逐字节核对 [4 个已知 CRLF 用例](../../docs/compat/logs/agent-windows-2026-12-29/crlf.json)，结果写入 `target/agent-checks/summary.json`。可用 `--jq` 和 `--mcp` 加入原生 jq 参照和解压后的独立 MCP 包。
+
+```powershell
+python -X utf8 tests/windows/agent_check.py $exe
+```
+
+单独复跑时，每组先测文件、`-c` 和预热入口，再关闭进程内优化。原始差分命令会对换行不同返回 1，并在 JSON 中保留两端结果。
+
+```powershell
+New-Item -ItemType Directory -Force target | Out-Null
+foreach ($suite in 'agent-shell','agent-lines') {
+    python -X utf8 tests/compat-edge/run.py $exe --suite $suite --json "target/$suite.json"
+    python -X utf8 tests/compat-edge/run.py $exe --suite $suite --modes c --no-inproc --json "target/$suite-noinproc.json"
+}
+```
+
+另见 [Windows Agent 专项报告](../../docs/compat/logs/agent-windows-2026-12-29/)，包含 NTFS、原生进程、独立 MCP 和内置 jq 的复测命令。
+
 ## 选择用例
 
 - 不传 `--suite` 等同于 `--suite base`，保留 v1.0.4 发布时的 `cases.txt` 基线。

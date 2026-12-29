@@ -1,4 +1,4 @@
-"""Short-lived, private children for job_control.py. All paths are per-test."""
+"""Short-lived, private children for the Windows suites. All paths are per-test."""
 import ctypes
 import json
 import msvcrt
@@ -59,7 +59,17 @@ def root(streams):
 def main(action, *args):
     if action == 'root':
         return root(*args)
-    if action == 'leaf':
+    if action == 'hold':
+        # Windows removes this name when the process closes its last handle,
+        # including on TerminateProcess. The ready file survives for assertions.
+        label = args[0]
+        fd = os.open(label + '.live', os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
+        try:
+            Path(label + '.ready').touch()
+            wait_for('release', seconds=45)
+        finally:
+            os.close(fd)
+    elif action == 'leaf':
         # Prove the selected writer(s) work, then keep them open without writing.
         for fd, stream in [(1, 'out'), (2, 'err')]:
             if stream in args[0]:

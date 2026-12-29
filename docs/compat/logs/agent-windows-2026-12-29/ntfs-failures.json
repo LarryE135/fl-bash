@@ -1,0 +1,338 @@
+[
+  {
+    "id": "cp-unicode-backup-is-source",
+    "command": "cp -b -S é dÉ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dÉ, unexpected dé (b'old\\n'), d: b'new\\n' expected b'old\\n', d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "cp-unicode-backup-with-peer",
+    "command": "cp -b -S σ dΣ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dΣ, unexpected dσ (b'old\\n'), peer: unexpected link count 1, d: b'new\\n' expected b'old\\n', d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "cp-short-backup-is-source",
+    "command": "cp -b -S '~1.TXT' 'report live.txt' REPORT",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, report live.txt: b'old\\n' expected b'new\\n', report live.txt: wrong file ID for new, REPORT: b'new\\n' expected b'old\\n', REPORT: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'REPORT' might destroy source\n"
+  },
+  {
+    "id": "cp-short-destination-is-source",
+    "command": "cp -b 'report live.txt' REPORT~1.TXT",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing report live.txt, unexpected REPORT~1.TXT~ (b'new\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: 'report live.txt' and 'REPORT~1.TXT' are the same file\n"
+  },
+  {
+    "id": "cp-unicode-backup-is-later-source",
+    "command": "cp -b -S é a/d out/dÉ out",
+    "rc_v125": 1,
+    "observed_v125": "missing out/dÉ, unexpected out/dé (b'old\\n'), out/d: b'first\\n' expected b'old\\n', out/d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/d' might destroy source\ncp: 'out/dÉ' and 'out/dÉ' are the same file\n"
+  },
+  {
+    "id": "cp-short-backup-is-later-source",
+    "command": "cp -b -S '~1.TXT' a/REPORT 'out/report live.txt' out",
+    "rc_v125": 1,
+    "observed_v125": "out/REPORT: b'first\\n' expected b'old\\n', out/REPORT: wrong file ID for old, out/report live.txt: b'old\\n' expected b'next\\n', out/report live.txt: wrong file ID for next",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/REPORT' might destroy source\ncp: 'out/report live.txt' and 'out/report live.txt' are the same file\n"
+  },
+  {
+    "id": "cp-simple-backup-is-earlier-output",
+    "command": "cp -b  'a/item~' b/item out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, out/item: b'second\\n' expected b'old\\n', out/item: wrong file ID for old, out/item~: b'old\\n' expected b'first\\n', independent files share an ID",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/item' might destroy source\n"
+  },
+  {
+    "id": "cp-unicode-backup-is-earlier-output",
+    "command": "cp -b -S é 'a/dÉ' b/d out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing out/dÉ, unexpected out/dé (b'old\\n'), out/d: b'second\\n' expected b'old\\n', out/d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/d' might destroy source\n"
+  },
+  {
+    "id": "cp-short-backup-is-earlier-output",
+    "command": "cp -b -S '~1.TXT' 'a/report live.txt' b/REPORT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, out/REPORT: b'second\\n' expected b'old\\n', out/REPORT: wrong file ID for old, out/report live.txt: b'old\\n' expected b'first\\n', independent files share an ID",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/REPORT' might destroy source\n"
+  },
+  {
+    "id": "cp-distinct-unicode-outputs",
+    "command": "cp a/straße b/STRASSE out",
+    "rc_v125": 1,
+    "observed_v125": "exit 1, expected 0, missing out/STRASSE",
+    "rc_candidate": 0,
+    "stderr_candidate": ""
+  },
+  {
+    "id": "cp-short-output-collision",
+    "command": "cp 'a/report live.txt' b/REPORT~1.TXT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, out/report live.txt: b'two\\n' expected b'one\\n'",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: will not overwrite just-created 'out/REPORT~1.TXT' with 'b/REPORT~1.TXT'\n"
+  },
+  {
+    "id": "cp-deep-short-output-collision",
+    "command": "cp 'a/report live.txt' b/REPORT~1.TXT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, out/report live.txt: b'two\\n' expected b'one\\n'",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: will not overwrite just-created 'out/REPORT~1.TXT' with 'b/REPORT~1.TXT'\n"
+  },
+  {
+    "id": "mv-unicode-backup-is-source",
+    "command": "mv -b -S é dÉ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dÉ",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "mv-unicode-backup-with-peer",
+    "command": "mv -b -S σ dΣ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dΣ, peer: unexpected link count 1",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "mv-short-backup-is-source",
+    "command": "mv -b -S '~1.TXT' 'report live.txt' REPORT",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing report live.txt",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'REPORT' might destroy source\n"
+  },
+  {
+    "id": "mv-short-destination-is-source",
+    "command": "mv -b 'report live.txt' REPORT~1.TXT",
+    "rc_v125": 1,
+    "observed_v125": "missing report live.txt, unexpected REPORT~1.TXT~ (b'new\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: 'report live.txt' and 'REPORT~1.TXT' are the same file\n"
+  },
+  {
+    "id": "mv-unicode-backup-is-later-source",
+    "command": "mv -b -S é a/d out/dÉ out",
+    "rc_v125": 1,
+    "observed_v125": "missing a/d, missing out/dÉ, unexpected out/dé (b'old\\n'), out/d: b'first\\n' expected b'old\\n', out/d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'out/d' might destroy source\nmv: 'out/dÉ' and 'out/dÉ' are the same file\n"
+  },
+  {
+    "id": "mv-short-backup-is-later-source",
+    "command": "mv -b -S '~1.TXT' a/REPORT 'out/report live.txt' out",
+    "rc_v125": 1,
+    "observed_v125": "missing a/REPORT, out/REPORT: b'first\\n' expected b'old\\n', out/REPORT: wrong file ID for old, out/report live.txt: b'old\\n' expected b'next\\n', out/report live.txt: wrong file ID for next",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'out/REPORT' might destroy source\nmv: 'out/report live.txt' and 'out/report live.txt' are the same file\n"
+  },
+  {
+    "id": "mv-simple-backup-is-earlier-output",
+    "command": "mv -b  'a/item~' b/item out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing b/item, out/item: b'second\\n' expected b'old\\n', out/item: wrong file ID for old, out/item~: b'old\\n' expected b'first\\n', out/item~: wrong file ID for first",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'out/item' might destroy source\n"
+  },
+  {
+    "id": "mv-unicode-backup-is-earlier-output",
+    "command": "mv -b -S é 'a/dÉ' b/d out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing b/d, missing out/dÉ, unexpected out/dé (b'old\\n'), out/d: b'second\\n' expected b'old\\n', out/d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'out/d' might destroy source\n"
+  },
+  {
+    "id": "mv-short-backup-is-earlier-output",
+    "command": "mv -b -S '~1.TXT' 'a/report live.txt' b/REPORT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing b/REPORT, out/REPORT: b'second\\n' expected b'old\\n', out/REPORT: wrong file ID for old, out/report live.txt: b'old\\n' expected b'first\\n', out/report live.txt: wrong file ID for first",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: backing up 'out/REPORT' might destroy source\n"
+  },
+  {
+    "id": "mv-distinct-unicode-outputs",
+    "command": "mv a/straße b/STRASSE out",
+    "rc_v125": 1,
+    "observed_v125": "exit 1, expected 0, missing out/STRASSE, unexpected b/STRASSE (b'two\\n')",
+    "rc_candidate": 0,
+    "stderr_candidate": ""
+  },
+  {
+    "id": "mv-short-output-collision",
+    "command": "mv 'a/report live.txt' b/REPORT~1.TXT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing b/REPORT~1.TXT, missing out/report live.txt, unexpected out/REPORT~1.TXT (b'two\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: will not overwrite just-created 'out/REPORT~1.TXT' with 'b/REPORT~1.TXT'\n"
+  },
+  {
+    "id": "mv-deep-short-output-collision",
+    "command": "mv 'a/report live.txt' b/REPORT~1.TXT out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing b/REPORT~1.TXT, missing out/report live.txt, unexpected out/REPORT~1.TXT (b'two\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: will not overwrite just-created 'out/REPORT~1.TXT' with 'b/REPORT~1.TXT'\n"
+  },
+  {
+    "id": "ln-unicode-backup-is-source",
+    "command": "ln -fb -S é dÉ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dÉ, unexpected dé (b'old\\n'), d: b'new\\n' expected b'old\\n', d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'd': backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "ln-unicode-backup-with-peer",
+    "command": "ln -fb -S σ dΣ d",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing dΣ, unexpected dσ (b'old\\n'), d: b'new\\n' expected b'old\\n', d: wrong file ID for old, d: unexpected link count 2",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'd': backing up 'd' might destroy source\n"
+  },
+  {
+    "id": "ln-short-backup-is-source",
+    "command": "ln -fb -S '~1.TXT' 'report live.txt' REPORT",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, report live.txt: b'old\\n' expected b'new\\n', report live.txt: wrong file ID for new, REPORT: b'new\\n' expected b'old\\n', REPORT: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'REPORT': backing up 'REPORT' might destroy source\n"
+  },
+  {
+    "id": "ln-short-destination-is-source",
+    "command": "ln -fb 'report live.txt' REPORT~1.TXT",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing report live.txt, unexpected REPORT~1.TXT~ (b'new\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: 'report live.txt' and 'REPORT~1.TXT' are the same file\n"
+  },
+  {
+    "id": "ln-unicode-backup-is-later-source",
+    "command": "ln -fb -S é a/d out/dÉ out",
+    "rc_v125": 1,
+    "observed_v125": "missing out/dÉ, unexpected out/dé (b'old\\n'), a/d: unexpected link count 2, out/d: b'first\\n' expected b'old\\n', out/d: wrong file ID for old, out/d: unexpected link count 2",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'out/d': backing up 'out/d' might destroy source\nln: 'out/dÉ' and 'out/dÉ' are the same file\n"
+  },
+  {
+    "id": "ln-short-backup-is-later-source",
+    "command": "ln -fb -S '~1.TXT' a/REPORT 'out/report live.txt' out",
+    "rc_v125": 1,
+    "observed_v125": "a/REPORT: unexpected link count 2, out/REPORT: b'first\\n' expected b'old\\n', out/REPORT: wrong file ID for old, out/REPORT: unexpected link count 2, out/report live.txt: b'old\\n' expected b'next\\n', out/report live.txt: wrong file ID for next",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'out/REPORT': backing up 'out/REPORT' might destroy source\nln: 'out/report live.txt' and 'out/report live.txt' are the same file\n"
+  },
+  {
+    "id": "ln-simple-backup-is-earlier-output",
+    "command": "ln -fb  'a/item~' b/item out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, a/item~: unexpected link count 1, b/item: unexpected link count 2, out/item: b'second\\n' expected b'old\\n', out/item: wrong file ID for old, out/item: unexpected link count 2, out/item~: b'old\\n' expected b'first\\n', out/item~: wrong file ID for first, out/item~: unexpected link count 1",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'out/item': backing up 'out/item' might destroy source\n"
+  },
+  {
+    "id": "ln-unicode-backup-is-earlier-output",
+    "command": "ln -fb -S é 'a/dÉ' b/d out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing out/dÉ, unexpected out/dé (b'old\\n'), a/dÉ: unexpected link count 1, b/d: unexpected link count 2, out/d: b'second\\n' expected b'old\\n', out/d: wrong file ID for old, out/d: unexpected link count 2",
+    "rc_candidate": 1,
+    "stderr_candidate": "ln: failed to create link 'out/d': backing up 'out/d' might destroy source\n"
+  },
+  {
+    "id": "ln-distinct-unicode-outputs",
+    "command": "ln a/straße b/STRASSE out",
+    "rc_v125": 1,
+    "observed_v125": "exit 1, expected 0, missing out/STRASSE, b/STRASSE: unexpected link count 1",
+    "rc_candidate": 0,
+    "stderr_candidate": ""
+  },
+  {
+    "id": "mv-unicode-case-preserves-peer",
+    "command": "mv café CAFÉ",
+    "rc_v125": 1,
+    "observed_v125": "exit 1, expected 0, missing CAFÉ, unexpected café (b'one\\n')",
+    "rc_candidate": 0,
+    "stderr_candidate": ""
+  },
+  {
+    "id": "mv-short-case-preserves-long-name",
+    "command": "mv REPORT~1.TXT report~1.txt",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, missing report live.txt, unexpected report~1.txt (b'one\\n')",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: 'REPORT~1.TXT' and 'report~1.txt' are the same file\n"
+  },
+  {
+    "id": "mv-backup-is-failed-source",
+    "command": "mv -b out/d~ b/d out",
+    "rc_v125": 1,
+    "observed_v125": "missing b/d, out/d~: b'old\\n' expected b'first\\n', out/d~: wrong file ID for first, out/d: b'second\\n' expected b'old\\n', out/d: wrong file ID for old",
+    "rc_candidate": 1,
+    "stderr_candidate": "mv: 'out/d~' and 'out/d~' are the same file\nmv: backing up 'out/d' might destroy source\n"
+  },
+  {
+    "id": "cp-parents-backup-is-earlier-output",
+    "command": "cp --parents -b a/d~ a/d out",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 1, out/a/d: b'second\\n' expected b'old\\n', out/a/d: wrong file ID for old, out/a/d~: b'old\\n' expected b'first\\n', independent files share an ID",
+    "rc_candidate": 1,
+    "stderr_candidate": "cp: backing up 'out/a/d' might destroy source\n"
+  },
+  {
+    "id": "sed-backup-is-later-input",
+    "command": "sed -i.bak s/old/new/ work/data ./work/data.bak",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 4, unexpected work/data.bak.bak (b'old\\n'), work/data: b'new\\n' expected b'old\\n', work/data: wrong file ID for old, work/data: unexpected link count 1, work/data.bak: b'new\\n' expected b'prior\\n', work/data.bak: wrong file ID for prior, work/data.bak: unexpected link count 1, history/data.bak: unexpected link count 1",
+    "rc_candidate": 4,
+    "stderr_candidate": "sed: write error: backing up 'work/data' might destroy another input\n"
+  },
+  {
+    "id": "sed-backup-is-earlier-output",
+    "command": "sed -i.bak s/prior/new/ work/data.bak work/data",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 4, work/data: wrong file ID for old, work/data: unexpected link count 1, work/data.bak: b'old\\n' expected b'new\\n', work/data.bak: unexpected link count 2, independent files share an ID",
+    "rc_candidate": 4,
+    "stderr_candidate": "sed: write error: backing up 'work/data' might destroy another input\n"
+  },
+  {
+    "id": "sed-unicode-backup-is-later-input",
+    "command": "sed -ié s/old/new/ d dÉ",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 4, unexpected dÉé (b'old\\n'), d: b'new\\n' expected b'old\\n', d: wrong file ID for old, dÉ: b'new\\n' expected b'prior\\n', dÉ: wrong file ID for prior",
+    "rc_candidate": 4,
+    "stderr_candidate": "sed: write error: backing up 'd' might destroy another input\n"
+  },
+  {
+    "id": "sed-short-backup-is-later-input",
+    "command": "sed -i~1.TXT s/old/new/ REPORT 'report live.txt'",
+    "rc_v125": 0,
+    "observed_v125": "exit 0, expected 4, unexpected report live.txt~1.TXT (b'old\\n'), REPORT: b'new\\n' expected b'old\\n', REPORT: wrong file ID for old, report live.txt: b'new\\n' expected b'prior\\n', report live.txt: wrong file ID for prior",
+    "rc_candidate": 4,
+    "stderr_candidate": "sed: write error: backing up 'REPORT' might destroy another input\n"
+  },
+  {
+    "id": "sed-template-backup-is-later-input",
+    "command": "sed -i'archive/*' s/old/new/ d archive/d",
+    "rc_v125": 4,
+    "observed_v125": "d: b'new\\n' expected b'old\\n', d: wrong file ID for old, archive/d: b'old\\n' expected b'prior\\n', archive/d: wrong file ID for prior",
+    "rc_candidate": 4,
+    "stderr_candidate": "sed: write error: backing up 'd' might destroy another input\n"
+  }
+]

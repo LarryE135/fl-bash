@@ -4,7 +4,8 @@ timeout + process-tree kill, Ctrl+C / Ctrl+Break, shebang scripts, UTF-8, big pi
 
 usage: python wintest.py C:\\path\\to\\flash-sh.exe [--json out.json]
 """
-import ctypes, json, os, signal, subprocess, sys, tempfile, time
+import ctypes, json, os, shlex, subprocess, sys, tempfile, time
+from pathlib import Path
 
 FSH = os.path.abspath(sys.argv[1])
 RESULTS = []
@@ -17,7 +18,7 @@ def rec(name, ok, detail=""):
 
 
 def sh(script, timeout=60, cwd=None, args=(), extra_env=None, opts=()):
-    env = dict(os.environ)
+    env = dict(os.environ, TMP=TMP, TEMP=TMP, TMPDIR=TMP)
     if extra_env:
         env.update(extra_env)
     t = time.perf_counter()
@@ -25,13 +26,17 @@ def sh(script, timeout=60, cwd=None, args=(), extra_env=None, opts=()):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"), time.perf_counter() - t
 
 
-def count_proc(image):
-    out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
-    return sum(1 for l in out.splitlines() if l.lower().startswith(f'"{image.lower()}"'))
+def worker(label):
+    helper = Path(__file__).resolve().with_name("job_child.py")
+    return shlex.join([Path(PY).as_posix(), "-I", "-S", helper.as_posix(), "hold", label])
 
 
-def kill_all(image):
-    subprocess.run(["taskkill", "/F", "/IM", image], capture_output=True)
+def live(label):
+    return (Path(TMP) / (label + ".live")).exists()
+
+
+def stopped(label):
+    return (Path(TMP) / (label + ".ready")).exists() and not live(label)
 
 
 def guard(name, fn):
@@ -41,7 +46,8 @@ def guard(name, fn):
         rec(name, False, f"exception: {e!r}")
 
 
-TMP = tempfile.mkdtemp(prefix="fsh-win-")
+workspace = tempfile.TemporaryDirectory(prefix="fsh-win 工作 [1] & ")
+TMP = workspace.name
 TMP_POSIX = "/" + TMP[0].lower() + TMP[2:].replace("\\", "/")
 PY = sys.executable
 
@@ -54,11 +60,11 @@ def t_paths():
     rec("path-cd-native", rc == 0 and o.strip().lower() == "/c/windows/system32", (rc, o, e))
     rc, o, e, _ = sh("test -f /c/Windows/System32/drivers/etc/hosts && echo yes")
     rec("path-test-f-posix", o.strip() == "yes", (rc, o, e))
-    rc, o, e, _ = sh('echo "$HOME" "$PWD"', cwd=TMP)
-    parts = o.split()
+    rc, o, e, _ = sh(r'printf "%s\n" "$HOME" "$PWD"', cwd=TMP)
+    parts = o.splitlines()
     rec("path-home-pwd-posix", len(parts) == 2 and all(p.startswith("/") and "\\" not in p for p in parts) and parts[1].lower() == TMP_POSIX.lower(), (o, e))
     # argument conversion for native programs
-    rc, o, e, _ = sh(f'"{PY.replace(chr(92), "/")}" -c "import sys; print(sys.argv[1]); print(sys.argv[2])" /c/Windows /tmp/fsh-x')
+    rc, o, e, _ = sh(f'"{PY.replace(chr(92), "/")}" -X utf8 -c "import sys; print(sys.argv[1]); print(sys.argv[2])" /c/Windows /tmp/fsh-x')
     lines = o.strip().splitlines()
     ok = len(lines) == 2 and lines[0].lower() == "c:\\windows" and lines[1].lower().endswith("\\fsh-x") and ":" in lines[1]
     rec("path-native-arg-conversion", ok, (rc, o, e))
@@ -89,34 +95,28 @@ def t_pathext():
 
 # ------------------------------------------------------ timeout / job
 def t_timeout_tree():
-    kill_all("ping.exe")
-    rc, o, e, el = sh("ping -n 40 127.0.0.1 >/dev/null & ping -n 41 127.0.0.1 | cat >/dev/null; echo never",
-                      opts=("--timeout", "2"), timeout=60)
+    rc, o, e, el = sh(f"{worker('bg')} >/dev/null & {worker('pipe')} | cat >/dev/null; echo never",
+                      opts=("--timeout", "2"), cwd=TMP)
     time.sleep(1.0)
-    left = count_proc("ping.exe")
     rec("job-timeout-124", rc == 124 and el < 8, f"rc={rc} elapsed={el:.2f}s err={e[:200]}")
-    rec("job-timeout-tree-killed", left == 0, f"ping.exe left: {left}")
-    kill_all("ping.exe")
+    rec("job-timeout-tree-killed", stopped("bg") and stopped("pipe"), f"stderr={e[:200]}")
     # nested flash-sh inside flash-sh
     fp = FSH.replace("\\", "/")
-    rc, o, e, el = sh(f'"{fp}" -c "ping -n 42 127.0.0.1 >/dev/null"', opts=("--timeout", "2"), timeout=60)
+    script = shlex.join([fp, "-c", worker("nested") + " >/dev/null"])
+    rc, o, e, el = sh(script, opts=("--timeout", "2"), cwd=TMP)
     time.sleep(1.0)
-    left = count_proc("ping.exe")
-    rec("job-timeout-nested-shell", rc == 124 and left == 0, f"rc={rc} left={left} el={el:.2f}")
-    kill_all("ping.exe")
+    rec("job-timeout-nested-shell", rc == 124 and stopped("nested"), f"rc={rc} el={el:.2f} err={e[:200]}")
 
 
 def t_kill_parent():
-    kill_all("ping.exe")
-    p = subprocess.Popen([FSH, "-c", "ping -n 60 127.0.0.1 >/dev/null"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([FSH, "-c", worker("child") + " >/dev/null"], cwd=TMP,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.5)
-    before = count_proc("ping.exe")
+    before = live("child")
     p.kill()  # TerminateProcess: the job handle closes -> KILL_ON_JOB_CLOSE
     p.wait()
     time.sleep(1.0)
-    left = count_proc("ping.exe")
-    rec("job-kill-on-close", before >= 1 and left == 0, f"before={before} left={left}")
-    kill_all("ping.exe")
+    rec("job-kill-on-close", before and stopped("child"), f"before={before} left={live('child')}")
 
 
 def t_ctrl_events():
@@ -124,11 +124,10 @@ def t_ctrl_events():
     if not k32.GetConsoleWindow():
         k32.AllocConsole()
     for name, ev in (("ctrl-break", 1), ("ctrl-c", 0)):
-        kill_all("ping.exe")
-        p = subprocess.Popen([FSH, "-c", "ping -n 60 127.0.0.1 >/dev/null; echo not-reached"],
+        p = subprocess.Popen([FSH, "-c", worker(name) + " >/dev/null; echo not-reached"], cwd=TMP,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NEW_PROCESS_GROUP)
         time.sleep(1.5)
-        before = count_proc("ping.exe")
+        before = live(name)
         ok_send = k32.GenerateConsoleCtrlEvent(ev, p.pid)
         try:
             out, _ = p.communicate(timeout=10)
@@ -138,10 +137,8 @@ def t_ctrl_events():
             out, _ = p.communicate()
             rc = "TIMEOUT"
         time.sleep(1.0)
-        left = count_proc("ping.exe")
         rec(f"{name}-exit-130", rc == 130 and b"not-reached" not in out, f"send={ok_send} rc={rc} before={before}")
-        rec(f"{name}-tree-killed", left == 0, f"left={left}")
-        kill_all("ping.exe")
+        rec(f"{name}-tree-killed", before and stopped(name), f"before={before} left={live(name)}")
 
 
 # ------------------------------------------------------------ misc
@@ -164,7 +161,7 @@ def t_misc():
     rec("streams-and-exit", o.strip() == "out" and e.strip() == "err" and rc == 7, (rc, o, e))
     rc, o, e, _ = sh("nonexistent_cmd_q")
     rec("not-found-127", rc == 127, (rc, e))
-    rc, o, e, _ = sh(f'"{PY.replace(chr(92), "/")}" -c "import os; print(os.getcwd())"', cwd=TMP)
+    rc, o, e, _ = sh(f'"{PY.replace(chr(92), "/")}" -X utf8 -c "import os; print(os.getcwd())"', cwd=TMP)
     rec("child-cwd", o.strip().lower() == TMP.lower(), (rc, o, e))
     rc, o, e, _ = sh('X=fromsh "' + PY.replace("\\", "/") + '" -c "import os; print(os.environ.get(\'X\'))"')
     rec("child-env-temp-assign", o.strip() == "fromsh", (rc, o, e))
@@ -172,9 +169,17 @@ def t_misc():
     rec("git-from-path", o.strip() == "git-ok", (rc, o, e))
 
 
-for name, fn in (("paths", t_paths), ("pathext", t_pathext), ("timeout", t_timeout_tree), ("kill-parent", t_kill_parent),
-                 ("ctrl", t_ctrl_events), ("misc", t_misc)):
-    guard(name, fn)
+with workspace:
+    try:
+        for name, fn in (("paths", t_paths), ("pathext", t_pathext), ("timeout", t_timeout_tree),
+                         ("kill-parent", t_kill_parent), ("ctrl", t_ctrl_events), ("misc", t_misc)):
+            guard(name, fn)
+    finally:
+        # Allow any surviving workers to exit after a failed assertion.
+        (Path(TMP) / "release").touch()
+        deadline = time.monotonic() + 3
+        while any(Path(TMP).glob("*.live")) and time.monotonic() < deadline:
+            time.sleep(.02)
 
 passed = sum(r["ok"] for r in RESULTS)
 print(f"\nwindows tests: {passed}/{len(RESULTS)} passed")

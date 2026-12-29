@@ -66,6 +66,27 @@ def make(seed):
         rows.setdefault(key,dict(tag='multifile/'+f,args=command,stdin='4\n',files=files))
     return list(rows.values())
 
+def agent_raw_cases():
+    """Byte-exact raw line ingestion. Use the same payload on disk and stdin."""
+    samples = {
+        'empty': '', 'blank': '\n', 'cr': '\r', 'tail': 'a\r\nb\r',
+        'crlf': 'a,b\r\nc,d\r\n', 'double': 'a,b\r\r\n\r\nend\r\r',
+        'middle': 'x\ry,z\n', 'utf8': '猫,🌲\r\né,e\u0301\r',
+        'nul': 'a\0b,c\r\nd,\0\r', 'mixed': '\r\nx\n\ny\r\nz',
+    }
+    filters = {
+        'json': ['-Rc', '.'], 'raw': ['-Rr', '.'], 'length': ['-Rc', 'length'],
+        'inputs': ['-Rnc', '[inputs]'], 'stream': ['-Rnc', 'inputs'],
+        'split': ['-Rr', 'split(",") | [.[0],.[1]] | @tsv'],
+        'select': ['-Rc', 'select(length > 0)'], 'quoted': ['-Rr', '[.] | @csv'],
+    }
+    for name, data in samples.items():
+        for tag, args in filters.items():
+            yield dict(tag=f'raw/{name}/{tag}/stdin', args=args, stdin=data)
+            yield dict(tag=f'raw/{name}/{tag}/path', args=args+['a b.txt'], stdin='',
+                       files={'a b.txt': data})
+
+
 def repository_cases():
     p=Path('tests/jq/expected.json')
     if not p.exists():
@@ -91,15 +112,25 @@ def main():
     p.add_argument('--jq',required=True,type=Path)
     p.add_argument('--seed',default=761,type=int)
     p.add_argument('--json',required=True,type=Path)
-    p.add_argument('--focused',type=Path)
+    group=p.add_mutually_exclusive_group()
+    group.add_argument('--focused',type=Path)
+    group.add_argument('--agent-raw',action='store_true',help='compare raw text from files and stdin')
     p.add_argument('--jobs',default=8,type=int)
     a=p.parse_args()
     flash=[str(a.flash.resolve()),'-c','jq "$@"','jq']
     jq=[str(a.jq.resolve())]
     env={'HOME': str(Path('/tmp')), 'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8','LANG':'C.UTF-8','FLASH_SH_JQ':'builtin'}
-    known=repository_cases()
-    rows=([x for x in make(a.seed) if (tuple(x['args']),x['stdin']) not in known] if not a.focused
-          else json.loads(a.focused.read_text(encoding='utf-8')))
+    if os.name == 'nt':
+        env.update(SystemRoot=os.environ['SystemRoot'], PATH=str(Path(os.environ['SystemRoot'])/'System32'))
+    if a.agent_raw:
+        rows=list(agent_raw_cases())
+        if os.name == 'nt':
+            jq.append('-b')  # binary stdout, preserve input differences
+    elif a.focused:
+        rows=json.loads(a.focused.read_text(encoding='utf-8'))
+    else:
+        known=repository_cases()
+        rows=[x for x in make(a.seed) if (tuple(x['args']),x['stdin']) not in known]
     def case(c):
         if 'files' in c:
             with tempfile.TemporaryDirectory(prefix='jq-edge-') as tmp:
@@ -110,6 +141,7 @@ def main():
         else:
             b=run(jq+c['args'],c['stdin'],env); f=run(flash+c['args'],c['stdin'],env)
         fields=[k for k in ('rc','stdout') if b[k]!=f[k]]
+        if 'timeout' in (b['rc'], f['rc']):fields.append('execution')
         if bool(b['stderr'])!=bool(f['stderr']):fields.append('stderr-presence')
         return dict(case=c,jq=b,flash=f,diff=fields)
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
@@ -117,7 +149,7 @@ def main():
     a.json.write_text(json.dumps(dict(seed=a.seed,jq_version=subprocess.check_output(jq+['--version'],text=True).strip(),results=results),ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     fails=[d for d in results if d['diff']]
     print(len(results),len(fails),sum(d['flash']['rc']=='timeout' for d in fails))
-    if a.focused:
+    if a.focused or a.agent_raw:
         for d in fails: print(d['case']['tag'],','.join(d['diff']))
         raise SystemExit(int(bool(fails)))
 if __name__=='__main__':main()

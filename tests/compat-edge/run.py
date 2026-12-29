@@ -29,6 +29,8 @@ SUITES['module-grammar'] = ('module-grammar.txt',)
 SUITES['module-arith'] = ('module-arith.txt',)
 SUITES['module-awk-sed'] = ('module-awk-sed.txt',)
 SUITES['module-datetime'] = ('module-datetime.txt',)
+SUITES['agent-shell'] = ('agent-shell.txt',)
+SUITES['agent-lines'] = ('agent-lines.txt',)
 
 
 def cases(suite='base'):
