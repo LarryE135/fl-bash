@@ -2,7 +2,7 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
-## [Unreleased]
+## [1.2.5] - 2026-12-29
 
 ### Added
 - [Pre-warmed static checks](docs/standby.md) over `flash-sh --standby`. A single `FSC1` frame returns the JSON and exit code of `--check=read-only --json` or `--inspect` without running the script. The existing `FSHR` handshake and `FSH1` execution protocol are unchanged.
@@ -14,6 +14,11 @@ All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in 
 - **Files and directories.** Retrying `cp -lb` preserves the original backup. Interactive `cp`, `ln` and `rm` consume replies for the intended operands. Correct `realpath -e` and `readlink -e` checks before `..`, deduplicate hard links in Windows `du`, and fix `ls` quoting and extension order. `find -printf` applies string width and precision in bytes, which can split a UTF-8 character.
 - **Text and dates.** Fix `grep -xl`, trailing context after a match limit, zero-pattern reads, `diff -i` in the C locale and binary comparison labels. Correct shared-input handling in `comm`, `cmp` and `shuf`, line endings on `sed q`, nullable `awk` record separators, `seq -f` decimal rounding and fractional relative seconds in `date`.
 - **Built-in `jq`.** Escape NUL in `@csv`, `@tsv` and `@sh`, retain carriage returns in raw standard input and preserve jq's decimal spelling for small literals and string keys.
+
+### Verification
+- Added [33 Windows regression tests](tests/round7.rs) and [four protocol tests](tests/standby_check.rs). The Windows GNU build passed 253 tests. The Linux musl build passed 169 integration tests in WSL.
+- Of 3,322 feedback scenarios, 3,199 had matching reference results. All 3,199 now match, including 343 previously differing cases. The two references disagreed on the remaining 123 scenarios.
+- The Windows x64 size-optimized build (`BUILD_STD=1`) is 3,311,616 bytes, up 10 KiB from v1.2.4. Cargo dependencies are unchanged.
 
 ## [1.2.4] - 2026-12-29
 
