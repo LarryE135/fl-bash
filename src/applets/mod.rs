@@ -206,6 +206,11 @@ fn env_locale_cat(cat: &str) -> Option<String> {
     None
 }
 
+pub fn listing_ctx(c: bool, posix: bool, tz: Option<String>) -> Option<String> {
+    if !c && !posix && tz.is_none() { return None; }
+    Some(format!("{}{}\0{}", if c { "C" } else { "" }, if posix { "P" } else { "" }, tz.unwrap_or_default()))
+}
+
 pub fn env_applet_ctx(name: &str) -> Option<String> {
     if matches!(name, "date" | "touch") {
         std::env::var("TZ").ok()
@@ -231,24 +236,13 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
             None | Some("C") | Some("POSIX") | Some("C.UTF-8") | Some("C.utf8") => None,
             Some(s) => Some(s.to_string()),
         }
-    } else if name == "find" {
-        let c = text::is_c_locale_env();
-        let tz = std::env::var("TZ").ok();
-        match (c, tz) {
-            (false, None) => None,
-            (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
-        }
+    } else if matches!(name, "find" | "ls") {
+        let p = name == "ls" && std::env::var_os("POSIXLY_CORRECT").is_some();
+        listing_ctx(text::is_c_locale_env(), p, std::env::var("TZ").ok())
     } else if name == "cut" {
         text::byte_offsets_locale(env_locale_cat("LC_CTYPE").as_deref()).then(|| "C".into())
-    } else if matches!(name, "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp") && text::is_c_locale_env() {
+    } else if matches!(name, "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" | "diff") && text::is_c_locale_env() {
         Some("C".to_string())
-    } else if name == "ls" {
-        let p = std::env::var_os("POSIXLY_CORRECT").is_some();
-        let tz = std::env::var("TZ").ok();
-        match (p, tz) {
-            (false, None) => None,
-            (p, tz) => Some(format!("{}\0{}", if p { "P" } else { "" }, tz.unwrap_or_default())),
-        }
     } else if matches!(name, "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())
     } else if name == "nproc" {

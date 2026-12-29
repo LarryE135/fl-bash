@@ -2287,7 +2287,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
     if mem.is_some() && (o.recursive || !(files.is_empty() || (files.len() == 1 && is_dev_stdin(&files[0])))) {
         return i32::MIN;
     }
-    if o.max == Some(0) && !o.list_non { return 1; }
+    if !o.list_non && (o.max == Some(0) || (patterns.is_empty() && !o.invert)) { return 1; }
     if o.invert && !o.line && !o.word && !o.list_non && patterns.len() == 1 && patterns[0].is_empty() {
         return 1;
     }
@@ -3180,7 +3180,7 @@ fn scan_regular_file(
                         if o.list
                             && re.exact_lit
                             && !re.word
-                            && !re.line_match
+                            && !o.line
                             && !o.only
                             && !o.quiet
                             && o.max.is_none()
@@ -3301,9 +3301,9 @@ impl StreamState {
         } else {
             re.is_match_ascii(line, ascii_hint) != o.invert
         };
-        // -m with -A emits only non-selected trailing records, never the next match.
-        if self.stop_at.is_some() && is_match { return Ok(LineAct::Break); }
-        if is_match {
+        // After -m, even a matching record is just trailing context. Keep
+        // stop_at at the last selected line for the stdin seek-back.
+        if is_match && self.stop_at.is_none() {
             self.count += 1;
             if o.quiet {
                 return Ok(LineAct::Return(true));

@@ -1070,18 +1070,22 @@ fn upstream_and_downstream_compat_regressions() {
     let (o, _, rc) = run_with_err("wc < wc_in.txt", &td);
     assert_eq!((rc, String::from_utf8_lossy(&o).to_string()), (0, "2 3 6\n".to_string()));
 
-    // FB-03 & downstream find: unsupported predicates must fail (never True), -ok respects stdin EOF, -printf validates
+    // FB-03 & downstream find: unsupported or invalid predicates must fail (never True).
     std::fs::create_dir_all(td.join("fdir/sub")).unwrap();
     std::fs::write(td.join("fdir/keep.txt"), "hi").unwrap();
     std::fs::write(td.join("fdir/sub/inner.txt"), "yo").unwrap();
     for pred in [
         "-user root", "-group root", "-uid 0", "-gid 0",
-        "-links 1", "-inum 1", "-fstype ext4", "-ls", "-fprint out.txt",
+        "-links invalid", "-inum 1", "-fstype ext4", "-ls", "-fprint out.txt",
     ] {
         let (_, _, rc) = run_with_err(&format!("find fdir {} -delete", pred), &td);
         assert_ne!(rc, 0, "find {} must fail instead of acting as True", pred);
         assert!(td.join("fdir/keep.txt").exists(), "find {} -delete must not delete files!", pred);
     }
+    // A valid link-count predicate must also guard the action when false.
+    let (o, _, rc) = run_with_err("find fdir -type f -links +1 -delete", &td);
+    assert_eq!((rc, o), (0, vec![]));
+    assert!(td.join("fdir/keep.txt").exists() && td.join("fdir/sub/inner.txt").exists());
     // find -xdev / -mount works cleanly on single filesystem
     let (o, _, rc) = run_with_err("find fdir -xdev -type f", &td);
     assert_eq!(rc, 0);

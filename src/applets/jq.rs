@@ -723,24 +723,23 @@ impl<'a> ObjProjPlan<'a> {
     }
 }
 
-struct StrInterpPlan<'a> {
+// Resolve repeated keys once for interpolated strings and projected CSV/TSV rows.
+struct FieldPlan<'a> {
     uniq_keys: [&'a [u8]; 16],
     nuniq: usize,
     key_mask: u64,
     part_slot: [u8; 32],
 }
 
-impl<'a> StrInterpPlan<'a> {
-    fn build(iparts: &[FastInterpPart<'a>]) -> Option<Self> {
-        if iparts.len() > 32 {
-            return None;
-        }
+impl<'a> FieldPlan<'a> {
+    fn build(parts: impl Iterator<Item = Option<&'a str>>) -> Option<Self> {
         let mut uniq_keys: [&'a [u8]; 16] = [b""; 16];
         let mut nuniq = 0usize;
         let mut key_mask = 0u64;
         let mut part_slot: [u8; 32] = [0; 32];
-        for (pi, part) in iparts.iter().enumerate() {
-            if let FastInterpPart::Field(fk) = part {
+        for (pi, part) in parts.enumerate() {
+            if pi >= part_slot.len() { return None; }
+            if let Some(fk) = part {
                 let kb = fk.as_bytes();
                 let pos = if let Some(p) = uniq_keys[..nuniq].iter().position(|&k| k == kb) {
                     p
@@ -1521,6 +1520,9 @@ impl<'a> Parser<'a> {
                 && self.is_token_end(i)
                 && sig <= 15
                 && fdig <= 15
+                // Preserve the source decimal when fmt_num would emit a
+                // computed-number exponent instead of jq's literal spelling.
+                && (acc != 0 || !s[f0..i].starts_with(b"0000"))
                 && (ndig == 1 || s[d0] != b'0')
                 && s[i - 1] != b'0'
             {
@@ -2360,35 +2362,23 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn extract_row_fmt_raw(
         &mut self,
-        fields: &[&str],
+        plan: &FieldPlan<'_>,
+        field_count: usize,
         is_csv: bool,
         pred: Option<&FastRawPred<'_>>,
         out: &mut String,
     ) -> Result<PatchOutcome, String> {
         let start_i = self.i;
-        let mut uniq_keys: [&[u8]; 16] = [b""; 16];
-        let mut nuniq = 0usize;
-        let mut key_mask = 0u64;
-        let mut field_slot: [usize; 16] = [0; 16];
-        for (fi, &fk) in fields.iter().enumerate() {
-            let kb = fk.as_bytes();
-            let pos = if let Some(p) = uniq_keys[..nuniq].iter().position(|&k| k == kb) {
-                p
-            } else {
-                let p = nuniq;
-                uniq_keys[p] = kb;
-                key_mask |= fast_key_bit(kb);
-                nuniq += 1;
-                p
-            };
-            field_slot[fi] = pos;
-        }
+        let uniq_keys = &plan.uniq_keys[..plan.nuniq];
+        let key_mask = plan.key_mask;
         enum RowSlot {
             Empty,
-            RawNumOrBool(usize, usize),
-            RawStr(usize, usize),
+            Raw(usize, usize),
             Val(J),
         }
+        // Unescaped JSON strings already include both CSV quotes. TSV
+        // needs only their contents. Escaped fields still use row_string.
+        let trim = usize::from(!is_csv);
         let mut slots: [RowSlot; 16] = std::array::from_fn(|_| RowSlot::Empty);
         let mut atom_states: [Option<bool>; 4] = [None; 4];
         let mut rejected = false;
@@ -2426,7 +2416,7 @@ impl<'a> Parser<'a> {
                         self.i = j + 1;
                         let kb = &s[ks..j];
                         if !rejected && (key_mask & fast_key_bit(kb)) != 0 {
-                            break uniq_keys[..nuniq].iter().position(|&k| k == kb);
+                            break uniq_keys.iter().position(|&k| k == kb);
                         }
                         break None;
                     }
@@ -2438,7 +2428,7 @@ impl<'a> Parser<'a> {
                         escaped_key = true;
                         let kst = self.string()?;
                         let kb = kst.as_bytes();
-                        break uniq_keys[..nuniq].iter().position(|&k| k == kb);
+                        break uniq_keys.iter().position(|&k| k == kb);
                     }
                     if b < 0x20 {
                         return self.err("Invalid string: control characters from U+0000 through U+001F must be escaped");
@@ -2477,16 +2467,16 @@ impl<'a> Parser<'a> {
                                         return Ok(PatchOutcome::Fallback);
                                     }
                                     Some(b'"') if self.valid_utf8 && is_canon => {
-                                        slots[ki] = RowSlot::RawStr(vs + 1, ve - 1);
+                                        slots[ki] = RowSlot::Raw(vs + trim, ve - trim);
                                     }
                                     Some(b'n') => {
                                         slots[ki] = RowSlot::Empty;
                                     }
                                     Some(b't' | b'f') if self.valid_utf8 => {
-                                        slots[ki] = RowSlot::RawNumOrBool(vs, ve);
+                                        slots[ki] = RowSlot::Raw(vs, ve);
                                     }
                                     Some(b'0'..=b'9' | b'-') if self.valid_utf8 && is_canon => {
-                                        slots[ki] = RowSlot::RawNumOrBool(vs, ve);
+                                        slots[ki] = RowSlot::Raw(vs, ve);
                                     }
                                     _ => {
                                         self.i = vs;
@@ -2526,7 +2516,7 @@ impl<'a> Parser<'a> {
                                 }
                                 if plain && q < self.s.len() {
                                     self.i = q + 1;
-                                    slots[ki] = RowSlot::RawStr(vs + 1, q);
+                                    slots[ki] = RowSlot::Raw(vs + trim, q + 1 - trim);
                                 } else {
                                     slots[ki] = RowSlot::Val(self.value(2)?);
                                 }
@@ -2539,12 +2529,10 @@ impl<'a> Parser<'a> {
                                     slots[ki] = RowSlot::Empty;
                                 } else if matches!(first, Some(b't' | b'f'))
                                     || (sl.len() <= 15
-                                        && !sl.contains(&b'.')
-                                        && !sl.contains(&b'e')
-                                        && !sl.contains(&b'E')
+                                        && !sl.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'))
                                         && sl != b"-0")
                                 {
-                                    slots[ki] = RowSlot::RawNumOrBool(vs, ve);
+                                    slots[ki] = RowSlot::Raw(vs, ve);
                                 } else {
                                     self.i = vs;
                                     slots[ki] = RowSlot::Val(self.value(2)?);
@@ -2591,54 +2579,20 @@ impl<'a> Parser<'a> {
             }
         }
         let sep = if is_csv { ',' } else { '\t' };
-        for idx in 0..fields.len() {
+        for idx in 0..field_count {
             if idx > 0 {
                 out.push(sep);
             }
-            match &slots[field_slot[idx]] {
+            match &slots[plan.part_slot[idx] as usize] {
                 RowSlot::Empty => {}
-                RowSlot::RawNumOrBool(a, b) => {
+                RowSlot::Raw(a, b) => {
+                    // SAFETY: only validated UTF-8 tokens, sliced at ASCII delimiters.
                     out.push_str(unsafe { std::str::from_utf8_unchecked(&self.s[*a..*b]) });
-                }
-                RowSlot::RawStr(a, b) => {
-                    let st = unsafe { std::str::from_utf8_unchecked(&self.s[*a..*b]) };
-                    if is_csv {
-                        out.push('"');
-                        out.push_str(st);
-                        out.push('"');
-                    } else {
-                        out.push_str(st);
-                    }
                 }
                 RowSlot::Val(vr) => match vr {
                     J::Null => {}
                     J::Bool(_) | J::Num(..) => dump(out, vr, None, 0, false),
-                    J::Str(st) if is_csv => {
-                        out.push('"');
-                        if memchr::memchr(b'"', st.as_bytes()).is_none() {
-                            out.push_str(st);
-                        } else {
-                            for ch in st.chars() {
-                                if ch == '"' { out.push_str("\"\""); } else { out.push(ch); }
-                            }
-                        }
-                        out.push('"');
-                    }
-                    J::Str(st) => {
-                        if !st.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'\t' | b'\r' | b'\n')) {
-                            out.push_str(st);
-                        } else {
-                            for ch in st.chars() {
-                                match ch {
-                                    '\\' => out.push_str("\\\\"),
-                                    '\t' => out.push_str("\\t"),
-                                    '\r' => out.push_str("\\r"),
-                                    '\n' => out.push_str("\\n"),
-                                    _ => out.push(ch),
-                                }
-                            }
-                        }
-                    }
+                    J::Str(st) => row_string(out, st, is_csv),
                     J::Arr(_) | J::Obj(_) => unreachable!(),
                 },
             }
@@ -4267,7 +4221,7 @@ impl<'a> Parser<'a> {
     fn extract_str_interp_raw(
         &mut self,
         iparts: &[FastInterpPart<'_>],
-        plan: &StrInterpPlan<'_>,
+        plan: &FieldPlan<'_>,
         pred: Option<&FastRawPred<'_>>,
         out: &mut String,
     ) -> Result<PatchOutcome, String> {
@@ -12140,6 +12094,39 @@ fn eval_recurse(v: &J, depth: usize, out: &mut dyn FnMut(J) -> R) -> R {
     Ok(())
 }
 
+// Shared by the interpreter, projected rows and raw split plans. NUL
+// has a printable representation even with --raw-output.
+fn row_string(out: &mut String, st: &str, csv: bool) {
+    if csv {
+        out.push('"');
+        if memchr::memchr2(0, b'"', st.as_bytes()).is_none() {
+            out.push_str(st);
+        } else {
+            for ch in st.chars() {
+                match ch {
+                    '\0' => out.push_str("\\0"),
+                    '"' => out.push_str("\"\""),
+                    _ => out.push(ch),
+                }
+            }
+        }
+        out.push('"');
+    } else if !st.as_bytes().iter().any(|&b| matches!(b, 0 | b'\\' | b'\t' | b'\r' | b'\n')) {
+        out.push_str(st);
+    } else {
+        for ch in st.chars() {
+            match ch {
+                '\0' => out.push_str("\\0"),
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                _ => out.push(ch),
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
     let to_text = |val: &J| -> String {
@@ -12167,13 +12154,7 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
                     match item {
                         J::Null => {}
                         J::Bool(_) | J::Num(..) => dump(&mut b, item, None, 0, false),
-                        J::Str(st) => {
-                            b.push('"');
-                            for ch in st.chars() {
-                                if ch == '"' { b.push_str("\"\""); } else { b.push(ch); }
-                            }
-                            b.push('"');
-                        }
+                        J::Str(st) => row_string(&mut b, st, true),
                         other => {
                             return Err(format!("{} ({}) is not valid in a csv row", other.kind(), short(other)).into());
                         }
@@ -12191,17 +12172,7 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
                     match item {
                         J::Null => {}
                         J::Bool(_) | J::Num(..) => dump(&mut b, item, None, 0, false),
-                        J::Str(st) => {
-                            for ch in st.chars() {
-                                match ch {
-                                    '\\' => b.push_str("\\\\"),
-                                    '\t' => b.push_str("\\t"),
-                                    '\r' => b.push_str("\\r"),
-                                    '\n' => b.push_str("\\n"),
-                                    _ => b.push(ch),
-                                }
-                            }
-                        }
+                        J::Str(st) => row_string(&mut b, st, false),
                         other => {
                             return Err(format!("{} ({}) is not valid in a tsv row", other.kind(), short(other)).into());
                         }
@@ -12219,7 +12190,11 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
                     J::Str(st) => {
                         b.push('\'');
                         for ch in st.chars() {
-                            if ch == '\'' { b.push_str("'\\''"); } else { b.push(ch); }
+                            match ch {
+                                '\0' => b.push_str("\\0"),
+                                '\'' => b.push_str("'\\''"),
+                                _ => b.push(ch),
+                            }
                         }
                         b.push('\'');
                     }
@@ -13994,9 +13969,14 @@ fn run_core(
         FastProg::ObjProj(Some(_), fields) if fast_eq_pred.is_some() => ObjProjPlan::build(fields),
         _ => None,
     };
-    let str_interp_plan: Option<StrInterpPlan<'_>> = match &fast_prog {
-        FastProg::StrInterp(None, iparts) => StrInterpPlan::build(iparts),
-        FastProg::StrInterp(Some(_), iparts) if fast_eq_pred.is_some() => StrInterpPlan::build(iparts),
+    let field_plan: Option<FieldPlan<'_>> = match &fast_prog {
+        FastProg::StrInterp(pred, iparts) if pred.is_none() || fast_eq_pred.is_some() =>
+            FieldPlan::build(iparts.iter().map(|part| match part {
+                FastInterpPart::Field(fk) => Some(*fk),
+                FastInterpPart::Lit(_) => None,
+            })),
+        FastProg::RowFmt(pred, fields, _) if o.raw && (pred.is_none() || fast_eq_pred.is_some()) =>
+            FieldPlan::build(fields.iter().copied().map(Some)),
         _ => None,
     };
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15346,32 +15326,7 @@ fn run_core(
                                 match vr {
                                     J::Null => {}
                                     J::Bool(_) | J::Num(..) => dump(dst, vr, None, 0, false),
-                                    J::Str(st) if is_csv => {
-                                        dst.push('"');
-                                        if memchr::memchr(b'"', st.as_bytes()).is_none() {
-                                            dst.push_str(st);
-                                        } else {
-                                            for ch in st.chars() {
-                                                if ch == '"' { dst.push_str("\"\""); } else { dst.push(ch); }
-                                            }
-                                        }
-                                        dst.push('"');
-                                    }
-                                    J::Str(st) => {
-                                        if !st.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'\t' | b'\r' | b'\n')) {
-                                            dst.push_str(st);
-                                        } else {
-                                            for ch in st.chars() {
-                                                match ch {
-                                                    '\\' => dst.push_str("\\\\"),
-                                                    '\t' => dst.push_str("\\t"),
-                                                    '\r' => dst.push_str("\\r"),
-                                                    '\n' => dst.push_str("\\n"),
-                                                    _ => dst.push(ch),
-                                                }
-                                            }
-                                        }
-                                    }
+                                    J::Str(st) => row_string(dst, st, is_csv),
                                     _ => unreachable!(),
                                 }
                             }
@@ -15545,8 +15500,9 @@ fn run_core(
                 }
             };
             if o.raw_input {
-                for line in String::from_utf8_lossy(data).split('\n') {
-                    let line = line.strip_suffix('\r').unwrap_or(line);
+                let strip_cr = cfg!(windows) && !is_dev_stdin(f);
+                for line in String::from_utf8_lossy(data).split_terminator('\n') {
+                    let line = if strip_cr { line.strip_suffix('\r').unwrap_or(line) } else { line };
                     q.push_back(J::Str(line.into()));
                 }
             } else {
@@ -15775,6 +15731,7 @@ fn run_core(
             };
             let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', data).count());
             if o.raw_input {
+                let strip_cr = cfg!(windows) && !is_dev_stdin(f);
                 let text = String::from_utf8_lossy(data);
                 if o.slurp {
                     all.push(J::Str(text.as_ref().into()));
@@ -15793,7 +15750,7 @@ fn run_core(
                     let mut pos = 0usize;
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
-                        let line_end = if end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+                        let line_end = if strip_cr && end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
                         let lb = &bytes[pos..line_end];
                         let n_parts: usize;
                         if plan.needs_all {
@@ -15948,32 +15905,7 @@ fn run_core(
                                         RawSplitVal::Lit(j) => match j {
                                             J::Null => {}
                                             J::Bool(_) | J::Num(..) => dump(&mut out, j, None, 0, false),
-                                            J::Str(st) if is_csv => {
-                                                out.push('"');
-                                                if memchr::memchr(b'"', st.as_bytes()).is_none() {
-                                                    out.push_str(st);
-                                                } else {
-                                                    for ch in st.chars() {
-                                                        if ch == '"' { out.push_str("\"\""); } else { out.push(ch); }
-                                                    }
-                                                }
-                                                out.push('"');
-                                            }
-                                            J::Str(st) => {
-                                                if !st.as_bytes().iter().any(|&c| matches!(c, b'\\' | b'\t' | b'\r' | b'\n')) {
-                                                    out.push_str(st);
-                                                } else {
-                                                    for ch in st.chars() {
-                                                        match ch {
-                                                            '\\' => out.push_str("\\\\"),
-                                                            '\t' => out.push_str("\\t"),
-                                                            '\r' => out.push_str("\\r"),
-                                                            '\n' => out.push_str("\\n"),
-                                                            _ => out.push(ch),
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            J::Str(st) => row_string(&mut out, st, is_csv),
                                             J::Arr(_) | J::Obj(_) => unreachable!(),
                                         },
                                         RawSplitVal::Field(idx) => {
@@ -15985,29 +15917,7 @@ fn run_core(
                                             if resolved >= 0 && (resolved as usize) < n_parts {
                                                 let (a, b) = spans[resolved as usize];
                                                 let part = &s[a..b];
-                                                if is_csv {
-                                                    out.push('"');
-                                                    if memchr::memchr(b'"', part.as_bytes()).is_none() {
-                                                        out.push_str(part);
-                                                    } else {
-                                                        for ch in part.chars() {
-                                                            if ch == '"' { out.push_str("\"\""); } else { out.push(ch); }
-                                                        }
-                                                    }
-                                                    out.push('"');
-                                                } else if !part.as_bytes().iter().any(|&c| matches!(c, b'\\' | b'\t' | b'\r' | b'\n')) {
-                                                    out.push_str(part);
-                                                } else {
-                                                    for ch in part.chars() {
-                                                        match ch {
-                                                            '\\' => out.push_str("\\\\"),
-                                                            '\t' => out.push_str("\\t"),
-                                                            '\r' => out.push_str("\\r"),
-                                                            '\n' => out.push_str("\\n"),
-                                                            _ => out.push(ch),
-                                                        }
-                                                    }
-                                                }
+                                                row_string(&mut out, part, is_csv);
                                             }
                                         }
                                         RawSplitVal::FieldToNum(idx) => {
@@ -16051,7 +15961,7 @@ fn run_core(
                     let bytes = s.as_bytes();
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
-                        let line_end = if end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+                        let line_end = if strip_cr && end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
                         let v = J::Str(s[pos..line_end].into());
                         if !run_one(v, &loc_fn, &mut out, RunMode::Normal).0 {
                             broken = true;
@@ -17409,8 +17319,8 @@ fn run_core(
                         if o.raw {
                             if let FastProg::RowFmt(pred_opt, ref rfields, is_csv) = fast_prog {
                                 let pr = if pred_opt.is_some() { fast_eq_pred.as_ref() } else { None };
-                                if pred_opt.is_none() || pr.is_some() {
-                                    match p.extract_row_fmt_raw(rfields, is_csv, pr, &mut out) {
+                                if let Some(plan) = &field_plan {
+                                    match p.extract_row_fmt_raw(plan, rfields.len(), is_csv, pr, &mut out) {
                                         Ok(PatchOutcome::Done) => {
                                             if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
                                                 broken = true;
@@ -17437,7 +17347,7 @@ fn run_core(
                                 }
                             } else if p.valid_utf8 {
                                 if let (FastProg::StrInterp(pred_opt, ref iparts), Some(ref plan)) =
-                                    (&fast_prog, &str_interp_plan)
+                                    (&fast_prog, &field_plan)
                                 {
                                     let pr = if pred_opt.is_some() { fast_eq_pred.as_ref() } else { None };
                                     if pred_opt.is_none() || pr.is_some() {

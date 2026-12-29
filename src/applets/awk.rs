@@ -4390,6 +4390,9 @@ struct AwkInput {
     rd: AwkRd,
     pending: String,
     pos: usize,
+    // When RS matches empty strings, gawk can consume less than the
+    // distance searched. Reuse that search instead of rescanning the prefix.
+    rs_gap: Option<(Rc<AwkRegex>, usize, usize)>,
     eof: bool,
 }
 
@@ -4399,6 +4402,7 @@ impl AwkInput {
             rd: AwkRd::File(std::io::BufReader::with_capacity(cap, AwkFile(f))),
             pending: String::new(),
             pos: 0,
+            rs_gap: None,
             eof: false,
         }
     }
@@ -4407,6 +4411,7 @@ impl AwkInput {
             rd: AwkRd::Mem(std::io::Cursor::new(bytes)),
             pending: String::new(),
             pos: 0,
+            rs_gap: None,
             eof: false,
         }
     }
@@ -8925,7 +8930,7 @@ impl<'a> Interp<'a> {
                 let inp = match &mut self.ins[idx].1 {
                     InStream::File(r) | InStream::Cmd(_, r) => r,
                 };
-                match read_record_stream(inp, &rs, rs_re.as_deref()) {
+                match read_record_stream(inp, &rs, rs_re.as_ref()) {
                     Err(e) => return self.getline_error(e),
                     Ok(Some((rec, rt))) => {
                         self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
@@ -10707,7 +10712,7 @@ impl<'a> Interp<'a> {
                 None
             };
             let inp = self.cur.as_mut().unwrap();
-            match read_record_stream(inp, &rs, rs_re.as_deref()) {
+            match read_record_stream(inp, &rs, rs_re.as_ref()) {
                 Ok(Some((r, rt))) => {
                     self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
                     return Ok(MainRecord::Row(r));
@@ -15405,7 +15410,8 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
     crate::shell::encode_raw_vec(buf)
 }
 
-fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&AwkRegex>) -> std::io::Result<Option<(String, String)>> {
+fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Rc<AwkRegex>>) -> std::io::Result<Option<(String, String)>> {
+    let gap = inp.rs_gap.take();
     // Drain any buffered remainder from an earlier regex-RS read first if RS changed mid-stream.
     if inp.pos < inp.pending.len() && rs.len() <= 1 {
         let slice = &inp.pending[inp.pos..];
@@ -15507,13 +15513,27 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&AwkRegex>) ->
     // Search in the original string so ^ only matches at the file start.
     let s = &inp.pending;
     if inp.pos == s.len() { return Ok(None); }
-    let mut search = inp.pos;
+    let (start, mut search) = match gap {
+        Some((prev, start, search)) if Rc::ptr_eq(&prev, re) => (start, search),
+        _ => (inp.pos, inp.pos),
+    };
     while search < s.len() {
         let Some((ms, me)) = re.find_at_posix(s, search) else { break; };
         if ms < me {
-            let first = s[inp.pos..ms].to_string();
-            inp.pos = me;
-            return Ok(Some((first, s[ms..me].to_string())));
+            // gawk measures record length from the retry position after
+            // a zero-width match, but advances from the record start.
+            let end = start + (me - search);
+            inp.pos = s.floor_char_boundary(end);
+            if end < search || end != inp.pos {
+                inp.rs_gap = Some((Rc::clone(re), end, search.max(s.ceil_char_boundary(end))));
+            }
+            let record = &s[search..ms];
+            // At EOF gawk takes RT from the unadvanced buffer for a
+            // one-byte retry. Preserve even a partial UTF-8 sequence.
+            let rt = if me == s.len() && ms == search && search == start + 1 {
+                crate::shell::encode_raw_bytes(&s.as_bytes()[start..end])
+            } else { s[ms..me].to_string() };
+            return Ok(Some((record.to_string(), rt)));
         }
         if me == s.len() { break; }
         search = next_char_boundary(s, me);

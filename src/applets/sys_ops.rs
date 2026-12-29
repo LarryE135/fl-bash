@@ -899,6 +899,22 @@ fn tokenize_date_spec(spec: &str) -> Vec<String> {
     out
 }
 
+// Normalize the fraction to 0..1e9, including negative instants.
+fn decimal_seconds(token: &str) -> Option<(i64, u32)> {
+    let Some((whole, frac)) = token.split_once(['.', ',']) else { return Some((token.parse().ok()?, 0)); };
+    let sec: i64 = if whole == "-" { 0 } else { whole.parse().ok()? };
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let mut ns = 0;
+    for n in 0..9 {
+        ns = ns * 10 + u32::from(frac.as_bytes().get(n).copied().unwrap_or(b'0') - b'0');
+    }
+    if whole.starts_with('-') {
+        ns += u32::from(frac.as_bytes().get(9..).is_some_and(|tail| tail.iter().any(|&b| b != b'0')));
+        if ns != 0 { return Some((sec.checked_sub(1)?, 1_000_000_000 - ns)); }
+    }
+    Some((sec, ns))
+}
+
 /// Parse common `date -d` / `touch -d` specifications -> (unix_secs, nanos).
 /// Uses calendar-accurate month/year arithmetic (overflowing day like GNU `mktime`) and rejects
 /// unrecognized trailing words instead of silently ignoring them.
@@ -935,28 +951,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
 
     let bad_date = || format!("invalid date '{}'", spec);
     if let Some(rest) = s.strip_prefix('@') {
-        if let Some((sec_s, frac_s)) = rest.split_once('.').or_else(|| rest.split_once(',')) {
-            let is_neg = sec_s.starts_with('-');
-            let sec: i64 = if sec_s == "-" && !frac_s.is_empty() {
-                0
-            } else {
-                sec_s.parse().map_err(|_| bad_date())?
-            };
-            if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad_date());
-            }
-            let mut f = frac_s.chars().take(9).collect::<String>();
-            while f.len() < 9 { f.push('0'); }
-            let ns: u32 = f.parse().unwrap_or(0);
-            let extra_nz = frac_s.len() > 9 && frac_s.as_bytes()[9..].iter().any(|&b| b != b'0');
-            if is_neg && (ns > 0 || extra_nz) {
-                let adj_ns = ns + u32::from(extra_nz);
-                return Ok((sec - 1, 1_000_000_000 - adj_ns));
-            }
-            return Ok((sec, ns));
-        }
-        let sec: i64 = rest.parse().map_err(|_| bad_date())?;
-        return Ok((sec, 0));
+        return decimal_seconds(rest).ok_or_else(bad_date);
     }
 
     let toks = tokenize_date_spec(s);
@@ -1157,16 +1152,24 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         } else {
             (1i64, idx)
         };
-        if let Ok(raw_n) = toks[num_idx].parse::<i64>() {
-            if num_idx + 1 < toks.len() {
-                let mut n = sign * raw_n;
-                let unit_tok = &toks[num_idx + 1];
-                let mut consumed = num_idx + 2;
-                if consumed < toks.len() && toks[consumed].eq_ignore_ascii_case("ago") {
-                    n = -n;
-                    consumed += 1;
-                }
-                if apply_unit(n, unit_tok, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
+        if let Some(unit) = toks.get(num_idx + 1) {
+            let mut consumed = num_idx + 2;
+            let ago = toks.get(consumed).is_some_and(|t| t.eq_ignore_ascii_case("ago"));
+            let sign = if ago { -sign } else { sign };
+            consumed += usize::from(ago);
+            let token = &toks[num_idx];
+            if matches!(unit.to_ascii_lowercase().as_str(), "sec" | "secs" | "second" | "seconds") {
+                let (whole, frac) = decimal_seconds(token).ok_or_else(bad_date)?;
+                let nanos = i64::from(ns) + sign * i64::from(frac);
+                ns = nanos.rem_euclid(1_000_000_000) as u32;
+                add_secs = whole.checked_mul(sign)
+                    .and_then(|n| n.checked_add(nanos.div_euclid(1_000_000_000)))
+                    .and_then(|n| add_secs.checked_add(n)).ok_or_else(bad_date)?;
+                idx = consumed;
+                continue;
+            }
+            if let Some(n) = token.parse::<i64>().ok().and_then(|v| v.checked_mul(sign)) {
+                if apply_unit(n, unit, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
                     idx = consumed;
                     continue;
                 }
@@ -1231,7 +1234,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     } else {
         resolve_wall(base_wall).ok_or_else(bad_date)?
     };
-    Ok((base_epoch + add_secs, ns))
+    Ok((base_epoch.checked_add(add_secs).ok_or_else(bad_date)?, ns))
 }
 
 #[inline(never)]

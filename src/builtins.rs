@@ -428,10 +428,9 @@ fn pushd_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 return 1;
             };
             full.rotate_left(idx);
+            // Bash commits the rotation even if cd into the new top fails.
+            sh.rare.get_or_insert_with(Default::default).dir_stack = full[1..].iter().rev().cloned().collect();
             if no_cd {
-                // Keep cwd as slot 0; store rotated slots 1.. in dir_stack (reversed), no output (matches Bash).
-                let new_stack: Vec<PathBuf> = full[1..].iter().rev().cloned().collect();
-                sh.rare.get_or_insert_with(Default::default).dir_stack = new_stack;
                 return 0;
             }
             let target_str = path::to_posix(&full[0]);
@@ -439,8 +438,6 @@ fn pushd_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             if st != 0 {
                 return st;
             }
-            let new_stack: Vec<PathBuf> = full[1..].iter().rev().cloned().collect();
-            sh.rare.get_or_insert_with(Default::default).dir_stack = new_stack;
             print_dirs(sh, io);
             return 0;
         }
@@ -2199,7 +2196,7 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
     }
     let mut o = String::new();
     for c in s.chars() {
-        if plain(c) {
+        if plain(c) || (c == '#' && !o.is_empty()) {
             o.push(c);
         } else {
             o.push('\\');
@@ -5215,6 +5212,7 @@ fn read_full(mut f: &std::fs::File, out: &mut Vec<u8>, n: usize) {
 
 struct ByteSrc<'a> {
     fd: Option<&'a crate::shell::Fd>,
+    read_error: Option<std::io::Error>,
     kind: SrcKind,
     buf: Vec<u8>,
     pos: usize,
@@ -5274,7 +5272,7 @@ impl<'a> ByteSrc<'a> {
             }
         }
         let taken = if kind == SrcKind::Pipe && base > start { buf[start..base].to_vec() } else { vec![] };
-        ByteSrc { fd: a, kind, buf, pos: start, base, taken, desync: false, next_w, gens, scratch: vec![], excl, has_nul, rstart: start }
+        ByteSrc { fd: a, read_error: None, kind, buf, pos: start, base, taken, desync: false, next_w, gens, scratch: vec![], excl, has_nul, rstart: start }
     }
 
     fn force_bytes(&mut self) {
@@ -5347,7 +5345,7 @@ impl<'a> ByteSrc<'a> {
                         Ok(0) => return None,
                         Ok(_) => return Some(b[0]),
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return None,
+                        Err(e) => { self.read_error = Some(e); return None; }
                     }
                 }
             }
@@ -5386,7 +5384,7 @@ impl<'a> ByteSrc<'a> {
                                 Ok(0) => return None,
                                 Ok(_) => break,
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(_) => return None,
+                                Err(e) => { self.read_error = Some(e); return None; }
                             }
                         }
                         if self.kind == SrcKind::Pipe {
@@ -5404,8 +5402,11 @@ impl<'a> ByteSrc<'a> {
                 let mut f = f;
                 // the OS offset must be at the end of what we have before reading on
                 let ahead = self.buf.len() as i64 - self.base as i64;
-                if ahead != 0 && std::io::Seek::seek(&mut f, std::io::SeekFrom::Current(ahead)).is_err() {
-                    return None;
+                if ahead != 0 {
+                    if let Err(e) = std::io::Seek::seek(&mut f, std::io::SeekFrom::Current(ahead)) {
+                        self.read_error = Some(e);
+                        return None;
+                    }
                 }
                 let w = self.next_w;
                 self.next_w = (w * 4).min(WIN_MAX);
@@ -5428,7 +5429,15 @@ impl<'a> ByteSrc<'a> {
                             return Some(self.buf[0]);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
+                        // A lock beyond the requested record can reject an entire
+                        // speculative Windows read. Narrow it before reporting failure.
+                        #[cfg(windows)]
+                        Err(e) if e.raw_os_error() == Some(33) && self.buf.len() > 1 => {
+                            self.buf.truncate(self.buf.len() / 2);
+                            self.next_w = self.buf.len();
+                        }
+                        Err(e) => {
+                            self.read_error = Some(e);
                             self.buf.clear();
                             return None;
                         }
@@ -6875,13 +6884,18 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         // Bash stores C strings: a NUL truncates the value, not the input record.
         crate::shell::encode_raw_bytes(rec.split(|&b| b == 0).next().unwrap_or_default())
     };
+    fn read_failure(sh: &Shell, io: &Io, e: std::io::Error) -> R<i32> {
+        sh.errf(io, format_args!("mapfile: read error: {}", crate::shell::io_err_text(&e)));
+        Ok(1)
+    }
     let mut items = Vec::new();
     if count == 0 && callback.is_none() {
         // No other consumer can run before EOF. Split borrowed slices rather
         // than growing a temporary byte vector for every record.
         if let Some(f) = io.get_fd(fd) {
+            settle_read_window();
             let mut data = take_pushback(f);
-            let _ = (&**f).read_to_end(&mut data);
+            if let Err(e) = (&**f).read_to_end(&mut data) { return read_failure(sh, io, e); }
             if !data.is_empty() {
                 // Fast SIMD path: valid UTF-8 with no NUL bytes and no 0xF4 (the common text-file case).
                 // Avoids byte-by-byte split_inclusive + per-line NUL scan + per-line UTF-8 validation.
@@ -6923,6 +6937,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         while n < count {
             buf.clear();
             let (ended, _) = src.read_raw_until(delim, &mut buf, false);
+            if src.read_error.is_some() { break; }
             if ended { buf.push(delim); }
             if buf.is_empty() { break; }
             if skip > 0 { skip -= 1; continue; }
@@ -6930,6 +6945,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
             n += 1;
         }
         src.finish();
+        if let Some(e) = src.read_error { return read_failure(sh, io, e); }
     } else {
         // A callback may read from this very descriptor. Commit one record
         // before evaluating it, and publish previous elements immediately.
@@ -6937,7 +6953,11 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         let mut n = 0;
         let mut buf = Vec::new();
         while count == 0 || n < count {
-            if !read_record(io, fd, delim, &mut buf) { break; }
+            match read_record(io, fd, delim, &mut buf) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return read_failure(sh, io, e),
+            }
             if skip > 0 { skip -= 1; continue; }
             let line = value(&buf);
             let i = (origin.unwrap_or(0) as u32).wrapping_add(n as u32) as usize;
@@ -6997,7 +7017,7 @@ fn mapfile(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
 
 /// Read exactly one record (including its delimiter) without stealing the
 /// next command's bytes. Reuse the raw read scanner and the caller's buffer.
-fn read_record(io: &Io, fd: usize, delim: u8, buf: &mut Vec<u8>) -> bool {
+fn read_record(io: &Io, fd: usize, delim: u8, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     let mut attempt = 0;
     loop {
         buf.clear();
@@ -7005,8 +7025,9 @@ fn read_record(io: &Io, fd: usize, delim: u8, buf: &mut Vec<u8>) -> bool {
         if attempt >= 2 { src.force_bytes(); }
         let (ended, _) = src.read_raw_until(delim, buf, false);
         if src.finish() {
+            if let Some(e) = src.read_error { return Err(e); }
             if ended { buf.push(delim); }
-            return !buf.is_empty();
+            return Ok(!buf.is_empty());
         }
         attempt += 1;
     }

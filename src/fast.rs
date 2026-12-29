@@ -186,7 +186,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
             Some(crate::applets::grep::run(a, io, cwd.to_path_buf(), tz == Some("C")))
         }
         "awk" | "gawk" if !awk_needs_shell_env(args) => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
-        "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf())),
+        "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "jq" if !jq_needs_shell_env(args) => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
         "cygpath" => Some(crate::path::cygpath(args, io)),
         "md5sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Md5, args.to_vec(), io, cwd.to_path_buf())),
@@ -267,25 +267,13 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
                 Some(s) => Some(s.to_string()),
             }
         }
-        "find" => {
-            let c = sh.is_c_locale(temps);
-            let tz = sh.get_exported("TZ", temps);
-            match (c, tz) {
-                (false, None) => None,
-                (c, tz) => Some(format!("{}\0{}", if c { "C" } else { "" }, tz.unwrap_or_default())),
-            }
+        "find" | "ls" => {
+            let p = name == "ls" && (temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some());
+            crate::applets::listing_ctx(sh.is_c_locale(temps), p, sh.get_exported("TZ", temps))
         }
         "cut" => text::byte_offsets_locale(shell_locale_cat(sh, "LC_CTYPE", temps).as_deref()).then(|| "C".into()),
-        "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" => {
+        "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" | "diff" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
-        }
-        "ls" => {
-            let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
-            let tz = sh.get_exported("TZ", temps);
-            match (posix, tz) {
-                (false, None) => None,
-                (p, t) => Some(format!("{}\0{}", if p { "P" } else { "" }, t.unwrap_or_default())),
-            }
         }
         "basename" | "dirname" => {
             let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();

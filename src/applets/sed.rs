@@ -3696,11 +3696,16 @@ struct ExecState<'a> {
 }
 
 impl<'a> ExecState<'a> {
-    fn write_line(&mut self, s: &[u8], add_sep: bool) -> std::io::Result<()> {
+    fn finish_line(&mut self) -> std::io::Result<()> {
         if self.unterminated_out {
             self.out.write_all(&[self.sep])?;
             self.unterminated_out = false;
         }
+        Ok(())
+    }
+
+    fn write_line(&mut self, s: &[u8], add_sep: bool) -> std::io::Result<()> {
+        self.finish_line()?;
         self.out.write_all(s)?;
         if add_sep {
             self.out.write_all(&[self.sep])?;
@@ -3715,10 +3720,7 @@ impl<'a> ExecState<'a> {
         if self.appends.is_empty() {
             return Ok(());
         }
-        if self.unterminated_out {
-            self.out.write_all(&[self.sep]).map_err(sed_write_error)?;
-            self.unterminated_out = false;
-        }
+        self.finish_line().map_err(sed_write_error)?;
         for a in self.appends.drain(..) {
             match a {
                 PendingAppend::File(file) => copy_aux(file, &mut self.aux_buf, self.out)?,
@@ -4222,6 +4224,7 @@ fn run_stream_src<'a>(
                         st.write_line(&p, true).map_err(sed_write_error)?;
                     }
                     if print_pat {
+                        st.finish_line().map_err(sed_write_error)?;
                         st.flush_appends()?;
                     }
                     st.run.quit = true;
@@ -8513,17 +8516,17 @@ fn try_fast_range_print(
         _ => return None,
     };
     // Optional second command: `sed -n 'A,Bp;Cq'` / `sed -n 'A,Bp;CQ'` early-quit after range.
-    let quit_spec: Option<(usize, i32)> = if cmds.len() == 2 {
+    let quit_spec = if cmds.len() == 2 {
         let q = &cmds[1];
         if q.addr.negate || q.addr.end.is_some() {
             return None;
         }
-        let code = match q.action {
-            Action::Quit(code, _) => code,
+        let (code, print) = match q.action {
+            Action::Quit(code, print) => (code, print),
             _ => return None,
         };
         match q.addr.start {
-            Some(Addr::Line(ql)) if ql >= end_line => Some((ql, code)),
+            Some(Addr::Line(ql)) if ql >= end_line => Some((ql, code, print)),
             _ => return None,
         }
     } else {
@@ -8568,7 +8571,7 @@ fn try_fast_range_print(
                 Err(e) => return Some(Err(sed_read_error(e))),
             };
             if cur_line > end_line {
-                if let Some((qline, qcode)) = quit_spec {
+                if let Some((qline, qcode, _)) = quit_spec {
                     if cur_line >= qline {
                         quit_exit = Some(qcode);
                         break 'all_files;
@@ -8630,7 +8633,7 @@ fn try_fast_range_print(
             }
             if hit_end {
                 line_has_bytes = false;
-                if let Some((qline, qcode)) = quit_spec {
+                if let Some((qline, qcode, _)) = quit_spec {
                     if qline == end_line {
                         quit_exit = Some(qcode);
                         break 'all_files;
@@ -8661,7 +8664,7 @@ fn try_fast_range_print(
             if cur_line >= start_line && cur_line <= end_line {
                 unterminated_out = true;
             }
-            if let Some((qline, qcode)) = quit_spec {
+            if let Some((qline, qcode, _)) = quit_spec {
                 if cur_line >= qline {
                     quit_exit = Some(qcode);
                     break 'all_files;
@@ -8671,6 +8674,11 @@ fn try_fast_range_print(
         }
     }
 
+    // Like the interpreter, q finishes a pending line even under -n.
+    // Neither Q nor reaching EOF before the quit address does so.
+    if unterminated_out && quit_exit.is_some() && matches!(quit_spec, Some((_, _, true))) {
+        if let Err(e) = out.write_all(b"\n") { return Some(Err(sed_write_error(e))); }
+    }
     Some(match out.flush() {
         Ok(()) => Ok(if let Some(qc) = quit_exit {
             qc

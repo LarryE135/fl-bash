@@ -2345,7 +2345,7 @@ impl Shell {
             let result = if ao.rest.is_empty() && ao.first.cmds.len() == 1
                 && !ao.first.negate && ao.first.time.is_none()
             {
-                sub.run_command(&ao.first.cmds[0], &mut io2)
+                sub.run_child_command(&ao.first.cmds[0], &mut io2)
             } else {
                 sub.run_andor(&ao, &mut io2)
             };
@@ -2920,16 +2920,7 @@ impl Shell {
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
                 let _um = crate::umask::scope(sub.umask);
-                // A `( ... )` stage is already inside the pipeline subshell; do not double-increment BASH_SUBSHELL.
-                let r = if let Command::Compound(Compound::Subshell(p), redirs) = &*cmd {
-                    sub.paren_sub = true;
-                    match sub.apply_redirs_in_place(redirs, &mut io2, None) {
-                        Ok(()) => sub.run_program(p, &mut io2),
-                        Err(e) => sub.redir_errmsg(&io2, e),
-                    }
-                } else {
-                    sub.run_command(&cmd, &mut io2)
-                };
+                let r = sub.run_child_command(&cmd, &mut io2);
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
@@ -2965,6 +2956,35 @@ impl Shell {
             *statuses.last().unwrap_or(&0)
         };
         (st, statuses, last_flow)
+    }
+
+    // A pipeline stage or background job already owns its child shell.
+    fn run_child_command(&mut self, cmd: &Command, io: &mut Io) -> R<i32> {
+        if let Command::Compound(Compound::Subshell(p), redirs) = cmd {
+            self.paren_sub = true;
+            match self.apply_redirs_in_place(redirs, io, None) {
+                Ok(()) => self.run_paren_body(p, io),
+                Err(e) => self.redir_errmsg(io, e),
+            }
+        } else {
+            self.run_command(cmd, io)
+        }
+    }
+
+    fn run_paren_body(&mut self, p: &Program, io: &mut Io) -> R<i32> {
+        // Bash passes through the status of a sole nested (...) directly.
+        // Its commands can fire ERR, but there is no intervening list to fire it again.
+        if let [item] = p.items.as_slice() {
+            let ao = &item.cmd;
+            if !item.background && ao.rest.is_empty() && !ao.first.negate && ao.first.time.is_none() {
+                if let [cmd] = ao.first.cmds.as_slice() {
+                    if matches!(&**cmd, Command::Compound(Compound::Subshell(_), _)) {
+                        return self.run_command(cmd, io);
+                    }
+                }
+            }
+        }
+        self.run_program(p, io)
     }
 
     fn run_command(&mut self, cmd: &Command, io: &mut Io) -> R<i32> {
@@ -3032,7 +3052,7 @@ impl Shell {
                 let res = match sub.apply_redirs_in_place(redirs, &mut sub_io, None) {
                     Ok(()) => {
                         let _um = crate::umask::scope(sub.umask);
-                        let r = sub.run_program(p, &mut sub_io);
+                        let r = sub.run_paren_body(p, &mut sub_io);
                         let st = match r {
                             Ok(s) => s,
                             Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
@@ -3124,7 +3144,7 @@ impl Shell {
                 sub.paren_sub = true;
                 let mut sub_io = io.clone();
                 let _um = crate::umask::scope(sub.umask);
-                let r = sub.run_program(p, &mut sub_io);
+                let r = sub.run_paren_body(p, &mut sub_io);
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,

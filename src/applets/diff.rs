@@ -30,6 +30,7 @@ enum DiffStyle {
 }
 
 struct Opts {
+    c_locale: bool,
     style: DiffStyle,
     brief: bool,
     report_identical: bool,
@@ -56,8 +57,9 @@ struct Opts {
 }
 
 #[inline(never)]
-pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
+pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut o = Opts {
+        c_locale,
         style: DiffStyle::Normal,
         brief: false,
         report_identical: false,
@@ -570,6 +572,18 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     st
 }
 
+fn report(out: &mut Vec<u8>, o: &Opts, a: &str, b: &str, same: bool, binary: bool) {
+    let a = o.labels.first().map_or(a, String::as_str);
+    let b = o.labels.get(1).map_or(b, String::as_str);
+    if same {
+        let _ = writeln!(out, "Files {} and {} are identical", a, b);
+    } else if binary {
+        let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+    } else {
+        let _ = writeln!(out, "Files {} and {} differ", a, b);
+    }
+}
+
 fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>, top: bool) -> i32 {
     let pa = crate::path::resolve(cwd, a);
     let pb = crate::path::resolve(cwd, b);
@@ -595,7 +609,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     };
     if is_dev_stdin(&a) && is_dev_stdin(&b) {
         if o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, &a, &b, true, false);
         }
         return 0;
     }
@@ -621,9 +635,9 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
                     }
                 }
             }
-            let _ = writeln!(out, "Files {} and {} differ", a, b);
+            report(out, o, &a, &b, false, false);
         } else if rc == 0 && o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, &a, &b, true, false);
         }
         return rc;
     }
@@ -648,21 +662,21 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     };
     if ta == tb && !matches!(o.style, DiffStyle::SideBySide) {
         if o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, &a, &b, true, false);
         }
         return 0;
     }
     let is_bin = !o.text && (ta[..ta.len().min(8192)].contains(&0) || tb[..tb.len().min(8192)].contains(&0));
     if is_bin {
         if o.brief {
-            let _ = writeln!(out, "Files {} and {} differ", a, b);
+            report(out, o, &a, &b, false, false);
         } else {
-            let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+            report(out, o, &a, &b, false, true);
         }
         return 1;
     }
     if o.brief && !has_norm {
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, &a, &b, false, false);
         return 1;
     }
     let la = split_lines(&ta, o.strip_trailing_cr);
@@ -679,11 +693,11 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         };
         if same {
             if o.report_identical {
-                let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                report(out, o, &a, &b, true, false);
             }
             return 0;
         }
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, &a, &b, false, false);
         return 1;
     }
     let script = myers_linear(&ids_a, &ids_b, unique_cnt);
@@ -694,12 +708,12 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
             side_by_side(&script, &ignored, &la, &lb, o.width, false, o.left_column, out);
         }
         if o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, &a, &b, true, false);
         }
         return 0;
     }
     if o.brief {
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, &a, &b, false, false);
         return 1;
     }
     if !top {
@@ -939,12 +953,12 @@ fn diff_file_pair_disk(
     if o.brief && !has_norm {
         if let (Some(la), Some(lb)) = (size_a, size_b) {
             if la != lb {
-                let _ = writeln!(out, "Files {} and {} differ", a, b);
+                report(out, o, a, b, false, false);
                 return 1;
             }
             if la == 0 {
                 if o.report_identical {
-                    let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                    report(out, o, a, b, true, false);
                 }
                 return 0;
             }
@@ -972,12 +986,12 @@ fn diff_file_pair_disk(
                 if let (Ok(m1), Ok(m2)) = (f1.metadata(), f2.metadata()) {
                     if m1.is_file() && m2.is_file() {
                         if m1.len() != m2.len() {
-                            let _ = writeln!(out, "Files {} and {} differ", a, b);
+                            report(out, o, a, b, false, false);
                             return 1;
                         }
                         if m1.len() == 0 {
                             if o.report_identical {
-                                let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                                report(out, o, a, b, true, false);
                             }
                             return 0;
                         }
@@ -1014,12 +1028,12 @@ fn diff_file_pair_disk(
                 }
             };
             if na != nb || ba[..na] != bb[..nb] {
-                let _ = writeln!(out, "Files {} and {} differ", a, b);
+                report(out, o, a, b, false, false);
                 return 1;
             }
             if na == 0 {
                 if o.report_identical {
-                    let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                    report(out, o, a, b, true, false);
                 }
                 return 0;
             }
@@ -1052,21 +1066,21 @@ fn diff_file_pair_disk(
     };
     if ta == tb && !matches!(o.style, DiffStyle::SideBySide) {
         if o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, a, b, true, false);
         }
         return 0;
     }
     let is_bin = !o.text && (ta[..ta.len().min(8192)].contains(&0) || tb[..tb.len().min(8192)].contains(&0));
     if is_bin {
         if o.brief {
-            let _ = writeln!(out, "Files {} and {} differ", a, b);
+            report(out, o, a, b, false, false);
         } else {
-            let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+            report(out, o, a, b, false, true);
         }
         return 1;
     }
     if o.brief && !has_norm {
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, a, b, false, false);
         return 1;
     }
     let la = split_lines(&ta, o.strip_trailing_cr);
@@ -1083,11 +1097,11 @@ fn diff_file_pair_disk(
         };
         if same {
             if o.report_identical {
-                let _ = writeln!(out, "Files {} and {} are identical", a, b);
+                report(out, o, a, b, true, false);
             }
             return 0;
         }
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, a, b, false, false);
         return 1;
     }
     let script = myers_linear(&ids_a, &ids_b, unique_cnt);
@@ -1098,12 +1112,12 @@ fn diff_file_pair_disk(
             side_by_side(&script, &ignored, &la, &lb, o.width, false, o.left_column, out);
         }
         if o.report_identical {
-            let _ = writeln!(out, "Files {} and {} are identical", a, b);
+            report(out, o, a, b, true, false);
         }
         return 0;
     }
     if o.brief {
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        report(out, o, a, b, false, false);
         return 1;
     }
     out.extend_from_slice(b"diff");
@@ -1641,7 +1655,7 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
         dst.extend_from_slice(text);
     }
     if o.ignore_case {
-        if dst.is_ascii() {
+        if o.c_locale || dst.is_ascii() {
             dst.make_ascii_lowercase();
         } else if let Ok(utf8) = std::str::from_utf8(dst) {
             let low = utf8.to_lowercase();

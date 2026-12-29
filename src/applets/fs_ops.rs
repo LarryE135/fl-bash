@@ -49,8 +49,16 @@ fn is_win_exe(name: &str) -> bool {
     lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") || lower.ends_with(".com")
 }
 
+#[cfg(windows)]
+fn open_for_id(p: &Path, follow: bool) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    OpenOptions::new().access_mode(0).custom_flags(flags).open(p).ok()
+}
+
 /// Return `(dev/volume, ino/file_index, nlink)` for `p` (`follow` = follow symlinks).
-fn file_id_nlink(p: &Path, follow: bool) -> Option<(u64, u64, u64)> {
+pub(super) fn file_id_nlink(p: &Path, follow: bool) -> Option<(u64, u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -59,11 +67,7 @@ fn file_id_nlink(p: &Path, follow: bool) -> Option<(u64, u64, u64)> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
-        let flags = FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
-        let file = OpenOptions::new().access_mode(0).custom_flags(flags).open(p).ok()?;
-        handle_id(&file).ok()
+        handle_id(&open_for_id(p, follow)?).ok()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -500,16 +504,18 @@ fn remove_tree_dev(p: &Path, disp: Option<&str>, force: bool, verbose: bool, roo
     }
 }
 
-fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, root_dev: Option<&RmFsDev>, io: &Io) -> std::io::Result<()> {
+// A directory skipped on the way down suppresses the removal prompts for
+// its ancestors. Still visit siblings, and don't treat a refusal as an error.
+fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, root_dev: Option<&RmFsDev>, io: &Io) -> std::io::Result<bool> {
     let meta = match fs::symlink_metadata(p) {
         Ok(m) => m,
-        Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let ft = meta.file_type();
     if ft.is_symlink() {
         if !confirm_prompt(io, format_args!("rm: remove symbolic link '{}'? ", disp)) {
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(windows)]
         let r = fs::remove_file(p).or_else(|_| fs::remove_dir(p));
@@ -518,7 +524,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
         if r.is_ok() && verbose {
             io.outf(format_args!("removed '{}'\n", disp));
         }
-        return r;
+        return r.map(|_| false);
     }
     if ft.is_dir() {
         if let Some(rdev) = root_dev {
@@ -528,35 +534,44 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
             }
         }
         let mut ents: Vec<_> = fs::read_dir(p)?.collect::<std::io::Result<_>>()?;
-        if !ents.is_empty() {
+        let empty = ents.is_empty();
+        if !empty {
             if !confirm_prompt(io, format_args!("rm: descend into directory '{}'? ", disp)) {
-                return Ok(());
+                return Ok(true);
             }
+            let mut skipped = false;
+            let mut first_err = None;
             crate::applets::sort_dir_entries(&mut ents);
             for ent in ents {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let child_disp = join_disp(disp, &name);
                 let child_p = path::win_verbatim_if_trailing(ent.path());
-                remove_tree_interactive(&child_p, &child_disp, force, verbose, root_dev, io)?;
+                match remove_tree_interactive(&child_p, &child_disp, force, verbose, root_dev, io) {
+                    Ok(skip) => skipped |= skip,
+                    Err(e) if first_err.is_none() => first_err = Some(e),
+                    Err(_) => {}
+                }
             }
+            if let Some(e) = first_err { return Err(e); }
+            if skipped { return Ok(true); }
         }
         if !confirm_prompt(io, format_args!("rm: remove directory '{}'? ", disp)) {
-            return Ok(());
+            return Ok(empty);
         }
         let r = fs::remove_dir(p);
         if r.is_ok() && verbose {
             io.outf(format_args!("removed directory '{}'\n", disp));
         }
-        r
+        r.map(|_| false)
     } else {
         if !confirm_prompt(io, format_args!("rm: remove regular file '{}'? ", disp)) {
-            return Ok(());
+            return Ok(false);
         }
         let r = fs::remove_file(p);
         if r.is_ok() && verbose {
             io.outf(format_args!("removed '{}'\n", disp));
         }
-        r
+        r.map(|_| false)
     }
 }
 
@@ -1261,7 +1276,9 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         if existed && first.is_none() && !replace && !opts.force {
             return Err(CopyErr::Msg(format!("cannot create hard link '{}': File exists", dst_disp)));
         }
-        if !existed || opts.backup != BackupMode::None || !same_file_id(link_src, dst, false, false) {
+        // Retrying cp -lb after the link was installed must leave the old
+        // backup alone. Rotating dst again would alias it to the source.
+        if !existed || (!opts.hard_link && opts.backup != BackupMode::None) || !same_file_id(link_src, dst, false, false) {
             let tmp = existed.then(|| unique_sibling_path(dst, "cp"));
             fs::hard_link(link_src, tmp.as_deref().unwrap_or(dst))
                 .map_err(|e| copy_io_err("cannot create hard link", dst_disp, &e))?;
@@ -1832,6 +1849,24 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 if same_dir_entry(&resolved_sources[first], &sp) {
                     io.errf(format_args!("cp: warning: source file '{}' specified more than once\n", s));
                 } else {
+                    // GNU cp asks about an eligible overwrite *before* refusing
+                    // to clobber a previous output. Do not take the next
+                    // operand's answer for a missing, same-file or stale source.
+                    if opts.inter == CpInter::Ask {
+                        let sm = if top_deref { fs::metadata(&sp) } else { fs::symlink_metadata(&sp) };
+                        let dm = fs::symlink_metadata(&dp);
+                        if let (Ok(src), Ok(dst)) = (sm, dm) {
+                            let stale = opts.upd == CpUpd::Older
+                                && matches!((src.modified(), dst.modified()), (Ok(s), Ok(d)) if s <= d);
+                            if stale { continue; }
+                            if !src.is_dir() && (opts.hard_link || !same_file_id(&sp, &dp, top_deref, !opts.remove_destination))
+                                && !confirm_prompt(io, format_args!("cp: overwrite '{}'? ", dst_disp))
+                            {
+                                st = 1;
+                                continue;
+                            }
+                        }
+                    }
                     just_created(io, "cp", &dst_disp, &s);
                     st = 1;
                 }
@@ -2953,12 +2988,24 @@ pub fn ln_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             }
         }
         let key = Outputs::key(&lp, track, backup);
+        let lp_meta = fs::symlink_metadata(&lp);
+        // Prompt for each replaceable destination, even when the
+        // same-entry or just-created guard will veto a yes.
+        if lp_meta.as_ref().is_ok_and(|m| !m.is_symlink() && m.is_dir()) {
+            io.errf(format_args!("ln: '{}': cannot overwrite directory\n", lp_disp));
+            st = 1;
+            continue;
+        }
+        if interactive && lp_meta.is_ok() && !confirm_prompt(io, format_args!("ln: replace '{}'? ", lp_disp)) {
+            st = 1;
+            continue;
+        }
         if outputs.previous(&key).is_some() {
             just_created(io, "ln", &lp_disp, &t);
             st = 1;
             continue;
         }
-        if let Ok(lp_meta) = fs::symlink_metadata(&lp) {
+        if let Ok(lp_meta) = lp_meta {
             if let Some(ref tp) = tp_opt {
                 if same_file_id(tp, &lp, false, false) && same_dir_entry(tp, &lp) {
                     io.errf(format_args!("ln: '{}' and '{}' are the same file\n", t, lp_disp));
@@ -2970,19 +3017,7 @@ pub fn ln_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 st = 1;
                 continue;
             }
-            // Refuse overwriting an existing real directory (even with -f / -T / -i).
-            if !lp_meta.file_type().is_symlink() && lp_meta.file_type().is_dir() {
-                io.errf(format_args!("ln: '{}': cannot overwrite directory\n", lp_disp));
-                st = 1;
-                continue;
-            }
-            if interactive {
-                if !confirm_prompt(io, format_args!("ln: replace '{}'? ", lp_disp)) {
-                    st = 1;
-                    continue;
-                }
-                replace_existing = true;
-            } else if force || backup != BackupMode::None {
+            if interactive || force || backup != BackupMode::None {
                 replace_existing = true;
             } else {
                 let kind = if sym { "symbolic" } else { "hard" };
@@ -3071,6 +3106,9 @@ fn parse_ls_time_style(val: &str) -> Option<(LsTimeStyle, Option<String>)> {
 struct LsOpts {
     all: bool,
     almost_all: bool,
+    ignore_backups: bool,
+    sep: char,
+    c_locale: bool,
     long: bool,
     comma: bool,
     quote: bool,
@@ -3092,7 +3130,8 @@ struct LsOpts {
     posix_blocks: bool,
 }
 
-fn push_ls_name(out: &mut String, name: &str, quote: bool, escape: bool) {
+fn push_ls_name(out: &mut String, name: &str, opts: &LsOpts) {
+    let (quote, escape) = (opts.quote, opts.escape);
     if !quote && !escape {
         out.push_str(name);
         return;
@@ -3108,12 +3147,14 @@ fn push_ls_name(out: &mut String, name: &str, quote: bool, escape: bool) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\x07' if escape => out.push_str("\\a"),
-            '\x08' if escape => out.push_str("\\b"),
-            '\x0c' if escape => out.push_str("\\f"),
-            '\x0b' if escape => out.push_str("\\v"),
-            c if escape && ((c as u32) < 0x20 || (c as u32) == 0x7f) => {
-                let _ = write!(out, "\\{:03o}", c as u32);
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\x0b' => out.push_str("\\v"),
+            c if c.is_ascii_control() || (opts.c_locale && !c.is_ascii()) => {
+                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    let _ = write!(out, "\\{:03o}", byte);
+                }
             }
             c => out.push(c),
         }
@@ -3142,10 +3183,7 @@ fn ls_time_of(m: &fs::Metadata, kind: char) -> SystemTime {
 }
 
 fn ext_of(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(pos) if pos > 0 => &name[pos + 1..],
-        _ => "",
-    }
+    name.rfind('.').map_or("", |pos| &name[pos..])
 }
 
 #[inline(never)]
@@ -3341,10 +3379,10 @@ fn fmt_ls_entry(
         ""
     };
     if !opts.long {
-        push_ls_name(out, name, opts.quote, opts.escape);
+        push_ls_name(out, name, &opts);
         out.push_str(suffix);
         if !opts.comma {
-            out.push('\n');
+            out.push(opts.sep);
         }
         return;
     }
@@ -3367,8 +3405,8 @@ fn fmt_ls_entry(
             if !opts.omit_owner { out.push(' '); out.push_str(id); }
             if !opts.omit_group { out.push(' '); out.push_str(id); }
             let _ = write!(out, " {:>8} {:>12} ", "1, 3", "Jan  1  1970");
-            push_ls_name(out, name, opts.quote, opts.escape);
-            out.push('\n');
+            push_ls_name(out, name, &opts);
+            out.push(opts.sep);
             return;
         }
         let tc = if cached_ft.is_some_and(|t| t.is_symlink())
@@ -3381,7 +3419,9 @@ fn fmt_ls_entry(
         let _ = write!(out, "{}????????? ?", tc);
         if !opts.omit_owner { out.push_str(" ?"); }
         if !opts.omit_group { out.push_str(" ?"); }
-        let _ = writeln!(out, " {:>8} {:>12} {}", "?", "?", name);
+        let _ = write!(out, " {:>8} {:>12} ", "?", "?");
+        push_ls_name(out, name, &opts);
+        out.push(opts.sep);
         return;
     };
     let ft = m.file_type();
@@ -3461,16 +3501,16 @@ fn fmt_ls_entry(
             }
         }
     }
-    push_ls_name(out, name, opts.quote, opts.escape);
+    push_ls_name(out, name, &opts);
     out.push_str(suffix);
     if ftype == 'l' && !opts.deref {
         if let Ok(t) = fs::read_link(p) {
             out.push_str(" -> ");
             let disp = link_display(&t);
-            push_ls_name(out, &disp, opts.quote, opts.escape);
+            push_ls_name(out, &disp, &opts);
         }
     }
-    out.push('\n');
+    out.push(opts.sep);
 }
 
 #[inline(never)]
@@ -3525,7 +3565,7 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
             return 2;
         }
     };
-    let is_ignored = |name: &str| ignores.iter().any(|pat| pat.matches(name));
+    let is_ignored = |name: &str| (opts.ignore_backups && name.ends_with('~')) || ignores.iter().any(|pat| pat.matches(name));
     // Fast path: plain name-only listing needs zero per-entry metadata syscalls and zero PathBuf allocations.
     if !ls_needs_ft(opts) {
         let mut names: Vec<String> = Vec::new();
@@ -3557,13 +3597,13 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
         if opts.comma {
             for (idx, n) in names.iter().enumerate() {
                 if idx > 0 { out.push_str(", "); }
-                push_ls_name(out, n, opts.quote, opts.escape);
+                push_ls_name(out, n, &opts);
             }
-            if !names.is_empty() { out.push('\n'); }
+            if !names.is_empty() { out.push(opts.sep); }
         } else {
             for n in &names {
-                push_ls_name(out, n, opts.quote, opts.escape);
-                out.push('\n');
+                push_ls_name(out, n, &opts);
+                out.push(opts.sep);
             }
         }
         return 0;
@@ -3670,17 +3710,18 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
             .sum();
         if opts.human {
             let block_sz: u64 = if opts.posix_blocks { 512 } else { 1024 };
-            let _ = writeln!(out, "total {}", human_size(total_blocks.saturating_mul(block_sz)));
+            let _ = write!(out, "total {}", human_size(total_blocks.saturating_mul(block_sz)));
         } else {
-            let _ = writeln!(out, "total {}", total_blocks);
+            let _ = write!(out, "total {}", total_blocks);
         }
+        out.push(opts.sep);
     }
     if opts.comma && !opts.long {
         for (idx, e) in entries.iter().enumerate() {
             if idx > 0 { out.push_str(", "); }
             fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt, tz_env, now_secs, ids);
         }
-        if !entries.is_empty() { out.push('\n'); }
+        if !entries.is_empty() { out.push(opts.sep); }
     } else {
         for e in &entries {
             fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt, tz_env, now_secs, ids);
@@ -3700,14 +3741,12 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
 
 #[inline(never)]
 pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
-    let (posix_blocks, tz_ctx) = match ctx {
-        Some(s) => match s.split_once('\0') {
-            Some((p, tz)) => (p == "P", (!tz.is_empty()).then_some(tz)),
-            None => (s == "P", None),
-        },
-        None => (false, None),
-    };
+    let ctx = ctx.unwrap_or_default();
+    let (flags, tz) = ctx.split_once('\0').unwrap_or((ctx, ""));
+    let tz_ctx = (!tz.is_empty()).then_some(tz);
+    let posix_blocks = flags.contains('P');
     let mut opts = LsOpts {
+        ignore_backups: false, sep: '\n', c_locale: flags.contains('C'),
         all: false, almost_all: false, long: false, comma: false, quote: false, escape: false,
         omit_owner: false, omit_group: false,
         numeric_ids: false, deref: false, recursive: false, reverse: false,
@@ -3729,6 +3768,13 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             match a.as_str() {
                 "--all" => opts.all = true,
                 "--almost-all" => opts.almost_all = true,
+                "--ignore-backups" => opts.ignore_backups = true,
+                "--zero" => {
+                    opts.sep = '\0';
+                    opts.comma = false;
+                    opts.quote = false;
+                    opts.escape = false;
+                }
                 "--recursive" => opts.recursive = true,
                 "--reverse" => opts.reverse = true,
                 "--human-readable" => opts.human = true,
@@ -3793,6 +3839,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         match c {
                             'a' => opts.all = true,
                             'A' => opts.almost_all = true,
+                            'B' => opts.ignore_backups = true,
                             'l' => { opts.long = true; opts.comma = false; }
                             'm' => { opts.comma = true; opts.long = false; }
                             'Q' => { opts.quote = true; opts.escape = false; }
@@ -3927,7 +3974,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             if idx > 0 { out.push_str(", "); }
             fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
         }
-        out.push('\n');
+        out.push(opts.sep);
         first = false;
     } else {
         for e in &files {
@@ -4081,7 +4128,9 @@ fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, log
         return logical_abs_checked(&abs, trailing_slash, trailing_dot, mode, true);
     }
     let target = if logical { logical_abs_checked(&abs, trailing_slash, trailing_dot, mode, false)? } else { abs };
-    if (mode == CanonMode::Existing || (mode == CanonMode::AllButLast && (!cfg!(windows) || !s.contains(".."))))
+    // Win32 canonicalization can erase missing/.. or file/.. before the
+    // filesystem sees it. Validate such paths component by component.
+    if mode != CanonMode::Missing && (!cfg!(windows) || !s.contains(".."))
         && !trailing_dot
     {
         if let Ok(c) = fs::canonicalize(&target) {
@@ -4778,10 +4827,96 @@ fn du_units(meta: &fs::Metadata, inodes: bool, apparent: bool) -> u64 {
     }
 }
 
-#[cfg(unix)]
-type DuSeen = rustc_hash::FxHashSet<(u64, u64)>;
-#[cfg(not(unix))]
-type DuSeen = rustc_hash::FxHashSet<PathBuf>;
+#[cfg(windows)]
+type DuId = (u64, [u8; 16]);
+#[cfg(not(windows))]
+type DuId = (u64, u64);
+
+// Use the same full-width file ID for explicit operands and directory
+// entries, including links encountered in a later subtree.
+#[cfg(windows)]
+fn du_handle_id(file: &File) -> Option<DuId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FileIdInfo, FILE_ID_INFO};
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the handle is live and the output buffer has the requested layout.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32)
+    };
+    if ok != 0 && info.FileId.Identifier != [0; 16] {
+        Some((info.VolumeSerialNumber, info.FileId.Identifier))
+    } else {
+        let (dev, ino, _) = handle_id(file).ok()?;
+        (ino != 0).then_some((dev, (ino as u128).to_le_bytes()))
+    }
+}
+
+#[derive(Default)]
+struct DuScan {
+    seen: rustc_hash::FxHashSet<DuId>,
+    #[cfg(windows)]
+    buffer: Vec<u16>,
+}
+
+// Windows DirEntry metadata lacks the file index. Fetch it together with
+// the size in directory-sized batches, without opening each ordinary file.
+// Reparse points still go through the normal metadata and follow checks.
+#[cfg(windows)]
+struct DuEntry {
+    directory: bool,
+    name: std::ffi::OsString,
+    file: Option<(DuId, u64)>, // identity, length
+}
+
+#[cfg(windows)]
+fn du_windows_entries(p: &Path, hidden: bool, buf: &mut Vec<u16>) -> Option<Vec<DuEntry>> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    };
+    let dir = OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).ok()?;
+    let volume = du_handle_id(&dir)?.0;
+    // No short names are needed. Reuse a 32 KiB page across directories.
+    buf.resize(16 * 1024, 0);
+    let mut entries = Vec::new();
+    loop {
+        // SAFETY: buf is writable for the entire byte count passed here.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), FileIdExtdDirectoryInfo,
+                buf.as_mut_ptr().cast(), (buf.len() * 2) as u32)
+        };
+        if ok == 0 {
+            // Fall back to read_dir on unsupported filesystems or errors.
+            // No entries have been counted until the entire scan succeeds.
+            return (std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NO_MORE_FILES as i32))
+                .then_some(entries);
+        }
+        let mut rest = buf.as_slice();
+        loop {
+            let header = rest.get(..std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>() / 2)?;
+            // SAFETY: the checked header is initialized and contains integers only.
+            let e = unsafe { header.as_ptr().cast::<FILE_ID_EXTD_DIR_INFO>().read_unaligned() };
+            let start = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) / 2;
+            let name = rest.get(start..start + e.FileNameLength as usize / 2)?;
+            if name != [46] && name != [46, 46] {
+                let kind = e.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+                let directory = kind == FILE_ATTRIBUTE_DIRECTORY;
+                let id = e.FileId.Identifier;
+                let file = (kind == 0 && id != [0; 16]).then_some(((volume, id), e.EndOfFile.max(0) as u64));
+                let name = if hidden && file.is_some() { Default::default() } else { std::ffi::OsString::from_wide(name) };
+                entries.push(DuEntry { name, directory, file });
+            }
+            if e.NextEntryOffset == 0 { break; }
+            if e.NextEntryOffset % 2 != 0 { return None; }
+            rest = rest.get(e.NextEntryOffset as usize / 2..)?;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DuHuman {
@@ -4813,15 +4948,26 @@ fn du_is_excluded(disp: &str, name: &str, excludes: &[crate::pattern::Pattern]) 
     excludes.iter().any(|pat| pat.matches(name) || pat.matches(disp))
 }
 
+fn du_print(out: &mut String, total: u64, disp: &str, cfg: &DuCfg<'_>) {
+    let pass = match cfg.threshold {
+        None => true,
+        Some((false, t)) => total >= t,
+        Some((true, t)) => total <= t,
+    };
+    if pass {
+        write_du_line(out, total, disp, cfg.inodes, cfg.human, cfg.block_size, cfg.sep);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn du_walk(
     disp: &str,
     p: &Path,
-    cached_meta: Option<fs::Metadata>,
     depth: usize,
+    known_dir: bool,
     cfg: &DuCfg<'_>,
     ancestors: &mut Vec<PathBuf>,
-    seen: &mut DuSeen,
+    scan: &mut DuScan,
     out: &mut String,
     io: &Io,
     st: &mut i32,
@@ -4836,41 +4982,36 @@ fn du_walk(
         return (0, 0);
     }
     let follow = cfg.deref || (cfg.deref_args && depth == 0);
-    let meta = match cached_meta {
-        Some(m) => m,
-        None => {
-            let res = if follow { fs::metadata(p) } else { fs::symlink_metadata(p) };
-            match res {
-                Ok(m) => m,
-                Err(e) => {
-                    err_act(io, "du: cannot access", disp, &e);
-                    *st = 1;
-                    return (0, 0);
-                }
+    let (is_dir, own_units) = if known_dir {
+        // An ordinary child directory from the Windows batch already
+        // has all the metadata needed to charge its own units.
+        (true, u64::from(cfg.inodes))
+    } else {
+        let meta = match if follow { fs::metadata(p) } else { fs::symlink_metadata(p) } {
+            Ok(m) => m,
+            Err(e) => {
+                err_act(io, "du: cannot access", disp, &e);
+                *st = 1;
+                return (0, 0);
             }
-        }
-    };
-    let is_dir = meta.is_dir() && (!meta.file_type().is_symlink() || follow);
-    if !cfg.count_links {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (!is_dir || depth == 0) && !seen.insert((meta.dev(), meta.ino())) {
+        };
+        let is_dir = meta.is_dir() && (!meta.file_type().is_symlink() || follow);
+        if !cfg.count_links && (!is_dir || depth == 0) {
+            #[cfg(unix)]
+            let id = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(windows)]
+            let id = open_for_id(p, follow).and_then(|f| du_handle_id(&f));
+            #[cfg(not(any(unix, windows)))]
+            let id: Option<DuId> = None;
+            if id.is_some_and(|key| !scan.seen.insert(key)) {
                 return (0, 0);
             }
         }
-        #[cfg(not(unix))]
-        {
-            if depth == 0 {
-                if let Ok(c) = fs::canonicalize(p) {
-                    if !seen.insert(c) {
-                        return (0, 0);
-                    }
-                }
-            }
-        }
-    }
-    let own_units = du_units(&meta, cfg.inodes, cfg.apparent);
+        (is_dir, du_units(&meta, cfg.inodes, cfg.apparent))
+    };
     let mut total = own_units;
     let mut sub_total = own_units;
     if is_dir {
@@ -4883,66 +5024,60 @@ fn du_walk(
             }
             ancestors.push(c.clone());
         }
-        match fs::read_dir(p) {
-            Ok(rd) => {
-                let children_hidden = cfg.max_depth.is_some_and(|md| depth >= md);
-                if children_hidden && cfg.excludes.is_empty() {
-                    // Nothing inside this subtree will be printed individually: skip sorting and leaf string allocs.
-                    for ent in rd.flatten() {
-                        let ft = ent.file_type().ok();
-                        let is_sym = ft.is_some_and(|t| t.is_symlink());
-                        #[cfg(windows)]
-                        if cfg.inodes && ft.is_some_and(|t| !t.is_dir() && !t.is_symlink()) {
-                            total += 1;
-                            sub_total += 1;
-                            continue;
-                        }
-                        #[cfg(windows)]
-                        let cm = if !is_sym { ent.metadata().ok() } else { None };
-                        #[cfg(not(windows))]
-                        let cm: Option<fs::Metadata> = None;
-                        if let Some(m) = cm {
-                            if !m.is_dir() && (!is_sym || !cfg.deref) {
-                                let u = du_units(&m, cfg.inodes, cfg.apparent);
-                                total += u;
-                                sub_total += u;
-                                continue;
-                            }
-                            let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
-                            let child_disp = join_disp(disp, &name);
-                            let child_p = path::win_verbatim_if_trailing(ent.path());
-                            let (cp, cf) = du_walk(&child_disp, &child_p, Some(m), depth + 1, cfg, ancestors, seen, out, io, st);
-                            total += cp;
-                            sub_total += cf;
-                            continue;
-                        }
-                        let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
-                        let child_disp = join_disp(disp, &name);
-                        let child_p = path::win_verbatim_if_trailing(ent.path());
-                        let (cp, cf) = du_walk(&child_disp, &child_p, None, depth + 1, cfg, ancestors, seen, out, io, st);
-                        total += cp;
-                        sub_total += cf;
-                    }
-                } else {
+        let hidden = cfg.max_depth.is_some_and(|md| depth >= md) && cfg.excludes.is_empty();
+        #[cfg(windows)]
+        let entries = du_windows_entries(p, hidden, &mut scan.buffer);
+        #[cfg(windows)]
+        if !cfg.count_links {
+            if let Some(entries) = &entries { scan.seen.reserve(entries.len()); }
+        }
+        let mut visit = |name: &std::ffi::OsStr, directory: bool, _file: Option<(DuId, u64)>| {
+            #[cfg(windows)]
+            if let Some((id, len)) = _file {
+                let print = cfg.all && cfg.max_depth.is_none_or(|md| depth < md);
+                let mut child_disp = String::new();
+                if print || !cfg.excludes.is_empty() {
+                    let name = name.to_string_lossy();
+                    child_disp = join_disp(disp, &name);
+                    if du_is_excluded(&child_disp, &name, cfg.excludes) { return; }
+                }
+                if !cfg.count_links && !scan.seen.insert(id) { return; }
+                let units = if cfg.inodes { 1 } else if cfg.apparent { len } else { len.div_ceil(4096) * 4096 };
+                if print { du_print(out, units, &child_disp, cfg); }
+                total += units;
+                sub_total += units;
+                return;
+            }
+            let child_disp = join_disp(disp, &name.to_string_lossy());
+            let child_p = path::win_verbatim_if_trailing(p.join(name));
+            let (cp, cf) = du_walk(&child_disp, &child_p, depth + 1, directory, cfg, ancestors, scan, out, io, st);
+            total += cp;
+            sub_total += cf;
+        };
+        #[cfg(windows)]
+        let scanned = if let Some(mut entries) = entries {
+            if !hidden { crate::applets::sort_cold(&mut entries, |a, b| a.name.cmp(&b.name)); }
+            for e in entries { visit(&e.name, e.directory, e.file); }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let scanned = false;
+        if !scanned {
+            match fs::read_dir(p) {
+                Ok(rd) if hidden => {
+                    for ent in rd.flatten() { visit(&ent.file_name(), false, None); }
+                }
+                Ok(rd) => {
                     let mut ents: Vec<_> = rd.flatten().collect();
                     crate::applets::sort_dir_entries(&mut ents);
-                    for ent in ents {
-                        let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
-                        let child_disp = join_disp(disp, &name);
-                        #[cfg(windows)]
-                        let cm = if ent.file_type().is_ok_and(|t| !t.is_symlink()) { ent.metadata().ok() } else { None };
-                        #[cfg(not(windows))]
-                        let cm: Option<fs::Metadata> = None;
-                        let child_p = path::win_verbatim_if_trailing(ent.path());
-                        let (cp, cf) = du_walk(&child_disp, &child_p, cm, depth + 1, cfg, ancestors, seen, out, io, st);
-                        total += cp;
-                        sub_total += cf;
-                    }
+                    for ent in ents { visit(&ent.file_name(), false, None); }
                 }
-            }
-            Err(e) => {
-                err_act(io, "du: cannot read directory", disp, &e);
-                *st = 1;
+                Err(e) => {
+                    err_act(io, "du: cannot read directory", disp, &e);
+                    *st = 1;
+                }
             }
         }
         if canon.is_some() {
@@ -4950,14 +5085,7 @@ fn du_walk(
         }
     }
     let show = (is_dir || cfg.all || depth == 0) && cfg.max_depth.map_or(true, |md| depth <= md);
-    let pass_thresh = match cfg.threshold {
-        None => true,
-        Some((false, t)) => total >= t,
-        Some((true, t)) => total <= t,
-    };
-    if show && pass_thresh {
-        write_du_line(out, total, disp, cfg.inodes, cfg.human, cfg.block_size, cfg.sep);
-    }
+    if show { du_print(out, total, disp, cfg); }
     let parent_contrib = if is_dir && cfg.separate_dirs { 0 } else { total };
     (parent_contrib, sub_total)
 }
@@ -5226,10 +5354,10 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
     let mut out = String::new();
     let mut grand = 0u64;
     let mut ancestors = Vec::new();
-    let mut seen = DuSeen::default();
+    let mut scan = DuScan::default();
     for p in paths {
         let rp = path::resolve(cwd, &p);
-        let (_, sub) = du_walk(&p, &rp, None, 0, &cfg, &mut ancestors, &mut seen, &mut out, io, &mut st);
+        let (_, sub) = du_walk(&p, &rp, 0, false, &cfg, &mut ancestors, &mut scan, &mut out, io, &mut st);
         grand += sub;
     }
     if total_flag {

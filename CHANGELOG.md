@@ -6,6 +6,14 @@ All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in 
 
 ### Added
 - [Pre-warmed static checks](docs/standby.md) over `flash-sh --standby`. A single `FSC1` frame returns the JSON and exit code of `--check=read-only --json` or `--inspect` without running the script. The existing `FSHR` handshake and `FSH1` execution protocol are unchanged.
+- Added `ls -B`, `ls --zero`, `find -links` and the `%H` starting-point directive in `find -printf`.
+
+### Fixed
+- **Shell and input ([#31](https://github.com/LarryE135/fl-bash/issues/31)).** Assigning a default to an associative array preserves the string key, including through a nameref. Nested subshells propagate their status without firing an extra `ERR` trap. Correct directory-stack rotations after a failed `pushd` and quoting of embedded `#` characters.
+- **Windows reads.** `mapfile -n` narrows a speculative read that overlaps a locked byte beyond the requested records. An actual read failure now returns a nonzero status and a diagnostic, including for unbounded reads.
+- **Files and directories.** Retrying `cp -lb` preserves the original backup. Interactive `cp`, `ln` and `rm` consume replies for the intended operands. Correct `realpath -e` and `readlink -e` checks before `..`, deduplicate hard links in Windows `du`, and fix `ls` quoting and extension order. `find -printf` applies string width and precision in bytes, which can split a UTF-8 character.
+- **Text and dates.** Fix `grep -xl`, trailing context after a match limit, zero-pattern reads, `diff -i` in the C locale and binary comparison labels. Correct shared-input handling in `comm`, `cmp` and `shuf`, line endings on `sed q`, nullable `awk` record separators, `seq -f` decimal rounding and fractional relative seconds in `date`.
+- **Built-in `jq`.** Escape NUL in `@csv`, `@tsv` and `@sh`, retain carriage returns in raw standard input and preserve jq's decimal spelling for small literals and string keys.
 
 ## [1.2.4] - 2026-12-29
 

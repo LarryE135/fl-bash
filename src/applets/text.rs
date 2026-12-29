@@ -8742,17 +8742,15 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
     if !s2 { p3.extend_from_slice(&odel); }
     let Some(mut out) = out_writer(io) else { return 1 };
     let mut rd1 = BufReader::with_capacity(256 * 1024, in1.as_file());
-    let mut rd2 = BufReader::with_capacity(256 * 1024, in2.as_file());
+    // Two "-" operands alternate on one buffered stream. Two readers
+    // would let the first one prefetch records belonging to the second.
+    let mut rd2 = (!files.iter().all(|f| is_dev_stdin(f))).then(|| BufReader::with_capacity(256 * 1024, in2.as_file()));
     let mut cur1 = Vec::new();
     let mut prev1 = Vec::new();
     let mut cur2 = Vec::new();
     let mut prev2 = Vec::new();
     let mut has1 = match read_rec_err(&mut rd1, sep, &mut cur1, io, "comm", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
-    let mut has2 = if is_dev_stdin(&files[0]) && is_dev_stdin(&files[1]) {
-        false
-    } else {
-        match read_rec_err(&mut rd2, sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 }
-    };
+    let mut has2 = match read_rec_err(rd2.as_mut().unwrap_or(&mut rd1), sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 };
     let (mut has_prev1, mut has_prev2) = (false, false);
     let (mut c1, mut c2, mut c3) = (0u64, 0u64, 0u64);
     #[cfg(unix)]
@@ -8813,7 +8811,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 }
                 std::mem::swap(&mut prev2, &mut cur2);
                 has_prev2 = true;
-                has2 = match read_rec_err(&mut rd2, sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 };
+                has2 = match read_rec_err(rd2.as_mut().unwrap_or(&mut rd1), sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 };
             }
             Ordering::Equal => {
                 c3 += 1;
@@ -8827,7 +8825,7 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 has_prev1 = true;
                 has_prev2 = true;
                 has1 = match read_rec_err(&mut rd1, sep, &mut cur1, io, "comm", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
-                has2 = match read_rec_err(&mut rd2, sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 };
+                has2 = match read_rec_err(rd2.as_mut().unwrap_or(&mut rd1), sep, &mut cur2, io, "comm", &files[1], &mut out) { Ok(b) => b, Err(()) => return 1 };
             }
         }
     }
@@ -11023,6 +11021,9 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return 1;
     }
 
+    // A zero-size sample opens neither input nor random source. Still
+    // honor -o below, including truncation of an existing output file.
+    if head_count == Some(0) { rand_src = None; }
     let mut rand_bytes: Option<(Vec<u8>, usize)> = if let Some(ref rs) = rand_src {
         match input_file(rs, io, cwd) {
             Ok(mut f) => {
@@ -11101,7 +11102,9 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
 
     let mut out_bytes: Vec<u8>;
-    if let Some((lo, hi)) = range {
+    if head_count == Some(0) {
+        out_bytes = Vec::new();
+    } else if let Some((lo, hi)) = range {
         let span = (hi as u128 - lo as u128) + 1;
         let lim_u128 = match head_count {
             Some(n) => if repeat { n as u128 } else { (n as u128).min(span) },
@@ -12850,6 +12853,81 @@ fn parse_seq_fmt(fmt: &str) -> Result<SeqFmt, String> {
     }
 }
 
+// GNU seq on x86 evaluates first + i*step with a 64-bit significand.
+// At an exact decimal halfway point its rounding error decides which
+// neighbour prints. Convert the two inputs once, then round only the
+// product and sum, both represented in units of 1/binary.
+struct SeqRounding {
+    first: i128,
+    last: i128,
+    step: i128,
+    offset: i128,
+    binary: u128,
+    decimal: u128,
+    discard: u128,
+}
+
+impl SeqRounding {
+    fn new(first: i128, step: i128, last: i128, scale: u32, prec: u32) -> Option<Self> {
+        let decimal = pow10_i128(scale)?;
+        let small = if first == 0 { step.unsigned_abs() } else { first.unsigned_abs().min(step.unsigned_abs()) };
+        let small = if last == 0 { small } else { small.min(last.unsigned_abs()) };
+        let large = first.unsigned_abs().max(step.unsigned_abs()).max(last.unsigned_abs());
+        let shift = (64 + decimal.ilog2()).checked_sub(small.ilog2())?;
+        // Leave room for the full span, an extra step and rounding. The
+        // caller retains floating formatting outside this fixed-point range.
+        if large.ilog2() + shift > 122 { return None; }
+        let binary = 1i128 << shift;
+        let input = |n: i128| {
+            if n == 0 { return 0; }
+            let x = n.abs() * binary;
+            let bits = (x / decimal).ilog2() - 63;
+            let unit = decimal << bits;
+            let (q, r) = (x / unit, x % unit);
+            let up = r > unit - r || (r == unit - r && q & 1 != 0);
+            ((q + i128::from(up)) << bits) * n.signum()
+        };
+        Some(Self {
+            first: input(first), step: input(step), last: input(last), offset: 0,
+            binary: binary as u128, decimal: decimal as u128,
+            discard: pow10_i128(scale - prec)? as u128,
+        })
+    }
+
+    fn value(&self) -> i128 {
+        fn round64(n: i128) -> i128 {
+            let bits = 64u32.saturating_sub(n.unsigned_abs().leading_zeros());
+            if bits == 0 { return n; }
+            let unit = 1i128 << bits;
+            // Nearest, ties to even.
+            (n + unit / 2 - 1 + ((n >> bits) & 1)) & !(unit - 1)
+        }
+        round64(self.first + round64(self.offset))
+    }
+
+    fn past_endpoint(&self, last: i128) -> bool {
+        // GNU seq can recover a slightly overshot endpoint if formatting
+        // and reading it back yields last. A discarded fraction prevents that.
+        last.unsigned_abs() % self.discard != 0 &&
+            if self.step > 0 { self.value() > self.last } else { self.value() < self.last }
+    }
+
+    fn next(&mut self, mag: u128) -> u128 {
+        let (q, r) = (mag / self.discard, mag % self.discard);
+        let up = match r.cmp(&(self.discard / 2)) {
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            Ordering::Equal => {
+                let sum = self.value().unsigned_abs();
+                let (approx, exact) = (sum * self.decimal, mag * self.binary);
+                approx > exact || (approx == exact && q & 1 != 0)
+            }
+        };
+        self.offset += self.step;
+        q + u128::from(up)
+    }
+}
+
 fn format_seq_f_into(sf: &SeqFmt, v: f64, comma_dec: bool, dst: &mut Vec<u8>) {
     let p = sf.prec.unwrap_or(6).min(1024);
     let mut num = match sf.spec {
@@ -12958,9 +13036,9 @@ fn seq_raw_width(raw: &str, prec: usize) -> usize {
     int_part.len() + if prec > 0 { 1 + prec } else { 0 }
 }
 
-fn push_seq_i128_fmt(sf: &SeqFmt, cur: i128, comma_dec: bool, dst: &mut Vec<u8>) {
+fn push_seq_fixed(sf: &SeqFmt, mut u: u128, negative: bool, frac: usize, comma_dec: bool, dst: &mut Vec<u8>) {
     let mut nbuf = [0u8; 44];
-    let sign: &[u8] = if cur < 0 {
+    let sign: &[u8] = if negative {
         b"-"
     } else if sf.plus {
         b"+"
@@ -12969,15 +13047,14 @@ fn push_seq_i128_fmt(sf: &SeqFmt, cur: i128, comma_dec: bool, dst: &mut Vec<u8>)
     } else {
         b""
     };
-    let mut u = cur.unsigned_abs();
     let mut p = nbuf.len();
     loop {
         p -= 1;
         nbuf[p] = b'0' + (u % 10) as u8;
         u /= 10;
-        if u == 0 { break; }
+        if u == 0 && nbuf.len() - p > frac { break; }
     }
-    let digits = &nbuf[p..];
+    let (digits, fraction) = nbuf[p..].split_at(nbuf.len() - p - frac);
     let prec = sf.prec.unwrap_or(6).min(1024);
     let has_dot = prec > 0 || sf.alt;
     let dec_b = if comma_dec { b',' } else { b'.' };
@@ -12987,9 +13064,8 @@ fn push_seq_i128_fmt(sf: &SeqFmt, cur: i128, comma_dec: bool, dst: &mut Vec<u8>)
         dst.extend_from_slice(digits);
         if has_dot {
             dst.push(dec_b);
-            if prec > 0 {
-                dst.resize(dst.len() + prec, b'0');
-            }
+            dst.extend_from_slice(fraction);
+            dst.resize(dst.len() + prec - frac, b'0');
         }
     };
     if body_len < sf.width {
@@ -13280,7 +13356,13 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                             io.err("seq: invalid Zero increment value: '0'\n");
                             return 1;
                         }
-                        let exact_int_f = scale == 0 && matches!(sf.spec, 'f' | 'F');
+                        let fixed = matches!(sf.spec, 'f' | 'F');
+                        let prec = sf.prec.unwrap_or(6);
+                        let mut rounding = if fixed && prec < scale as usize {
+                            SeqRounding::new(first, step, last, scale, prec as u32)
+                        } else { None };
+                        let use_fixed = fixed && (scale == 0 || prec == scale as usize || rounding.is_some());
+                        let frac = prec.min(scale as usize);
                         let first_neg_zero = first == 0 && s_first.trim_start().starts_with('-');
                         let scale_div_f64 = 10_f64.powi(scale as i32);
                         let sep_b = sep.as_bytes();
@@ -13289,19 +13371,19 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         let mut first_out = true;
                         let r = (|| -> std::io::Result<()> {
                             while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
+                                if cur == last && rounding.as_ref().is_some_and(|r| r.past_endpoint(last)) { break; }
                                 if !first_out {
                                     batch.extend_from_slice(sep_b);
                                 }
                                 let is_first = first_out;
                                 first_out = false;
-                                if exact_int_f && !(is_first && first_neg_zero) {
-                                    push_seq_i128_fmt(sf, cur, comma_dec, &mut batch);
+                                let neg_zero = is_first && first_neg_zero;
+                                if use_fixed {
+                                    let mut mag = cur.unsigned_abs();
+                                    if let Some(r) = &mut rounding { mag = r.next(mag); }
+                                    push_seq_fixed(sf, mag, cur < 0 || neg_zero, frac, comma_dec, &mut batch);
                                 } else {
-                                    let v = if is_first && first_neg_zero {
-                                        -0.0
-                                    } else {
-                                        (cur as f64) / scale_div_f64
-                                    };
+                                    let v = if neg_zero { -0.0 } else { (cur as f64) / scale_div_f64 };
                                     format_seq_f_into(sf, v, comma_dec, &mut batch);
                                 }
                                 if batch.len() >= 8192 {

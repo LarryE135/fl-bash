@@ -50,6 +50,7 @@ enum E {
     Regex(regex::bytes::Regex),
     Type(Vec<char>),
     XType(Vec<char>),
+    Links(Cmp),
     Size(Cmp, u64),
     Time(Cmp, u64 /*unit secs*/, char /* m a c */),
     Newer(char /* m a c B */, (i64, u32) /* (secs, nanos) */),
@@ -691,6 +692,16 @@ impl<'a> Parser<'a> {
                 let v = self.arg(&t)?;
                 E::XType(parse_find_types(&v, "-xtype")?)
             }
+            "-links" => {
+                let v = self.arg(&t)?;
+                let n = v.strip_prefix(['+', '-']).unwrap_or(&v).parse::<u64>()
+                    .map_err(|_| format!("non-numeric argument to -links: '{}'", v))? as f64;
+                E::Links(match v.as_bytes()[0] {
+                    b'+' => Cmp::Gt(n),
+                    b'-' => Cmp::Lt(n),
+                    _ => Cmp::Eq(n),
+                })
+            }
             "-size" => {
                 let v = self.arg(&t)?;
                 let (cmp, u) = parse_size_cmp(&v)?;
@@ -820,7 +831,7 @@ impl<'a> Parser<'a> {
             "-nouser" | "-nogroup" | "-ls" => {
                 return Err(format!("unsupported predicate `{}'", t));
             }
-            "-user" | "-group" | "-uid" | "-gid" | "-links" | "-inum" | "-fstype" | "-fprint" => {
+            "-user" | "-group" | "-uid" | "-gid" | "-inum" | "-fstype" | "-fprint" => {
                 let _ = self.arg(&t)?;
                 return Err(format!("unsupported predicate `{}'", t));
             }
@@ -1173,6 +1184,26 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
             };
             (ts.contains(&ftype_char(&m)), false)
         }
+        E::Links(cmp) => {
+            #[cfg(unix)]
+            let links = {
+                use std::os::unix::fs::MetadataExt;
+                info.meta(native, depth, ctx).ok().map(|m| m.nlink())
+            };
+            #[cfg(not(unix))]
+            let links = {
+                let follow = ctx.follow_at(depth) && info.file_type(native, depth, ctx).is_some_and(|ft| !ft.is_symlink());
+                super::fs_ops::file_id_nlink(Path::new(native), follow).map(|id| id.2)
+            };
+            match links {
+                Some(n) => (cmp.test(n as f64), false),
+                None => {
+                    ctx.errf(format_args!("find: cannot determine link count of '{}'\n", disp));
+                    ctx.status = 1;
+                    (false, false)
+                }
+            }
+        }
         E::Size(cmp, unit) => {
             let len = info.meta(native, depth, ctx).map(|m| m.len()).unwrap_or(0);
             let v = (len + unit - 1) / unit;
@@ -1424,7 +1455,7 @@ fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, St
     };
     j += 1;
     match dir {
-        'p' | 'f' | 'P' | 'h' | 's' | 'd' | 'y' | 'l' | 'k' | 't' | '%' => Ok(FindFmtSpec {
+        'p' | 'f' | 'P' | 'H' | 'h' | 's' | 'd' | 'y' | 'l' | 'k' | 't' | '%' => Ok(FindFmtSpec {
             left,
             zero,
             plus,
@@ -1461,9 +1492,9 @@ fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, St
     }
 }
 
-fn push_find_formatted(out: &mut String, raw: &str, num_kind: u8, sp: &FindFmtSpec) {
+fn push_find_formatted(out: &mut Vec<u8>, raw: &str, num_kind: u8, sp: &FindFmtSpec) {
     if sp.dir == '%' {
-        out.push('%');
+        out.push(b'%');
         return;
     }
     if num_kind > 0 {
@@ -1481,49 +1512,23 @@ fn push_find_formatted(out: &mut String, raw: &str, num_kind: u8, sp: &FindFmtSp
         } else {
             ""
         };
-        let mut digits = mag.to_string();
-        if let Some(p) = sp.prec {
-            if p == 0 && digits == "0" {
-                digits.clear();
-            } else if digits.len() < p {
-                digits = format!("{}{}", "0".repeat(p - digits.len()), digits);
-            }
-        }
-        let body_len = sign.len() + digits.len();
-        let w = sp.width.unwrap_or(0);
-        let pad = w.saturating_sub(body_len);
-        if sp.left {
-            out.push_str(sign);
-            out.push_str(&digits);
-            for _ in 0..pad { out.push(' '); }
-        } else if sp.zero && sp.prec.is_none() {
-            out.push_str(sign);
-            for _ in 0..pad { out.push('0'); }
-            out.push_str(&digits);
-        } else {
-            for _ in 0..pad { out.push(' '); }
-            out.push_str(sign);
-            out.push_str(&digits);
-        }
+        let digits = if sp.prec == Some(0) && mag == "0" { "" } else { mag };
+        let zeros = sp.prec.unwrap_or(0).saturating_sub(digits.len());
+        let pad = sp.width.unwrap_or(0).saturating_sub(sign.len() + zeros + digits.len());
+        let zero_pad = sp.zero && sp.prec.is_none() && !sp.left;
+        if !sp.left && !zero_pad { out.resize(out.len() + pad, b' '); }
+        out.extend_from_slice(sign.as_bytes());
+        out.resize(out.len() + if zero_pad { pad } else { zeros }, b'0');
+        out.extend_from_slice(digits.as_bytes());
+        if sp.left { out.resize(out.len() + pad, b' '); }
     } else {
-        let trimmed: String;
-        let s: &str = match sp.prec {
-            Some(p) => {
-                trimmed = raw.chars().take(p).collect();
-                &trimmed
-            }
-            None => raw,
-        };
-        let len = s.chars().count();
-        let w = sp.width.unwrap_or(0);
-        let pad = w.saturating_sub(len);
-        if sp.left {
-            out.push_str(s);
-            for _ in 0..pad { out.push(' '); }
-        } else {
-            for _ in 0..pad { out.push(' '); }
-            out.push_str(s);
-        }
+        // GNU find uses printf's byte width and precision, even when the
+        // last byte is in the middle of a UTF-8 code point.
+        let len = raw.len().min(sp.prec.unwrap_or(usize::MAX));
+        let pad = sp.width.unwrap_or(0).saturating_sub(len);
+        if !sp.left { out.resize(out.len() + pad, b' '); }
+        out.extend_from_slice(&raw.as_bytes()[..len]);
+        if sp.left { out.resize(out.len() + pad, b' '); }
     }
 }
 
@@ -1548,7 +1553,6 @@ fn validate_find_printf(fmt: &str) -> Result<(), String> {
 fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, info: &mut EntryMeta, ctx: &Ctx<'_>) -> Vec<u8> {
     let cs: Vec<char> = fmt.chars().collect();
     let mut o: Vec<u8> = Vec::with_capacity(fmt.len() + 32);
-    let mut tmp = String::new();
     let mut i = 0;
     while i < cs.len() {
         let c = cs[i];
@@ -1588,6 +1592,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
             if let Ok(sp) = parse_find_printf_spec(&cs, i) {
                 let (val, num_kind): (String, u8) = match sp.dir {
                     'p' => (disp.to_string(), 0),
+                    'H' => (root.to_string(), 0),
                     'f' => (printf_basename(disp).to_string(), 0),
                     'P' => (
                         disp.strip_prefix(root)
@@ -1639,9 +1644,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
                     '%' => ("%".to_string(), 0),
                     x => (format!("%{}", x), 0),
                 };
-                tmp.clear();
-                push_find_formatted(&mut tmp, &val, num_kind, &sp);
-                o.extend_from_slice(tmp.as_bytes());
+                push_find_formatted(&mut o, &val, num_kind, &sp);
                 i = sp.next_idx;
                 continue;
             }

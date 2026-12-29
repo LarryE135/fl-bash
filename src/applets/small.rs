@@ -298,8 +298,11 @@ pub fn cmp_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         files.push("-".into());
     }
     let (n1, n2) = (files[0].clone(), files[1].clone());
-    // Both operands are stdin: GNU cmp treats two `-` operands as the same input stream (always equal).
-    if n1 == "-" && n2 == "-" {
+    // With two "-" operands, the second seek advances the same open
+    // file description. Pipes and identical starting offsets compare equal.
+    let shared = n1 == "-" && n2 == "-";
+    if shared && (skip1 == skip2
+        || !io.fds[0].as_deref().is_some_and(crate::builtins::is_seekable_file)) {
         return 0;
     }
     let mut i1 = match open_in(&n1, io, cwd) {
@@ -324,24 +327,34 @@ pub fn cmp_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         err_io(io, "cmp", &n1, &e);
         return 2;
     }
+    // Only the first seek takes effect when the second offset is zero.
+    if shared && skip2 == 0 { return 0; }
+    let remaining = |f: &mut std::fs::File| -> Option<u64> {
+        // Different remaining lengths settle a silent comparison without
+        // reading either file. A pipe has no usable length.
+        use std::io::Seek;
+        if !crate::builtins::is_seekable_file(f) { return None; }
+        let len = f.metadata().ok()?.len();
+        Some(len.saturating_sub(f.stream_position().ok()?).min(limit.unwrap_or(u64::MAX)))
+    };
+    let first = if silent { remaining(&mut i1) } else { None };
     if let Err(e) = skip_cmp_in(&mut i2, skip2) {
         err_io(io, "cmp", &n2, &e);
         return 2;
     }
     if silent {
-        // Different remaining lengths settle a silent comparison without
-        // reading either file. A pipe has no usable length.
-        let remaining = |f: &mut std::fs::File| -> Option<u64> {
-            use std::io::Seek;
-            if !crate::builtins::is_seekable_file(f) { return None; }
-            let len = f.metadata().ok()?.len();
-            Some(len.saturating_sub(f.stream_position().ok()?).min(limit.unwrap_or(u64::MAX)))
-        };
-        if let (Some(a), Some(b)) = (remaining(&mut i1), remaining(&mut i2)) {
+        if let (Some(a), Some(b)) = (first, remaining(&mut i2)) {
             if a != b { return 1; }
         }
     }
-    cmp_readers(&mut i1, &mut i2, &n1, &n2, silent, verbose, bytes, limit, c_locale, io)
+    let rc = cmp_readers(&mut i1, &mut i2, &n1, &n2, silent, verbose, bytes, limit, c_locale, io);
+    if shared {
+        // GNU cmp reports a second close of stdin once it reaches the read
+        // loop. Reproduce that status without closing the shell's descriptor.
+        err_msg(io, "cmp", "-: Bad file descriptor");
+        return 2;
+    }
+    rc
 }
 
 fn cmp_write_out(io: &Io, s: &str) -> Result<(), i32> {

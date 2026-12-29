@@ -1449,6 +1449,11 @@ impl Shell {
                         if missing {
                             let v = self.expand_nosplit(w, io)?;
                             let r = match &pe.sub {
+                                Subscript::Index(iw) if matches!(self.lookup(&pe.name).map(|v| &v.val), Some(Value::Assoc(_))) => {
+                                    // The assignment subscript is a string, even for keys like "03".
+                                    let key = self.expand_nosplit(iw, io)?;
+                                    self.set_elem(&pe.name, &key, 0, v.clone())
+                                }
                                 Subscript::Index(iw) => {
                                     let i = self.arith_word(iw, io)?;
                                     self.set_elem(&pe.name, &i.to_string(), i, v.clone())
