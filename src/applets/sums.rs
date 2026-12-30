@@ -66,8 +66,8 @@ fn digest(algo: Algo, r: &mut dyn Read) -> std::io::Result<String> {
     }
 }
 
-fn is_dev_stdin(p: &str) -> bool {
-    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
+fn input_fd(p: &str) -> Option<usize> {
+    if p == "-" { Some(0) } else { crate::shell::dev_std_fd(p) }
 }
 
 struct Ctx<'a> {
@@ -82,8 +82,8 @@ impl Ctx<'_> {
         self.io.errf(format_args!("{}: {}\n", self.algo.name(), args));
     }
     fn hash_operand_kind(&self, name: &str) -> Result<String, (bool, String)> {
-        if is_dev_stdin(name) {
-            return match self.io.fds[0].as_deref() {
+        if let Some(fd) = input_fd(name) {
+            return match self.io.get_fd(fd).map(AsRef::as_ref) {
                 Some(f) => {
                     let mut f = f;
                     digest(self.algo, &mut f).map_err(|e| (false, crate::shell::io_err_text(&e)))
@@ -271,14 +271,14 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let mut overall_fail = false;
     for list in &files {
         let mut text = Vec::new();
-        let from_stdin = is_dev_stdin(list);
-        let r = if from_stdin {
-            match io.fds[0].as_deref() {
+        let from_stdin = input_fd(list) == Some(0);
+        let r = if let Some(fd) = input_fd(list) {
+            match io.get_fd(fd).map(AsRef::as_ref) {
                 Some(f) => {
                     let mut f = f;
                     f.read_to_end(&mut text).map(|_| ())
                 }
-                None => Ok(()),
+                None => Err(std::io::ErrorKind::NotConnected.into()),
             }
         } else {
             std::fs::read(crate::path::resolve(&ctx.cwd, list)).map(|t| text = t)
@@ -295,7 +295,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             let line = crate::shell::encode_raw_cow(raw);
             let line = line.strip_suffix('\r').unwrap_or(&line);
             let trimmed = line.trim_start_matches([' ', '\t']);
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if trimmed.is_empty() || line.starts_with('#') {
                 continue;
             }
             let (escaped, rest) = match trimmed.strip_prefix('\\') {

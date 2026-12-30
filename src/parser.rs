@@ -34,6 +34,7 @@ pub struct Parser {
     line_memo: (usize, usize),
     start_line: usize,
     extglob_memo: (usize, bool),
+    pub extglob: Option<bool>,
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
     in_cond: bool,
     depth: usize,
@@ -47,9 +48,6 @@ pub struct Parser {
 }
 
 const MAX_PARSE_DEPTH: usize = 256;
-
-/// `shopt -s extglob` has run in this process: later parses (eval, source, functions) accept extglob groups.
-pub static EXTGLOB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn is_meta(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')')
@@ -90,6 +88,11 @@ pub fn parse_script_with_warnings(src: &str) -> PResult<(Program, Vec<(usize, St
     Ok((prog, p.warnings))
 }
 
+pub fn parse_prompt(src: &str) -> PResult<Word> {
+    let mut p = Parser::new(src);
+    Ok(Word { parts: p.parse_parts(Mode::Heredoc, &|_| false)? })
+}
+
 /// The subscript text of an indirect target (`${!x}` with `x='arr[SUB]'`), read as one word
 /// the way `${arr[SUB]}` reads it - never as a script. The caller decides which parts it allows.
 pub fn parse_subscript(src: &str) -> PResult<Word> {
@@ -115,6 +118,7 @@ impl Parser {
             line_memo: (0, start_line),
             start_line,
             extglob_memo: (0, false),
+            extglob: None,
             in_cond: false,
             depth: 0,
             aliases: None,
@@ -352,9 +356,8 @@ impl Parser {
 
     /// bash reads a script line by line, so `shopt -s extglob` only affects the lines after it.
     fn extglob_ok(&mut self) -> bool {
-        if self.in_cond || EXTGLOB.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
-        }
+        if self.in_cond { return true; }
+        if let Some(enabled) = self.extglob { return enabled; }
         let mut ls = self.pos.min(self.s.len());
         while ls > 0 && self.s[ls - 1] != '\n' {
             ls -= 1;
@@ -1726,7 +1729,7 @@ impl Parser {
                         }
                     }
                 }
-                '\'' if matches!(mode, Mode::Normal | Mode::Assign | Mode::Param) => {
+                '\'' if matches!(mode, Mode::Normal | Mode::Assign | Mode::Param | Mode::Arith) => {
                     self.pos += 1;
                     let start = self.pos;
                     while self.pos < self.s.len() && self.s[self.pos] != '\'' {

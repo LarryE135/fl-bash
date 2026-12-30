@@ -214,6 +214,8 @@ pub fn listing_ctx(c: bool, posix: bool, tz: Option<String>) -> Option<String> {
 pub fn env_applet_ctx(name: &str) -> Option<String> {
     if matches!(name, "date" | "touch") {
         std::env::var("TZ").ok()
+    } else if name == "mktemp" {
+        std::env::var_os("TMPDIR").map(|v| v.to_string_lossy().into_owned())
     } else if name == "du" {
         ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
             .or_else(|| std::env::var_os("POSIXLY_CORRECT").map(|_| "512".into()))
@@ -259,18 +261,22 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
 pub fn run(args: Vec<String>, extra_fds: Option<&str>) -> i32 {
     let name = args[0].as_str();
     let mut io = crate::shell::Io::from_std();
-    if name == "env" { io.adopt_inherited_extra_fds(extra_fds); }
+    io.adopt_inherited_extra_fds(extra_fds);
     let cwd = std::env::current_dir().unwrap_or_default();
     let tz = env_applet_ctx(xargs::context_name(&args));
     if let Some(code) = crate::fast::try_run_stateless(&args, &cwd, tz.as_deref(), &io) {
         return code;
     }
     let rest = &args[1..];
+    let extra = io.extra.is_some() || io.fds[3..].iter().any(Option::is_some);
     match name {
         "sed" => sed::run_with_locale(rest.to_vec(), &io, cwd, tz.as_deref() == Some("C")),
+        "awk" | "gawk" if extra => awk::run(rest.to_vec(), &io, cwd, tz.as_deref() == Some("C")),
         "awk" | "gawk" => awk::main(rest.to_vec()),
+        "find" if extra => find::run_inproc_with_ctx(rest.to_vec(), &io, cwd, tz.as_deref()),
+        "jq" if extra => jq::run(rest.to_vec(), &io, cwd),
         "find" => find::main(rest.to_vec()),
-        "xargs" => xargs::main(rest.to_vec()),
+        "xargs" => xargs::main(rest.to_vec(), &io),
         "jq" => jq::main(rest.to_vec()),
         "timeout" => {
             crate::proc::init_applet_tree();

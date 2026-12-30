@@ -16,12 +16,12 @@ fn is_dev_stdin(p: &str) -> bool {
     matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
 }
 
+fn input_fd(name: &str) -> Option<usize> {
+    if name == "-" { Some(0) } else { crate::shell::dev_std_fd(name) }
+}
+
 fn dev_out_fd(p: &str) -> Option<usize> {
-    match p {
-        "/dev/stdout" | "/dev/fd/1" => Some(1),
-        "/dev/stderr" | "/dev/fd/2" => Some(2),
-        _ => None,
-    }
+    crate::shell::dev_std_fd(p)
 }
 
 fn io_err(e: &std::io::Error) -> String {
@@ -46,8 +46,8 @@ fn finish_w(io: &Io, cmd: &str, r: std::io::Result<()>, ok: i32) -> i32 {
 // On Windows an ordinary File::open cannot return a directory handle. Only
 // inspect the path on access denied; Unix can open directories successfully.
 fn input_file(name: &str, io: &Io, cwd: &Path) -> std::io::Result<File> {
-    if is_dev_stdin(name) {
-        return io.fds[0].as_deref().ok_or(ErrorKind::NotConnected)?.try_clone();
+    if let Some(fd) = input_fd(name) {
+        return io.get_fd(fd).ok_or(ErrorKind::NotConnected)?.try_clone();
     }
     let p = path::resolve(cwd, name);
     match path::open_read(&p) {
@@ -61,7 +61,7 @@ fn input_file(name: &str, io: &Io, cwd: &Path) -> std::io::Result<File> {
 
 fn open_reader(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<File, ErrorKind> {
     input_file(name, io, cwd).map_err(|e| {
-        let why = if is_dev_stdin(name) { "Bad file descriptor".into() } else { io_err(&e) };
+        let why = if input_fd(name).is_some() { "Bad file descriptor".into() } else { io_err(&e) };
         crate::applets::err_path_msg(io, cmd, &(name), &(why));
         e.kind()
     })
@@ -76,11 +76,7 @@ fn read_contents(mut f: &File, name: &str, io: &Io, cmd: &str) -> Result<Vec<u8>
 }
 
 fn read_all_input(name: &str, io: &Io, cwd: &Path, cmd: &str) -> Result<Vec<u8>, ()> {
-    if is_dev_stdin(name) {
-        let f = io.fds[0].as_deref().ok_or_else(|| io.errf(format_args!("{}: {}: Bad file descriptor\n", cmd, name)))?;
-        return read_contents(f, name, io, cmd);
-    }
-    read_contents(&open_reader(name, io, cwd, cmd).map_err(|_| ())?, name, io, cmd)
+    read_contents(open_in_file(name, io, cwd, cmd)?.as_file(), name, io, cmd)
 }
 
 enum InFile<'a> {
@@ -98,8 +94,8 @@ impl<'a> InFile<'a> {
 }
 
 fn open_in_file<'a>(name: &str, io: &'a Io, cwd: &Path, cmd: &str) -> Result<InFile<'a>, ()> {
-    if is_dev_stdin(name) {
-        let f = io.fds[0].as_deref().ok_or_else(|| io.errf(format_args!("{}: {}: Bad file descriptor\n", cmd, name)))?;
+    if let Some(fd) = input_fd(name) {
+        let f = io.get_fd(fd).map(AsRef::as_ref).ok_or_else(|| io.errf(format_args!("{}: {}: Bad file descriptor\n", cmd, name)))?;
         return Ok(InFile::Borrow(f));
     }
     open_reader(name, io, cwd, cmd).map(InFile::Owned).map_err(|_| ())
@@ -284,19 +280,11 @@ fn out_writer(io: &Io) -> Option<BufWriter<&File>> {
 
 #[inline(never)]
 fn parse_size_u64_ex(s: &str, clamp: bool) -> Option<u64> {
-    let s = s.trim();
+    let s = s.trim_ascii_start();
     if s.is_empty() { return None; }
-    let (num, mult) = if let Some(r) = s.strip_suffix("KB") { (r, 1000u64) }
-        else if let Some(r) = s.strip_suffix("MB") { (r, 1_000_000) }
-        else if let Some(r) = s.strip_suffix("GB") { (r, 1_000_000_000) }
-        else if let Some(r) = s.strip_suffix("KiB").or_else(|| s.strip_suffix('K')).or_else(|| s.strip_suffix('k')) { (r, 1024) }
-        else if let Some(r) = s.strip_suffix("MiB").or_else(|| s.strip_suffix('M')).or_else(|| s.strip_suffix('m')) { (r, 1024 * 1024) }
-        else if let Some(r) = s.strip_suffix("GiB").or_else(|| s.strip_suffix('G')).or_else(|| s.strip_suffix('g')) { (r, 1024 * 1024 * 1024) }
-        else if let Some(r) = s.strip_suffix('b') { (r, 512) }
-        else { (s, 1) };
-    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+    let (num, unit) = s.split_at(s.bytes().take_while(u8::is_ascii_digit).count());
+    let mult = size_multiplier(unit)?;
+    if num.is_empty() { return Some(mult); }
     match num.parse::<u64>() {
         Ok(n) => if clamp { Some(n.saturating_mul(mult)) } else { n.checked_mul(mult) },
         Err(_) if clamp => Some(u64::MAX),
@@ -304,7 +292,25 @@ fn parse_size_u64_ex(s: &str, clamp: bool) -> Option<u64> {
     }
 }
 
+fn size_multiplier(unit: &str) -> Option<u64> {
+    Some(match unit.as_bytes() {
+        b"" => 1,
+        b"b" => 512,
+        [prefix, rest @ ..] => {
+            let power = b"KMGTPE".iter().position(|&c| c == prefix.to_ascii_uppercase())? as u32 + 1;
+            match rest {
+                b"" | b"iB" => 1024u64.pow(power),
+                b"B" => 1000u64.pow(power),
+                _ => return None,
+            }
+        }
+    })
+}
+
 fn parse_size_u64(s: &str) -> Option<u64> {
+    let s = s.trim_ascii_start();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.starts_with(|c: char| c.is_ascii_whitespace()) { return None; }
     parse_size_u64_ex(s, false)
 }
 
@@ -718,7 +724,7 @@ fn range_input(name: &str, io: &Io, cwd: &Path, cmd: &str, out: &mut dyn Write,
         Ok(f) => Some(f),
         Err(e) if e.kind() == ErrorKind::IsADirectory => None,
         Err(e) => {
-            if is_dev_stdin(name) { io.errf(format_args!("{}: {}: Bad file descriptor\n", cmd, name)); }
+            if input_fd(name).is_some() { io.errf(format_args!("{}: {}: Bad file descriptor\n", cmd, name)); }
             else { io.errf(format_args!("{}: cannot open '{}' for reading: {}\n", cmd, name, io_err(&e))); }
             return Err(1);
         }
@@ -1201,7 +1207,7 @@ pub fn head(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 Ok(Ok(()))
             })();
-            if is_dev_stdin(f) && seek_back > 0 {
+            if input_fd(f).is_some() && seek_back > 0 {
                 let _ = fr.seek(SeekFrom::Current(-seek_back));
             }
             wr
@@ -2578,7 +2584,7 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     let mut nonregular = false;
 
     let bytes_only = fc && !(fl || fw || fm || f_l);
-    let can_parallel = files_to_read.len() >= 32 && !files_to_read.iter().any(|f| is_dev_stdin(f));
+    let can_parallel = files_to_read.len() >= 32 && !files_to_read.iter().any(|f| input_fd(f).is_some());
     let par_threads = if can_parallel {
         std::thread::available_parallelism()
             .map_or(4, |n| n.get())
@@ -2669,7 +2675,7 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             let seekable = crate::builtins::is_seekable_file(&rd);
             if !single && !nonregular { nonregular = !seekable; }
             if bytes_only && seekable {
-                let count = if is_dev_stdin(f) {
+                let count = if input_fd(f).is_some() {
                     // Count only the unread bytes and advance the shared fd.
                     let mut file = &rd;
                     file.stream_position().and_then(|start| file.seek(SeekFrom::End(0))
@@ -3312,8 +3318,9 @@ fn par_sort_num(
 /// `0` = non-numeric (sorts before NaN), `1` = NaN (sorts before -inf), `2` = finite/±inf.
 #[inline]
 fn parse_general_num(b: &[u8]) -> (u8, f64) {
-    let s = std::str::from_utf8(b).unwrap_or("").trim_start();
-    let tok = s.split_whitespace().next().unwrap_or("");
+    let b = b.trim_ascii_start();
+    let end = b.iter().position(|c| !c.is_ascii() || c.is_ascii_whitespace()).unwrap_or(b.len());
+    let tok = std::str::from_utf8(&b[..end]).unwrap_or("");
     if tok.is_empty() {
         return (0, 0.0);
     }
@@ -3389,7 +3396,7 @@ fn parse_general_num(b: &[u8]) -> (u8, f64) {
 #[inline(never)]
 fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
     if a == b { return Ordering::Equal; }
-    fn parts(s: &[u8]) -> (i8, i64, &[u8]) {
+    fn parts(s: &[u8], hex: bool) -> (i8, i64, &[u8]) {
         let s = s.trim_ascii_start();
         let neg = s.first() == Some(&b'-');
         let s = if matches!(s.first(), Some(b'+' | b'-')) { &s[1..] } else { s };
@@ -3398,14 +3405,15 @@ fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
         if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"inf")) {
             return (if neg { -2 } else { 2 }, 0, b"");
         }
+        let s = if hex { &s[2..] } else { s };
         let mut first = None;
         let mut last = 0;
         let mut dot = None;
         let mut i = 0;
         while i < s.len() {
             match s[i] {
-                b'1'..=b'9' => { first.get_or_insert(i); last = i + 1; }
                 b'0' => {}
+                c if c.is_ascii_digit() || (hex && c.is_ascii_hexdigit()) => { first.get_or_insert(i); last = i + 1; }
                 b'.' if dot.is_none() => dot = Some(i),
                 _ => break,
             }
@@ -3414,7 +3422,9 @@ fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
         let Some(start) = first else { return (0, 0, b""); };
         let point = dot.unwrap_or(i);
         let mut scale = point as i64 - start as i64 + i64::from(start > point);
-        if matches!(s.get(i), Some(b'e' | b'E')) {
+        if hex { scale = 4 * (scale - 1); }
+        let marker = if hex { b'p' } else { b'e' };
+        if s.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&marker)) {
             i += 1;
             let minus = s.get(i) == Some(&b'-');
             if matches!(s.get(i), Some(b'+' | b'-')) { i += 1; }
@@ -3432,13 +3442,48 @@ fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
         let s = s.strip_prefix(b"-").or_else(|| s.strip_prefix(b"+")).unwrap_or(s);
         s.starts_with(b"0x") || s.starts_with(b"0X")
     };
+    // Hex overflow remains finite. Compare binary scales directly for two
+    // hex keys, or convert the scale to decimal without exponentiating it.
+    let (ha, hb) = (hex(a), hex(b));
+    if value.is_infinite() && (ha || hb) {
+        let binary = |digits: &[u8]| {
+            let mut n = 0u64;
+            for &c in digits.iter().filter(|&&c| c != b'.').take(16) {
+                n = (n << 4) | u64::from((c as char).to_digit(16).unwrap());
+            }
+            n << n.leading_zeros()
+        };
+        let magnitude = |s: &[u8], hex| {
+            let (sign, scale, digits) = parts(s, hex);
+            if sign.unsigned_abs() == 2 { return (i128::MAX, 0u64); }
+            if !hex {
+                let mut n = 0.0;
+                let mut place = 1.0;
+                for &c in digits.iter().filter(|&&c| c != b'.').take(17) {
+                    n += f64::from(c - b'0') * place;
+                    place *= 0.1;
+                }
+                return (i128::from(scale) - 1, n.to_bits());
+            }
+            let top = (digits[0] as char).to_digit(16).unwrap().ilog2();
+            let power = i128::from(scale) + i128::from(top);
+            let n = binary(digits);
+            if ha && hb { return (power, n); }
+            const SCALE: i128 = 1_000_000_000_000_000_000;
+            let log = power * 301_029_995_663_981_195; // log10(2) * SCALE
+            let f = log.rem_euclid(SCALE) as f64 / SCALE as f64 + (n as f64 / (1u64 << 63) as f64).log10();
+            (log.div_euclid(SCALE) + f.floor() as i128, 10f64.powf(f.fract()).to_bits())
+        };
+        let ord = magnitude(a, ha).cmp(&magnitude(b, hb));
+        return if value.is_sign_negative() { ord.reverse() } else { ord };
+    }
     let rendered;
-    let (a, b) = if hex(a) || hex(b) {
+    let (a, b) = if ha || hb {
         rendered = value.to_string();
-        (if hex(a) { rendered.as_bytes() } else { a }, if hex(b) { rendered.as_bytes() } else { b })
+        (if ha { rendered.as_bytes() } else { a }, if hb { rendered.as_bytes() } else { b })
     } else { (a, b) };
-    let (sa, ea, da) = parts(a);
-    let (sb, eb, db) = parts(b);
+    let (sa, ea, da) = parts(a, false);
+    let (sb, eb, db) = parts(b, false);
     if sa != sb { return sa.cmp(&sb); }
     let ord = ea.cmp(&eb).then_with(|| {
         da.iter().filter(|&&c| c != b'.').cmp(db.iter().filter(|&&c| c != b'.'))
@@ -4741,7 +4786,7 @@ fn write_sort_out(out_file: Option<String>, io: &Io, cwd: &Path, f: &mut dyn FnM
     let name = out_file.as_deref().unwrap_or("/dev/stdout");
     let file;
     let out = if let Some(fd) = dev_out_fd(name) {
-        let Some(f) = io.fds[fd].as_deref() else { io.err("sort: bad output descriptor\n"); return 2 };
+        let Some(f) = io.get_fd(fd).map(AsRef::as_ref) else { io.err("sort: bad output descriptor\n"); return 2 };
         f
     } else {
         let p = path::resolve(cwd, name);
@@ -5879,10 +5924,6 @@ fn parse_usize_opt(v: Option<&str>, cmd: &str, opt: &str, io: &Io) -> Option<usi
         return None;
     };
     let t = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if t.starts_with('+') {
-        io.errf(format_args!("{}: invalid number '{}' for '{}'\n", cmd, s, opt));
-        return None;
-    }
     match t.parse::<usize>() {
         Ok(n) => Some(n),
         Err(_) => {
@@ -6057,7 +6098,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
     };
     let out_ref: &File = match out_owned.as_ref() {
         Some(f) => f,
-        None => match io.fds[out_dev_fd.unwrap_or(1)].as_deref() { Some(f) => f, None => return 1 },
+        None => match io.get_fd(out_dev_fd.unwrap_or(1)).map(AsRef::as_ref) { Some(f) => f, None => return 1 },
     };
     let sep = if zero { 0u8 } else { b'\n' };
 
@@ -6949,7 +6990,7 @@ pub fn cut_in_mem(args: &[String], input: &[u8], c_locale: bool) -> Option<(Vec<
     let mut done = false;
     let mut i = 0usize;
     let parse_delim = |v: &str| -> Option<u8> {
-        let bs = v.as_bytes();
+        let bs = crate::shell::decode_raw_bytes(v);
         if bs.is_empty() { Some(0u8) } else if bs.len() == 1 { Some(bs[0]) } else { None }
     };
     while i < args.len() {
@@ -6961,11 +7002,11 @@ pub fn cut_in_mem(args: &[String], input: &[u8], c_locale: bool) -> Option<(Vec<
             else if a == "--only-delimited" { only_delim = true; }
             else if a == "--zero-terminated" { zero = true; }
             else if let Some(v) = a.strip_prefix("--output-delimiter=") {
-                out_delim = Some(if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() });
+                out_delim = Some(if v.is_empty() { vec![0u8] } else { crate::shell::decode_raw_bytes(v).into_owned() });
             } else if a == "--output-delimiter" {
                 i += 1;
                 let v = args.get(i)?.as_str();
-                out_delim = Some(if v.is_empty() { vec![0u8] } else { v.as_bytes().to_vec() });
+                out_delim = Some(if v.is_empty() { vec![0u8] } else { crate::shell::decode_raw_bytes(v).into_owned() });
             } else if let Some(v) = a.strip_prefix("--delimiter=") {
                 delim = parse_delim(v)?; delim_set = true;
             } else if a == "--delimiter" {
@@ -7335,6 +7376,9 @@ struct TrSetInfo {
 fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating: bool, io: &Io) -> Result<TrSetInfo, String> {
     let decoded = crate::shell::decode_raw_bytes(s);
     let b: &[u8] = decoded.as_ref();
+    if b.iter().rev().take_while(|&&c| c == b'\\').count() % 2 != 0 {
+        io.err("tr: warning: an unescaped backslash at end of string is not portable\n");
+    }
     let mut out: Vec<u8> = Vec::new();
     let mut has_any_class = false;
     let mut ends_with_class = false;
@@ -7898,7 +7942,7 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut outs: Vec<(String, File, bool)> = Vec::new();
     for f in &files {
         if let Some(fd) = dev_out_fd(f) {
-            match io.fds[fd].as_deref().and_then(|fh| fh.try_clone().ok()) {
+            match io.get_fd(fd).map(AsRef::as_ref).and_then(|fh| fh.try_clone().ok()) {
                 Some(fh) => outs.push((f.clone(), fh, true)),
                 None => {
                     crate::applets::err_path_msg(io, "tee", f, "Bad file descriptor");
@@ -7922,6 +7966,11 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut inp = match io.fds[0].as_deref() { Some(f) => f, None => return 1 };
     let mut stdout_f = io.fds[1].as_deref();
     let mut stdout_alive = stdout_f.is_some();
+    if !stdout_alive {
+        crate::applets::err_path_msg(io, "tee", "standard output", "Bad file descriptor");
+        if exit_on_err { return 1; }
+        st = 1;
+    }
     let mut alive_count = (stdout_alive as usize) + outs.len();
     let mut buf = [0u8; 8192];
     let handle_err = |name: &str, e: &std::io::Error, alive: &mut bool, alive_count: &mut usize, st: &mut i32| -> Option<i32> {
@@ -7934,7 +7983,12 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
         if pipe && ignore_pipe {
             return None;
         }
-        crate::applets::err_io(io, "tee", name, e);
+        if cfg!(windows) && e.raw_os_error() == Some(6) {
+            // ERROR_INVALID_HANDLE on a closed inherited stdout.
+            crate::applets::err_path_msg(io, "tee", name, "Bad file descriptor");
+        } else {
+            crate::applets::err_io(io, "tee", name, e);
+        }
         *st = 1;
         if exit_on_err { Some(1) } else { None }
     };
@@ -8043,7 +8097,7 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
     let re_sep = if regex_mode {
         // Emacs uses escaped groups and alternation but bare + and ?.
-        let mut pat = String::from("\\A(?:");
+        let mut pat = String::from("(?m:");
         let mut class = false;
         let src = String::from_utf8_lossy(&sep);
         let mut chars = src.chars();
@@ -8064,7 +8118,15 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         pat.push(')');
         match regex::bytes::Regex::new(&pat) {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                // At a nonzero candidate consume one preceding byte, so ^ cannot
+                // match an artificial start. Anchoring keeps each probe local.
+                let anchored = format!(r"\A(?s-u:.){pat}");
+                match regex::bytes::Regex::new(&anchored) {
+                    Ok(mid) => Some((r, mid)),
+                    Err(e) => { io.errf(format_args!("tac: invalid regular expression: {}\n", e)); return 1; }
+                }
+            }
             Err(e) => {
                 io.errf(format_args!("tac: invalid regular expression: {}\n", e));
                 return 1;
@@ -8080,19 +8142,26 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let slen = sep.len();
     for f in &files {
         let in_file = match open_in_file(f, io, cwd, "tac") { Ok(x) => x, Err(()) => { st = 1; continue; } };
-        if let Some(ref re) = re_sep {
+        if let Some((ref re, ref mid)) = re_sep {
             let data = match read_contents(in_file.as_file(), f, io, "tac") { Ok(d) => d, Err(()) => { st = 1; continue; } };
             if data.is_empty() { continue; }
             let mut end = data.len();
             let mut limit = data.len();
             let mut skipped_trail = false;
+            // Search from candidate positions with the original left context.
+            // Retain right-to-left overlap semantics for repeated separators.
             while limit > 0 {
                 let mut found: Option<(usize, usize)> = None;
                 let mut p = limit;
                 while p > 0 {
                     p -= 1;
-                    if let Some(m) = re.find(&data[p..limit]) {
-                        found = Some((p, p + m.len()));
+                    let m_end = if p == 0 {
+                        re.find_at(&data[..limit], 0).filter(|m| m.start() == 0).map(|m| m.end())
+                    } else {
+                        mid.find(&data[p - 1..limit]).map(|m| p - 1 + m.end())
+                    };
+                    if let Some(end) = m_end {
+                        found = Some((p, end));
                         break;
                     }
                 }
@@ -8193,7 +8262,7 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if !read_err && !buf.is_empty() {
                 if let Err(e) = out.write_all(&buf) { return finish_w(io, "tac", Err(e), st); }
             }
-            if !read_err && is_dev_stdin(f) {
+            if !read_err && input_fd(f).is_some() {
                 let _ = fr.seek(SeekFrom::Start(len));
             }
             continue;
@@ -8405,7 +8474,7 @@ pub fn paste(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 is_dir_col[idx] = true;
                 continue;
             }
-            match path::open_read(&p) {
+            match input_file(f, io, cwd) {
                 Ok(file) => {
                     if file.metadata().is_ok_and(|m| m.is_dir()) {
                         owned.push(None);
@@ -8987,19 +9056,19 @@ pub fn nl_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                     b'd' => sec_delim = v.to_string(),
                     b'n' => num_fmt = v.to_string(),
                     b's' => sep_s = v.to_string(),
-                    b'w' => match v.parse::<usize>() {
+                    b'w' => match v.trim_ascii_start().parse::<usize>() {
                         Ok(n) if n > 0 => width = n.min(65536),
                         _ => return bad_nl("line number field width", v),
                     },
-                    b'l' => match v.parse::<usize>() {
+                    b'l' => match v.trim_ascii_start().parse::<usize>() {
                         Ok(n) if n > 0 => join_blank = n,
                         _ => return bad_nl("line number of blank lines", v),
                     },
-                    b'v' => match v.parse::<i64>() {
+                    b'v' => match v.trim_ascii_start().parse::<i64>() {
                         Ok(n) => start = n,
                         Err(_) => return bad_nl("starting line number", v),
                     },
-                    b'i' => match v.parse::<i64>() {
+                    b'i' => match v.trim_ascii_start().parse::<i64>() {
                         Ok(n) => incr = n,
                         _ => return bad_nl("line number increment", v),
                     },
@@ -9188,13 +9257,13 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if a == "--spaces" { spaces = true; }
             else if a == "--bytes" { by_bytes = true; }
             else if let Some(v) = a.strip_prefix("--width=") {
-                match v.parse::<usize>() {
+                match v.trim_ascii_start().parse::<usize>() {
                     Ok(n) if n > 0 => width = n,
                     _ => { crate::applets::err_val(io, "fold", "invalid number of columns:", &(v)); return 1; }
                 }
             } else if a == "--width" {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                match args.get(i).and_then(|v| v.trim_ascii_start().parse::<usize>().ok()) {
                     Some(n) if n > 0 => width = n,
                     _ => { io.err("fold: invalid number of columns\n"); return 1; }
                 }
@@ -9220,7 +9289,7 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
                                 i += 1;
                                 args.get(i).map(|s| s.as_str())
                             };
-                            match v.and_then(|s| s.parse::<usize>().ok()) {
+                            match v.and_then(|s| s.trim_ascii_start().parse::<usize>().ok()) {
                                 Some(n) if n > 0 => width = n,
                                 _ => {
                                     crate::applets::err_val(io, "fold", "invalid number of columns:", &(v.unwrap_or("")));
@@ -9342,14 +9411,16 @@ pub fn fold(args: &[String], io: &Io, cwd: &Path) -> i32 {
             let mut split_at = cur.len();
             let mut last_sp = None;
             for (idx, &b) in cur.iter().enumerate() {
-                let adv = if b == b'\t' { 8 - (col % 8) } else if b == 0x08 || b == b'\r' { 0 } else { 1 };
-                if col + adv > width && idx > 0 {
+                col = match b {
+                    b'\r' => 0,
+                    0x08 => col.saturating_sub(1),
+                    b'\t' => col + (8 - col % 8),
+                    _ => col + 1,
+                };
+                if idx > 0 && col > width {
                     split_at = if spaces { last_sp.unwrap_or(idx) } else { idx };
                     break;
                 }
-                if b == b'\r' { col = 0; }
-                else if b == 0x08 { col = col.saturating_sub(1); }
-                else { col += adv; }
                 if b == b' ' || b == b'\t' { last_sp = Some(idx + 1); }
             }
             dst.extend_from_slice(&cur[..split_at]);
@@ -9464,7 +9535,7 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     let mut done = false;
     let mut i = 0;
     let parse_field_num = |v: &str| -> Result<usize, ()> {
-        match v.parse::<usize>() {
+        match v.trim_ascii_start().parse::<usize>() {
             Ok(n) if n > 0 => Ok(n),
             _ => Err(()),
         }
@@ -9664,6 +9735,8 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
     let in2 = match open_in_file(&files[1], io, cwd, "join") { Ok(f) => f, Err(()) => return 1 };
     let osep_storage;
     let osep_b: &[u8] = match &delim {
+        // Empty -t keeps the entire record as a field, but -o still separates columns by LF.
+        _ if empty_delim => b"\n",
         JoinDelim::Blank => b" ",
         JoinDelim::Byte(b) => { osep_storage = [*b]; &osep_storage }
         JoinDelim::Bytes(bs) => bs.as_slice(),
@@ -10275,6 +10348,75 @@ pub fn join_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) ->
 
 // ========================================================================= split
 
+// A filter receives the same byte stream as a normal output file. Close
+// stdin before waiting, including on read errors and early returns.
+struct SplitPart {
+    writer: Option<File>,
+    child: Option<crate::proc::Child>,
+}
+
+impl SplitPart {
+    fn file(file: File) -> Self {
+        Self { writer: Some(file), child: None }
+    }
+
+    fn filter(command: &str, name: &str, cwd: &Path, io: &Io) -> std::io::Result<Self> {
+        let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty());
+        let exe = match shell {
+            Some(path) => std::path::PathBuf::from(path),
+            None => std::env::current_exe().or_else(|e| {
+                if cfg!(unix) { Ok(std::path::PathBuf::from("/bin/sh")) } else { Err(e) }
+            })?,
+        };
+        let mut cmd = crate::proc::inherited_command(exe);
+        cmd.current_dir(cwd).arg("-c")
+            .env_remove("FLASH_SH_APPLET").env_remove("FLASH_SH_ENCODED");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            cmd.arg(std::ffi::OsStr::from_bytes(&crate::shell::decode_raw_bytes(command)))
+                .env("FILE", std::ffi::OsStr::from_bytes(&crate::shell::decode_raw_bytes(name)));
+        }
+        #[cfg(windows)]
+        cmd.arg(command).env("FILE", name);
+        crate::umask::apply_to_command(&mut cmd);
+        let (child, writer) = crate::shell::spawn_piped(&mut cmd, io, 0)?;
+        Ok(Self { writer: Some(writer), child: Some(child) })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let Some(writer) = self.writer.as_mut() else { return Ok(()) };
+        match writer.write_all(bytes) {
+            // Filters such as head can finish successfully before consuming all data.
+            Err(e) if self.child.is_some() && is_broken(&e) => { self.writer = None; Ok(()) }
+            result => result,
+        }
+    }
+
+    fn close(&mut self) -> std::io::Result<i32> {
+        self.writer = None;
+        let Some(mut child) = self.child.take() else { return Ok(0) };
+        let status = child.wait();
+        crate::proc::unregister(child.id());
+        status.map(crate::proc::status_code)
+    }
+
+    fn finish(mut self, io: &Io, name: &str) -> Result<(), i32> {
+        match self.close() {
+            Ok(0) => Ok(()),
+            Ok(code) => {
+                io.errf(format_args!("split: with FILE={}, exit {} from command\n", name, code));
+                Err(code)
+            }
+            Err(e) => { crate::applets::err_io(io, "split", name, &e); Err(1) }
+        }
+    }
+}
+
+impl Drop for SplitPart {
+    fn drop(&mut self) { let _ = self.close(); }
+}
+
 #[inline(never)]
 pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
     enum ChunkMode {
@@ -10317,13 +10459,21 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut suf_len = 2usize;
     let mut explicit_suf_len = false;
     let mut suffix_start: Option<(usize, usize)> = None; // (start_val, raw_digit_len)
+    let mut filter = None;
+    let mut verbose = false;
+    let mut unbuffered = false;
     let mut elide_empty = false;
     let mut add_suf = String::new();
     let mut pos_args = Vec::new();
     let mut done = false;
     let mut i = 0;
+    let bad_separator = |v: &str| {
+        if v.is_empty() { io.err("split: empty record separator\n"); }
+        else { crate::applets::err_val(io, "split", "multi-character separator", v); }
+        1
+    };
     let parse_sep = |v: &str| -> Result<u8, ()> {
-        if v.is_empty() || v == "\\0" {
+        if v == "\\0" {
             Ok(0u8)
         } else {
             let b = crate::shell::decode_raw_bytes(v);
@@ -10334,15 +10484,25 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
-            if a == "-d" || a == "--numeric-suffixes" { suf_mode = 1; }
+            if a == "--verbose" { verbose = true; }
+            else if a == "--unbuffered" || a == "-u" { unbuffered = true; }
+            else if let Some(cmd) = a.strip_prefix("--filter=") { filter = Some(cmd); }
+            else if a == "--filter" {
+                i += 1;
+                let Some(cmd) = args.get(i) else { io.err("split: option '--filter' requires an argument\n"); return 1; };
+                filter = Some(cmd.as_str());
+            }
+            else if a == "-d" || a == "--numeric-suffixes" { suf_mode = 1; }
             else if let Some(v) = a.strip_prefix("--numeric-suffixes=") {
-                match v.parse::<usize>() {
+                let v = if v.is_empty() { "0" } else { v };
+                match v.trim_ascii_start().parse::<usize>() {
                     Ok(n) => { suf_mode = 1; suffix_start = Some((n, v.len())); }
                     Err(_) => { crate::applets::err_val(io, "split", "invalid start value for numerical suffix:", v); return 1; }
                 }
             }
             else if a == "-x" || a == "--hex-suffixes" { suf_mode = 2; }
             else if let Some(v) = a.strip_prefix("--hex-suffixes=") {
+                let v = if v.is_empty() { "0" } else { v };
                 match usize::from_str_radix(v, 16) {
                     Ok(n) => { suf_mode = 2; suffix_start = Some((n, v.len())); }
                     Err(_) => { crate::applets::err_val(io, "split", "invalid start value for hexadecimal suffix:", v); return 1; }
@@ -10353,13 +10513,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 't'\n"); return 1; };
                 match parse_sep(v) {
                     Ok(b) => sep = b,
-                    Err(()) => { crate::applets::err_val(io, "split", "multi-character separator", v); return 1; }
+                    Err(()) => { return bad_separator(v); }
                 }
             }
             else if let Some(v) = a.strip_prefix("--separator=").or_else(|| a.strip_prefix("-t")) {
                 match parse_sep(v) {
                     Ok(b) => sep = b,
-                    Err(()) => { crate::applets::err_val(io, "split", "multi-character separator", v); return 1; }
+                    Err(()) => { return bad_separator(v); }
                 }
             }
             else if a == "-e" || a == "--elide-empty-files" { elide_empty = true; }
@@ -10375,13 +10535,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
                 i += 1;
                 let Some(v) = args.get(i).map(|s| s.as_str()) else { io.err("split: option requires an argument -- 'l'\n"); return 1; };
-                match v.parse::<usize>() {
+                match v.trim_ascii_start().parse::<usize>() {
                     Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; line_bytes = None; chunks_mode = None; mode_set = true; }
                     _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
                 }
             } else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-l")) {
                 if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
-                match v.parse::<usize>() {
+                match v.trim_ascii_start().parse::<usize>() {
                     Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; line_bytes = None; chunks_mode = None; mode_set = true; }
                     _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
                 }
@@ -10430,14 +10590,14 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             else if a == "-a" || a == "--suffix-length" {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                match args.get(i).and_then(|v| v.trim_ascii_start().parse::<usize>().ok()) {
+                    Some(n) => { suf_len = if n == 0 { 2 } else { n }; explicit_suf_len = n != 0; }
                     _ => { io.err("split: invalid suffix length\n"); return 1; }
                 }
             }
             else if let Some(v) = a.strip_prefix("--suffix-length=").or_else(|| a.strip_prefix("-a")) {
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                match v.trim_ascii_start().parse::<usize>() {
+                    Ok(n) => { suf_len = if n == 0 { 2 } else { n }; explicit_suf_len = n != 0; }
                     _ => { crate::applets::err_val(io, "split", "invalid suffix length:", v); return 1; }
                 }
             } else if !a.starts_with("--") {
@@ -10448,12 +10608,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b'd' => suf_mode = 1,
                         b'x' => suf_mode = 2,
                         b'e' => elide_empty = true,
+                        b'u' => unbuffered = true,
                         b't' => {
                             let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
                             let Some(v) = v else { io.err("split: option requires an argument -- 't'\n"); return 1; };
                             match parse_sep(v) {
                                 Ok(b) => sep = b,
-                                Err(()) => { crate::applets::err_val(io, "split", "multi-character separator", v); return 1; }
+                                Err(()) => { return bad_separator(v); }
                             }
                             break;
                         }
@@ -10461,7 +10622,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             if mode_set { io.err("split: cannot split in more than one way\n"); return 1; }
                             let v = if k + 1 < bs.len() { Some(&a[k + 1..]) } else { i += 1; args.get(i).map(|s| s.as_str()) };
                             let Some(v) = v else { io.err("split: option requires an argument -- 'l'\n"); return 1; };
-                            match v.parse::<usize>() {
+                            match v.trim_ascii_start().parse::<usize>() {
                                 Ok(n) if n > 0 => { lines_per = Some(n); bytes_per = None; chunks_mode = None; mode_set = true; }
                                 _ => { crate::applets::err_val(io, "split", "invalid number of lines:", v); return 1; }
                             }
@@ -10499,8 +10660,8 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         }
                         b'a' => {
                             let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
-                            match v.parse::<usize>() {
-                                Ok(n) if n > 0 => { suf_len = n; explicit_suf_len = true; }
+                            match v.trim_ascii_start().parse::<usize>() {
+                                Ok(n) => { suf_len = if n == 0 { 2 } else { n }; explicit_suf_len = n != 0; }
                                 _ => { crate::applets::err_val(io, "split", "invalid suffix length:", v); return 1; }
                             }
                             break;
@@ -10514,6 +10675,15 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             pos_args.push(a.to_string());
         }
         i += 1;
+    }
+    if filter.is_some() && matches!(chunks_mode, Some(ChunkMode::Bytes(_, Some(_))
+        | ChunkMode::Lines(_, Some(_)) | ChunkMode::RoundRobin(_, Some(_)))) {
+        io.err("split: --filter does not process a chunk extracted to stdout\n");
+        return 1;
+    }
+    if add_suf.contains('/') || (path::IS_WIN && add_suf.contains('\\')) {
+        crate::applets::err_val(io, "split", "invalid suffix", &add_suf);
+        return 1;
     }
     if pos_args.len() > 2 {
         io.err("split: extra operand\n");
@@ -10588,15 +10758,23 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         };
         Some(id)
     } else { None };
-    let mut open_part = |cur_name: &mut String| -> Result<File, i32> {
+    let mut open_part = |cur_name: &mut String| -> Result<SplitPart, i32> {
         let suf = next_suf()?;
         *cur_name = format!("{}{}{}", prefix, suf, add_suf);
+        if let Some(cmd) = filter {
+            if verbose { io.outf(format_args!("executing with FILE={}\n", cur_name)); }
+            return SplitPart::filter(cmd, cur_name, cwd, io).map_err(|e| {
+                crate::applets::err_io(io, "split", cur_name, &e);
+                1
+            });
+        }
+        if verbose { io.outf(format_args!("creating file '{}'\n", cur_name)); }
         let p = path::resolve(cwd, cur_name);
         let fail = |e| { crate::applets::err_io(io, "split", cur_name, &e); 1 };
         // The common case is a new file. For existing names, compare the
         // opened handles before truncating that same handle (also for stdin).
         match crate::umask::open_create(&p, OpenOptions::new().write(true).create_new(true)) {
-            Ok(f) => return Ok(f),
+            Ok(f) => return Ok(SplitPart::file(f)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(fail(e)),
         }
@@ -10610,7 +10788,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             f.set_len(0).map_err(fail)?;
         }
-        Ok(f)
+        Ok(SplitPart::file(f))
     };
     let mut cur_name = String::new();
 
@@ -10628,6 +10806,9 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             Ok(Some(_)) => {
                                 if idx % n_chunks + 1 == k {
                                     if let Err(e) = out.write_all(&line_buf) { return finish_w(io, "split", Err(e), 0); }
+                                    if unbuffered {
+                                        if let Err(e) = out.flush() { return finish_w(io, "split", Err(e), 0); }
+                                    }
                                 }
                                 idx += 1;
                             }
@@ -10638,7 +10819,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 // Open destinations in record order. An alias in slot two
                 // must not erase the input before slot one has been written.
-                let mut outs: Vec<(String, File)> = Vec::new();
+                let mut outs: Vec<(String, SplitPart)> = Vec::new();
                 let mut slot = 0;
                 loop {
                     match read_record_ex(&mut rd, sep, &mut line_buf, false) {
@@ -10661,8 +10842,11 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 }
                 if !elide_empty {
                     for _ in outs.len()..n_chunks {
-                        if let Err(c) = open_part(&mut cur_name) { return c; }
+                        if let Err(c) = open_part(&mut cur_name).and_then(|part| part.finish(io, &cur_name)) { return c; }
                     }
+                }
+                for (name, part) in outs {
+                    if let Err(c) = part.finish(io, &name) { return c; }
                 }
                 return 0;
             }
@@ -10688,6 +10872,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     let mut f = match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c };
                     if let Err(err) = f.write_all(&data[s..e]) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
+                    if let Err(c) = f.finish(io, &cur_name) { return c; }
                 }
                 return 0;
             }
@@ -10720,6 +10905,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     } else {
                         let mut f = match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c };
                         if let Err(err) = f.write_all(slice) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
+                        if let Err(c) = f.finish(io, &cur_name) { return c; }
                     }
                 }
                 return 0;
@@ -10728,8 +10914,11 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
     }
 
     let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
+    let mut cur_out: Option<SplitPart> = None;
+    let finish_part = |part: &mut Option<SplitPart>, name: &str| {
+        part.take().map_or(Ok(()), |p| p.finish(io, name))
+    };
     if let Some(bp) = bytes_per {
-        let mut cur_out: Option<File> = None;
         let mut rem_in_part = 0usize;
         loop {
             let buf = match rd.fill_buf() {
@@ -10752,13 +10941,12 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 pos += take;
                 rem_in_part -= take;
                 if rem_in_part == 0 {
-                    cur_out = None;
+                    if let Err(c) = finish_part(&mut cur_out, &cur_name) { return c; }
                 }
             }
             rd.consume(n);
         }
     } else if let Some(lb) = line_bytes {
-        let mut cur_out: Option<File> = None;
         let mut cur_bytes = 0usize;
         let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
         loop {
@@ -10767,7 +10955,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Ok(Some(_)) => {
                     if line_buf.len() <= lb {
                         if cur_out.is_some() && cur_bytes + line_buf.len() > lb {
-                            cur_out = None;
+                            if let Err(c) = finish_part(&mut cur_out, &cur_name) { return c; }
                             cur_bytes = 0;
                         }
                         if cur_out.is_none() {
@@ -10780,12 +10968,12 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         }
                         cur_bytes += line_buf.len();
                         if cur_bytes == lb {
-                            cur_out = None;
+                            if let Err(c) = finish_part(&mut cur_out, &cur_name) { return c; }
                             cur_bytes = 0;
                         }
                     } else {
                         if cur_out.is_some() {
-                            cur_out = None;
+                            if let Err(c) = finish_part(&mut cur_out, &cur_name) { return c; }
                             cur_bytes = 0;
                         }
                         let mut pos = 0usize;
@@ -10800,6 +10988,8 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                             if pos == line_buf.len() && take < lb {
                                 cur_out = Some(f);
                                 cur_bytes = take;
+                            } else if let Err(c) = f.finish(io, &cur_name) {
+                                return c;
                             }
                         }
                     }
@@ -10809,7 +10999,6 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     } else {
         let lp = lines_per.unwrap_or(1000).max(1);
-        let mut cur_out: Option<File> = None;
         let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut rbuf = vec![0u8; 256 * 1024];
         let mut lines_in_part = 0usize;
@@ -10835,7 +11024,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         out_buf.clear();
                     }
                     if let Err(e) = f.write_all(&buf[pos..=nl]) { crate::applets::err_io(io, "split", &cur_name, &e); return 1; }
-                    cur_out = None;
+                    if let Err(c) = finish_part(&mut cur_out, &cur_name) { return c; }
                     lines_in_part = 0;
                     pos = nl + 1;
                 }
@@ -10845,7 +11034,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     cur_out = Some(match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c });
                 }
                 let tail = &buf[pos..n];
-                if out_buf.is_empty() && tail.len() >= 128 * 1024 {
+                if unbuffered || (out_buf.is_empty() && tail.len() >= 128 * 1024) {
                     if let Err(e) = cur_out.as_mut().unwrap().write_all(tail) {
                         crate::applets::err_io(io, "split", &cur_name, &e);
                         return 1;
@@ -10871,7 +11060,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
         }
     }
-    0
+    finish_part(&mut cur_out, &cur_name).err().unwrap_or(0)
 }
 
 // ========================================================================= shuf
@@ -10889,9 +11078,6 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
     let parse_count = |v: &str, head_count: &mut Option<usize>| -> Result<(), String> {
         let t = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if t.starts_with('+') {
-            return Err(format!("invalid line count: '{}'", v));
-        }
         let n = t.parse::<usize>().map_err(|_| format!("invalid line count: '{}'", v))?;
         *head_count = Some(head_count.map_or(n, |prev| prev.min(n)));
         Ok(())
@@ -11134,7 +11320,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         name => {
             let fd = name.and_then(dev_out_fd).unwrap_or(1);
-            let Some(f) = io.fds[fd].as_deref() else { return 1; };
+            let Some(f) = io.get_fd(fd).map(AsRef::as_ref) else { return 1; };
             f
         }
     };
@@ -11866,10 +12052,25 @@ fn parse_od_offset(s: &str) -> Option<u64> {
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u64::from_str_radix(h, 16).ok();
     }
-    if s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-        return u64::from_str_radix(&s[1..], 8).ok();
+    if s.len() > 1 && s.starts_with('0') {
+        let (digits, suffix) = s.split_at(s.bytes().take_while(u8::is_ascii_digit).count());
+        let n = u64::from_str_radix(digits, 8).ok()?;
+        return n.checked_mul(size_multiplier(suffix)?);
     }
     parse_size_u64(s)
+}
+
+// Traditional offsets default to octal. A terminal dot selects decimal
+// and a trailing b counts 512-byte blocks.
+fn od_positional_offset(s: &str) -> Option<u64> {
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if !s.as_bytes().first()?.is_ascii_digit() { return None; }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    let (s, scale) = s.strip_suffix('b').map_or((s, 1), |n| (n, 512));
+    let (digits, radix) = s.strip_suffix('.').map_or((s, 8), |n| (n, 10));
+    u64::from_str_radix(digits, radix).ok()?.checked_mul(scale)
 }
 
 fn od_named_char(b: u8) -> &'static str {
@@ -11893,6 +12094,78 @@ fn lcm_usize(a: usize, b: usize) -> usize {
 }
 
 #[inline(never)]
+// x86-64 long double stores a sign/exponent and an explicit 64-bit
+// significand in ten bytes. Never narrow it to f64: even the exponent
+// range would be lost. Keep guard digits while scaling in decimal.
+fn od_x87(raw: &[u8; 16]) -> String {
+    let mant = u64::from_le_bytes(raw[..8].try_into().unwrap());
+    let se = u16::from_le_bytes([raw[8], raw[9]]);
+    let sign = if se & 0x8000 != 0 { "-" } else { "" };
+    let exp = se & 0x7fff;
+    const INT: u64 = 1 << 63;
+    if exp == 0x7fff || (exp != 0 && mant < INT) {
+        let kind = if exp == 0x7fff && mant == INT { "inf" } else { "nan" };
+        return format!("{sign}{kind}");
+    }
+    if mant == 0 { return format!("{sign}0"); }
+
+    let mut shift = i32::from(exp.max(1)) - 16383 - 63;
+    let mut value = u128::from(mant);
+    let mut power = 0i32;
+    // value * 10^power * 2^shift is invariant up to truncation below
+    // the 33rd digit. Group shifts to bound work for extreme exponents.
+    const UNIT: u128 = 10u128.pow(33);
+    while value < UNIT { value *= 10; power -= 1; }
+    while shift > 0 {
+        let n = shift.min(15);
+        value <<= n;
+        shift -= n;
+        while value >= UNIT * 10 { value /= 10; power += 1; }
+    }
+    while shift < 0 {
+        let n = (-shift).min(15);
+        value >>= n;
+        shift += n;
+        while value < UNIT { value *= 10; power -= 1; }
+    }
+
+    // Find the first rounded decimal that lands in the original
+    // significand's rounding interval. At a power of two the lower
+    // neighbour is only half as far away.
+    let mut exponent = power + 33;
+    let mut digits = String::new();
+    for precision in 1..=21 {
+        let unit = 10u128.pow(34 - precision);
+        let (q, rem) = (value / unit, value % unit);
+        let up = rem > unit / 2 || (rem == unit / 2 && q % 2 != 0);
+        let delta = if up { unit - rem } else { rem };
+        let divisor = u128::from(mant) * if !up && mant == INT && exp > 1 { 4 } else { 2 };
+        let half = value / divisor;
+        // A midpoint belongs to the even significand. Compare by division
+        // so testing the coarser decimal candidates cannot overflow u128.
+        let inside = delta < half || (delta == half && (value % divisor != 0 || mant & 1 == 0));
+        if inside || precision == 21 {
+            digits = (q + u128::from(up)).to_string();
+            if digits.len() > precision as usize { exponent += 1; }
+            break;
+        }
+    }
+    let digits = digits.trim_end_matches('0');
+    if exponent < -4 || exponent >= 18.max(digits.len() as i32) {
+        let point = if digits.len() == 1 { "" } else { "." };
+        format!("{sign}{}{point}{}e{exponent:+03}", &digits[..1], &digits[1..])
+    } else if exponent < 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize))
+    } else {
+        let pos = exponent as usize + 1;
+        if pos >= digits.len() {
+            format!("{sign}{digits}{}", "0".repeat(pos - digits.len()))
+        } else {
+            format!("{sign}{}.{}", &digits[..pos], &digits[pos..])
+        }
+    }
+}
+
 fn od_fmt_float(fv: f64, f32_bits: Option<u32>) -> String {
     if fv.is_nan() { return if fv.is_sign_negative() { "-nan" } else { "nan" }.into(); }
     if fv.is_infinite() { return if fv.is_sign_negative() { "-inf" } else { "inf" }.into(); }
@@ -11918,6 +12191,9 @@ fn od_fmt_float(fv: f64, f32_bits: Option<u32>) -> String {
 
 #[inline(never)]
 pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
+    let mut traditional = false;
+    let mut modern = false;
+    let mut label = None;
     let mut addr_radix = 'o'; // o, d, x, n
     let mut fmts: Vec<(char, usize, bool)> = Vec::new(); // (type: c, a, x, o, u, d, f; size bytes; z ascii trailer)
     let mut limit: Option<u64> = None;
@@ -11964,13 +12240,17 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         while k < cs.len() && cs[k].is_ascii_digit() { k += 1; }
                         cs[st..k].iter().collect::<String>().parse::<usize>().unwrap_or(0)
                     } else if k < cs.len() && matches!(cs[k], 'F' | 'D' | 'L') {
-                        let v = match cs[k] { 'F' => 4, _ => 8 };
+                        let v = match cs[k] {
+                            'F' => 4,
+                            'L' if cfg!(target_arch = "x86_64") => 16,
+                            _ => 8,
+                        };
                         k += 1;
                         v
                     } else {
                         8
                     };
-                    if !matches!(s_sz, 4 | 8) {
+                    if !matches!(s_sz, 4 | 8) && !(cfg!(target_arch = "x86_64") && s_sz == 16) {
                         return Err(format!("od: invalid type string '{}';\nthis system doesn't provide a {}-byte floating point type\n", s, s_sz));
                     }
                     s_sz
@@ -11986,7 +12266,9 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a != "-" {
-            if a == "-v" || a == "--output-duplicates" { verbose = true; }
+            modern |= a.starts_with("--") || a[1..].bytes().any(|c| matches!(c, b'A' | b'j' | b'N' | b't' | b'v' | b'w' | b'S'));
+            if a == "--traditional" { traditional = true; }
+            else if a == "-v" || a == "--output-duplicates" { verbose = true; }
             else if a == "--endian=big" { big_endian = true; }
             else if a == "--endian=little" { big_endian = false; }
             else if a == "--endian" {
@@ -12053,7 +12335,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 width = 32;
                 width_explicit = true;
             } else if let Some(v) = a.strip_prefix("--width=").or_else(|| a.strip_prefix("-w")) {
-                match v.parse::<usize>() {
+                match v.trim_ascii_start().parse::<usize>() {
                     Ok(n) if n > 0 => { width = n; width_explicit = true; }
                     _ => { crate::applets::err_val(io, "od", "invalid width", &(v)); return 1; }
                 }
@@ -12140,7 +12422,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         b'w' => {
                             if k + 1 < bs.len() {
                                 let v = &a[k + 1..];
-                                match v.parse::<usize>() {
+                                match v.trim_ascii_start().parse::<usize>() {
                                     Ok(n) if n > 0 => { width = n; width_explicit = true; }
                                     _ => { crate::applets::err_val(io, "od", "invalid width", &(v)); return 1; }
                                 }
@@ -12162,6 +12444,42 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             files.push(a.to_string());
         }
         i += 1;
+    }
+    if traditional || !modern {
+        match files.as_slice() {
+            [s] if traditional || s.starts_with('+') => {
+                if let Some(offset) = od_positional_offset(s) {
+                    skip = offset;
+                    files.clear();
+                }
+            }
+            [first, last] => {
+                if let Some(n) = od_positional_offset(last) {
+                    if let Some(offset) = od_positional_offset(first).filter(|_| traditional) {
+                        skip = offset;
+                        label = Some(n);
+                        files.clear();
+                    } else if !traditional || last.starts_with('+') {
+                        skip = n;
+                        files.pop();
+                    }
+                }
+            }
+            [_, offset, origin] if traditional => {
+                if let (Some(n), Some(start)) = (od_positional_offset(offset), od_positional_offset(origin)) {
+                    skip = n;
+                    label = Some(start);
+                    files.truncate(1);
+                }
+            }
+            _ => {}
+        }
+        if traditional && files.len() > 1 {
+            crate::applets::err_extra(io, "od", &files[1]);
+            io.err("od: compatibility mode supports at most one file\n");
+            io.err("Try 'od --help' for more information.\n");
+            return 1;
+        }
     }
     if strings_min.is_some() && !fmts.is_empty() {
         io.err("od: no type may be specified when dumping strings\n");
@@ -12330,7 +12648,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         for _ in s.len()..width { dst.push(b' '); }
         dst.extend_from_slice(s);
     }
-    let write_addr_bytes = |dst: &mut Vec<u8>, off: u64| match addr_radix {
+    let write_number = |dst: &mut Vec<u8>, off: u64, radix: char| match radix {
         'n' => {}
         'd' => {
             let mut buf = [b'0'; 24];
@@ -12372,6 +12690,19 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             dst.extend_from_slice(&buf[start..]);
         }
     };
+    let write_addr_bytes = |dst: &mut Vec<u8>, off: u64| {
+        write_number(dst, off, addr_radix);
+        if let Some(base) = label {
+            if addr_radix != 'n' { dst.push(b' '); }
+            dst.push(b'(');
+            if addr_radix == 'n' {
+                write_number(dst, off, 'o');
+            } else {
+                write_number(dst, base.wrapping_add(off - skip), addr_radix);
+            }
+            dst.push(b')');
+        }
+    };
     let Some(mut out_w) = out_writer(io) else { return 1 };
     let mut out_b: Vec<u8> = Vec::with_capacity(68 * 1024);
 
@@ -12383,7 +12714,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             for &b in &rbuf[rpos..rlen] {
                 if b == 0 {
                     if cur_str.len() >= min_len {
-                        if addr_radix != 'n' {
+                        if addr_radix != 'n' || label.is_some() {
                             write_addr_bytes(&mut out_b, str_start);
                             out_b.push(b' ');
                         }
@@ -12410,7 +12741,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             rpos = rlen;
         }
         if rem_limit == Some(0) && cur_str.len() >= min_len {
-            if addr_radix != 'n' {
+            if addr_radix != 'n' || label.is_some() {
                 write_addr_bytes(&mut out_b, str_start);
                 out_b.push(b' ');
             }
@@ -12425,7 +12756,14 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return finish_w(io, "od", out_w.flush(), st);
     }
 
-    let addr_pad = match addr_radix { 'n' => b"" as &[u8], 'x' => b"      ", _ => b"       " };
+    let addr_pad = match (addr_radix, label) {
+        ('n', Some(_)) => b"         " as &[u8],
+        ('x', Some(_)) => b"               ",
+        (_, Some(_)) => b"                 ",
+        ('n', None) => b"",
+        ('x', None) => b"      ",
+        (_, None) => b"       ",
+    };
     let base_field_w = |ft: char, step: usize| -> usize {
         match ft {
             'a' | 'c' => 4,
@@ -12433,7 +12771,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             'o' => match step { 1 => 4, 2 => 7, 4 => 12, _ => 23 },
             'u' => match step { 1 => 4, 2 => 6, 4 => 11, _ => 21 },
             'd' => match step { 1 => 5, 2 => 7, 4 => 12, _ => 21 },
-            'f' => if step == 4 { 16 } else { 25 },
+            'f' => match step { 4 => 16, 16 => 30, _ => 25 },
             _ => 3,
         }
     };
@@ -12525,6 +12863,16 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     }
                     field_rem -= 1;
                     let part = &line[k..(k + step).min(line.len())];
+                    if step == 16 {
+                        let mut raw = [0u8; 16];
+                        raw[..part.len()].copy_from_slice(part);
+                        if big_endian { raw.reverse(); }
+                        let value = od_x87(&raw);
+                        out_b.extend(std::iter::repeat_n(b' ', field_w.saturating_sub(value.len())));
+                        out_b.extend_from_slice(value.as_bytes());
+                        k += step;
+                        continue;
+                    }
                     let mut raw = [0u8; 8];
                     raw[..part.len()].copy_from_slice(part);
                     if big_endian && step > 1 { raw[..step].reverse(); }
@@ -12599,7 +12947,7 @@ pub fn od(args: &[String], io: &Io, cwd: &Path) -> i32 {
             out_b.clear();
         }
     }
-    if addr_radix != 'n' && opened_any {
+    if (addr_radix != 'n' || label.is_some()) && opened_any {
         write_addr_bytes(&mut out_b, skip + off);
         out_b.push(b'\n');
     }
@@ -12681,7 +13029,7 @@ fn parse_seq_decimal(s: &str) -> Option<(i128, i32, usize)> {
     }
     let mant = if neg { mag.checked_neg()? } else { mag };
     let exp10 = exp_val.checked_sub(frac_len)?;
-    let print_prec = if exp10 < 0 { (-exp10) as usize } else { 0 };
+    let print_prec = if exp10 < 0 { exp10.unsigned_abs() as usize } else { 0 };
     Some((mant, exp10, print_prec))
 }
 
@@ -13157,10 +13505,10 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
             (parse_seq_decimal(s_first), parse_seq_decimal(s_step), parse_seq_decimal(s_last))
         {
             let common_exp = ef.min(es).min(el).min(0);
-            let scale = (-common_exp) as u32;
-            let df = (ef - common_exp) as u32;
-            let ds = (es - common_exp) as u32;
-            let dl = (el - common_exp) as u32;
+            let scale = common_exp.unsigned_abs();
+            let df = ef.abs_diff(common_exp);
+            let ds = es.abs_diff(common_exp);
+            let dl = el.abs_diff(common_exp);
             if scale <= 30 {
                 if let (Some(p_f), Some(p_s), Some(p_l)) = (pow10_i128(df), pow10_i128(ds), pow10_i128(dl)) {
                     if let (Some(first), Some(step), Some(last)) = (mf.checked_mul(p_f), ms.checked_mul(p_s), ml.checked_mul(p_l)) {
@@ -13299,10 +13647,10 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
             (parse_seq_decimal(s_first), parse_seq_decimal(s_step), parse_seq_decimal(s_last))
         {
             let common_exp = ef.min(es).min(el).min(0);
-            let scale = (-common_exp) as u32;
-            let df = (ef - common_exp) as u32;
-            let ds = (es - common_exp) as u32;
-            let dl = (el - common_exp) as u32;
+            let scale = common_exp.unsigned_abs();
+            let df = ef.abs_diff(common_exp);
+            let ds = es.abs_diff(common_exp);
+            let dl = el.abs_diff(common_exp);
             if scale <= 30 {
                 if let (Some(p_f), Some(p_s), Some(p_l)) = (pow10_i128(df), pow10_i128(ds), pow10_i128(dl)) {
                     if let (Some(first), Some(step), Some(last)) = (mf.checked_mul(p_f), ms.checked_mul(p_s), ml.checked_mul(p_l)) {
@@ -13315,8 +13663,8 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         let mut rounding = if fixed && prec < scale as usize {
                             SeqRounding::new(first, step, last, scale, prec as u32)
                         } else { None };
-                        let use_fixed = fixed && (scale == 0 || prec == scale as usize || rounding.is_some());
                         let frac = prec.min(scale as usize);
+                        let divisor = 10u128.pow(scale - frac as u32);
                         let first_neg_zero = first == 0 && s_first.trim_start().starts_with('-');
                         let scale_div_f64 = 10_f64.powi(scale as i32);
                         let sep_b = sep.as_bytes();
@@ -13332,9 +13680,14 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                                 let is_first = first_out;
                                 first_out = false;
                                 let neg_zero = is_first && first_neg_zero;
-                                if use_fixed {
+                                if fixed {
                                     let mut mag = cur.unsigned_abs();
-                                    if let Some(r) = &mut rounding { mag = r.next(mag); }
+                                    if let Some(r) = &mut rounding {
+                                        mag = r.next(mag);
+                                    } else if divisor > 1 {
+                                        let (q, r) = (mag / divisor, mag % divisor);
+                                        mag = q + u128::from(r > divisor / 2 || (r == divisor / 2 && q & 1 != 0));
+                                    }
                                     push_seq_fixed(sf, mag, cur < 0 || neg_zero, frac, comma_dec, &mut batch);
                                 } else {
                                     let v = if neg_zero { -0.0 } else { (cur as f64) / scale_div_f64 };
@@ -13943,6 +14296,10 @@ impl<'a> BreParser<'a> {
             if cu == '[' as u32 && self.peek2() == Some(':') {
                 if let Some(end) = (self.pos + 2..self.cs.len().saturating_sub(1)).find(|&k| self.cs[k] == ':' as u32 && self.cs[k + 1] == ']' as u32) {
                     let cls: String = self.cs[self.pos + 2..end].iter().filter_map(|&u| char::from_u32(u)).collect();
+                    if !matches!(cls.as_str(), "alnum" | "alpha" | "blank" | "cntrl" | "digit" | "graph"
+                        | "lower" | "print" | "punct" | "space" | "upper" | "xdigit") {
+                        return Err("Invalid character class name".into());
+                    }
                     items.push(BreClassItem::Posix(cls));
                     self.pos = end + 2;
                     continue;
@@ -14298,6 +14655,7 @@ impl<'a> ExprParser<'a> {
     fn primary(&mut self, eval: bool) -> Result<String, String> {
         let t = self.next().ok_or("syntax error: missing argument")?.to_string();
         match t.as_str() {
+            ")" => Err("syntax error: unexpected argument ')'".into()),
             "(" => {
                 let v = self.parse_or(eval)?;
                 if self.next() != Some(")") { return Err("syntax error: expected ')'".into()); }
@@ -14325,9 +14683,8 @@ impl<'a> ExprParser<'a> {
                 let pos_s = self.parse_prim(eval)?;
                 let len_s = self.parse_prim(eval)?;
                 if !eval { return Ok(String::new()); }
-                let pos = ExprInt::parse_strict(&pos_s).ok_or("non-integer argument")?;
-                let len = ExprInt::parse_strict(&len_s).ok_or("non-integer argument")?;
-                let (Some(p), Some(l)) = (pos.to_usize_clamped(), len.to_usize_clamped()) else {
+                let index = |s: &str| ExprInt::parse_strict(s)?.to_usize_clamped();
+                let (Some(p), Some(l)) = (index(&pos_s), index(&len_s)) else {
                     return Ok(String::new());
                 };
                 if p == 0 || l == 0 { return Ok(String::new()); }
@@ -14420,6 +14777,8 @@ pub(crate) fn basename_bytes(s: &str, suffix: Option<&[u8]>) -> Vec<u8> {
     if p.last() != Some(&b'/') {
         if let Some(i) = p.iter().rposition(|&b| b == b'/') {
             p.drain(..=i);
+        } else if path::IS_WIN && p.len() > 2 && p[0].is_ascii_alphabetic() && p[1] == b':' {
+            p.drain(..2);
         }
         if let Some(suf) = suffix {
             if p.len() > suf.len() && p.ends_with(suf) {
@@ -14436,7 +14795,9 @@ pub(crate) fn dirname_bytes(s: &str) -> Vec<u8> {
     if let Some(i) = p.iter().rposition(|&b| b == b'/') {
         p.truncate(i + 1);
         trim_path_end(&mut p);
-    } else if !(path::IS_WIN && p.len() == 2 && p[0].is_ascii_alphabetic() && p[1] == b':') {
+    } else if path::IS_WIN && p.len() >= 2 && p[0].is_ascii_alphabetic() && p[1] == b':' {
+        p.truncate(2);
+    } else {
         p.clear();
         p.push(b'.');
     }
@@ -14557,17 +14918,19 @@ pub fn dirname_with_posix(args: &[String], io: &Io, posixly_correct: bool) -> i3
 }
 
 pub fn yes(args: &[String], io: &Io) -> i32 {
-    let mut start = 0;
-    if let Some(first) = args.first() {
-        if first == "--" {
-            start = 1;
-        } else if first.starts_with('-') && first.len() > 1 {
-            crate::applets::err_invalid_opt_str(io, "yes", first);
+    let mut operands = Vec::new();
+    let mut done = false;
+    for a in args {
+        if !done && a == "--" {
+            done = true;
+        } else if !done && a.starts_with('-') && a.len() > 1 {
+            crate::applets::err_invalid_opt_str(io, "yes", a);
             return 1;
+        } else {
+            operands.push(a.as_str());
         }
     }
-    let rest = &args[start..];
-    let line = if rest.is_empty() { "y".to_string() } else { rest.join(" ") };
+    let line = if operands.is_empty() { "y".to_string() } else { operands.join(" ") };
     let line_bytes = crate::shell::decode_raw_bytes(&line);
     let mut chunk = Vec::with_capacity(16 * 1024);
     while chunk.len() < 8 * 1024 {

@@ -101,7 +101,7 @@ fn user_path(path: &Path) -> PathBuf {
 
 // Match std's regular argument rules (Rust library/std/src/sys/args/windows.rs).
 // CRT and cmd.exe have different escaping rules, notably around " and %.
-fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool) -> io::Result<()> {
+fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool, is_cmd: bool) -> io::Result<()> {
     let bytes = arg.as_encoded_bytes();
     if bytes.contains(&0) || (batch && bytes.iter().any(|b| matches!(b, b'\n' | b'\r'))) {
         return Err(invalid("invalid command argument"));
@@ -116,8 +116,10 @@ fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool) -> io::Result<()> {
                             && !r"#$*+-./:?@\_".contains(c))
                 })
         } else {
-            // Quote all ASCII whitespace so MSYS2/Cygwin children preserve embedded \n/\r/\v/\f.
-            bytes.iter().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+            // MSYS2/Cygwin also interpret quotes, globs, tilde and response files.
+            bytes.iter().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | b'"'))
+                || (!is_cmd && (bytes.starts_with(b"@")
+                    || bytes.iter().any(|b| matches!(b, b'\'' | b'*' | b'?' | b'[' | b'{' | b'~'))))
         };
     const SLASH: u16 = b'\\' as u16;
     const QUOTE: u16 = b'"' as u16;
@@ -200,8 +202,10 @@ impl Launch {
             program
         };
         line.push(b'"' as u16);
+        let is_cmd = exe.file_name().is_some_and(|n|
+            n.eq_ignore_ascii_case("cmd") || n.eq_ignore_ascii_case("cmd.exe"));
         for arg in cmd.get_args() {
-            argument(&mut line, arg, batch)?;
+            argument(&mut line, arg, batch, is_cmd)?;
         }
         if batch {
             line.push(b'"' as u16);

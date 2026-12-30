@@ -43,7 +43,20 @@ pub const RO_MSG: &str = "assignment not allowed in an indirect expansion subscr
 fn key_text(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<String, EvE> {
     Ok(match e {
         // bash: an associative array's subscript is its text, not a number
-        E::SubSrc(t) => t.clone(),
+        E::SubSrc(t) => {
+            let mut key = String::new();
+            let mut it = t.chars();
+            let mut quote = None;
+            while let Some(c) = it.next() {
+                match c {
+                    '\\' if quote != Some('\'') => key.extend(it.next()),
+                    _ if Some(c) == quote => quote = None,
+                    '\'' | '"' if quote.is_none() => quote = Some(c),
+                    _ => key.push(c),
+                }
+            }
+            key
+        },
         E::Var(n, None) => n.clone(),
         E::Num(n) => n.to_string(),
         _ => ev(e, env, d)?.to_string(),
@@ -238,23 +251,7 @@ fn lex(s: &str) -> (Vec<T>, Vec<u32>) {
             out.push(T::Id(s[st..i].to_string()));
             if c.get(i) == Some(&b'[') {
                 // bash reads `name[...]` as one token; the subscript is its own expression
-                let mut depth = 0usize;
-                let mut j = i;
-                let mut close = None;
-                while j < c.len() {
-                    match c[j] {
-                        b'[' => depth += 1,
-                        b']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(j);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
+                let close = crate::expand::subscript_end(s, i).map(|end| end - 1);
                 match close {
                     Some(j) => {
                         offs.push(i as u32);
@@ -1242,6 +1239,13 @@ fn bin_to_reg_op(op: &str) -> Option<RegOp> {
     })
 }
 
+// Static write masks are valid only for unconditional stores.
+fn compile_branch(e: &E, vars: &mut Vec<String>, ops: &mut Vec<RegOp>) -> Option<()> {
+    let mut writes = 0;
+    compile_reg_expr(e, vars, &mut writes, ops)?;
+    (writes == 0).then_some(())
+}
+
 fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut Vec<RegOp>) -> Option<()> {
     match e {
         E::Num(n) => ops.push(RegOp::Push(*n)),
@@ -1264,7 +1268,7 @@ fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut V
             compile_reg_expr(a, vars, written, ops)?;
             let jz = ops.len();
             ops.push(RegOp::JumpIfZero(0));
-            compile_reg_expr(b, vars, written, ops)?;
+            compile_branch(b, vars, ops)?;
             ops.push(RegOp::Push(0));
             ops.push(RegOp::Ne);
             let jmp_end = ops.len();
@@ -1279,7 +1283,7 @@ fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut V
             compile_reg_expr(a, vars, written, ops)?;
             let jnz = ops.len();
             ops.push(RegOp::JumpIfNonZero(0));
-            compile_reg_expr(b, vars, written, ops)?;
+            compile_branch(b, vars, ops)?;
             ops.push(RegOp::Push(0));
             ops.push(RegOp::Ne);
             let jmp_end = ops.len();
@@ -1324,11 +1328,11 @@ fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut V
             compile_reg_expr(c, vars, written, ops)?;
             let jz = ops.len();
             ops.push(RegOp::JumpIfZero(0));
-            compile_reg_expr(a, vars, written, ops)?;
+            compile_branch(a, vars, ops)?;
             let jmp_end = ops.len();
             ops.push(RegOp::Jump(0));
             let else_pc = ops.len() as u32;
-            compile_reg_expr(b, vars, written, ops)?;
+            compile_branch(b, vars, ops)?;
             let end_pc = ops.len() as u32;
             ops[jz] = RegOp::JumpIfZero(else_pc);
             ops[jmp_end] = RegOp::Jump(end_pc);
@@ -1508,14 +1512,15 @@ pub fn run_reg_loop(rl: &RegLoop, regs: &mut [i64; 8]) -> Result<(i32, bool), (i
                 }
             },
         };
-        ran_any = true;
-        st = if bv != 0 { 0 } else { 1 };
         if let Some(ops) = rl.step_ops.as_deref() {
             if exec_reg_ops(ops, regs, &mut stack).is_none() {
                 *regs = iter_start_regs;
                 return Err((st, ran_any));
             }
         }
+        // Rollback covers the whole iteration, including its status and writes.
+        ran_any = true;
+        st = if bv != 0 { 0 } else { 1 };
     }
 }
 

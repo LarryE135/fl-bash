@@ -8,7 +8,7 @@
 //!   [`JobCtl`], so `kill %1` / `kill $!` reach them, and the thread stops at the next command.
 use crate::ast::*;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
@@ -24,6 +24,58 @@ pub struct JobCtl {
     /// 0 = running normally; otherwise the signal number the job was killed with.
     pub cancel: AtomicI32,
     pub children: Mutex<Vec<u32>>,
+    owner: u32,
+    ignored: AtomicU64,
+    trapped: AtomicU64,
+    pending: AtomicU64,
+}
+
+impl JobCtl {
+    pub fn for_shell(sh: &crate::shell::Shell) -> Self {
+        let ctl = Self { owner: sh.bashpid, ..Self::default() };
+        ctl.sync_traps(sh);
+        ctl
+    }
+
+    // Pipeline stages share child tracking, but only the job shell owns traps.
+    pub fn sync_traps(&self, sh: &crate::shell::Shell) {
+        if self.owner != sh.bashpid { return; }
+        let (mut ignored, mut trapped) = (0, 0);
+        for &(sig, name) in SIGNALS {
+            if matches!(sig, 9 | 19) { continue; }
+            if let Some(cmd) = sh.traps.get(name) {
+                if cmd.is_empty() { ignored |= 1u64 << sig; }
+                else { trapped |= 1u64 << sig; }
+            }
+        }
+        self.ignored.store(ignored, Ordering::Release);
+        self.trapped.store(trapped, Ordering::Release);
+    }
+
+    fn interrupt(&self) -> Option<i32> {
+        let sig = self.cancel.load(Ordering::Acquire);
+        if sig != 0 { return Some(sig); }
+        let pending = self.pending.load(Ordering::Acquire);
+        (pending != 0).then(|| pending.trailing_zeros() as i32)
+    }
+}
+
+/// The wait builtin polls without consuming a pending trap before dispatch.
+pub fn wait_signal(owner: u32) -> Option<i32> {
+    CUR.with(|c| c.borrow().as_ref().filter(|j| j.owner == owner).and_then(|j| j.interrupt()))
+}
+
+pub fn take_signal(owner: u32) -> Option<i32> {
+    CUR.with(|c| {
+        let job = c.borrow();
+        let ctl = job.as_ref().filter(|j| j.owner == owner)?;
+        // Only the owner drains the queue. Senders may concurrently set other bits.
+        let mask = ctl.pending.load(Ordering::Acquire);
+        if mask == 0 { return None; }
+        let sig = mask.trailing_zeros();
+        ctl.pending.fetch_and(!(1u64 << sig), Ordering::AcqRel);
+        Some(sig as i32)
+    })
 }
 
 thread_local! {
@@ -46,9 +98,9 @@ pub fn cancelled() -> Option<i32> {
 /// Called after every process start: remember it under the running job (if any).
 pub fn note_child(pid: u32) {
     if let Some(j) = current() {
-        let sig = j.cancel.load(Ordering::SeqCst);
-        j.children.lock().unwrap().push(pid);
-        if sig != 0 {
+        let mut children = j.children.lock().unwrap();
+        children.push(pid);
+        if let Some(sig) = j.interrupt() {
             signal_pgid(pid, sig);
         }
     }
@@ -305,7 +357,15 @@ pub fn signal_entry(e: &Entry, sig: i32) -> bool {
             if sig == 0 {
                 return true;
             }
-            e.ctl.cancel.store(sig, Ordering::SeqCst);
+            let bit = 1u64.checked_shl(sig as u32).unwrap_or(0);
+            if e.ctl.ignored.load(Ordering::Acquire) & bit != 0 { return true; }
+            // Only a default disposition cancels the job. Interrupt foreground
+            // children for caught signals so the owner can run its handler.
+            if e.ctl.trapped.load(Ordering::Acquire) & bit != 0 {
+                e.ctl.pending.fetch_or(bit, Ordering::Release);
+            } else {
+                e.ctl.cancel.store(sig, Ordering::SeqCst);
+            }
             for &p in e.ctl.children.lock().unwrap().iter() {
                 signal_pgid(p, sig);
             }

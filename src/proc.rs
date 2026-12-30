@@ -565,9 +565,26 @@ pub fn configure(_cmd: &mut Command) {
     start_sig_thread();
     #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
         if OWN_GROUPS.load(std::sync::atomic::Ordering::SeqCst) {
-            use std::os::unix::process::CommandExt;
             _cmd.process_group(0);
+        }
+        let ignored = IGNORED_SIGS.load(Ordering::Acquire);
+        if ignored != 0 {
+            // Only async-signal-safe operations are permitted between fork and exec.
+            unsafe {
+                _cmd.pre_exec(move || {
+                    let mut mask = ignored;
+                    while mask != 0 {
+                        let sig = mask.trailing_zeros() as i32;
+                        mask &= mask - 1;
+                        if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                            libc::signal(sig, libc::SIG_IGN);
+                        }
+                    }
+                    Ok(())
+                });
+            }
         }
     }
 }

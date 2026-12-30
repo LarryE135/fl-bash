@@ -2,7 +2,7 @@
 //! Operates directly on raw byte slices (`Vec<u8>`) via `regex::bytes::Regex` so non-UTF-8
 //! encodings (such as GBK on Windows) pass through untouched without U+FFFD corruption.
 //! Includes a compact zero-dependency backtracking matcher for patterns containing `\1..\9`.
-use crate::applets::grep::{bre_to_ere, ere_to_rust_locale};
+use crate::applets::grep::{checked_bre_to_ere, ere_to_rust_locale};
 use crate::path;
 use crate::shell::Io;
 use regex::bytes::{CaptureLocations, Regex as BytesRegex, RegexBuilder};
@@ -405,9 +405,14 @@ enum BrNode {
     Class { neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, raw_bytes: Vec<u8> },
     AnchorStart,
     AnchorEnd,
+    BufferStart,
+    BufferEnd,
+    WordStart,
+    WordEnd,
     WordBound(bool), // true = \b, false = \B
     ResetStart,      // PCRE \K
     Group(usize, Box<BrNode>),
+    Atomic(Box<BrNode>),
     Lookahead(bool, Box<BrNode>),
     Lookbehind(bool, Box<BrNode>),
     Backref(usize),
@@ -500,6 +505,10 @@ enum BrInst {
     Class(usize),
     AnchorStart,
     AnchorEnd,
+    BufferStart,
+    BufferEnd,
+    WordStart,
+    WordEnd,
     WordBound(bool),
     ResetStart,
     GroupStart(usize),
@@ -509,6 +518,8 @@ enum BrInst {
     Backref(usize),
     Jump(usize),
     Split(usize, usize),
+    AtomicStart(usize),
+    AtomicEnd(usize),
     RepInit(usize),
     RepStep {
         slot: usize,
@@ -529,6 +540,7 @@ pub(crate) struct BackrefRegex {
     num_reps: usize,
     icase: bool,
     multiline: bool,
+    dotall: bool,
     pcre: bool,
     c_locale: bool,
     anchored_start: bool,
@@ -577,6 +589,10 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
         }
         BrNode::AnchorStart
         | BrNode::AnchorEnd
+        | BrNode::BufferStart
+        | BrNode::BufferEnd
+        | BrNode::WordStart
+        | BrNode::WordEnd
         | BrNode::WordBound(_)
         | BrNode::ResetStart
         | BrNode::Lookahead(..)
@@ -740,6 +756,7 @@ impl BrCompiler {
             num_reps: c.num_reps,
             icase,
             multiline,
+            dotall: !pcre && !multiline,
             pcre,
             c_locale: false,
             anchored_start,
@@ -760,6 +777,10 @@ impl BrCompiler {
             }
             BrNode::AnchorStart => self.prog.push(BrInst::AnchorStart),
             BrNode::AnchorEnd => self.prog.push(BrInst::AnchorEnd),
+            BrNode::BufferStart => self.prog.push(BrInst::BufferStart),
+            BrNode::BufferEnd => self.prog.push(BrInst::BufferEnd),
+            BrNode::WordStart => self.prog.push(BrInst::WordStart),
+            BrNode::WordEnd => self.prog.push(BrInst::WordEnd),
             BrNode::WordBound(w) => self.prog.push(BrInst::WordBound(w)),
             BrNode::ResetStart => self.prog.push(BrInst::ResetStart),
             BrNode::Backref(idx) => self.prog.push(BrInst::Backref(idx)),
@@ -818,6 +839,13 @@ impl BrCompiler {
                     self.prog[j] = BrInst::Jump(end_pc);
                 }
             }
+            BrNode::Atomic(inner) => {
+                let slot = self.num_reps;
+                self.num_reps += 1;
+                self.prog.push(BrInst::AtomicStart(slot));
+                self.emit(*inner);
+                self.prog.push(BrInst::AtomicEnd(slot));
+            }
             BrNode::Rep { node, min, max, lazy } => {
                 let slot = self.num_reps;
                 self.num_reps += 1;
@@ -843,11 +871,15 @@ struct BrParser {
 }
 
 impl BrParser {
-    fn parse(ere: &str, mut icase: bool, multiline: bool, pcre: bool) -> Result<BackrefRegex, String> {
+    fn parse(ere: &str, mut icase: bool, mut multiline: bool, pcre: bool) -> Result<BackrefRegex, String> {
         let mut src = ere;
+        let mut dotall = false;
         if pcre {
-            while let Some(rest) = src.strip_prefix("(?i)") {
-                icase = true;
+            while let Some((flags, rest)) = src.strip_prefix("(?").and_then(|s| s.split_once(')')) {
+                if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'i' | 's' | 'm')) { break; }
+                icase |= flags.contains('i');
+                dotall |= flags.contains('s');
+                multiline |= flags.contains('m');
                 src = rest;
             }
         }
@@ -856,7 +888,9 @@ impl BrParser {
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
         }
-        Ok(BrCompiler::compile(root, p.groups, icase, multiline, pcre))
+        let mut re = BrCompiler::compile(root, p.groups, icase, multiline, pcre);
+        re.dotall |= dotall;
+        Ok(re)
     }
 
     fn parse_hex_escape(&mut self) -> Result<char, String> {
@@ -923,6 +957,9 @@ impl BrParser {
                     }
                     '{' => {
                         if let Some((min, max, next_pos)) = self.try_parse_brace() {
+                            if max.is_some_and(|m| min > m) {
+                                return Err("invalid interval".into());
+                            }
                             self.pos = next_pos;
                             (min, max)
                         } else {
@@ -932,15 +969,20 @@ impl BrParser {
                     _ => break,
                 };
                 let mut lazy = false;
+                let mut possessive = false;
                 if self.pcre && self.pos < self.cs.len() {
                     if self.cs[self.pos] == '?' {
                         lazy = true;
                         self.pos += 1;
                     } else if self.cs[self.pos] == '+' {
-                        return Err("possessive quantifiers are not supported".into());
+                        possessive = true;
+                        self.pos += 1;
                     }
                 }
                 atom = BrNode::Rep { node: Box::new(atom), min, max, lazy };
+                if possessive {
+                    atom = BrNode::Atomic(Box::new(atom));
+                }
                 if self.pcre {
                     break;
                 }
@@ -956,10 +998,10 @@ impl BrParser {
         while j < self.cs.len() && self.cs[j].is_ascii_digit() {
             j += 1;
         }
-        if j == s1 || j >= self.cs.len() {
+        if j >= self.cs.len() || (j == s1 && (self.cs[j] != ',' || !self.cs.get(j + 1).is_some_and(char::is_ascii_digit))) {
             return None;
         }
-        let min: usize = self.cs[s1..j].iter().collect::<String>().parse().ok()?;
+        let min: usize = if j == s1 { 0 } else { self.cs[s1..j].iter().collect::<String>().parse().ok()? };
         if self.cs[j] == '}' {
             return Some((min, Some(min), j + 1));
         }
@@ -993,14 +1035,14 @@ impl BrParser {
                 if self.pcre && self.pos < self.cs.len() && self.cs[self.pos] == '?' {
                     let kind = self.cs.get(self.pos + 1).copied();
                     match kind {
-                        Some(':') => {
+                        Some(':' | '>') => {
                             self.pos += 2;
                             let inner = self.parse_alt()?;
                             if self.pos >= self.cs.len() || self.cs[self.pos] != ')' {
                                 return Err("unmatched '('".into());
                             }
                             self.pos += 1;
-                            return Ok(inner);
+                            return Ok(if kind == Some('>') { BrNode::Atomic(Box::new(inner)) } else { inner });
                         }
                         Some('=') | Some('!') => {
                             let want = kind == Some('=');
@@ -1053,7 +1095,11 @@ impl BrParser {
                         }
                         Ok(BrNode::Backref(idx))
                     }
-                    'b' | '<' | '>' => Ok(BrNode::WordBound(true)),
+                    '`' if !self.pcre => Ok(BrNode::BufferStart),
+                    '\'' if !self.pcre => Ok(BrNode::BufferEnd),
+                    '<' if !self.pcre => Ok(BrNode::WordStart),
+                    '>' if !self.pcre => Ok(BrNode::WordEnd),
+                    'b' => Ok(BrNode::WordBound(true)),
                     'B' => Ok(BrNode::WordBound(false)),
                     'd' => if self.pcre {
                         Ok(BrNode::Class { neg: false, ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![] })
@@ -1076,12 +1122,12 @@ impl BrParser {
                         Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Word], raw_bytes: vec![] })
                     },
                     's' => if self.pcre {
-                        Ok(BrNode::Class { neg: false, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![], raw_bytes: vec![] })
+                        Ok(BrNode::Class { neg: false, ranges: vec![(' ', ' '), ('\t', '\r')], classes: vec![], raw_bytes: vec![] })
                     } else {
                         Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Space], raw_bytes: vec![] })
                     },
                     'S' => if self.pcre {
-                        Ok(BrNode::Class { neg: true, ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r'), ('\x0c', '\x0c')], classes: vec![], raw_bytes: vec![] })
+                        Ok(BrNode::Class { neg: true, ranges: vec![(' ', ' '), ('\t', '\r')], classes: vec![], raw_bytes: vec![] })
                     } else {
                         Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Space], raw_bytes: vec![] })
                     },
@@ -1136,7 +1182,7 @@ impl BrParser {
             self.pos += 1;
             return Ok(Err((c as u32 - crate::shell::RAW_BYTE_BASE) as u8));
         }
-        if c == '\\' && self.pos + 1 < self.cs.len() {
+        if self.pcre && c == '\\' && self.pos + 1 < self.cs.len() {
             let esc = self.cs[self.pos + 1];
             if esc == crate::shell::RAW_BYTE_ESC
                 && self.pos + 2 < self.cs.len()
@@ -1648,6 +1694,18 @@ impl BackrefRegex {
                         pc = a;
                         continue;
                     }
+                    // Reuse a repetition slot to save the choice stack depth.
+                    // Commit alternatives inside the group only after it succeeds.
+                    BrInst::AtomicStart(slot) => {
+                        f.reps[slot] = f.choices.len();
+                        pc += 1;
+                        continue;
+                    }
+                    BrInst::AtomicEnd(slot) => {
+                        f.choices.truncate(f.reps[slot]);
+                        pc += 1;
+                        continue;
+                    }
                     BrInst::RepInit(slot) => {
                         f.trail.push(BrUndo::Rep(slot, f.reps[slot], f.rep_pos[slot]));
                         f.reps[slot] = 0;
@@ -1721,6 +1779,7 @@ impl BackrefRegex {
                             && max.is_none()
                             && min <= 1
                             && matches!(self.prog.get(body), Some(BrInst::Any))
+                            && (self.dotall || memchr::memchr(b'\n', hay).is_none())
                             && matches!(self.prog.get(body + 1), Some(BrInst::Jump(j)) if *j == pc)
                         {
                             let search_start = if min == 0 {
@@ -1969,9 +2028,23 @@ impl BackrefRegex {
                             continue;
                         }
                     }
-                    BrInst::WordBound(want) => {
-                        let is_b = prev_is_word(hay, pos, self.pcre || self.c_locale) != cur_is_word(hay, pos, self.pcre || self.c_locale);
-                        if is_b == want {
+                    BrInst::BufferStart | BrInst::BufferEnd => {
+                        let boundary = if matches!(self.prog[pc], BrInst::BufferStart) { 0 } else { hay.len() };
+                        if pos == boundary {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::WordBound(_) | BrInst::WordStart | BrInst::WordEnd => {
+                        let ascii = self.pcre || self.c_locale;
+                        let prev = prev_is_word(hay, pos, ascii);
+                        let cur = cur_is_word(hay, pos, ascii);
+                        let matched = match self.prog[pc] {
+                            BrInst::WordBound(want) => (prev != cur) == want,
+                            BrInst::WordStart => !prev && cur,
+                            _ => prev && !cur,
+                        };
+                        if matched {
                             pc += 1;
                             continue;
                         }
@@ -1983,7 +2056,7 @@ impl BackrefRegex {
                         continue;
                     }
                     BrInst::Any => {
-                        if let Some(next) = self.advance(hay, pos) {
+                        if let Some(next) = self.advance(hay, pos).filter(|_| self.dotall || hay[pos] != b'\n') {
                             pos = next;
                             pc += 1;
                             continue;
@@ -2034,11 +2107,11 @@ impl BackrefRegex {
                                                 ch >= lo && ch <= hi
                                             }
                                         });
-                                        if !hit {
+                                        if !hit && !self.c_locale {
                                             hit = cls.classes.iter().any(|c| c.matches(ch));
                                         }
                                         if hit != cls.neg {
-                                            pos += adv;
+                                            pos += if self.c_locale { 1 } else { adv };
                                             pc += 1;
                                             continue;
                                         }
@@ -2123,6 +2196,7 @@ struct SubstCmd {
     global: bool,
     nth: usize, // 0 = default (1st unless global), >=1 = specific occurrence
     print: bool,
+    print_before_exec: bool,
     exec: bool,
     wfile: Option<String>,
 }
@@ -2213,9 +2287,10 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
         return Err("empty".into());
     }
     let expanded = unescape_sed_regex(pat);
-    let e = if ere { expanded } else { bre_to_ere(&expanded) };
+    let e = if ere { expanded } else { checked_bre_to_ere(&expanded)? };
     if has_backref(&e) {
-        let br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+        let mut br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+        br.c_locale = c_locale;
         return Ok(SedRegex::Backref(Arc::new(br)));
     }
     let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&e, true));
@@ -2955,6 +3030,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 let pat = parse_delimited(chars, pos, delim)?;
                 let (repl, simple_repl) = parse_repl(chars, pos, delim)?;
                 let (mut global, mut print, mut exec, mut icase, mut multiline, mut nth) = (false, false, false, false, false, 0usize);
+                let mut print_before_exec = false;
                 let mut saw_num = false;
                 let mut in_num = false;
                 let mut wfile = None;
@@ -2970,7 +3046,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             in_num = false;
                         }
                         'p' => {
-                            if print {
+                            if print || print_before_exec {
                                 return Err("multiple `p' options to `s' command".into());
                             }
                             print = true;
@@ -2993,6 +3069,10 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             nth = nth.saturating_mul(10).saturating_add((fc as u8 - b'0') as usize);
                         }
                         'e' => {
+                            if !exec {
+                                print_before_exec = print;
+                                print = false;
+                            }
                             exec = true;
                             in_num = false;
                         }
@@ -3019,7 +3099,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                     validate_subst_backrefs(&repl, &compiled)?;
                     Some(compiled)
                 };
-                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, exec, wfile })
+                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, print_before_exec, exec, wfile })
             }
             other => return Err(format!("unknown command: `{}'", other)),
         };
@@ -3518,10 +3598,27 @@ fn translate_bytes(pat: &[u8], tm: &TransMap) -> Vec<u8> {
 
 // ===================================================================== stream execution
 
+trait SedInput: BufRead {
+    fn rewind_unread(&mut self, _peeked: usize) {}
+}
+
+impl SedInput for std::io::Cursor<Vec<u8>> {}
+
+impl SedInput for BufReader<File> {
+    fn rewind_unread(&mut self, peeked: usize) {
+        use std::io::{Seek, SeekFrom};
+        // Seek on the file itself, since BufReader::seek adjusts for its buffer.
+        let unread = self.buffer().len() + peeked;
+        if unread != 0 {
+            let _ = self.get_mut().seek(SeekFrom::Current(-(unread as i64)));
+        }
+    }
+}
+
 struct LineSource<'a> {
     files: Vec<(String, Option<PathBuf>)>, // None = stdin
     idx: usize,
-    cur: Option<Box<dyn BufRead>>,
+    cur: Option<Box<dyn SedInput>>,
     cur_name: String,
     sep: u8,
     peeked: Option<(Vec<u8>, bool /* had_sep */, String /* filename */)>,
@@ -3703,6 +3800,7 @@ enum Flow {
 
 #[derive(Default)]
 struct SedRun {
+    posix: bool,
     line_length: Option<usize>,
     // The file offsets and pending separators survive -s/-i file boundaries.
     wfiles: Vec<(String, BufWriter<File>, bool)>,
@@ -3764,7 +3862,7 @@ impl<'a> ExecState<'a> {
                 PendingAppend::File(file) => copy_aux(file, &mut self.aux_buf, self.out)?,
                 PendingAppend::Line(bytes) => {
                     self.out.write_all(&bytes).map_err(sed_write_error)?;
-                    self.out.write_all(&[self.sep]).map_err(sed_write_error)?;
+                    self.out.write_all(b"\n").map_err(sed_write_error)?;
                 }
                 PendingAppend::Raw(bytes) => {
                     self.out.write_all(&bytes).map_err(sed_write_error)?;
@@ -3890,6 +3988,9 @@ impl<'a> ExecState<'a> {
                 Action::Subst(sc) => {
                     if apply_subst(sc, &mut self.pat, &mut self.last_re)? {
                         self.subst_made = true;
+                        if sc.print_before_exec {
+                            self.write_line(&self.pat.clone(), self.had_sep).map_err(sed_write_error)?;
+                        }
                         if sc.exec {
                             let cmd_str = crate::shell::encode_raw_bytes(&self.pat);
                             let mut out_b = self.run_sed_exec(&cmd_str)?;
@@ -3994,7 +4095,7 @@ impl<'a> ExecState<'a> {
                             self.subst_made = false;
                         }
                         None => {
-                            if !self.quiet {
+                            if !self.quiet && !self.run.posix {
                                 let p = self.pat.clone();
                                 let hs = self.had_sep;
                                 self.write_line(&p, hs).map_err(sed_write_error)?;
@@ -4263,6 +4364,10 @@ fn run_stream_src<'a>(
                     if print_pat {
                         st.finish_line().map_err(sed_write_error)?;
                         st.flush_appends()?;
+                    }
+                    if st.src.cur_name == "-" || sed_dev_fd(&st.src.cur_name) == Some(0) {
+                        let peeked = st.src.peeked.as_ref().map_or(0, |(line, sep, _)| line.len() + usize::from(*sep));
+                        if let Some(rd) = &mut st.src.cur { rd.rewind_unread(peeked); }
                     }
                     st.run.quit = true;
                     status = code;
@@ -8571,6 +8676,10 @@ fn try_fast_range_print(
         None
     };
 
+    // The interpreter accounts for both read-ahead and lookahead on shared stdin.
+    if quit_spec.is_some() && stdin.as_ref().is_some_and(|f| f.metadata().is_ok_and(|m| m.is_file())) {
+        return None;
+    }
     let mut stdin = stdin;
     let mut buf = vec![0u8; 128 * 1024];
     let mut cur_line: usize = 1;
@@ -9112,6 +9221,7 @@ fn cmds_has_side_io(cmds: &[Cmd]) -> bool {
 pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
     let mut quiet = false;
     let mut ere = false;
+    let mut run = SedRun::default();
     let mut sep = b'\n';
     let mut scripts: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
@@ -9131,6 +9241,8 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
         }
         if a == "--quiet" || a == "--silent" {
             quiet = true;
+        } else if a == "--posix" {
+            run.posix = true;
         } else if a == "--regexp-extended" {
             ere = true;
         } else if a == "--null-data" {
@@ -9200,7 +9312,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
             return None;
         }
     };
-    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None, &mut SedRun::default());
+    let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None, &mut run);
     return_cached_sed_cmds(full_script, ere, c_locale, cmds);
     match res {
         Ok(code) => Some((out_buf, code)),
@@ -9230,6 +9342,7 @@ pub fn run_with_env(
     let mut run = SedRun::default();
     let mut sep = b'\n';
     let mut in_place: Option<String> = None;
+    let mut follow_symlinks = false;
     let mut scripts: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut opts_done = false;
@@ -9248,6 +9361,8 @@ pub fn run_with_env(
         }
         if a == "--quiet" || a == "--silent" {
             quiet = true;
+        } else if a == "--posix" {
+            run.posix = true;
         } else if a == "--regexp-extended" {
             ere = true;
         } else if a == "--null-data" {
@@ -9266,6 +9381,8 @@ pub fn run_with_env(
                 return 1;
             };
             run.line_length = Some(val.parse().unwrap_or(0));
+        } else if a == "--follow-symlinks" {
+            follow_symlinks = true;
         } else if a == "--in-place" {
             in_place = Some(String::new());
         } else if let Some(suf) = a.strip_prefix("--in-place=") {
@@ -9419,8 +9536,27 @@ pub fn run_with_env(
             return 1;
         }
         let mut exit_code = 0;
-        let paths: Vec<_> = files.iter().map(|f| path::resolve(&cwd, f)).collect();
-        for (fname, p) in files.iter().zip(&paths) {
+        let mut paths = Vec::with_capacity(files.len());
+        let mut inputs = Vec::with_capacity(files.len());
+        for fname in &files {
+            let p = path::resolve(&cwd, fname);
+            if follow_symlinks && p.is_symlink() {
+                match path::canonicalize_clean(&p) {
+                    Ok(target) => {
+                        inputs.push((fname, Some(crate::shell::encode_os_str(target.as_os_str(), false))));
+                        paths.push(target);
+                    }
+                    Err(e) => {
+                        io.errf(format_args!("sed: {}\n", sed_cant_read(std::path::Path::new(fname), &e)));
+                        exit_code = 2;
+                    }
+                }
+            } else {
+                inputs.push((fname, None));
+                paths.push(p);
+            }
+        }
+        for ((fname, target), p) in inputs.into_iter().zip(&paths) {
             let meta = match std::fs::metadata(p) {
                 Ok(m) if m.is_file() => m,
                 Ok(_) => {
@@ -9462,7 +9598,7 @@ pub fn run_with_env(
             });
             drop(out);
             let result = result.and_then(|code| {
-                sed_replace(&cwd, p, &tmp, fname, suf, &paths)?;
+                sed_replace(&cwd, p, &tmp, target.as_deref().unwrap_or(fname), suf, &paths)?;
                 Ok(code)
             });
             match result {

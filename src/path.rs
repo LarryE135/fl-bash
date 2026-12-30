@@ -171,6 +171,12 @@ pub struct TempScope(Option<PathBuf>);
 #[cfg(windows)]
 pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
+// An inherited TMPDIR is a fallback after all explicit shell assignments.
+#[cfg(windows)]
+pub const INHERITED_TMPDIR_BIT: u8 = 1 << TEMP_VARS.len();
+#[cfg(windows)]
+pub const LOCAL_TEMP_BIT: u8 = INHERITED_TMPDIR_BIT << 1;
+
 #[cfg(windows)]
 impl Drop for TempScope {
     fn drop(&mut self) {
@@ -189,18 +195,30 @@ pub fn bind_temp(root: Option<PathBuf>) -> TempScope {
 }
 
 #[cfg(windows)]
-pub fn shell_temp(sh: &crate::shell::Shell) -> Option<TempScope> {
-    let changed = sh.rare.as_ref()?.temp_changed;
+pub fn shell_temp_value(sh: &crate::shell::Shell, temps: &[(String, String)]) -> Option<String> {
+    let mut changed = sh.rare.as_ref().map_or(0, |r| r.temp_changed);
+    for (key, _) in temps {
+        if let Some(i) = TEMP_VARS.iter().position(|k| k == key) { changed |= 1 << i; }
+    }
     if changed == 0 { return None; }
-    // Resolve TMPDIR=/tmp/sub against the process root exactly once, even
-    // inside nested stages which already have a shell override in scope.
+    let exported = |key| sh.get_exported(key, temps).filter(|s| !s.is_empty());
+    TEMP_VARS.iter().enumerate().find_map(|(i, k)| {
+        let local = changed & LOCAL_TEMP_BIT != 0 && sh.locals.iter().rev().flatten().any(|f| f.contains_key(*k));
+        if !local && changed & (1 << i) == 0 { return None; }
+        exported(k)
+    }).or_else(|| {
+        if changed & INHERITED_TMPDIR_BIT == 0 { return None; }
+        exported("TMPDIR")
+    })
+}
+
+#[cfg(windows)]
+pub fn shell_temp(sh: &crate::shell::Shell, temps: &[(String, String)]) -> Option<TempScope> {
+    if temps.is_empty() && sh.rare.as_ref().is_none_or(|r| r.temp_changed == 0) { return None; }
+    let root = shell_temp_value(sh, temps);
+    // Resolve TMPDIR=/tmp/sub against the process root exactly once.
     let scope = bind_temp(None);
-    let root = TEMP_VARS.iter().enumerate().find_map(|(i, k)| {
-        if changed & (1 << i) == 0 { return None; }
-        let v = sh.get_exported(k, &[]).filter(|s| !s.is_empty())?;
-        Some(resolve(&sh.cwd, &v))
-    });
-    TEMP_ROOT.set(root);
+    TEMP_ROOT.set(root.map(|v| resolve(&sh.cwd, &v)));
     Some(scope)
 }
 
@@ -361,11 +379,27 @@ pub fn join_raw(dir: &Path, rel: &str) -> PathBuf {
             return p;
         }
     }
-    dir.join(rel)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        dir.join(std::ffi::OsStr::from_bytes(&crate::shell::decode_raw_bytes(rel)))
+    }
+    #[cfg(windows)]
+    { dir.join(rel) }
+}
+
+pub fn disk_name(name: &std::ffi::OsStr) -> Cow<'_, str> {
+    #[cfg(unix)]
+    { Cow::Owned(crate::shell::encode_os_str(name, false)) }
+    #[cfg(windows)]
+    { name.to_string_lossy() }
 }
 
 pub fn to_posix(p: &Path) -> String {
-    native_to_posix_w(&p.to_string_lossy(), IS_WIN)
+    #[cfg(unix)]
+    { crate::shell::encode_os_str(p.as_os_str(), false) }
+    #[cfg(windows)]
+    { native_to_posix_w(&p.to_string_lossy(), true) }
 }
 
 // A verbatim name ending in a space or dot can alias an unrelated file
@@ -619,12 +653,15 @@ pub fn resolve(cwd: &Path, s: &str) -> PathBuf {
         let n = posix_to_native_w(s, IS_WIN, None);
         return resolve_native(cwd, &n);
     }
+    #[cfg(unix)]
+    { join_raw(cwd, s) }
     #[cfg(windows)]
-    if crate::shell::has_raw_bytes(s) {
-        return resolve_win_raw(cwd, s);
+    {
+        if crate::shell::has_raw_bytes(s) {
+            return resolve_win_raw(cwd, s);
+        }
+        resolve_native(cwd, &to_native(s))
     }
-    let n = to_native(s);
-    resolve_native(cwd, &n)
 }
 
 /// Logical cd and realpath interpret "." and ".." themselves.
@@ -699,7 +736,7 @@ fn convert_arg_w(a: &str, win: bool, tmp: Option<&str>) -> String {
         return posix_to_native_w(a, win, tmp);
     }
     // MSYS convention: `cmd //c dir` -> `/c`; a leading double slash escapes the conversion
-    if a.len() > 2 && a.starts_with("//") && !a[2..].contains('/') {
+    if a.len() > 2 && a.starts_with("//") && !a.trim_start_matches('/').contains('/') && !a.ends_with('/') {
         return a[1..].to_string();
     }
     if a.starts_with('-') {
@@ -788,6 +825,7 @@ mod tests {
     #[test]
     fn win_conv() {
         assert_eq!(convert_arg_w("//c", true, Some("T")), "/c");
+        assert_eq!(convert_arg_w("///c", true, Some("T")), "//c");
         assert_eq!(convert_arg_w("//server/share", true, Some("T")), "//server/share");
         let tmp = r"C:\Users\me\AppData\Local\Temp";
         let t = Some(tmp);
@@ -951,7 +989,7 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
                 io.errf(format_args!("cygpath: '{}': No such file or directory\n", p));
                 return 1;
             }
-            p = normalize(&path).to_string_lossy().to_string();
+            p = disk_name(normalize(&path).as_os_str()).into_owned();
         } else if IS_WIN && crate::shell::has_raw_tunnel(&p) {
             p = decode_native_path(&p).into_owned();
         }

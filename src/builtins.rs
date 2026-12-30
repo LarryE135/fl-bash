@@ -28,9 +28,9 @@ pub fn is_builtin(name: &str) -> bool {
     )
 }
 
-pub enum DeclArg<'a> {
+pub enum DeclArg {
     Word(String),
-    Assign(&'a Assign),
+    Assign(Assign),
 }
 
 #[cold]
@@ -57,10 +57,14 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         "printf" => return printf_builtin(sh, args, io),
         "cd" => cd(sh, args, io),
         "pwd" => {
-            let phys = args.iter().any(|a| a == "-P");
+            let phys = args.iter().rev().find(|a| matches!(a.as_str(), "-P" | "-L")).map_or(sh.opts.physical, |a| a == "-P");
             let p = if phys { std::fs::canonicalize(&sh.cwd).unwrap_or(sh.cwd.clone()) } else { sh.cwd.clone() };
             let line = format!("{}\n", path::to_posix(&p));
-            write_stdout(sh, "pwd", io, line.as_bytes())
+            #[cfg(unix)]
+            let line = crate::shell::decode_raw_bytes(&line);
+            #[cfg(windows)]
+            let line = line.as_bytes();
+            write_stdout(sh, "pwd", io, &line)
         }
         "export" | "local" | "declare" | "typeset" | "readonly" => {
             let dargs: Vec<DeclArg> = args.iter().map(|a| DeclArg::Word(a.clone())).collect();
@@ -91,6 +95,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 },
             };
             if n > sh.pos.len() {
+                if sh.opts.shopt_enabled("shift_verbose") {
+                    sh.errf(io, format_args!("shift: {}: shift count out of range", n));
+                }
                 1
             } else {
                 sh.pos.drain(..n);
@@ -197,7 +204,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 return Ok(1);
             }
             sh.eval_depth += 1;
-            let result = sh.run_source_incremental(&src, io, false, false, Some("eval"));
+            let result = sh.run_source_incremental(&src, io, false, sh.opts.posix, Some("eval"));
             sh.eval_depth -= 1;
             return result;
         }
@@ -227,6 +234,10 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         "type" | "which" => type_builtin(sh, name, args, io),
         "command" => return command_builtin(sh, args, io),
         "builtin" => {
+            if let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1 && *a != "--") {
+                sh.err_kv2(io, "builtin", a, "invalid option");
+                return Ok(2);
+            }
             let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
             if args.is_empty() {
                 0
@@ -1252,7 +1263,7 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 
 /// In-memory `printf` capture for pure command substitutions `$(printf fmt args...)` (no `-v`, no `%n`).
 /// Returns `None` if `-v`, `%n`, or an invalid option is present (caller falls back to full subshell).
-pub fn printf_capture(sh: &mut Shell, args: &[String], io: &Io) -> Option<(Vec<u8>, i32)> {
+pub fn printf_capture(sh: &mut Shell, args: &[String]) -> Option<(Vec<u8>, i32)> {
     let mut args = args;
     while let Some(a) = args.first().map(|s| s.as_str()) {
         if a == "--" {
@@ -1296,9 +1307,7 @@ pub fn printf_capture(sh: &mut Shell, args: &[String], io: &Io) -> Option<(Vec<u
         p += 1;
     }
     let (out, st, errs) = format_printf_bytes(sh, &args[0], &args[1..]);
-    for e in errs {
-        sh.err_kv(io, "printf", &(e));
-    }
+    if !errs.is_empty() { return None; } // Let normal execution emit diagnostics once.
     Some((out, st))
 }
 
@@ -3129,7 +3138,7 @@ fn cd_impl(sh: &mut Shell, target: &str, physical: bool, use_cdpath: bool, cmd_n
 
 #[inline(never)]
 fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
-    let mut physical = false;
+    let mut physical = sh.opts.physical;
     let mut operands: Vec<&String> = Vec::new();
     let mut done = false;
     for a in args {
@@ -3209,7 +3218,7 @@ fn sorted_vars(sh: &Shell) -> Vec<(&String, &Var)> {
     names
 }
 
-pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<i32> {
+pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32> {
     let mut flags_on = String::new();
     let mut flags_off = String::new();
     let mut items = vec![];
@@ -3379,20 +3388,16 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         }
         return Ok(write_stdout(sh, cmd, io, out.as_bytes()));
     }
-    enum AssignRef<'a> { Borrow(&'a Assign), Owned(Assign) }
-    impl<'a> AssignRef<'a> {
-        fn get(&self) -> &Assign { match self { Self::Borrow(a) => a, Self::Owned(a) => a } }
-    }
     let temp_env = if sh.temp_frame { sh.locals.pop() } else { None };
     let res: R<i32> = (|| {
     let mut st = 0;
     for it in items {
-        let (name, assign): (String, Option<AssignRef<'_>>) = match it {
+        let (name, assign): (String, Option<Assign>) = match it {
             DeclArg::Word(w) if cmd == "local" && w == "-" => {
                 sh.local_opts.get_or_insert(sh.opts.set);
                 continue;
             }
-            DeclArg::Assign(a) => (a.name.clone(), Some(AssignRef::Borrow(a))),
+            DeclArg::Assign(a) => (a.name.clone(), Some(a)),
             DeclArg::Word(w) => {
                 let eq = match w.find(['[', '=']) {
                     Some(o) if w.as_bytes()[o] == b'[' => crate::expand::subscript_end(&w, o).and_then(|end| {
@@ -3408,7 +3413,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                         None => (n.to_string(), false),
                     };
                     let (n, index) = match n.find('[') {
-                        Some(o) => (n[..o].to_string(), Some(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(n[o + 1..n.len() - 1].to_string())] })),
+                        Some(o) => (n[..o].to_string(), Some(crate::ast::Word { parts: vec![crate::ast::WordPart::Lit(n[o + 1..n.len() - 1].to_string())] })),
                         None => (n, None),
                     };
                     let a = Assign {
@@ -3417,7 +3422,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                         append,
                         value: crate::ast::AssignValue::Scalar(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(v[1..].to_string())] }),
                     };
-                    (n, Some(AssignRef::Owned(a)))
+                    (n, Some(a))
                 } else {
                     (w, None)
                 }
@@ -3429,7 +3434,12 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             continue;
         }
         if flags_on.contains('p') || flags_off.contains('p') {
-            match temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)) {
+            let dynamic = match name.as_str() {
+                "RANDOM" | "LINENO" | "SECONDS" if sh.is_set(&name) => sh.get_str(&name).map(|s| Var { integer: true, ..Var::new(s) }),
+                "FUNCNAME" => Some(Var { val: Value::Arr(sh.funcname_vec().into_iter().enumerate().collect()), unset: sh.func_depth == 0, ..Var::new(String::new()) }),
+                _ => None,
+            };
+            match temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)).or(dynamic.as_ref()) {
                 Some(v) => {
                     let line = format!("{}\n", describe_var(&name, v));
                     if write_stdout(sh, cmd, io, line.as_bytes()) != 0 {
@@ -3446,7 +3456,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         // Bash 5.3 still resolves a subscripted assignment through the visible
         // array. Whole-array and scalar declarations with -g target globals.
         let global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset")
-            && !assign.as_ref().is_some_and(|a| a.get().index.is_some());
+            && !assign.as_ref().is_some_and(|a| a.index.is_some());
         if is_local && sh.globals.get(&name).is_some_and(|v| v.readonly) {
             sh.err_kv2(io, cmd, &(name), "readonly variable");
             st = 1;
@@ -3485,7 +3495,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                 continue;
             }
             let target = match &assign {
-                Some(a) => match &a.get().value {
+                Some(a) => match &a.value {
                     crate::ast::AssignValue::Scalar(w) => sh.expand_nosplit(w, io)?,
                     _ => String::new(),
                 },
@@ -3557,6 +3567,14 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             st = 1;
             continue;
         }
+        if sh.binding(&name, global).is_some_and(|v| {
+            (flags_off.contains('a') && matches!(v.val, Value::Arr(_)))
+                || (flags_off.contains('A') && matches!(v.val, Value::Assoc(_)))
+        }) {
+            sh.err_kv2(io, cmd, &name, "cannot destroy array variables in this way");
+            st = 1;
+            continue;
+        }
         if flags_on.contains(['a', 'A', 'i', 'l', 'u', 'c']) || flags_off.contains(['i', 'l', 'u', 'c']) {
             if let Some(existing) = sh.binding(&name, global) {
                 if flags_on.contains('A') && matches!(existing.val, Value::Arr(_)) {
@@ -3575,7 +3593,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             }
             if let Some(v) = sh.binding_mut(&name, global) {
                 if flags_on.contains('A') && !matches!(v.val, Value::Assoc(_)) {
-                    v.val = Value::Assoc(crate::shell::AMap::default());
+                    let mut m = crate::shell::AMap::default();
+                    if let Some(s) = v.scalar() { m.insert("0".into(), s); }
+                    v.val = Value::Assoc(m);
                 } else if flags_on.contains('a') {
                     if let Value::Str(s) = &mut v.val {
                         let mut m = BTreeMap::new();
@@ -3605,11 +3625,11 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         }
         if let Some(a) = assign {
             let mut reparsed_prog: Option<crate::ast::Program> = None;
-            if (flags_on.contains('a') || flags_on.contains('A')) && a.get().index.is_none() {
-                if let crate::ast::AssignValue::Scalar(w) = &a.get().value {
+            if (flags_on.contains('a') || flags_on.contains('A')) && a.index.is_none() {
+                if let crate::ast::AssignValue::Scalar(w) = &a.value {
                     let s = sh.expand_nosplit(w, io)?;
                     if s.starts_with('(') && s.ends_with(')') {
-                        let eq = if a.get().append { "+=" } else { "=" };
+                        let eq = if a.append { "+=" } else { "=" };
                         let src = format!("{}{}{}", name, eq, s);
                         if let Ok(prog) = crate::parser::parse_script(&src) {
                             let is_arr = prog.items.first().and_then(|it| {
@@ -3631,7 +3651,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     let crate::ast::Command::Simple(sc) = &*prog.items[0].cmd.first.cmds[0] else { unreachable!() };
                     &sc.assigns[0]
                 }
-                None => a.get(),
+                None => &a,
             };
             match sh.do_assign(assign_ref, io, global)? {
                 Ok(()) => {}
@@ -3773,6 +3793,7 @@ pub fn shopt_is_enabled(opts: &crate::shell::Opts, name: &str) -> bool {
         "varredir_close" => opts.varredir_close,
         "xpg_echo" => opts.xpg_echo,
         "expand_aliases" => opts.expand_aliases,
+        "localvar_inherit" => opts.misc_shopt.iter().any(|x| x == name),
         _ => match SHOPT_MISC.split(' ').find(|e| &e[1..] == name) {
             Some(entry) => (entry.as_bytes()[0] == b'+') ^ opts.misc_shopt.iter().any(|x| x == name),
             None => false,
@@ -3802,7 +3823,7 @@ fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 26] {
         ("notify", false),
         ("nounset", sh.opts.nounset),
         ("onecmd", false),
-        ("physical", false),
+        ("physical", sh.opts.physical),
         ("pipefail", sh.opts.pipefail),
         ("posix", sh.opts.posix),
         ("privileged", false),
@@ -3852,13 +3873,14 @@ pub fn bashopts_string(sh: &Shell) -> String {
 }
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
-    const IGNORED: &str = "verbose v hashall h notify b vi emacs interactive-comments histexpand H history ignoreeof nolog physical P keyword k onecmd t privileged p";
+    const IGNORED: &str = "verbose v hashall h notify b vi emacs interactive-comments histexpand H history ignoreeof nolog keyword k onecmd t privileged p";
     match name {
         "errexit" | "e" => sh.opts.errexit = on,
         "errtrace" | "E" => sh.opts.errtrace = on,
         "functrace" | "T" => sh.opts.functrace = on,
         "nounset" | "u" => sh.opts.nounset = on,
         "monitor" | "m" => sh.opts.monitor = on,
+        "physical" | "P" => sh.opts.physical = on,
         "pipefail" => sh.opts.pipefail = on,
         "xtrace" | "x" => sh.opts.xtrace = on,
         "noglob" | "f" => sh.opts.noglob = on,
@@ -3964,7 +3986,6 @@ pub fn import_shopt(opts: &mut crate::shell::Opts, name: &str) {
         && !opts.misc_shopt.iter().any(|s| s == name)
     {
         opts.misc_shopt.push(name.into());
-        if name == "extglob" { crate::parser::EXTGLOB.store(true, std::sync::atomic::Ordering::Relaxed); }
     }
 }
 
@@ -4092,9 +4113,6 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         } else if let Some(entry) = SHOPT_MISC.split(' ').find(|e| &e[1..] == n) {
             let default_on = entry.as_bytes()[0] == b'+';
             if let Some(v) = on {
-                if n == "extglob" {
-                    crate::parser::EXTGLOB.store(v, std::sync::atomic::Ordering::Relaxed);
-                }
                 sh.opts.misc_shopt.retain(|x| x != n);
                 if v != default_on { sh.opts.misc_shopt.push(n.into()); }
                 continue;
@@ -4153,15 +4171,21 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         let mut p = path::resolve(&sh.cwd, file);
         let file_dec = path::decode_path(file);
         let has_sep = file_dec.contains('/') || (path::IS_WIN && file_dec.contains('\\'));
-        if !p.is_file() && !has_sep && sh.opts.shopt_enabled("sourcepath") {
-            let pathv = sh.get_str("PATH").unwrap_or_default();
-            for d in crate::shell::split_path_list(&pathv) {
-                let dir_p = path::resolve(&sh.cwd, &d);
+        if !has_sep && sh.opts.shopt_enabled("sourcepath") {
+            let mut found = false;
+            let dirs = sh.get_str("PATH").map(|v| crate::shell::split_path_list(&v)).unwrap_or_default();
+            for d in dirs {
+                let dir_p = if d.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, &d) };
                 let c = path::join_raw(&dir_p, file);
                 if c.is_file() {
                     p = c;
+                    found = true;
                     break;
                 }
+            }
+            if !found && sh.opts.posix {
+                sh.err_kv(io, file, "file not found");
+                return Err(Flow::Exit(1));
             }
         }
         match std::fs::read(&p) {
@@ -4260,7 +4284,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
         "-f" => p().is_file(),
         "-d" => p().is_dir(),
         "-s" => p().metadata().map(|m| m.len() > 0).unwrap_or(false),
-        "-L" | "-h" => p().symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false),
+        "-L" | "-h" => !(path::IS_WIN && a.ends_with(['/', '\\'])) && p().symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false),
         "-r" => {
             let pp = p();
             #[cfg(unix)]
@@ -6674,7 +6698,8 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
     let cs: Vec<char> = line.chars().collect();
     let e = |i: usize| esc.get(i).copied().unwrap_or(false);
     let is_ws_at = |i: usize| !e(i) && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n') && ifs.contains(cs[i]);
-    let is_sep_at = |i: usize| !e(i) && ifs.contains(cs[i]);
+    let unit = |i: usize| crate::expand::ifs_sep(ifs, cs[i], cs.get(i + 1).copied());
+    let is_sep_at = |i: usize| !e(i) && unit(i).0;
     let mut i = 0;
     while i < cs.len() && is_ws_at(i) {
         i += 1;
@@ -6689,14 +6714,14 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
             let st = i;
             let mut j = i;
             while j < cs.len() && !is_sep_at(j) {
-                j += 1;
+                j += unit(j).1;
             }
             let mut k = j;
             while k < cs.len() && is_ws_at(k) {
                 k += 1;
             }
             if k < cs.len() && is_sep_at(k) && !is_ws_at(k) {
-                k += 1;
+                k += unit(k).1;
                 while k < cs.len() && is_ws_at(k) {
                     k += 1;
                 }
@@ -6714,7 +6739,7 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
         }
         let st = i;
         while i < cs.len() && !is_sep_at(i) {
-            i += 1;
+            i += unit(i).1;
         }
         out.push(cs[st..i].iter().collect());
         // consume separator: ws* [nonws] ws*
@@ -6727,7 +6752,7 @@ fn split_ifs_esc(line: &str, esc: &[bool], ifs: &str, max: usize) -> Vec<String>
                 // Same byte boundary as unquoted expansion in split_field.
                 for _ in 1..cs[i].len_utf8() { out.push(String::new()); }
             }
-            i += 1;
+            i += unit(i).1;
             while i < cs.len() && is_ws_at(i) {
                 i += 1;
             }
@@ -6826,7 +6851,7 @@ fn unset_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 (crate::expand::ElemTarget::All, Value::Assoc(m)) => { m.remove(sub); }
                 (crate::expand::ElemTarget::Elem(_, key, _), Value::Assoc(m)) => { m.remove(&key); }
                 (crate::expand::ElemTarget::Elem(_, _, idx), Value::Arr(m)) => {
-                    let i = if idx < 0 { m.keys().last().map_or(0, |k| *k as i64 + 1) + idx } else { idx };
+                    let i = if idx < 0 { m.keys().last().map_or(idx, |k| *k as i64 + (idx + 1)) } else { idx };
                     if i < 0 {
                         sh.errf(io, format_args!("unset: [{}]: bad array subscript", idx));
                         st = 1;
@@ -7653,6 +7678,10 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         let mut out = String::new();
         for (sig, cmd) in v {
             use std::fmt::Write as _;
+            if args.first().is_some_and(|a| a == "-P") {
+                let _ = writeln!(out, "{}", cmd);
+                continue;
+            }
             let _ = writeln!(out, "trap -- '{}' {}", cmd.replace('\'', "'\\''"), trap_display(sig));
         }
         if !out.is_empty() && write_stdout(sh, "trap", io, out.as_bytes()) != 0 {
@@ -7873,6 +7902,13 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
     };
     crate::shell::flush_out();
     sh.jobs.own_jobs();
+    let interrupted = |sh: &Shell| {
+        if sh.subshell == 0 {
+            crate::proc::peek_unignored_signal()
+        } else {
+            crate::jobs::wait_signal(sh.bashpid)
+        }
+    };
     let mut result = None;
     if any {
         // The job table belongs to this shell. Indices stay valid until we
@@ -7898,7 +7934,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
                 result = Some(res);
                 break;
             }
-            if let Some(sig) = crate::proc::peek_unignored_signal() {
+            if let Some(sig) = interrupted(sh) {
                 sh.check_pending_signals(io)?;
                 return Ok(128 + sig);
             }
@@ -7906,7 +7942,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
         }
     } else if args.is_empty() {
         while !sh.jobs.list.is_empty() {
-            if let Some(sig) = crate::proc::peek_unignored_signal() {
+            if let Some(sig) = interrupted(sh) {
                 sh.check_pending_signals(io)?;
                 return Ok(128 + sig);
             }
@@ -7930,7 +7966,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
         for id in args {
             result = if let Some(i) = sh.jobs.find(id) {
                 loop {
-                    if let Some(sig) = crate::proc::peek_unignored_signal() {
+                    if let Some(sig) = interrupted(sh) {
                         sh.check_pending_signals(io)?;
                         return Ok(128 + sig);
                     }
@@ -8182,7 +8218,8 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         }
         if pid == sh.shell_pid {
-            // `kill $$` from a subshell thread: signal the whole shell process
+            // A subshell shares the parent process. Signal zero only tests liveness.
+            if sig == 0 { continue; }
             crate::shell::flush_out();
             #[cfg(unix)]
             {
@@ -8194,7 +8231,11 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 continue;
             }
             #[cfg(windows)]
-            crate::proc::kill_all_and_exit(128 + sig, None);
+            if sig == 9 || !crate::proc::try_soft_signal(pid, sig) {
+                crate::proc::kill_all_and_exit(128 + sig, None);
+            } else {
+                continue;
+            }
         }
         if !jobs::signal_pid(pid, sig) {
             if sig != 0 {

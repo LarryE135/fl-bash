@@ -217,11 +217,15 @@ impl Checker {
                     self.inspect_part(sub, true, info);
                 }
             }
-            WordPart::Param(_) => {
+            WordPart::Param(param) => {
                 info.dynamic = true;
                 self.dynamic = true;
                 self.add_feature("$");
                 self.deny("parameter expansion is fail-closed in read-only mode");
+                if let Subscript::Index(w) = &param.sub {
+                    self.inspect_word(w);
+                }
+                self.inspect_param_op(&param.op);
             }
             WordPart::CmdSub(body) => {
                 info.dynamic = true;
@@ -250,6 +254,23 @@ impl Checker {
                 self.add_feature("~");
                 self.deny("tilde expansion is fail-closed in read-only mode");
             }
+        }
+    }
+
+    fn inspect_param_op(&mut self, op: &ParamOp) {
+        use ParamOp::*;
+        match op {
+            Default(_, w) | Assign(_, w) | Error(_, w) | Alt(_, w) | RemPrefix(_, w)
+            | RemSuffix(_, w) | Case(_, _, Some(w)) | Substr(w, None) => {
+                self.inspect_word(w);
+            }
+            Replace(_, a, b) | Substr(a, Some(b)) => {
+                self.inspect_word(a);
+                self.inspect_word(b);
+            }
+            IndirectOp(inner) => self.inspect_param_op(inner),
+            Plain | Length | Indirect | Keys | Transform(_) | PrefixNames(_) | BadSubst(_)
+            | Case(_, _, None) => {}
         }
     }
 
@@ -363,13 +384,30 @@ impl Checker {
                 self.visit_cond(b);
             }
             CondExpr::Not(a) => self.visit_cond(a),
-            CondExpr::Unary(_, w) | CondExpr::Word(w) => {
-                let _ = self.inspect_word(w);
+            CondExpr::Word(w) => { self.inspect_word(w); }
+            CondExpr::Unary(op, w) => {
+                let arg = self.inspect_word(w);
+                self.check_var_test(op, &arg.text);
             }
-            CondExpr::Binary(_, a, b) => {
-                let _ = self.inspect_word(a);
-                let _ = self.inspect_word(b);
+            CondExpr::Binary(op, a, b) => {
+                for w in [a, b] {
+                    let arg = self.inspect_word(w);
+                    let t = arg.text.as_str();
+                    if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+                        && !crate::parser::is_name(t) && !is_digits(t.strip_prefix(['+', '-']).unwrap_or(t))
+                    {
+                        self.deny("arithmetic comparison requires plain integers or identifiers in read-only mode");
+                    }
+                }
             }
+        }
+    }
+
+    fn check_var_test(&mut self, op: &str, name: &str) {
+        if matches!(op, "-v" | "-R")
+            && (name.contains(['[', '=']) || name.contains("++") || name.contains("--"))
+        {
+            self.deny("variable test with subscript or assignment may modify shell variables");
         }
     }
 
@@ -482,7 +520,7 @@ impl Checker {
         }
 
         let Some(head) = head else { return };
-        if head.contains(['/', '\\', ':']) {
+        if head != ":" && head.contains(['/', '\\', ':']) {
             self.deny(format!("path-qualified command '{}' is not allowed in read-only mode", head));
             return;
         }
@@ -498,7 +536,12 @@ impl Checker {
     fn check_command_policy(&mut self, head: &str, args: &[WordInfo]) {
         match head {
             // Pure read-only shell builtins
-            "true" | "false" | ":" | "pwd" | "echo" | "test" | "[" => {}
+            "true" | "false" | ":" | "pwd" | "echo" => {}
+            "test" | "[" => {
+                for pair in args.windows(2) {
+                    self.check_var_test(&pair[0].text, &pair[1].text);
+                }
+            }
             "printf" => {
                 for a in args {
                     if a.text == "--" {
@@ -534,7 +577,7 @@ impl Checker {
                 }
             }
             "sed" => self.check_sed(args),
-            "awk" | "gawk" | "mawk" | "nawk" => self.check_awk(args),
+            "awk" | "gawk" => self.check_awk(args),
             "git" => return self.check_git(args),
             other => {
                 self.deny(format!("command '{}' is not in the read-only allowlist", other));
@@ -549,7 +592,7 @@ impl Checker {
             "cut" => "bcdf",
             "nl" => "bdfhilnsvw",
             "base64" | "fold" => "w",
-            "awk" | "gawk" | "mawk" | "nawk" => "Fvef",
+            "awk" | "gawk" => "Fvef",
             "sed" => "efl",
             "jq" => "fL",
             "date" => "dfrs",
@@ -571,8 +614,13 @@ impl Checker {
             values = match (head, t) {
                 ("sort", "--temporary-directory" | "--field-separator" | "--key" | "--batch-size"
                     | "--buffer-size" | "--parallel" | "--random-source" | "--files0-from" | "--sort")
-                | ("awk" | "gawk" | "mawk" | "nawk", "--source" | "--field-separator" | "--assign")
-                | ("sed", "--expression")
+                | ("awk" | "gawk", "--source" | "--field-separator" | "--assign")
+                | ("sed", "--expression" | "--line-length")
+                | ("nl", "--body-numbering" | "--footer-numbering" | "--header-numbering"
+                    | "--line-increment" | "--join-blank-lines" | "--number-format" | "--number-width"
+                    | "--starting-line-number" | "--section-delimiter" | "--number-separator")
+                | ("fold", "--width")
+                | ("base64", "--wrap")
                 | ("cut", "--bytes" | "--characters" | "--delimiter" | "--fields" | "--output-delimiter")
                 | ("date", "--date" | "--file" | "--reference")
                 | ("jq", "--indent") => 1,
@@ -627,7 +675,7 @@ impl Checker {
                         || (t.starts_with("--skip-c") && "--skip-chars".starts_with(t));
                     continue;
                 }
-                if pos == 0 && t.strip_prefix('+').is_some_and(is_digits) {
+                if t.strip_prefix('+').is_some_and(is_digits) {
                     continue;
                 }
             }
@@ -640,112 +688,67 @@ impl Checker {
     }
 
     fn check_sed(&mut self, args: &[WordInfo]) {
-        let mut scripts: Vec<&str> = Vec::new();
-        let mut saw_e = false;
-        let mut i = 0;
-        let mut after_dd = false;
-        while i < args.len() {
-            let a = &args[i];
-            let t = a.text.as_str();
-            if !after_dd && t == "--" {
-                after_dd = true;
-                i += 1;
+        let mut scripts = Vec::new();
+        let mut first_operand = None;
+        let mut version = false;
+        let mut it = args.iter().map(|a| a.text.as_str());
+        while let Some(t) = it.next() {
+            if t == "--" {
+                first_operand = first_operand.or_else(|| it.next());
+                break;
+            }
+            if !t.starts_with('-') || t == "-" {
+                first_operand.get_or_insert(t);
                 continue;
             }
-            if !after_dd && t.starts_with('-') && t != "-" {
-                if t == "--in-place" || t.starts_with("--in-place=") {
-                    self.deny("sed -i/--in-place modifies files in place");
-                    return;
-                }
-                if t == "--file" || t.starts_with("--file=") {
-                    self.deny("sed -f/--file cannot be statically audited");
-                    return;
-                }
-                if t == "--expression" {
-                    saw_e = true;
-                    i += 1;
-                    match args.get(i) {
-                        Some(s) => scripts.push(&s.text),
-                        None => {
-                            self.deny("sed --expression missing script argument");
-                            return;
-                        }
-                    }
-                    i += 1;
-                    continue;
-                }
-                if let Some(rest) = t.strip_prefix("--expression=") {
-                    saw_e = true;
-                    scripts.push(rest);
-                    i += 1;
-                    continue;
-                }
-                if !t.starts_with("--") {
-                    let bytes = t.as_bytes();
-                    let mut k = 1;
-                    while k < bytes.len() {
-                        match bytes[k] {
-                            b'i' => {
-                                self.deny("sed -i/--in-place modifies files in place");
-                                return;
-                            }
-                            b'f' => {
-                                self.deny("sed -f/--file cannot be statically audited");
-                                return;
-                            }
-                            b'e' => {
-                                saw_e = true;
-                                let after = &t[k + 1..];
-                                if !after.is_empty() {
-                                    scripts.push(after);
-                                } else {
-                                    i += 1;
-                                    match args.get(i) {
-                                        Some(s) => scripts.push(&s.text),
-                                        None => {
-                                            self.deny("sed -e missing script argument");
-                                            return;
-                                        }
-                                    }
-                                }
-                                break;
-                            }
-                            b'n' | b'E' | b'r' | b'z' | b'u' | b's' => {}
-                            c => {
-                                self.deny(format!("sed option '-{}' is fail-closed in read-only mode", c as char));
-                                return;
-                            }
-                        }
-                        k += 1;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if !matches!(
-                    t,
-                    "--quiet" | "--silent" | "--regexp-extended" | "--null-data"
-                        | "--unbuffered" | "--separate" | "--posix"
-                ) {
-                    self.deny(format!("sed option '{}' is fail-closed in read-only mode", t));
-                    return;
-                }
-                i += 1;
-                continue;
-            }
-            if !saw_e && scripts.is_empty() {
-                scripts.push(t);
-            }
-            i += 1;
-        }
-        if scripts.is_empty() {
-            self.deny("sed missing script argument");
-            return;
-        }
-        for s in scripts {
-            if sed_script_is_dangerous(s) {
-                self.deny("sed script contains write/exec/read command (e/w/W/r/R) or unparseable syntax");
+            let (flags, needs_arg) = short_flags(t, "efil");
+            if flags.contains('i') || long_name(t) == "--in-place" {
+                self.deny("sed -i/--in-place modifies files in place");
                 return;
             }
+            if flags.contains('f') || long_name(t) == "--file" {
+                self.deny("sed -f/--file cannot be statically audited");
+                return;
+            }
+            if t == "--version" {
+                version = true;
+                continue;
+            }
+            if matches!(t, "--quiet" | "--silent" | "--regexp-extended" | "--null-data"
+                | "--unbuffered" | "--separate" | "--posix")
+            {
+                continue;
+            }
+            let (expression, value) = if matches!(long_name(t), "--expression" | "--line-length") {
+                (long_name(t) == "--expression", t.split_once('=').map(|(_, v)| v).or_else(|| it.next()))
+            } else if !flags.is_empty() && flags.bytes().all(|b| b"nErzusel".contains(&b)) {
+                if !flags.ends_with(['e', 'l']) {
+                    continue;
+                }
+                (flags.ends_with('e'), if needs_arg { it.next() } else { Some(&t[1 + flags.len()..]) })
+            } else {
+                self.deny(format!("sed option '{}' is fail-closed in read-only mode", t));
+                return;
+            };
+            let Some(value) = value else {
+                self.deny(format!("sed option '{}' missing argument", t));
+                return;
+            };
+            if expression {
+                scripts.push(value);
+            } else if !is_digits(value) {
+                self.deny("sed line length must be a non-negative integer");
+                return;
+            }
+        }
+        // Like the applet, only use the first operand if no explicit script was supplied.
+        if scripts.is_empty() {
+            scripts.extend(first_operand);
+        }
+        if scripts.is_empty() && !version {
+            self.deny("sed missing script argument");
+        } else if sed_script_is_dangerous(&scripts.join("\n")) {
+            self.deny("sed script contains write/exec/read command (e/w/W/r/R) or unparseable syntax");
         }
     }
 
@@ -920,7 +923,7 @@ impl Checker {
             _ => "",
         };
         let mut skip_value = false;
-        for a in sub_args {
+        for (index, a) in sub_args.iter().enumerate() {
             self.check_glob(a);
             if skip_value {
                 skip_value = false;
@@ -936,6 +939,7 @@ impl Checker {
                     "--before-context", "--after-context", "--context", "--regexp", "--file"]
                     .iter().any(|opt| git_prefix(t, opt)),
                 "hash-object" => git_prefix(t, "--path"),
+                "cat-file" => git_prefix(t, "--path") || t == "--filter",
                 "config" => matches!(t, "--file" | "--blob" | "--type" | "--default"),
                 "branch" | "tag" => matches!(t, "--sort" | "--format"),
                 "reflog" => matches!(t, "--max-count" | "--skip"),
@@ -944,16 +948,38 @@ impl Checker {
                     .iter().any(|opt| git_prefix(t, opt)),
                 _ => false,
             };
+            // A revision option can consume "--". Keep inspecting other flag-like
+            // values because some options take an optional argument only with '='.
+            if sub_args.get(index + 1).is_some_and(|v| v.text == "--")
+                && matches!(sub, "log" | "show" | "reflog" | "whatchanged" | "rev-list" | "shortlog"
+                    | "diff" | "diff-files" | "diff-index" | "diff-tree" | "range-diff"
+                    | "stash" | "blame" | "annotate")
+            {
+                skip_value |= matches!(t, "--decorate-refs" | "--decorate-refs-exclude"
+                    | "-L" | "-S" | "-G" | "-n" | "--grep" | "--grep-reflog" | "--author"
+                    | "--committer" | "--since" | "--since-as-filter" | "--until" | "--after"
+                    | "--before" | "--format" | "--pretty" | "--date" | "--max-count" | "--skip"
+                    | "--diff-filter" | "--find-object" | "--encoding" | "--glob" | "--exclude"
+                    | "-I" | "-O")
+                    || ["--ignore-matching-lines", "--line-prefix", "--src-prefix", "--dst-prefix",
+                        "--anchored", "--rotate-to", "--skip-to"]
+                        .iter().any(|opt| git_prefix(t, opt))
+                    // --word-diff itself takes an optional mode only with '='.
+                    || (t.starts_with("--word-diff-") && git_prefix(t, "--word-diff-regex"));
+            }
             let name = long_name(t);
             let forbidden = match sub {
                 "grep" => flags.contains('O') || git_prefix(name, "--open-files-in-pager")
                     || git_prefix(name, "--ext-diff") || git_prefix(name, "--textconv"),
+                // Singular --filter takes a value. Abbreviations can select --filters.
+                "cat-file" => git_prefix(name, "--textconv")
+                    || (name != "--filter" && git_prefix(name, "--filters")),
                 "hash-object" => short_flags(t, "").0.contains('w'),
                 "interpret-trailers" => git_prefix(name, "--in-place"),
                 "fsck" | "fsck-objects" => git_prefix(name, "--lost-found"),
                 _ => false,
             };
-            if forbidden || matches!(name, "--output" | "--ext-diff" | "--open-files-in-pager") {
+            if forbidden || matches!(name, "--output" | "--ext-diff" | "--textconv" | "--open-files-in-pager") {
                 self.deny(format!("git {} option '{}' may write files or run external helpers", sub, a.text));
                 return;
             }
@@ -1055,6 +1081,19 @@ fn short_flags<'a>(t: &'a str, takes_value: &str) -> (&'a str, bool) {
     (flags, false)
 }
 
+// Only replacements and text arguments decode escapes before finding their terminator.
+// Match decode_sed_char_escape in applets/sed.rs without evaluating the escape.
+fn sed_escape_len(s: &[char]) -> usize {
+    let (radix, limit) = match s[1] {
+        'c' => return 3.min(s.len()),
+        'x' => (16, 2),
+        'o' => (8, 3),
+        'd' => (10, 3),
+        _ => return 2,
+    };
+    2 + s[2..].iter().take(limit).take_while(|c| c.is_digit(radix)).count()
+}
+
 /// Strictly inspect a `sed` script for commands/flags that write files, read external files,
 /// or execute shell commands (`e`, `w`, `W`, `r`, `R`, `s///e`, `s///w`, `s///W`). Fail-closed.
 fn sed_script_is_dangerous(prog: &str) -> bool {
@@ -1062,7 +1101,8 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
     let n = chars.len();
     let mut i = 0usize;
 
-    let skip_delim = |i: &mut usize, delim: char, allow_bracket: bool| -> bool {
+    enum Field { Regex, Replacement, Plain }
+    let skip_delim = |i: &mut usize, delim: char, field: Field| -> bool {
         let mut in_br = false;
         while *i < n {
             let ch = chars[*i];
@@ -1071,10 +1111,10 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 return true;
             }
             if ch == '\\' && *i + 1 < n && !(in_br && chars[*i + 1] == ']') {
-                *i += 2;
+                *i += if matches!(field, Field::Replacement) { sed_escape_len(&chars[*i..]) } else { 2 };
                 continue;
             }
-            if allow_bracket && !in_br && ch == '[' {
+            if matches!(field, Field::Regex) && !in_br && ch == '[' {
                 in_br = true;
                 *i += 1;
                 if *i < n && chars[*i] == '^' {
@@ -1138,7 +1178,7 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 if ch == '\\' { i += 1; }
                 let d = chars[i];
                 i += 1;
-                if !skip_delim(&mut i, d, true) {
+                if !skip_delim(&mut i, d, Field::Regex) {
                     return true;
                 }
                 while i < n && matches!(chars[i], 'I' | 'M') {
@@ -1165,10 +1205,10 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
             }
             let delim = chars[i];
             i += 1;
-            if !skip_delim(&mut i, delim, cmd == 's') {
+            if !skip_delim(&mut i, delim, if cmd == 's' { Field::Regex } else { Field::Plain }) {
                 return true;
             }
-            if !skip_delim(&mut i, delim, false) {
+            if !skip_delim(&mut i, delim, if cmd == 's' { Field::Replacement } else { Field::Plain }) {
                 return true;
             }
             if cmd == 's' {
@@ -1191,8 +1231,7 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
             }
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    if chars[i - 1] == '\r' && i < n && chars[i] == '\n' { i += 1; }
+                    i += if chars[i + 1..].starts_with(&['\r', '\n']) { 3 } else { sed_escape_len(&chars[i..]) };
                     continue;
                 }
                 if chars[i] == '\n' {
@@ -1313,10 +1352,13 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             operand = true;
             continue;
         }
-        if ch.is_ascii_alphabetic() || ch == b'_' {
+        // Keep byte offsets for slicing, but consume whole Unicode identifiers like awk.
+        let first = src[i..].chars().next().unwrap();
+        if first.is_alphabetic() || first == '_' {
             let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            for c in src[start..].chars() {
+                if !c.is_alphanumeric() && c != '_' { break; }
+                i += c.len_utf8();
             }
             let word = &src[start..i];
             if word == "system" {
@@ -1340,8 +1382,30 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             continue;
         }
         if ch.is_ascii_digit() || (ch == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
-            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
+            // Match the applet's token boundaries: a number may abut an identifier.
+            if ch == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+            {
+                i += 2;
+                while i < n && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    let mut exp = i + 1;
+                    if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                        exp += 1;
+                    }
+                    if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                        i = exp + 1;
+                        while i < n && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
             }
             operand = true;
             continue;
@@ -1368,7 +1432,7 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
         continues = matches!(ch, b',' | b'?' | b':' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/'
             | b'%' | b'^' | b'!' | b'~' | b'=' | b'<' | b'>' | b'[' | b'$');
         operand = matches!(ch, b')' | b']' | b'$');
-        i += 1;
+        i += first.len_utf8();
     }
     None
 }
@@ -1379,7 +1443,11 @@ fn git_prefix(name: &str, option: &str) -> bool {
 
 // Without an explicit query mode, even two ordinary operands can set a value.
 fn git_config_query(args: &[WordInfo]) -> bool {
-    let mut arity = None;
+    let (mut arity, args) = match args.split_first() {
+        Some((cmd, rest)) if cmd.text == "list" => (Some((0, 0)), rest),
+        Some((cmd, rest)) if cmd.text == "get" => (Some((1, 1)), rest),
+        _ => (None, args),
+    };
     let mut pos = 0;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1476,18 +1544,20 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
         }
         "config" => git_config_query(args),
         "submodule" => {
-            let mut pos = Vec::new();
+            let mut subcommand = None;
             for a in args {
-                if a.text == "--" {
+                let t = a.text.as_str();
+                if t == "--" {
+                    // Only an explicit query makes the remaining arguments paths.
                     break;
                 }
-                if !a.text.starts_with('-') {
-                    pos.push(a.text.as_str());
-                } else if !matches!(a.text.as_str(), "-q" | "--quiet" | "--cached" | "--recursive") {
+                if !t.starts_with('-') {
+                    subcommand.get_or_insert(t);
+                } else if !matches!(t, "-q" | "--quiet" | "--cached" | "--recursive") {
                     return false;
                 }
             }
-            pos.first().copied().map_or(true, |p| matches!(p, "status" | "summary"))
+            matches!(subcommand, Some("status" | "summary"))
         }
         "symbolic-ref" => {
             let mut pos = 0;
@@ -1523,6 +1593,13 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
                     pos += 1;
                 } else if matches!(t, "-l" | "--list") {
                     has_list = true;
+                } else if sub == "branch" && matches!(t,
+                    "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at")
+                {
+                    // A single revision may follow, never consume a flag or an expanding glob.
+                    if it.peek().is_some_and(|v| !v.text.starts_with('-') && !v.has_unquoted_glob) {
+                        it.next();
+                    }
                 } else if matches!(t, "--sort" | "--format") {
                     if it.next().is_none() {
                         return false;

@@ -86,28 +86,30 @@ fn us_dst_at(t: i64, year: i64, std_off: i64, dst_off: i64) -> bool {
     } else {
         (nth_weekday_of_month(year, 3, 2, 0), nth_weekday_of_month(year, 11, 1, 0))
     };
-    t >= start * 86400 + 7200 - std_off && t < end * 86400 + 7200 - dst_off
+    let t = i128::from(t);
+    t >= i128::from(start) * 86400 + 7200 - i128::from(std_off)
+        && t < i128::from(end) * 86400 + 7200 - i128::from(dst_off)
 }
 
 fn is_dst_at(unix_secs: i64, std_off: i64, rule: DstRule) -> bool {
-    let (y, _, _) = civil_from_days((unix_secs + std_off).div_euclid(86400));
+    let (y, _, _) = civil_from_days(unix_secs.saturating_add(std_off).div_euclid(86400));
     match rule {
         DstRule::None => false,
         DstRule::Us => us_dst_at(unix_secs, y, std_off, std_off + 3600),
         DstRule::Eu => {
-            let start = last_weekday_of_month(y, 3, 0) * 86400 + 3600;
-            let end = last_weekday_of_month(y, 10, 0) * 86400 + 3600;
-            unix_secs >= start && unix_secs < end
+            let start = i128::from(last_weekday_of_month(y, 3, 0)) * 86400 + 3600;
+            let end = i128::from(last_weekday_of_month(y, 10, 0)) * 86400 + 3600;
+            i128::from(unix_secs) >= start && i128::from(unix_secs) < end
         }
         DstRule::Au => {
-            let start = nth_weekday_of_month(y, 10, 1, 0) * 86400 + 2 * 3600 - std_off;
-            let end = nth_weekday_of_month(y, 4, 1, 0) * 86400 + 3 * 3600 - (std_off + 3600);
-            unix_secs >= start || unix_secs < end
+            let start = i128::from(nth_weekday_of_month(y, 10, 1, 0)) * 86400 + 2 * 3600 - i128::from(std_off);
+            let end = i128::from(nth_weekday_of_month(y, 4, 1, 0)) * 86400 + 3 * 3600 - (i128::from(std_off) + 3600);
+            i128::from(unix_secs) >= start || i128::from(unix_secs) < end
         }
         DstRule::Nz => {
-            let start = last_weekday_of_month(y, 9, 0) * 86400 + 2 * 3600 - std_off;
-            let end = nth_weekday_of_month(y, 4, 1, 0) * 86400 + 3 * 3600 - (std_off + 3600);
-            unix_secs >= start || unix_secs < end
+            let start = i128::from(last_weekday_of_month(y, 9, 0)) * 86400 + 2 * 3600 - i128::from(std_off);
+            let end = i128::from(nth_weekday_of_month(y, 4, 1, 0)) * 86400 + 3 * 3600 - (i128::from(std_off) + 3600);
+            i128::from(unix_secs) >= start || i128::from(unix_secs) < end
         }
     }
 }
@@ -482,7 +484,7 @@ fn local_tz_offset_at(unix_secs: i64) -> (i64, String) {
 #[cfg(not(windows))]
 fn local_tz_offset_at(unix_secs: i64) -> (i64, String) {
     unsafe {
-        if let Ok(t) = libc::time_t::try_from(unix_secs) {
+        if let Some(t) = unix_secs.try_into().ok() {
             let mut tm: libc::tm = std::mem::zeroed();
             if !libc::localtime_r(&t, &mut tm).is_null() {
                 let off = tm.tm_gmtoff as i64;
@@ -606,8 +608,9 @@ fn parse_iso_date_tok(tok: &str) -> Option<(i64, u32, u32)> {
     }
     let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     // Numeric YYYY-MM-DD / YYYY/MM/DD
-    if dparts[0].len() >= 4 && dparts.iter().all(|p| all_digits(p)) {
-        let y = dparts[0].parse::<i64>().ok()?;
+    if (dparts[0].len() >= 4 || (dparts[0].len() == 2 && tok.contains('-'))) && dparts.iter().all(|p| all_digits(p)) {
+        let mut y = dparts[0].parse::<i64>().ok()?;
+        if dparts[0].len() == 2 { y += if y < 69 { 2000 } else { 1900 }; }
         let m = dparts[1].parse::<u32>().ok()?;
         let d = dparts[2].parse::<u32>().ok()?;
         if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
@@ -1117,22 +1120,24 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     let mut add_months: i64 = 0;
     let mut add_days: i64 = 0;
     let mut add_secs: i64 = 0;
-    let mut target_wd: Option<(i32, u32)> = None; // (dir: +1 next, -1 last, 0 this; weekday)
+    let mut target_wd: Option<(i32, u32)> = None; // -1 last, 0 this, 1 next, 2..6 ordinal
 
     let apply_unit = |n: i64, unit_raw: &str, add_y: &mut i64, add_m: &mut i64, add_d: &mut i64, add_s: &mut i64| -> bool {
         let u = unit_raw.to_ascii_lowercase();
         let u = u.trim_end_matches('s');
-        match u {
-            "sec" | "second" => *add_s += n,
-            "min" | "minute" => *add_s += n * 60,
-            "hour" => *add_s += n * 3600,
-            "day" => *add_d += n,
-            "week" => *add_d += n * 7,
-            "fortnight" => *add_d += n * 14,
-            "month" => *add_m += n,
-            "year" => *add_y += n,
+        let (dst, factor) = match u {
+            "sec" | "second" => (add_s, 1),
+            "min" | "minute" => (add_s, 60),
+            "hour" => (add_s, 3600),
+            "day" => (add_d, 1),
+            "week" => (add_d, 7),
+            "fortnight" => (add_d, 14),
+            "month" => (add_m, 1),
+            "year" => (add_y, 1),
             _ => return false,
-        }
+        };
+        let Some(sum) = n.checked_mul(factor).and_then(|v| dst.checked_add(v)) else { return false };
+        *dst = sum;
         true
     };
 
@@ -1157,15 +1162,16 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         }
         if matches!(low.as_str(), "yesterday" | "tomorrow" | "today" | "now") {
             match low.as_str() {
-                "yesterday" => add_days -= 1,
-                "tomorrow" => add_days += 1,
+                "yesterday" => add_days = add_days.checked_sub(1).ok_or_else(bad_date)?,
+                "tomorrow" => add_days = add_days.checked_add(1).ok_or_else(bad_date)?,
                 _ => {}
             }
             idx += 1;
             continue;
         }
         // `next|last|this <unit|weekday>`
-        if matches!(low.as_str(), "next" | "last" | "this") && idx + 1 < toks.len() {
+        let ordinal = ["first", "second", "third", "fourth", "fifth"].iter().position(|&s| s == low);
+        if (ordinal.is_some() || matches!(low.as_str(), "next" | "last" | "this")) && idx + 1 < toks.len() {
             let dir = match low.as_str() {
                 "next" => 1i64,
                 "last" => -1i64,
@@ -1173,14 +1179,14 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             };
             let nxt = toks[idx + 1].to_ascii_lowercase();
             if let Some(wd) = parse_weekday_name(&nxt) {
-                target_wd = Some((dir as i32, wd));
+                target_wd = Some((ordinal.map_or(dir as i32, |n| n as i32 + 2), wd));
                 if !has_base_time && !has_base_date {
                     h = 0; min = 0; sec = 0; ns = 0;
                 }
                 idx += 2;
                 continue;
             }
-            if apply_unit(dir, &nxt, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
+            if ordinal.is_none() && apply_unit(dir, &nxt, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
                 idx += 2;
                 continue;
             }
@@ -1209,13 +1215,20 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let sign = if ago { -sign } else { sign };
             consumed += usize::from(ago);
             let token = &toks[num_idx];
-            // A separate sign and integer immediately after a clock are a
-            // zone offset followed by one unit. Date-only "+ 1 week" and
-            // attached "-15 minutes" keep their relative meaning.
-            if num_idx != idx && explicit_off.is_none() && has_base_time && idx > 0
-                && token.bytes().all(|b| b.is_ascii_digit()) && parse_time_tok(&toks[idx - 1]).is_some()
+            // A positive zone immediately after a clock consumes the number,
+            // leaving one relative unit. Keep attached negative quantities
+            // (e.g. "-15 minutes") and date-only "+ 1 week" relative.
+            let zone = if num_idx != idx && token.bytes().all(|b| b.is_ascii_digit()) {
+                Some(format!("{}{}", low, token))
+            } else if token.starts_with('+') && parse_tz_offset_tok(token).is_some() {
+                Some(token.clone())
+            } else {
+                None
+            };
+            if let Some(zone) = zone.filter(|_| explicit_off.is_none() && has_base_time && idx > 0
+                && parse_time_tok(&toks[idx - 1]).is_some())
             {
-                explicit_off = Some(parse_tz_offset_tok(&format!("{}{}", low, token)).ok_or_else(bad_date)?);
+                explicit_off = Some(parse_tz_offset_tok(&zone).ok_or_else(bad_date)?);
                 if !apply_unit(if ago { -1 } else { 1 }, unit, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
                     return Err(bad_date());
                 }
@@ -1244,11 +1257,11 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     }
 
     let resolve_wall = |wall: i64| -> Option<i64> {
-        let o_guess = resolve_off(wall - init_off);
-        let o_before = resolve_off(wall - o_guess - 43200);
-        let o_after = resolve_off(wall - o_guess + 43200);
+        let o_guess = resolve_off(wall.checked_sub(init_off)?);
+        let o_before = resolve_off(wall.checked_sub(o_guess)?.saturating_sub(43200));
+        let o_after = resolve_off(wall.checked_sub(o_guess)?.saturating_add(43200));
         for cand_off in [o_before, o_guess, o_after] {
-            let t = wall - cand_off;
+            let t = wall.checked_sub(cand_off)?;
             if resolve_off(t) == cand_off {
                 return Some(t);
             }
@@ -1256,18 +1269,23 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         None
     };
 
+    // A signed epoch spans less than 300 billion years on either side.
+    let wall_time = |days: i64| days.checked_mul(86400)?.checked_add(h * 3600 + min * 60 + sec);
+    if y.unsigned_abs() > 300_000_000_000 { return Err(bad_date()); }
     // GNU parse-datetime validates an explicit local base date/time before applying relative shifts
     // (e.g., `TZ=America/New_York 2024-03-10 02:30:00 tomorrow` must still reject the DST gap).
     if has_base_date && explicit_off.is_none() && (add_years != 0 || add_months != 0 || add_days != 0) {
-        let orig_wall = days_from_civil(y, m as u32, d as u32) * 86400 + h * 3600 + min * 60 + sec;
+        let orig_wall = wall_time(days_from_civil(y, m as u32, d as u32)).ok_or_else(bad_date)?;
         resolve_wall(orig_wall).ok_or_else(bad_date)?;
     }
 
     // Apply calendar years & months first (GNU mktime semantics: day overflows into following month)
-    let total_months = (y + add_years) * 12 + (m - 1) + add_months;
+    let total_months = (i128::from(y) + i128::from(add_years)) * 12 + i128::from(m - 1) + i128::from(add_months);
     let final_y = total_months.div_euclid(12);
+    if final_y.unsigned_abs() > 300_000_000_000 { return Err(bad_date()); }
     let final_m = (total_months.rem_euclid(12) + 1) as u32;
-    let mut days = days_from_civil(final_y, final_m, 1) + (d - 1) + add_days;
+    let mut days = (days_from_civil(final_y as i64, final_m, 1) + (d - 1)).checked_add(add_days).ok_or_else(bad_date)?;
+    if days.unsigned_abs() > i64::MAX as u64 / 86400 + 7 { return Err(bad_date()); }
 
     // GNU parse-datetime only applies a weekday adjustment when no explicit calendar date was given.
     if !has_base_date {
@@ -1278,23 +1296,23 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
                 if back == 0 { -7 } else { -back }
             } else {
                 let fwd = ((wd as i64) - (cur_wd as i64)).rem_euclid(7);
-                if dir > 0 && fwd == 0 { 7 } else { fwd }
+                if dir == 1 && fwd == 0 { 7 } else { fwd + i64::from((dir - 2).max(0)) * 7 }
             };
             days += delta;
         }
     }
 
-    let base_wall = days * 86400 + h * 3600 + min * 60 + sec;
+    let base_wall = wall_time(days).ok_or_else(bad_date)?;
     let base_epoch = if let Some(eo) = explicit_off {
         if !has_base_date && !has_base_time && target_wd.is_none() && add_years == 0 && add_months == 0 {
-            let target_s = now_s + add_days * 86400;
+            let target_s = add_days.checked_mul(86400).and_then(|v| now_s.checked_add(v)).ok_or_else(bad_date)?;
             let target_off = resolve_off(target_s);
-            target_s + target_off - eo
+            target_s.checked_add(target_off - eo).ok_or_else(bad_date)?
         } else {
-            base_wall - eo
+            base_wall.checked_sub(eo).ok_or_else(bad_date)?
         }
     } else if !has_base_date && !has_base_time && target_wd.is_none() {
-        base_wall - init_off
+        base_wall.checked_sub(init_off).ok_or_else(bad_date)?
     } else {
         resolve_wall(base_wall).ok_or_else(bad_date)?
     };
@@ -1324,8 +1342,8 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
     const MON_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const MON_LONG: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-    let local = unix_secs + off;
-    let days = local.div_euclid(86400);
+    let local = i128::from(unix_secs) + i128::from(off);
+    let days = local.div_euclid(86400) as i64;
     let rem = local.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
     let hour = (rem / 3600) as u32;
@@ -1495,6 +1513,13 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 for &ch in &cs[spec_start..=i] {
                     out.push(ch);
                 }
+            }
+        }
+        if let Some(width) = explicit_width.filter(|_| pad != Some('-')) {
+            let n = width.saturating_sub(out[field_start..].chars().count());
+            if n > 0 {
+                let zero = pad == Some('0') || (pad.is_none() && cs[i] == 'F');
+                out.insert_str(field_start, &if zero { "0" } else { " " }.repeat(n));
             }
         }
         match cs[i] {
@@ -1924,14 +1949,12 @@ pub fn sleep_cmd(args: &[String], io: &Io) -> i32 {
     if !ok {
         return 1;
     }
-    if !total.is_finite() {
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        }
+    // A valid interval can exceed both Duration and the native wait limit.
+    while total > 3600.0 {
+        std::thread::sleep(Duration::from_secs(3600));
+        total -= 3600.0;
     }
-    if total > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(total));
-    }
+    if total > 0.0 { std::thread::sleep(Duration::from_secs_f64(total)); }
     0
 }
 
@@ -2105,8 +2128,8 @@ fn split_env_string(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<
                 }
                 if let Some(val) = lookup(&var) {
                     cur.push_str(&val);
+                    in_word = true;
                 }
-                in_word = true;
                 i = end + 1;
                 continue;
             }
@@ -2412,69 +2435,55 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
     let eff_prog = crate::shell::win_unix_bin_cmd(prog)
         .filter(|_| !path::resolve(&cwd, prog).exists())
         .unwrap_or(prog.as_str());
-    let no_pathconv = path::IS_WIN && path::is_no_pathconv(env_list_get(&env_list, "MSYS_NO_PATHCONV"));
-    let arg_conv_excl = if path::IS_WIN { env_list_get(&env_list, "MSYS2_ARG_CONV_EXCL") } else { None };
     let is_applet = env_allows_applet(eff_prog, &env_list);
     let is_self_shell = !is_applet && env_is_self_shell(eff_prog, &env_list);
-    let mut cmd = if is_applet {
+    let status = if is_applet || is_self_shell {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
-        c.arg(eff_prog).args(rest).env("FLASH_SH_APPLET", "1");
-        c
-    } else if is_self_shell {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
-        let mut c = std::process::Command::new(exe);
-        c.args(rest);
-        c
-    } else {
-        let mut c = std::process::Command::new(path::to_native(eff_prog));
-        for a in rest {
-            c.arg(path::convert_arg_with_env(a, no_pathconv, arg_conv_excl));
-        }
-        c
-    };
-    cmd.current_dir(&cwd);
-    crate::umask::apply_to_command(&mut cmd);
-    cmd.env_clear();
-    let pass_encoded_env = is_applet || is_self_shell;
-    for (k, v) in &env_list {
-        if pass_encoded_env {
-            cmd.env(k, v);
-        } else if !crate::shell::has_raw_tunnel(v) {
-            let val = path::convert_env_val_with_env(k, v, no_pathconv, arg_conv_excl);
-            cmd.env(k, val);
+        c.current_dir(&cwd).env_clear().envs(env_list.iter().map(|(k, v)| (k, v)));
+        crate::umask::apply_to_command(&mut c);
+        if is_applet {
+            c.arg(eff_prog).env("FLASH_SH_APPLET", "1").env_remove("FLASH_SH_ENCODED");
         } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let dec = crate::shell::decode_raw_bytes(v);
-                cmd.env(k, std::ffi::OsStr::from_bytes(&dec));
-            }
-            #[cfg(not(unix))]
-            {
-                let dec = crate::shell::decode_raw_bytes(v);
-                if let Ok(s) = std::str::from_utf8(&dec) {
-                    cmd.env(k, s);
-                } else {
-                    cmd.env(k, v);
-                }
+            c.env_remove("FLASH_SH_APPLET").env("FLASH_SH_ENCODED", "1");
+            if path::IS_WIN && env_list_get(&env_list, "HOME").is_none() {
+                c.env("FLASH_SH_NO_HOME", "1");
             }
         }
-    }
-    if is_applet {
-        cmd.env("FLASH_SH_APPLET", "1");
-        cmd.env_remove("FLASH_SH_ENCODED");
-    } else if is_self_shell {
-        cmd.env_remove("FLASH_SH_APPLET");
-        cmd.env("FLASH_SH_ENCODED", "1");
-        if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
-            cmd.env("FLASH_SH_NO_HOME", "1");
-        }
+        crate::proc::status_with_io(c.args(rest), io)
     } else {
-        cmd.env_remove("FLASH_SH_APPLET");
-        cmd.env_remove("FLASH_SH_ENCODED");
-    }
-    match crate::proc::status_with_io(&mut cmd, io) {
+        // Share the shell's PATHEXT, shebang, path conversion and raw argv handling.
+        // Only env_list may supply exports, especially after env -i or -u.
+        use crate::shell::{Resolved, Shell, Var};
+        let mut sh = Shell::new("env", vec![]);
+        sh.cwd = cwd.clone();
+        sh.globals.clear();
+        sh.funcs.clear();
+        for key in ["PATH", "PATHEXT"] {
+            if let Some(v) = env_list_get(&env_list, key) {
+                sh.globals.insert(key.into(), Var::new(v.into()));
+            }
+        }
+        let search = env_list_get(&env_list, "PATH");
+        let executable = if path::IS_WIN {
+            match sh.resolve_command_with_path(eff_prog, search) {
+                Resolved::Path(p) => Some(p),
+                Resolved::SelfShell | Resolved::Applet => sh.all_path_hits(eff_prog).into_iter().next(),
+                Resolved::NotFound => None,
+            }
+        } else { None };
+        // An explicit PATH must not fall back to the parent's Windows search path.
+        if path::IS_WIN && search.is_some() && executable.is_none() {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            let exe = executable.unwrap_or_else(|| PathBuf::from(path::to_native(eff_prog)));
+            match sh.build_resolved(&spec.cmd_args, &env_list, Resolved::Path(exe)) {
+                Ok(mut c) => crate::proc::status_with_io(&mut c, io),
+                Err((code, msg)) => { crate::applets::err_msg(io, "env", &msg); return code; }
+            }
+        }
+    };
+    match status {
         Ok(s) => s.code().unwrap_or(1),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound

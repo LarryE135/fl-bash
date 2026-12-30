@@ -19,7 +19,7 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
             all = true;
         } else if !done && a.starts_with("--ignore=") {
             let v = &a["--ignore=".len()..];
-            match v.parse() {
+            match v.trim_ascii_start().parse() {
                 Ok(n) => ignore = n,
                 Err(_) => {
                     err_val(io, "nproc", "invalid number:", v);
@@ -28,7 +28,7 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
             }
         } else if !done && a == "--ignore" {
             i += 1;
-            match args.get(i).and_then(|v| v.parse().ok()) {
+            match args.get(i).and_then(|v| v.trim_ascii_start().parse().ok()) {
                 Some(n) => ignore = n,
                 None => {
                     err_val(io, "nproc", "invalid number:", args.get(i).map(|s| s.as_str()).unwrap_or(""));
@@ -68,7 +68,11 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     };
     if !all {
-        let parse_omp = |v: &str| v.split(',').next().and_then(|x| x.trim().parse::<usize>().ok()).filter(|&x| x > 0);
+        let parse_omp = |v: &str| {
+            let digits = v.split(',').next()?.trim_ascii();
+            if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            digits.parse::<usize>().ok().filter(|&x| x > 0)
+        };
         let (num_s, lim_s) = match omp {
             Some(packed) => {
                 let (a, b) = packed.split_once('\0').unwrap_or((packed, ""));
@@ -89,8 +93,8 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
 }
 
 fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<std::fs::File> {
-    if name == "-" {
-        match io.fds[0].as_deref().and_then(|f| f.try_clone().ok()) {
+    if let Some(fd) = if name == "-" { Some(0) } else { crate::shell::dev_std_fd(name) } {
+        match io.get_fd(fd).map(|f| f.as_ref()).and_then(|f| f.try_clone().ok()) {
             Some(f) => Ok(f),
             None => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Bad file descriptor")),
         }

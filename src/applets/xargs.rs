@@ -33,9 +33,9 @@ fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), (cha
                         has = true;
                     }
                 }
-                c if c.is_whitespace() => {
+                ' ' | '\t' | '\n' => {
                     if has || !cur.is_empty() {
-                        if !has && eof == Some(cur.as_str()) {
+                        if eof == Some(cur.as_str()) {
                             return Ok((out, true));
                         }
                         out.push(std::mem::take(&mut cur));
@@ -50,7 +50,7 @@ fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), (cha
         return Err((qc, out));
     }
     if has || !cur.is_empty() {
-        if !has && eof == Some(cur.as_str()) {
+        if eof == Some(cur.as_str()) {
             return Ok((out, true));
         }
         out.push(cur);
@@ -116,6 +116,8 @@ fn unescape_replace_line(line: &str) -> Result<String, char> {
             Some(qc) => {
                 if c == qc {
                     q = None;
+                } else if c == '\n' {
+                    return Err(qc);
                 } else {
                     out.push(c);
                 }
@@ -152,41 +154,14 @@ fn parse_delim_val(v: &str) -> Result<char, ()> {
             Some('t') => '\t',
             Some('v') => '\x0b',
             Some('\\') => '\\',
-            Some('x') => {
-                let mut val = 0u32;
-                let mut n = 0;
-                while n < 2 {
-                    match chars.clone().next() {
-                        Some(hc) if hc.is_ascii_hexdigit() => {
-                            chars.next();
-                            val = val * 16 + hc.to_digit(16).unwrap();
-                            n += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                if n == 0 {
-                    'x'
-                } else {
-                    (val & 0xff) as u8 as char
-                }
-            }
-            Some(c @ '0'..='7') => {
-                let mut val = (c as u32) - ('0' as u32);
-                for _ in 0..2 {
-                    match chars.clone().next() {
-                        Some(oc @ '0'..='7') => {
-                            chars.next();
-                            val = val * 8 + ((oc as u32) - ('0' as u32));
-                        }
-                        _ => break,
-                    }
-                }
-                (val & 0xff) as u8 as char
-            }
-            Some(other) => other,
-            None => return Err(()),
+            Some('x') if (1..=2).contains(&chars.as_str().len()) && chars.as_str().bytes().all(|b| b.is_ascii_hexdigit()) =>
+                return u8::from_str_radix(chars.as_str(), 16).map(char::from).map_err(|_| ()),
+            Some('0'..='7') if rest.len() <= 3 =>
+                return u8::from_str_radix(rest, 8).map(char::from).map_err(|_| ()),
+            None => '\\',
+            _ => return Err(()),
         };
+        if chars.next().is_some() { return Err(()); }
         Ok(ch)
     } else {
         let mut chars = v.chars();
@@ -328,6 +303,7 @@ pub(crate) fn inproc_command(args: &[String]) -> Option<&str> {
             rest = &rest[c.len_utf8()..];
             match c {
                 '0' | 'r' | 't' => {}
+                'e' => break,
                 'i' => {
                     repl = Some(if rest.is_empty() { "{}" } else { rest });
                     break;
@@ -433,13 +409,21 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
     res
 }
 
+// Reserve 126/127 for launch failures. A negative value carries a signal.
+fn child_exit(code: i32) -> i32 {
+    match code {
+        126 | 127 => 123,
+        _ => code,
+    }
+}
+
 /// Launch a real command directly. Only shell builtins and exported
 /// functions need a wrapper. This distinguishes failure to start a program
 /// from a successful launch followed by exit 126 or 127.
 fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
     if slot.is_none() {
         if let Some(code) = try_run_cmd_inproc(argv) {
-            return code;
+            return child_exit(code);
         }
     }
     let Some(name) = argv.first() else { return 0 };
@@ -462,10 +446,29 @@ fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
         cmd.env(name, index.to_string());
     }
     match crate::proc::status(&mut cmd) {
-        Ok(s) => match crate::proc::status_code(s) {
-            126 | 127 => 123,
-            code => code,
-        },
+        Ok(s) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = s.signal() { return -sig; }
+            }
+            #[cfg(windows)]
+            if let Some(code) = s.code() {
+                // MSYS reports a signal as signo << 8. The Windows sh wrapper
+                // also uses 143 for TERM. Ordinary high exits must keep batching.
+                if code & 0xff == 0 && (1..=64).contains(&(code >> 8)) {
+                    return -(code >> 8);
+                }
+                if name == "sh" && code == 143 { return -15; }
+                match code as u32 {
+                    0xc000_013a => return -2, // CTRL+C
+                    0xc000_0005 => return -11, // access violation
+                    0xc000_0000.. => return -6,
+                    _ => {}
+                }
+            }
+            child_exit(crate::proc::status_code(s))
+        }
         Err(e) => {
             eprintln!("xargs: {}: {}", name, crate::shell::io_err_text(&e));
             if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
@@ -488,20 +491,22 @@ fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io, ct
         _ => {}
     }
     let r = crate::fast::try_run_stateless(argv, cwd, ctx, child_io)
+        .map(child_exit)
         .unwrap_or_else(|| run_cmd_xargs(argv, None));
     crate::shell::flush_out();
     r
 }
 
 pub fn run_inproc(args: Vec<String>, io: &crate::shell::Io, cwd: PathBuf, ctx: Option<&str>) -> i32 {
-    run_impl(args, Some((io, &cwd)), ctx)
+    run_impl(args, io, Some(&cwd), ctx)
 }
 
-pub fn main(args: Vec<String>) -> i32 {
-    run_impl(args, None, None)
+pub fn main(args: Vec<String>, io: &crate::shell::Io) -> i32 {
+    run_impl(args, io, None, None)
 }
 
-fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: Option<&str>) -> i32 {
+fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: Option<&str>) -> i32 {
+    let inproc = cwd.map(|cwd| (io, cwd));
     let write_err = |msg: &str| {
         if let Some((io, _)) = inproc {
             io.err(msg);
@@ -615,7 +620,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
             } else if let Some(v) = a.strip_prefix("--eof=") {
                 eof_str = if v.is_empty() { None } else { Some(v.to_string()) };
             } else if a == "--eof" {
-                eof_str = Some("_".into());
+                eof_str = None;
             } else {
                 write_err(&format!("xargs: invalid option -- '{}'", a.trim_start_matches('-')));
                 return 1;
@@ -705,6 +710,10 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                     }
                     break;
                 }
+                'e' => {
+                    eof_str = (!rest.is_empty()).then(|| rest.to_string());
+                    break;
+                }
                 'E' => {
                     match take_val(rest, &mut i) {
                         Some(v) => eof_str = if v.is_empty() { None } else { Some(v) },
@@ -734,7 +743,15 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
             Some((_, cwd)) => crate::path::resolve(cwd, path_s),
             None => crate::path::to_native(path_s).into(),
         };
-        match std::fs::read(p) {
+        let read = match crate::shell::dev_std_fd(path_s) {
+            Some(fd) if cfg!(windows) || fd <= 2 || io.get_fd(fd).is_some() => {
+                let mut buf = Vec::new();
+                io.get_fd(fd).ok_or(std::io::ErrorKind::NotConnected.into())
+                    .and_then(|f| f.as_ref().read_to_end(&mut buf)).map(|_| buf)
+            }
+            _ => std::fs::read(p),
+        };
+        match read {
             Ok(b) => b,
             Err(e) => {
                 write_err(&format!("xargs: {}: {}", path_s, crate::shell::io_err_text(&e)));
@@ -769,32 +786,28 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
     let mut queued: Vec<Vec<String>> = Vec::new();
     let parallel = maxp != 1;
     let exec_argv = |argv: &[String], index: usize| -> i32 {
-        match &child_io {
+        let code = match &child_io {
             Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
             None => run_cmd_xargs(argv, slot_var.as_deref().map(|name| (name, index))),
+        };
+        match code {
+            0 | 126 | 127 => code,
+            255 => {
+                write_err(&format!("xargs: {}: exited with status 255; aborting", argv[0]));
+                124
+            }
+            sig if sig < 0 => {
+                write_err(&format!("xargs: {}: terminated by signal {}", argv[0], sig.unsigned_abs()));
+                125
+            }
+            _ => 123,
         }
     };
     let run_one = |argv: &[String], st: &mut i32| -> bool {
-        if trace {
-            write_err(&trace_command(argv));
-        }
+        if trace { write_err(&trace_command(argv)); }
         let r = exec_argv(argv, 0);
-        if r == 127 || r == 126 {
-            *st = r;
-            return true;
-        } else if r == 255 {
-            write_err(&format!(
-                "xargs: {}: exited with status 255; aborting",
-                argv.first().map_or("", String::as_str)
-            ));
-            *st = 124;
-            return true;
-        } else if r != 0 {
-            if *st == 0 {
-                *st = 123;
-            }
-        }
-        false
+        *st = (*st).max(r);
+        r > 123
     };
     let finish = |batches: Vec<Vec<String>>, st: &mut i32| -> i32 {
         if batches.is_empty() {
@@ -836,24 +849,9 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                         write_err_ref(&trace_command(argv));
                     }
                     let r = exec_argv(argv, slot);
-                    if r == 127 || r == 126 {
+                    if r > 123 {
                         let mut g = status.lock().unwrap();
-                        if !abort.swap(true, Ordering::AcqRel) {
-                            *g = r;
-                        }
-                        break;
-                    } else if r == 255 {
-                        {
-                            let _g = trace_lock.lock().unwrap();
-                            write_err_ref(&format!(
-                                "xargs: {}: exited with status 255; aborting",
-                                argv.first().map_or("", String::as_str)
-                            ));
-                        }
-                        let mut g = status.lock().unwrap();
-                        if !abort.swap(true, Ordering::AcqRel) {
-                            *g = 124;
-                        }
+                        if !abort.swap(true, Ordering::AcqRel) { *g = r; }
                         break;
                     } else if r != 0 {
                         let mut g = status.lock().unwrap();
@@ -880,6 +878,12 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
         write_err(&format!("xargs: unmatched {} quote; by default quotes are special to xargs unless you use the -0 option", kind));
         1
     };
+    if delim != Some('\0') && input.as_bytes().contains(&0) {
+        write_err("xargs: WARNING: a NUL character occurred in the input; use -0");
+    }
+    let truncate_nul = |s: &mut String| {
+        if let Some(n) = s.find('\0') { s.truncate(n); }
+    };
     if let Some(r) = repl {
         if let Some(d) = delim {
             let mut parts: Vec<&str> = input.split(d).collect();
@@ -887,6 +891,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                 parts.pop();
             }
             for line in parts {
+                let line = line.split('\0').next().unwrap();
                 let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, line)).collect();
                 let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
                 if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
@@ -902,20 +907,19 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
         }
         for raw_line in logical_lines(&input) {
             let raw_line = raw_line.trim_end_matches('\r');
-            let trimmed = raw_line.trim_start_matches(|c| c == ' ' || c == '\t');
+            let trimmed = raw_line.trim_start_matches([' ', '\t', '\x0b', '\x0c']);
             if trimmed.is_empty() {
                 continue;
             }
-            if eof_str.as_deref() == Some(trimmed) {
-                break;
-            }
-            let unescaped = match unescape_replace_line(trimmed) {
+            let mut unescaped = match unescape_replace_line(trimmed) {
                 Ok(v) => v,
                 Err(qc) => {
                     finish(std::mem::take(&mut queued), &mut st);
                     return quote_err(qc);
                 }
             };
+            truncate_nul(&mut unescaped);
+            if eof_str.as_deref() == Some(&unescaped) { break; }
             let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, &unescaped)).collect();
             let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
             if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
@@ -931,7 +935,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
     }
     let base: usize = cmd.iter().map(|c| c.len() + 1).sum();
     let base_u16: usize = cmd_utf16_len(&cmd);
-    if base >= limit || base_u16 > os_win_max {
+    if base > limit || base_u16 > os_win_max {
         write_err("xargs: argument line too long");
         return 1;
     }
@@ -963,16 +967,16 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                         cur_ln.clear();
                         cur_ln.push_str(ln);
                     }
-                    if ln.ends_with(' ') || ln.ends_with('\t') {
+                    if ln.ends_with([' ', '\t']) && unescape_replace_line(ln).is_ok() {
                         continuing = true;
                         continue;
                     }
                     continuing = false;
-                    if !cur_ln.trim().is_empty() {
+                    if !cur_ln.trim_matches([' ', '\t']).is_empty() {
                         lines.push(std::mem::take(&mut cur_ln));
                     }
                 }
-                if continuing && !cur_ln.trim().is_empty() {
+                if continuing && !cur_ln.trim_matches([' ', '\t']).is_empty() {
                     lines.push(cur_ln);
                 }
                 if lines.is_empty() {
@@ -990,20 +994,18 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                     let mut u16_size = base_u16;
                     let mut line_cnt = 0;
                     while li < lines.len() && line_cnt < l {
-                        let (parsed, hit_eof) = match split_default(&lines[li], eof_str.as_deref()) {
+                        let (mut parsed, hit_eof) = match split_default(&lines[li], eof_str.as_deref()) {
                             Ok(v) => v,
-                            Err((qc, _)) => {
-                                if line_cnt > 0 {
-                                    dispatch(&mut queued, argv, &mut st);
-                                }
-                                finish(std::mem::take(&mut queued), &mut st);
-                                return quote_err(qc);
+                            Err((qc, v)) => {
+                                bad_quote = Some(qc);
+                                (v, true)
                             }
                         };
+                        parsed.iter_mut().for_each(truncate_nul);
                         if hit_eof {
                             eof_hit = true;
                             if parsed.is_empty() {
-                                if li == 0 && !noempty {
+                                if li == 0 && !noempty && bad_quote.is_none() {
                                     dispatch(&mut queued, cmd.clone(), &mut st);
                                 }
                                 break;
@@ -1060,26 +1062,19 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                         return finish(queued, &mut st);
                     }
                 }
-                return finish(queued, &mut st);
+                let code = finish(queued, &mut st);
+                return bad_quote.map_or(code, quote_err);
             }
             match split_default(&input, eof_str.as_deref()) {
                 Ok((v, _)) => v,
-                Err((qc, mut v)) => {
-                    // Only complete -n batches would already have been dispatched.
-                    let n = maxn.unwrap_or(usize::MAX).max(1);
-                    v.truncate(v.len() / n * n);
+                Err((qc, v)) => {
                     bad_quote = Some(qc);
                     v
                 }
             }
         }
     };
-    if delim != Some('\0') && input.as_bytes().contains(&0) {
-        write_err("xargs: WARNING: a NUL character occurred in the input; use -0");
-        for item in &mut items {
-            if let Some(n) = item.find('\0') { item.truncate(n); }
-        }
-    }
+    items.iter_mut().for_each(truncate_nul);
     if items.is_empty() {
         if let Some(qc) = bad_quote { return quote_err(qc); }
         if !noempty {

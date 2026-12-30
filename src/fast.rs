@@ -174,7 +174,10 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "ln" => Some(fs_ops::ln_with_ctx(args, io, cwd, tz)),
         "readlink" => Some(fs_ops::readlink(args, io, cwd)),
         "realpath" => Some(fs_ops::realpath(args, io, cwd)),
-        "mktemp" => Some(fs_ops::mktemp(args, io, cwd)),
+        "mktemp" => Some(match tz {
+            Some(_) => fs_ops::mktemp_with_tmpdir(args, io, cwd, tz),
+            None => fs_ops::mktemp(args, io, cwd),
+        }),
         "du" => Some(fs_ops::du_with_block_env(args, io, cwd, tz)),
         // System & time utilities
         "date" => Some(sys_ops::date(args, io, cwd, tz)),
@@ -225,11 +228,7 @@ fn merged_env(sh: &Shell, temps: &[(String, String)]) -> Vec<(String, String)> {
 
 fn shell_locale_cat(sh: &Shell, cat: &str, temps: &[(String, String)]) -> Option<String> {
     for k in ["LC_ALL", cat, "LANG"] {
-        if let Some((_, v)) = temps.iter().rev().find(|(tk, _)| tk == k) {
-            if !v.is_empty() {
-                return Some(v.clone());
-            }
-        } else if let Some(v) = sh.get_str(k) {
+        if let Some(v) = sh.get_exported(k, temps) {
             if !v.is_empty() {
                 return Some(v);
             }
@@ -240,13 +239,17 @@ fn shell_locale_cat(sh: &Shell, cat: &str, temps: &[(String, String)]) -> Option
 
 pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<String> {
     match name {
+        #[cfg(windows)]
+        "mktemp" => crate::path::shell_temp_value(sh, temps),
+        #[cfg(unix)]
+        "mktemp" => sh.get_exported("TMPDIR", temps),
         "date" | "touch" => sh.get_exported("TZ", temps),
         "du" => ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| {
-            temps.iter().rev().find(|(tk, _)| tk == k).map(|(_, v)| v.clone()).or_else(|| sh.get_str(k))
+            sh.get_exported(k, temps)
         }).or_else(|| sh.get_exported("POSIXLY_CORRECT", temps).map(|_| "512".into())),
         "wc" => {
             let c = sh.is_c_locale(temps);
-            let p = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
+            let p = sh.get_exported("POSIXLY_CORRECT", temps).is_some();
             match (c, p) {
                 (true, true) => Some("CP".to_string()),
                 (true, false) => Some("C".to_string()),
@@ -274,7 +277,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
             }
         }
         "find" | "ls" => {
-            let p = name == "ls" && (temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some());
+            let p = name == "ls" && sh.get_exported("POSIXLY_CORRECT", temps).is_some();
             crate::applets::listing_ctx(sh.is_c_locale(temps), p, sh.get_exported("TZ", temps))
         }
         "cut" => text::byte_offsets_locale(shell_locale_cat(sh, "LC_CTYPE", temps).as_deref()).then(|| "C".into()),
@@ -282,7 +285,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "basename" | "dirname" => {
-            let posix = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
+            let posix = sh.get_exported("POSIXLY_CORRECT", temps).is_some();
             if posix { Some("P".to_string()) } else { None }
         }
         "cp" | "mv" | "ln" => {
@@ -301,6 +304,8 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
 
 /// Try to run `argv` in-process. `None` = fall back to spawning the applet process.
 pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io) -> Option<i32> {
+    #[cfg(windows)]
+    let _tmp = crate::path::shell_temp(sh, temps);
     let args = &argv[1..];
     match argv[0].as_str() {
         "printenv" => {

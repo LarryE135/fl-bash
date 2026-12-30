@@ -32,7 +32,8 @@ pub fn compile(chars: &[(char, bool)]) -> Pattern {
 }
 
 pub fn compile_ext(chars: &[(char, bool)], extglob: bool) -> Pattern {
-    let (toks, _) = compile_toks(chars, 0, false, extglob);
+    let (toks, _) = compile_toks(chars, 0, 0, extglob)
+        .unwrap_or_else(|| (vec![P::Class(false, vec![])], 0));
     Pattern { toks, nocase: false, c_locale: false, pathname: false }
 }
 
@@ -66,20 +67,23 @@ fn ext_close(chars: &[(char, bool)], open: usize) -> Option<usize> {
     None
 }
 
-fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool, extglob: bool) -> (Vec<P>, usize) {
+const MAX_EXTGLOB_DEPTH: usize = 128;
+
+fn compile_toks(chars: &[(char, bool)], start: usize, depth: usize, extglob: bool) -> Option<(Vec<P>, usize)> {
+    if depth > MAX_EXTGLOB_DEPTH { return None; }
     let mut toks = vec![];
     let mut i = start;
     while i < chars.len() {
         let (c, q) = chars[i];
-        if inner && !q && (c == '|' || c == ')') {
-            return (toks, i);
+        if depth != 0 && !q && (c == '|' || c == ')') {
+            return Some((toks, i));
         }
         if extglob && !q && matches!(c, '?' | '*' | '+' | '@' | '!') && i + 1 < chars.len() && chars[i + 1] == ('(', false) {
             if let Some(close) = ext_close(chars, i + 1) {
                 let mut alts = vec![];
                 let mut j = i + 2;
                 loop {
-                    let (t, nx) = compile_toks(&chars[..close], j, true, extglob);
+                    let (t, nx) = compile_toks(&chars[..close], j, depth + 1, extglob)?;
                     alts.push(t);
                     if nx < close && chars[nx].0 == '|' {
                         j = nx + 1;
@@ -127,15 +131,16 @@ fn compile_toks(chars: &[(char, bool)], start: usize, inner: bool, extglob: bool
             }
         }
     }
-    (toks, i)
+    Some((toks, i))
 }
 
 /// File utilities use fnmatch without Bash extended globs or its extra classes.
 pub fn compile_fnmatch(s: &str) -> Pattern {
     let mut p = compile_str_ext(s, false);
     for tok in &mut p.toks {
-        if let P::Class(_, items) = tok {
+        if let P::Class(neg, items) = tok {
             items.retain(|i| !matches!(i, ClassItem::Named(n) if matches!(n.as_str(), "ascii" | "word")));
+            if items.is_empty() { *neg = false; }
         }
     }
     p
@@ -242,6 +247,11 @@ fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: 
 impl Pattern {
     pub fn has_magic(&self) -> bool {
         self.toks.iter().any(|t| !matches!(t, P::Lit(_)))
+    }
+
+    // An unanchored patsub on an empty value requires a leading star.
+    pub fn replaces_empty(&self) -> bool {
+        matches!(self.toks.first(), Some(P::Star | P::Ext('*', _))) && self.match_chars(&[])
     }
 
     pub fn has_ext(&self) -> bool {
@@ -390,7 +400,7 @@ impl Pattern {
 
     pub fn match_chars(&self, s: &[char]) -> bool {
         if self.has_ext() {
-            return rmatch(&self.toks, s, self.nocase, self.c_locale, self.pathname);
+            return rmatch(&self.toks, s, self.nocase, self.c_locale, self.pathname, 0);
         }
         let p = &self.toks;
         let (mut pi, mut si) = (0usize, 0usize);
@@ -533,54 +543,87 @@ fn one(t: &P, c: char, nocase: bool, c_locale: bool) -> bool {
     }
 }
 
-fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool, pathname: bool) -> bool {
-    alts.iter().any(|a| rmatch(a, s, nocase, c_locale, pathname))
+fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool, pathname: bool, depth: usize) -> bool {
+    alts.iter().any(|a| rmatch(a, s, nocase, c_locale, pathname, depth))
 }
 
 /// Backtracking matcher used when the pattern has extglob groups.
-fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool, pathname: bool) -> bool {
+fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool, pathname: bool, depth: usize) -> bool {
+    if depth > MAX_EXTGLOB_DEPTH { return false; }
+    let (mut p, mut s) = (p, s);
+    while let Some(t @ (P::Lit(_) | P::Any | P::Class(..))) = p.first() {
+        if s.is_empty() || (pathname && !matches!(t, P::Lit('/')) && s[0] == '/') || !one(t, s[0], nocase, c_locale) {
+            return false;
+        }
+        p = &p[1..];
+        s = &s[1..];
+    }
     match p.first() {
         None => s.is_empty(),
         Some(P::Star) => {
             let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
-            (0..=lim).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale, pathname))
+            (0..=lim).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale, pathname, depth + 1))
         }
         Some(P::Ext(kind, alts)) => {
             let rest = &p[1..];
             match kind {
-                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname)),
+                '@' if rest.is_empty() => any_alt(alts, s, nocase, c_locale, pathname, depth + 1),
+                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1)),
                 '?' => {
-                    rmatch(rest, s, nocase, c_locale, pathname)
-                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname))
+                    rmatch(rest, s, nocase, c_locale, pathname, depth + 1)
+                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1))
                 }
                 '!' => {
                     let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
-                    (0..=lim).any(|k| !any_alt(alts, &s[..k], nocase, c_locale, pathname) && rmatch(rest, &s[k..], nocase, c_locale, pathname))
+                    (0..=lim).any(|k| !any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1))
                 }
                 _ => {
-                    // '*' zero or more, '+' one or more
-                    if *kind == '*' && rmatch(rest, s, nocase, c_locale, pathname) {
-                        return true;
-                    }
-                    if *kind == '+' && any_alt(alts, &[], nocase, c_locale, pathname) && rmatch(rest, s, nocase, c_locale, pathname) {
-                        return true;
-                    }
-                    (1..=s.len()).any(|k| {
-                        any_alt(alts, &s[..k], nocase, c_locale, pathname) && {
-                            let mut again = vec![P::Ext('*', alts.clone())];
-                            again.extend_from_slice(rest);
-                            rmatch(&again, &s[k..], nocase, c_locale, pathname)
+                    // Repetition count is independent of pattern nesting. Consume
+                    // fixed-width alternatives iteratively, even for long subjects.
+                    if let Some(width) = alts.first().map(Vec::len).filter(|&n| n > 0) {
+                        if alts.iter().all(|a| a.len() == width && !a.iter().any(|t| matches!(t, P::Star | P::Ext(..)))) {
+                            let mut pos = 0;
+                            loop {
+                                if (pos > 0 || *kind == '*') && rmatch(rest, &s[pos..], nocase, c_locale, pathname, depth + 1) {
+                                    return true;
+                                }
+                                if pos + width > s.len() || !any_alt(alts, &s[pos..pos + width], nocase, c_locale, pathname, depth + 1) {
+                                    return false;
+                                }
+                                pos += width;
+                            }
                         }
-                    })
+                    }
+                    // All edges consume at least one character. Visit reachable
+                    // offsets in order so overlapping alternatives need no recursion.
+                    let zero = *kind == '*' || any_alt(alts, &[], nocase, c_locale, pathname, depth + 1);
+                    let mut reachable = vec![false; s.len() + 1];
+                    reachable[0] = true;
+                    for pos in 0..=s.len() {
+                        if !reachable[pos] { continue; }
+                        if (pos != 0 || zero) && rmatch(rest, &s[pos..], nocase, c_locale, pathname, depth + 1) {
+                            return true;
+                        }
+                        for alt in alts {
+                            let ends = if alt.iter().any(|t| matches!(t, P::Star | P::Ext(..))) {
+                                pos + 1..=s.len()
+                            } else if !alt.is_empty() && alt.len() <= s.len() - pos {
+                                pos + alt.len()..=pos + alt.len()
+                            } else {
+                                continue;
+                            };
+                            for end in ends {
+                                if !reachable[end] && rmatch(alt, &s[pos..end], nocase, c_locale, pathname, depth + 1) {
+                                    reachable[end] = true;
+                                }
+                            }
+                        }
+                    }
+                    false
                 }
             }
         }
-        Some(t) => {
-            !s.is_empty()
-                && (!pathname || matches!(t, P::Lit('/')) || s[0] != '/')
-                && one(t, s[0], nocase, c_locale)
-                && rmatch(&p[1..], &s[1..], nocase, c_locale, pathname)
-        }
+        _ => unreachable!(),
     }
 }
 

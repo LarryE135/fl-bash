@@ -16,10 +16,10 @@ fn parse_duration(s: &str) -> Option<f64> {
     };
     let v: f64 = num.parse().ok()?;
     let total = v * mul;
-    if v < 0.0 || !v.is_finite() || !total.is_finite() {
+    if v < 0.0 || v.is_nan() {
         return None;
     }
-    Some(total)
+    Some(if total.is_infinite() { 0.0 } else { total })
 }
 
 fn parse_signal(s: &str) -> Option<i32> {

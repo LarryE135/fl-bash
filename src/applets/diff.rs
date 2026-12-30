@@ -7,9 +7,27 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const BINARY_PROBE: usize = 4096;
+// Side-by-side output materializes the padding for each line.
+const VALID_WIDTH: std::ops::RangeInclusive<usize> = 1..=1_048_576;
 
-fn is_dev_stdin(p: &str) -> bool {
-    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
+fn input_fd(p: &str) -> Option<usize> {
+    if p == "-" { Some(0) } else { crate::shell::dev_std_fd(p) }
+}
+
+fn diff_bre(pat: &str, c_locale: bool) -> String {
+    let mut chars = pat.chars();
+    let mut out = String::with_capacity(pat.len());
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(x) = chars.next() {
+                if !x.is_ascii_alphabetic() || "wWsSbB".contains(x) { out.push(c); }
+                out.push(x);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    super::grep::ere_to_rust_locale(&super::grep::bre_to_ere(&out), c_locale)
 }
 
 #[inline(never)]
@@ -31,12 +49,16 @@ enum DiffStyle {
     SideBySide,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Spaces { Exact, ExpandTabs, TrimTrailing }
+
 struct Opts {
     c_locale: bool,
     style: DiffStyle,
     brief: bool,
     report_identical: bool,
     recursive: bool,
+    no_dereference: bool,
     new_file: bool,
     unidirectional: bool,
     text: bool,
@@ -50,8 +72,7 @@ struct Opts {
     excludes: Vec<crate::pattern::Pattern>,
     starting_file: Option<String>,
     raw_opts: Vec<String>,
-    ignore_tab_expansion: bool,
-    ignore_trailing_space: bool,
+    spaces: Spaces,
     ignore_ws_amount: bool,
     ignore_all_ws: bool,
     ignore_case: bool,
@@ -67,6 +88,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         brief: false,
         report_identical: false,
         recursive: false,
+        no_dereference: false,
         new_file: false,
         unidirectional: false,
         text: false,
@@ -80,8 +102,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         excludes: vec![],
         starting_file: None,
         raw_opts: vec![],
-        ignore_tab_expansion: false,
-        ignore_trailing_space: false,
+        spaces: Spaces::Exact,
         ignore_ws_amount: false,
         ignore_all_ws: false,
         ignore_case: false,
@@ -89,6 +110,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         ignore_re: vec![],
     };
     let mut ignore_re_pats: Vec<String> = vec![];
+    let mut implied_context = false;
     let mut show_func_pat: Option<String> = None;
     let mut max_ctx: Option<usize> = None;
     let mut set_ctx = |v: usize| -> usize {
@@ -271,6 +293,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         } else if a == "-r" || a == "--recursive" {
             o.recursive = true;
             o.raw_opts.push(a.clone());
+        } else if a == "--no-dereference" {
+            o.no_dereference = true;
+            o.raw_opts.push(a.clone());
         } else if a == "--unidirectional-new-file" {
             o.unidirectional = true;
             o.raw_opts.push(a.clone());
@@ -296,12 +321,13 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
             o.ignore_blank = true;
             o.raw_opts.push(a.clone());
         } else if a == "-E" || a == "--ignore-tab-expansion" {
-            o.ignore_tab_expansion = true;
+            o.spaces = o.spaces.max(Spaces::ExpandTabs);
             o.raw_opts.push(a.clone());
         } else if a == "-Z" || a == "--ignore-trailing-space" {
-            o.ignore_trailing_space = true;
+            o.spaces = o.spaces.max(Spaces::TrimTrailing);
             o.raw_opts.push(a.clone());
         } else if a == "-p" || a == "--show-c-function" {
+            implied_context = true;
             o.show_c_func = true;
             show_func_pat = None;
             o.raw_opts.push(a.clone());
@@ -345,7 +371,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
             o.raw_opts.push(a.clone());
         } else if let Some(n) = a.strip_prefix("--width=") {
             match n.parse::<usize>() {
-                Ok(v) if v > 0 => { o.width = v; o.raw_opts.push(a.clone()); }
+                Ok(v) if VALID_WIDTH.contains(&v) => { o.width = v; o.raw_opts.push(a.clone()); }
                 _ => {
                     io.errf(format_args!("diff: invalid width '{}'\n", n));
                     return 2;
@@ -355,7 +381,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
             i += 1;
             match args.get(i).map(|s| s.as_str()) {
                 Some(n) => match n.parse::<usize>() {
-                    Ok(v) if v > 0 => {
+                    Ok(v) if VALID_WIDTH.contains(&v) => {
                         o.width = v;
                         o.raw_opts.push(a.clone());
                         o.raw_opts.push(n.to_string());
@@ -373,7 +399,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         } else if a.starts_with("-W") && a.len() > 2 {
             let n = &a[2..];
             match n.parse::<usize>() {
-                Ok(v) if v > 0 => { o.width = v; o.raw_opts.push(a.clone()); }
+                Ok(v) if VALID_WIDTH.contains(&v) => { o.width = v; o.raw_opts.push(a.clone()); }
                 _ => {
                     io.errf(format_args!("diff: invalid width '{}'\n", n));
                     return 2;
@@ -469,9 +495,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                     'b' => o.ignore_ws_amount = true,
                     'i' => o.ignore_case = true,
                     'B' => o.ignore_blank = true,
-                    'E' => o.ignore_tab_expansion = true,
-                    'Z' => o.ignore_trailing_space = true,
-                    'p' => { o.show_c_func = true; show_func_pat = None; }
+                    'E' => o.spaces = o.spaces.max(Spaces::ExpandTabs),
+                    'Z' => o.spaces = o.spaces.max(Spaces::TrimTrailing),
+                    'p' => { implied_context = true; o.show_c_func = true; show_func_pat = None; }
                     'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'X' | 'S' => {
                         o.raw_opts.push(a.clone());
                         pushed_raw = true;
@@ -508,7 +534,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                                 }
                             }
                             'W' => match val.parse::<usize>() {
-                                Ok(v) if v > 0 => o.width = v,
+                                Ok(v) if VALID_WIDTH.contains(&v) => o.width = v,
                                 _ => { io.errf(format_args!("diff: invalid width '{}'\n", val)); return 2; }
                             },
                             'L' => o.labels.push(val),
@@ -539,8 +565,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         }
         i += 1;
     }
+    if implied_context && style_kind.is_none() { o.style = DiffStyle::Context(3); }
     for pat in &ignore_re_pats {
-        let rust_pat = crate::applets::grep::ere_to_rust_locale(&crate::applets::grep::bre_to_ere(pat), c_locale);
+        let rust_pat = diff_bre(pat, c_locale);
         match regex::bytes::RegexBuilder::new(&rust_pat).build() {
             Ok(re) => o.ignore_re.push(re),
             Err(e) => {
@@ -550,7 +577,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         }
     }
     if let Some(ref pat) = show_func_pat {
-        let rust_pat = crate::applets::grep::ere_to_rust_locale(&crate::applets::grep::bre_to_ere(pat), c_locale);
+        let rust_pat = diff_bre(pat, c_locale);
         match regex::bytes::RegexBuilder::new(&rust_pat).build() {
             Ok(re) => o.show_func_re = Some(re),
             Err(e) => {
@@ -579,42 +606,97 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     st
 }
 
+// Decode only the generated filename fields. File contents are already raw bytes.
+fn path_line(out: &mut Vec<u8>, line: &str) {
+    out.extend_from_slice(&crate::shell::decode_raw_bytes(line));
+    out.push(b'\n');
+}
+
 fn report(out: &mut Vec<u8>, o: &Opts, a: &str, b: &str, same: bool, binary: bool) {
     let a = o.labels.first().map_or(a, String::as_str);
     let b = o.labels.get(1).map_or(b, String::as_str);
     if same {
-        let _ = writeln!(out, "Files {} and {} are identical", a, b);
+        path_line(out, &format!("Files {} and {} are identical", a, b));
     } else if binary {
-        let _ = writeln!(out, "Binary files {} and {} differ", a, b);
+        path_line(out, &format!("Binary files {} and {} differ", a, b));
     } else {
-        let _ = writeln!(out, "Files {} and {} differ", a, b);
+        path_line(out, &format!("Files {} and {} differ", a, b));
     }
+}
+
+// Compare the stored link text, including dangling and cyclic links. A
+// non-link pair falls through to the normal file/directory comparison.
+fn compare_links(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts) -> Option<(i32, String)> {
+    if !o.no_dereference { return None; }
+    let ma = pa.symlink_metadata();
+    let mb = pb.symlink_metadata();
+    if !ma.as_ref().is_ok_and(|m| m.is_symlink()) && !mb.as_ref().is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    let error = |name: &str, e: std::io::Error| (2, format!("diff: {}: {}", name, crate::shell::io_err_text(&e)));
+    let ma = match ma { Ok(m) => m, Err(e) => return Some(error(a, e)) };
+    let mb = match mb { Ok(m) => m, Err(e) => return Some(error(b, e)) };
+    if ma.is_symlink() != mb.is_symlink() {
+        let kind = |m: &std::fs::Metadata| {
+            if m.is_symlink() { "symbolic link" } else if m.is_dir() { "directory" }
+            else if m.len() == 0 { "regular empty file" } else { "regular file" }
+        };
+        return Some((1, format!("File {} is a {} while file {} is a {}", a, kind(&ma), b, kind(&mb))));
+    }
+    let ta = match pa.read_link() { Ok(t) => t, Err(e) => return Some(error(a, e)) };
+    let tb = match pb.read_link() { Ok(t) => t, Err(e) => return Some(error(b, e)) };
+    Some(if ta.as_os_str() != tb.as_os_str() {
+        (1, format!("Symbolic links {} and {} differ", a, b))
+    } else if o.report_identical {
+        (0, format!("Files {} and {} are identical", a, b))
+    } else {
+        (0, String::new())
+    })
 }
 
 fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>, top: bool) -> i32 {
     let pa = crate::path::resolve(cwd, a);
     let pb = crate::path::resolve(cwd, b);
-    let (da, db) = (!is_dev_stdin(a) && pa.is_dir(), !is_dev_stdin(b) && pb.is_dir());
+    let is_dir = |name: &str, path: &Path| {
+        input_fd(name).is_none() && if o.no_dereference {
+            path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        } else { path.is_dir() }
+    };
+    let (da, db) = (is_dir(a, &pa), is_dir(b, &pb));
     if da && db {
         return diff_dirs(a, b, &pa, &pb, o, io, cwd, out);
     }
     // `diff file dir` compares with dir/file
+    if (da && b == "-") || (db && a == "-") {
+        io.err("diff: cannot compare '-' to a directory\n");
+        return 2;
+    }
     let (a, b) = if da && !db {
         let base = pb
             .file_name()
-            .map(|s| crate::shell::encode_raw_bytes(s.to_string_lossy().as_bytes()))
+            .map(|s| crate::shell::encode_os_str(s, false))
             .unwrap_or_default();
         (join_slash(a, &base), b.to_string())
     } else if db && !da {
         let base = pa
             .file_name()
-            .map(|s| crate::shell::encode_raw_bytes(s.to_string_lossy().as_bytes()))
+            .map(|s| crate::shell::encode_os_str(s, false))
             .unwrap_or_default();
         (a.to_string(), join_slash(b, &base))
     } else {
         (a.to_string(), b.to_string())
     };
-    if is_dev_stdin(&a) && is_dev_stdin(&b) {
+    if o.no_dereference && input_fd(&a).is_none() && input_fd(&b).is_none() {
+        let pa = if da { crate::path::resolve(cwd, &a) } else { pa };
+        let pb = if db { crate::path::resolve(cwd, &b) } else { pb };
+        if let Some((rc, line)) = compare_links(&a, &b, &pa, &pb, o) {
+            if rc == 2 { io.errf(format_args!("{}\n", line)); }
+            else if !line.is_empty() { path_line(out, &line); }
+            return rc;
+        }
+    }
+    let same_fd = input_fd(&a).is_some() && input_fd(&a) == input_fd(&b);
+    if same_fd && (o.brief || !matches!(o.style, DiffStyle::SideBySide)) {
         if o.report_identical {
             report(out, o, &a, &b, true, false);
         }
@@ -622,8 +704,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     }
     // Streaming constant-memory fastpath for `diff -q` (files or one stdin `-`, with or without normalization).
     let has_norm = o.strip_trailing_cr
-        || o.ignore_tab_expansion
-        || o.ignore_trailing_space
+        || o.spaces != Spaces::Exact
         || o.ignore_ws_amount
         || o.ignore_all_ws
         || o.ignore_case
@@ -634,10 +715,10 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         if rc == 1 {
             // GNU diff consumes redirected regular stdin even after an early
             // mismatch. A later read error takes precedence. Never drain a pipe.
-            if is_dev_stdin(&a) || is_dev_stdin(&b) {
-                if let Some(mut f) = io.fds[0].as_deref().filter(|f| crate::builtins::is_seekable_file(f)) {
+            if let Some(fd) = input_fd(&a).or_else(|| input_fd(&b)) {
+                if let Some(mut f) = io.get_fd(fd).map(AsRef::as_ref).filter(|f| crate::builtins::is_seekable_file(f)) {
                     if let Err(e) = std::io::copy(&mut f, &mut std::io::sink()) {
-                        super::err_io(io, "diff", if is_dev_stdin(&a) { &a } else { &b }, &e);
+                        super::err_io(io, "diff", if input_fd(&a).is_some() { &a } else { &b }, &e);
                         return 2;
                     }
                 }
@@ -653,12 +734,17 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         Err((true, _)) if o.new_file || o.unidirectional => (Vec::new(), true),
         Err((_, e)) => {
             io.errf(format_args!("diff: {}: {}\n", a, e));
+            if let Err((_, e)) = open_brief_side(&b, false, io, cwd) {
+                io.errf(format_args!("diff: {}: {}\n", b, e));
+            }
             return 2;
         }
     };
-    let (tb, b_missing) = match read_input(&b, io, cwd) {
-        Ok(t) => (t, false),
-        Err((true, _)) if o.new_file && !a_missing => (Vec::new(), true),
+    let other;
+    let (tb, b_missing) = match if same_fd { Ok(None) } else { read_input(&b, io, cwd).map(Some) } {
+        Ok(None) => (ta.as_slice(), false),
+        Ok(Some(t)) => { other = t; (other.as_slice(), false) }
+        Err((true, _)) if o.new_file && !a_missing => (&[][..], true),
         Err((_, e)) => {
             if a_missing {
                 io.errf(format_args!("diff: {}: No such file or directory\n", a));
@@ -668,7 +754,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         }
     };
     let mut err = Vec::new();
-    let rc = diff_data(&a, &b, &ta, &tb, a_missing, b_missing, o, cwd, out, &mut err, top);
+    let rc = diff_data(&a, &b, &ta, tb, a_missing, b_missing, o, cwd, out, &mut err, top);
     if !err.is_empty() { io.err(&String::from_utf8_lossy(&err)); }
     rc
 }
@@ -685,30 +771,27 @@ enum DirTask {
     },
 }
 
-fn read_dir_typed(p: &Path) -> Vec<(String, bool, Option<u64>)> {
-    if p.as_os_str().is_empty() { return Vec::new(); }
-    let mut v: Vec<(String, bool, Option<u64>)> = std::fs::read_dir(p)
-        .map(|r| {
-            r.filter_map(|e| e.ok())
-                .map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let (is_dir, len) = match e.file_type() {
-                        Ok(ft) if ft.is_dir() => (true, None),
-                        Ok(ft) if ft.is_file() => (false, e.metadata().ok().map(|m| m.len())),
-                        _ => {
-                            let md = crate::path::win_verbatim_if_trailing(e.path()).metadata().ok();
-                            let d = md.as_ref().is_some_and(|m| m.is_dir());
-                            let l = md.filter(|m| m.is_file()).map(|m| m.len());
-                            (d, l)
-                        }
-                    };
-                    (name, is_dir, len)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+fn read_dir_typed(p: &Path, no_dereference: bool) -> std::io::Result<Vec<(String, bool, Option<u64>)>> {
+    let mut v = Vec::new();
+    if p.as_os_str().is_empty() { return Ok(v); }
+    for e in std::fs::read_dir(p)? {
+        let e = e?;
+        let name = crate::shell::encode_os_str(&e.file_name(), false);
+        let ft = e.file_type()?;
+        let (is_dir, len) = if ft.is_dir() {
+            (true, None)
+        } else if no_dereference && ft.is_symlink() {
+            (false, None)
+        } else if ft.is_file() {
+            (false, e.metadata().ok().map(|m| m.len()))
+        } else {
+            let md = crate::path::win_verbatim_if_trailing(e.path()).metadata().ok();
+            (md.as_ref().is_some_and(|m| m.is_dir()), md.filter(|m| m.is_file()).map(|m| m.len()))
+        };
+        v.push((name, is_dir, len));
+    }
     v.sort_by(|x, y| x.0.cmp(&y.0));
-    v
+    Ok(v)
 }
 
 type DirId = (u64, u64);
@@ -718,6 +801,10 @@ fn collect_dir_tasks(
     a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, top_level: bool,
     tasks: &mut Vec<DirTask>, ancestors: &mut [Vec<DirId>; 2],
 ) {
+    let mut read = |path: &Path, name: &str| read_dir_typed(path, o.no_dereference).map_err(|e| {
+        tasks.push(DirTask::Emit(2, format!("diff: {}: {}", name, crate::shell::io_err_text(&e))));
+    });
+    let (Ok(ea), Ok(eb)) = (read(pa, a), read(pb, b)) else { return };
     let mut ids = [None; 2];
     if o.recursive {
         for (i, (name, path)) in [(a, pa), (b, pb)].into_iter().enumerate() {
@@ -732,8 +819,6 @@ fn collect_dir_tasks(
             if let Some(id) = id { stack.push(id); }
         }
     }
-    let ea = read_dir_typed(pa);
-    let eb = read_dir_typed(pb);
     let (mut ia, mut ib) = (0usize, 0usize);
     let skip_start = |n: &str| -> bool {
         top_level && o.starting_file.as_deref().is_some_and(|sf| n < sf)
@@ -755,8 +840,10 @@ fn collect_dir_tasks(
                 if o.new_file {
                     let sa = join_slash(a, n);
                     let sb = join_slash(b, n);
-                    let sub = crate::path::win_verbatim_if_trailing(pa.join(n));
-                    if is_dir {
+                    let sub = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pa, n));
+                    if o.no_dereference && sub.is_symlink() {
+                        tasks.push(DirTask::Emit(2, format!("diff: {}: No such file or directory", sb)));
+                    } else if is_dir {
                         if o.recursive {
                             collect_dir_tasks(&sa, &sb, &sub, Path::new(""), o, false, tasks, ancestors);
                         } else {
@@ -778,8 +865,10 @@ fn collect_dir_tasks(
                 if o.new_file || o.unidirectional {
                     let sa = join_slash(a, n);
                     let sb = join_slash(b, n);
-                    let sub = crate::path::win_verbatim_if_trailing(pb.join(n));
-                    if is_dir {
+                    let sub = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pb, n));
+                    if o.no_dereference && sub.is_symlink() {
+                        tasks.push(DirTask::Emit(2, format!("diff: {}: No such file or directory", sa)));
+                    } else if is_dir {
                         if o.recursive {
                             collect_dir_tasks(&sa, &sb, Path::new(""), &sub, o, false, tasks, ancestors);
                         } else {
@@ -802,9 +891,11 @@ fn collect_dir_tasks(
                 }
                 let sa = join_slash(a, n);
                 let sb = join_slash(b, n);
-                let sub_a = crate::path::win_verbatim_if_trailing(pa.join(n));
-                let sub_b = crate::path::win_verbatim_if_trailing(pb.join(n));
-                if xa && xb {
+                let sub_a = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pa, n));
+                let sub_b = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pb, n));
+                if let Some((rc, line)) = compare_links(&sa, &sb, &sub_a, &sub_b, o) {
+                    if !line.is_empty() { tasks.push(DirTask::Emit(rc, line)); }
+                } else if xa && xb {
                     if o.recursive {
                         collect_dir_tasks(&sa, &sb, &sub_a, &sub_b, o, false, tasks, ancestors);
                     } else {
@@ -816,9 +907,9 @@ fn collect_dir_tasks(
                         format!(
                             "File {} is a {} while file {} is a {}",
                             sa,
-                            if xa { "directory" } else { "regular file" },
+                            if xa { "directory" } else if la == Some(0) { "regular empty file" } else { "regular file" },
                             sb,
-                            if xb { "directory" } else { "regular file" }
+                            if xb { "directory" } else if lb == Some(0) { "regular empty file" } else { "regular file" }
                         ),
                     ));
                 } else {
@@ -871,8 +962,7 @@ fn diff_file_pair_disk(
     bb: &mut Vec<u8>,
 ) -> i32 {
     let has_norm = o.strip_trailing_cr
-        || o.ignore_tab_expansion
-        || o.ignore_trailing_space
+        || o.spaces != Spaces::Exact
         || o.ignore_ws_amount
         || o.ignore_all_ws
         || o.ignore_case
@@ -880,10 +970,13 @@ fn diff_file_pair_disk(
         || !o.ignore_re.is_empty();
     if o.brief && !has_norm {
         if let (Some(la), Some(lb)) = (size_a, size_b) {
-            if la != lb {
+            // On Unix a zero st_size can describe a readable pseudo-file.
+            // GNU diff opens such inputs, including an unreadable empty file.
+            if la != lb && (!cfg!(unix) || (la != 0 && lb != 0)) {
                 report(out, o, a, b, false, false);
                 return 1;
             }
+            #[cfg(not(unix))]
             if la == 0 {
                 if o.report_identical {
                     report(out, o, a, b, true, false);
@@ -1012,7 +1105,7 @@ fn diff_data(
             }
         }
     }
-    if ta == tb && !matches!(o.style, DiffStyle::SideBySide) {
+    if ta == tb && (is_bin || !matches!(o.style, DiffStyle::SideBySide)) {
         if o.report_identical {
             report(out, o, a, b, true, false);
         }
@@ -1033,7 +1126,7 @@ fn diff_data(
         let same = if !o.ignore_blank {
             ids_a == ids_b
         } else {
-            let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
+            let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing;
             let mut ia = la.iter().enumerate().filter(|(_, l)| !is_blank_line(l.text, ws_blank)).map(|(i, _)| ids_a[i]);
             let mut ib = lb.iter().enumerate().filter(|(_, l)| !is_blank_line(l.text, ws_blank)).map(|(i, _)| ids_b[i]);
             ia.by_ref().eq(ib.by_ref())
@@ -1050,9 +1143,17 @@ fn diff_data(
     let script = myers_linear(&ids_a, &ids_b, unique_cnt);
     let ignored = compute_ignored_hunks(&script, &la, &lb, o);
     let has_diff = script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]);
+    if !top && !o.brief && (has_diff || (matches!(o.style, DiffStyle::SideBySide) && !o.suppress_common)) {
+        out.extend_from_slice(b"diff");
+        for opt in &o.raw_opts {
+            out.push(b' ');
+            out.extend_from_slice(opt.as_bytes());
+        }
+        path_line(out, &format!(" {} {}", label_a, label_b));
+    }
     if !has_diff {
         if matches!(o.style, DiffStyle::SideBySide) && !o.brief && !o.suppress_common {
-            side_by_side(&script, &ignored, &la, &lb, o.width, false, o.left_column, out);
+            status = status.max(side_by_side(&script, &ignored, &la, &lb, o, out, err));
         }
         if o.report_identical {
             report(out, o, a, b, true, false);
@@ -1062,14 +1163,6 @@ fn diff_data(
     if o.brief {
         report(out, o, a, b, false, false);
         return 1;
-    }
-    if !top {
-        out.extend_from_slice(b"diff");
-        for opt in &o.raw_opts {
-            out.push(b' ');
-            out.extend_from_slice(opt.as_bytes());
-        }
-        let _ = writeln!(out, " {} {}", label_a, label_b);
     }
     match o.style {
         DiffStyle::Unified(ctx) => {
@@ -1084,7 +1177,7 @@ fn diff_data(
         }
         DiffStyle::Ed => ed_diff(&script, &ignored, &lb, out),
         DiffStyle::SideBySide => {
-            side_by_side(&script, &ignored, &la, &lb, o.width, o.suppress_common, o.left_column, out);
+            status = status.max(side_by_side(&script, &ignored, &la, &lb, o, out, err));
         }
         DiffStyle::Normal => {
             normal(&script, &ignored, &la, &lb, out);
@@ -1114,7 +1207,7 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                     if rc == 2 {
                         io.errf(format_args!("{}\n", line));
                     } else {
-                        let _ = writeln!(out, "{}", line);
+                        path_line(out, &line);
                     }
                 }
                 DirTask::CompareFiles { sa, sb, pa, pb, size_a, size_b } => {
@@ -1175,7 +1268,7 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
                 if rc == 2 {
                     io.errf(format_args!("{}\n", line));
                 } else {
-                    let _ = writeln!(out, "{}", line);
+                    path_line(out, &line);
                 }
             }
             DirTask::CompareFiles { .. } => {
@@ -1198,15 +1291,16 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
 fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, missing: bool, cwd: &Path) {
     out.extend_from_slice(pfx);
     if let Some(lbl) = label {
-        out.extend_from_slice(lbl.as_bytes());
+        out.extend_from_slice(&crate::shell::decode_raw_bytes(lbl));
         out.push(b'\n');
         return;
     }
+    out.extend_from_slice(&crate::shell::decode_raw_bytes(p));
     if missing {
-        let _ = writeln!(out, "{}\t1970-01-01 00:00:00.000000000 +0000", p);
+        out.extend_from_slice(b"\t1970-01-01 00:00:00.000000000 +0000\n");
         return;
     }
-    let t = if is_dev_stdin(p) {
+    let t = if input_fd(p).is_some() {
         std::time::SystemTime::now()
     } else {
         std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now())
@@ -1215,15 +1309,15 @@ fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, m
     let secs = d.as_secs() as i64;
     let (y, mo, da) = crate::applets::sys_ops::civil_from_days(secs.div_euclid(86400));
     let r = secs.rem_euclid(86400);
-    let _ = writeln!(out, "{}\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000", p, y, mo, da, r / 3600, r % 3600 / 60, r % 60, d.subsec_nanos());
+    let _ = writeln!(out, "\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000", y, mo, da, r / 3600, r % 3600 / 60, r % 60, d.subsec_nanos());
 }
 
 #[inline(never)]
 fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Option<std::fs::File>, (bool, String)> {
-    if is_dev_stdin(p) {
-        return match io.fds[0].as_deref() {
+    if let Some(fd) = input_fd(p) {
+        return match io.get_fd(fd) {
             Some(f) => f.try_clone().map(Some).map_err(|e| (false, crate::shell::io_err_text(&e))),
-            None => Ok(None),
+            None => Err((false, "Bad file descriptor".into())),
         };
     }
     let path = crate::path::resolve(cwd, p);
@@ -1238,9 +1332,12 @@ fn open_brief_side(p: &str, new_file: bool, io: &Io, cwd: &Path) -> Result<Optio
 #[inline(never)]
 fn brief_compare(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, has_norm: bool) -> i32 {
     let (mut fa, a_miss) = match open_brief_side(a, o.new_file || o.unidirectional, io, cwd) {
-        Ok(f) => { let miss = f.is_none() && !is_dev_stdin(a); (f, miss) }
+        Ok(f) => { let miss = f.is_none() && input_fd(a).is_none(); (f, miss) }
         Err((_, e)) => {
             io.errf(format_args!("diff: {}: {}\n", a, e));
+            if let Err((_, e)) = open_brief_side(b, false, io, cwd) {
+                io.errf(format_args!("diff: {}: {}\n", b, e));
+            }
             return 2;
         }
     };
@@ -1332,8 +1429,8 @@ fn brief_norm_stream(a: &str, b: &str, o: &Opts, io: &Io, fa: Option<std::fs::Fi
             }
         }
     }
-    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
-    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || o.ignore_tab_expansion || o.ignore_case;
+    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing;
+    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.spaces != Spaces::Exact || o.ignore_case;
     let next_line = |opt: &mut Option<std::io::BufReader<std::fs::File>>, raw: &mut Vec<u8>, norm: &mut Vec<u8>| -> Result<Option<bool>, std::io::Error> {
         let Some(r) = opt.as_mut() else { return Ok(None); };
         loop {
@@ -1403,12 +1500,10 @@ fn load_excludes(o: &mut Opts, path: &str, io: &Io, cwd: &Path) -> bool {
 }
 
 fn read_input(p: &str, io: &Io, cwd: &Path) -> Result<Vec<u8>, (bool, String)> {
-    if is_dev_stdin(p) {
+    if let Some(fd) = input_fd(p) {
         let mut v = vec![];
-        if let Some(f) = io.fds[0].as_deref() {
-            let mut f = f;
-            f.read_to_end(&mut v).map_err(|e| (false, crate::shell::io_err_text(&e)))?;
-        }
+        let mut f = io.get_fd(fd).ok_or_else(|| (false, "Bad file descriptor".to_string()))?.as_ref();
+        f.read_to_end(&mut v).map_err(|e| (false, crate::shell::io_err_text(&e)))?;
         return Ok(v);
     }
     let path = crate::path::resolve(cwd, p);
@@ -1452,7 +1547,7 @@ fn compute_ignored_hunks(script: &[Edit], a: &[Line<'_>], b: &[Line<'_>], o: &Op
     if !o.ignore_blank && o.ignore_re.is_empty() {
         return ign;
     }
-    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space;
+    let ws_blank = o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing;
     let line_ignorable = |text: &[u8]| -> bool {
         (o.ignore_blank && is_blank_line(text, ws_blank))
             || o.ignore_re.iter().any(|re| re.is_match(text))
@@ -1578,14 +1673,14 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
                 dst.extend_from_slice(&text[start..i]);
             }
         }
-    } else if o.ignore_tab_expansion || o.ignore_trailing_space {
+    } else if o.spaces != Spaces::Exact {
         let mut end = text.len();
-        if o.ignore_trailing_space {
+        if o.spaces == Spaces::TrimTrailing {
             while end > 0 && is_diff_ws(text[end - 1]) {
                 end -= 1;
             }
         }
-        if o.ignore_tab_expansion {
+        if o.spaces == Spaces::ExpandTabs {
             let mut col = 0usize;
             for &b in &text[..end] {
                 if b == b'\t' {
@@ -1621,8 +1716,8 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
 /// Intern normalized line keys from both files into dense `u32` IDs without per-line heap allocs.
 #[inline(never)]
 fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u32>, usize) {
-    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || o.ignore_tab_expansion || o.ignore_case;
-    let pure_icase = o.ignore_case && !o.ignore_all_ws && !o.ignore_ws_amount && !o.ignore_trailing_space && !o.ignore_tab_expansion;
+    let transform = o.ignore_all_ws || o.ignore_ws_amount || o.spaces != Spaces::Exact || o.ignore_case;
+    let pure_icase = o.ignore_case && !o.ignore_all_ws && !o.ignore_ws_amount && o.spaces == Spaces::Exact;
     let pure_all_ws = o.ignore_all_ws && !o.ignore_case;
     let pure_ws_amt = o.ignore_ws_amount && !o.ignore_all_ws && !o.ignore_case;
     let cap = (la.len().max(lb.len()).saturating_mul(2)).max(16).next_power_of_two();
@@ -1660,7 +1755,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     // insertion/deletion offset) to skip hashing and L3 hash probes on identical lines (returns
     // the exact same interned ID).
     // -b, -w and -Z ignore a missing newline for comparison only.
-    let check_nl = !(o.ignore_all_ws || o.ignore_ws_amount || o.ignore_trailing_space || matches!(o.style, DiffStyle::Ed));
+    let check_nl = !(o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing || matches!(o.style, DiffStyle::Ed));
     for (idx, l) in la.iter().enumerate() {
         let no_nl = check_nl && l.no_nl;
         let bytes: &[u8] = if transform {
@@ -2585,16 +2680,22 @@ fn ed_diff(script: &[Edit], ignored: &[bool], b: &[Line<'_>], out: &mut Vec<u8>)
 }
 
 #[inline(never)]
-fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], width: usize, suppress_common: bool, left_column: bool, out: &mut Vec<u8>) {
+fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], o: &Opts, out: &mut Vec<u8>, err: &mut Vec<u8>) -> i32 {
+    let Opts { width, suppress_common, left_column, .. } = *o;
+    if !VALID_WIDTH.contains(&width) {
+        let _ = writeln!(err, "diff: invalid width '{}'", width);
+        return 2;
+    }
     // Exact GNU diffutils column layout (tabsize = 8, expand_tabs = false).
     const T: usize = 8;
     const TABS32: [u8; 32] = [b'\t'; 32];
     const SPACES8: [u8; 8] = [b' '; 8];
-    let col2 = ((width + T + 3) / 2) / T * T;
-    let half = (width.saturating_sub(3) / 2).min(col2.saturating_sub(3));
-    let gutter = half + 1;
+    let col2 = ((width.saturating_add(T + 3) / 2) / T * T).min(width);
+    let col2 = if col2 == 0 { width } else { col2 };
+    let half = (width - col2).min(col2.saturating_sub(3));
+    let gutter = (half + col2).saturating_sub(1) / 2;
     if !suppress_common {
-        out.reserve(script.len().saturating_mul((width + 2).min(160)).min(16 << 20));
+        out.reserve(script.len().saturating_mul(width.saturating_add(2).min(160)).min(16 << 20));
     }
     let tab_from_to = |out: &mut Vec<u8>, from: usize, to: usize| {
         if from >= to {
@@ -2618,114 +2719,103 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         }
     };
     let write_col = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
-        if memchr::memchr(b'\t', text).is_none() {
+        let tabbed = memchr::memchr(b'\t', text).is_some();
+        if !tabbed && text.is_ascii() {
             let take = text.len().min(limit);
             out.extend_from_slice(&text[..take]);
             return take;
         }
+        // Preserve the existing tabbed output at the first tab stop.
+        let limit = if tabbed && half == T { (width - 3) / 2 } else { limit };
         let mut col = 0usize;
-        let mut pos = 0usize;
-        while pos < text.len() && col < limit {
-            match memchr::memchr(b'\t', &text[pos..]) {
-                Some(rel) => {
-                    let take = rel.min(limit - col);
-                    if take > 0 {
-                        out.extend_from_slice(&text[pos..pos + take]);
-                        col += take;
-                    }
-                    if take < rel {
-                        break;
-                    }
-                    pos += rel;
-                    let next_col = (col / T + 1) * T;
-                    if next_col > limit {
-                        break;
-                    }
-                    out.push(b'\t');
-                    col = next_col;
-                    pos += 1;
+        let mut take = 0usize;
+        // Preserve malformed input byte-for-byte, but never split a valid scalar.
+        for chunk in text.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                let next = match ch as u32 {
+                    9 => (col / T + 1) * T,
+                    // Match the column widths used by wc -L for combining and wide characters.
+                    0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
+                    | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f => col,
+                    0x1100..=0x115f | 0x2329..=0x232a | 0x2e80..=0x303e | 0x3040..=0xa4cf
+                    | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe10..=0xfe19 | 0xfe30..=0xfe6f
+                    | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x1f300..=0x1faff | 0x20000..=0x3fffd => col + 2,
+                    _ => col + 1,
+                };
+                if next > limit {
+                    out.extend_from_slice(&text[..take]);
+                    return col;
                 }
-                None => {
-                    let take = (text.len() - pos).min(limit - col);
-                    out.extend_from_slice(&text[pos..pos + take]);
-                    col += take;
-                    break;
-                }
+                col = next;
+                take += ch.len_utf8();
             }
+            let n = chunk.invalid().len().min(limit - col);
+            col += n;
+            take += n;
+            if n < chunk.invalid().len() { break; }
         }
+        out.extend_from_slice(&text[..take]);
         col
     };
-    let mut i = 0usize;
+    // Ignored edits belong to the surrounding common block. Pair lines
+    // positionally up to the next real change, then mark any surplus.
+    let common = |i: usize| ignored[i] || matches!(script[i], Edit::Eq(..));
+    let (mut i, mut x, mut y) = (0, 0, 0);
     while i < script.len() {
-        match script[i] {
-            Edit::Eq(x, y) => {
-                if !suppress_common {
-                    let col = write_col(out, a[x].text, half);
-                    if left_column {
-                        tab_from_to(out, col, gutter);
-                        out.push(b'(');
-                    } else {
-                        tab_from_to(out, col, col2);
-                        let _ = write_col(out, b[y].text, half);
-                    }
-                    if !a[x].no_nl || !b[y].no_nl { out.push(b'\n'); }
-                }
-                i += 1;
+        let unchanged = common(i);
+        let (left, right) = (x, y);
+        while i < script.len() && common(i) == unchanged {
+            match script[i] {
+                Edit::Eq(..) => { x += 1; y += 1; }
+                Edit::Del(_) => x += 1,
+                Edit::Ins(_) => y += 1,
             }
-            _ => {
-                let mut dels = Vec::new();
-                let mut ins = Vec::new();
-                let mut all_ignored = true;
-                while i < script.len() && !matches!(script[i], Edit::Eq(..)) {
-                    if !ignored[i] {
-                        all_ignored = false;
-                    }
-                    match script[i] {
-                        Edit::Del(x) => dels.push(x),
-                        Edit::Ins(y) => ins.push(y),
-                        Edit::Eq(..) => {}
-                    }
-                    i += 1;
-                }
-                let paired = dels.len().min(ins.len());
-                for k in 0..paired {
-                    let col = write_col(out, a[dels[k]].text, half);
-                    if all_ignored {
-                        tab_from_to(out, col, col2);
-                    } else {
-                        tab_from_to(out, col, gutter);
-                        out.push(match (a[dels[k]].no_nl, b[ins[k]].no_nl) {
-                            (true, false) => b'\\',
-                            (false, true) => b'/',
-                            _ => b'|',
-                        });
-                        tab_from_to(out, gutter + 1, col2);
-                    }
-                    let _ = write_col(out, b[ins[k]].text, half);
-                    if !a[dels[k]].no_nl || !b[ins[k]].no_nl { out.push(b'\n'); }
-                }
-                for &x in &dels[paired..] {
-                    let col = write_col(out, a[x].text, half);
-                    if !all_ignored {
-                        tab_from_to(out, col, gutter);
-                        out.push(b'<');
-                    }
-                    if !a[x].no_nl { out.push(b'\n'); }
-                }
-                for &y in &ins[paired..] {
-                    if all_ignored {
-                        tab_from_to(out, 0, col2);
-                    } else {
-                        tab_from_to(out, 0, gutter);
-                        out.push(b'>');
-                        tab_from_to(out, gutter + 1, col2);
-                    }
-                    let _ = write_col(out, b[y].text, half);
-                    if !b[y].no_nl { out.push(b'\n'); }
-                }
+            i += 1;
+        }
+        if unchanged && suppress_common { continue; }
+        let paired = (x - left).min(y - right);
+        for k in 0..paired {
+            let (l, r) = (&a[left + k], &b[right + k]);
+            let col = write_col(out, l.text, half);
+            if unchanged && left_column {
+                tab_from_to(out, col, gutter);
+                out.push(b'(');
+                if !l.no_nl { out.push(b'\n'); }
+                continue;
             }
+            let from = if unchanged {
+                col
+            } else {
+                tab_from_to(out, col, gutter);
+                out.push(match (l.no_nl, r.no_nl) {
+                    (true, false) => b'\\',
+                    (false, true) => b'/',
+                    _ => b'|',
+                });
+                gutter + 1
+            };
+            if !r.text.is_empty() {
+                tab_from_to(out, from, col2);
+                write_col(out, r.text, half);
+            }
+            if !l.no_nl || !r.no_nl { out.push(b'\n'); }
+        }
+        for l in &a[left + paired..x] {
+            let col = write_col(out, l.text, half);
+            tab_from_to(out, col, gutter);
+            out.push(if unchanged { b'(' } else { b'<' });
+            if !l.no_nl { out.push(b'\n'); }
+        }
+        if unchanged && left_column { continue; }
+        for r in &b[right + paired..y] {
+            tab_from_to(out, 0, gutter);
+            out.push(if unchanged { b')' } else { b'>' });
+            if !r.text.is_empty() { tab_from_to(out, gutter + 1, col2); }
+            write_col(out, r.text, half);
+            if !r.no_nl { out.push(b'\n'); }
         }
     }
+    0
 }
 
 #[cfg(test)]

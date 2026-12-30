@@ -65,6 +65,21 @@ fn main() {
             eprintln!("flash-sh: applet name missing");
             std::process::exit(2);
         }
+        #[cfg(windows)]
+        let _tmp = {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let scoped = std::env::var("FLASH_SH_TEMP_OVERRIDE").ok();
+            std::env::remove_var("FLASH_SH_TEMP_OVERRIDE");
+            if argv[0] == "mktemp" {
+                if let Some(value) = &scoped { std::env::set_var("TMPDIR", value); }
+            }
+            path::bind_temp(scoped.map(|v| path::resolve(&cwd, &v)).or_else(|| path::TEMP_VARS.iter().find_map(|key| {
+                let value = std::env::var(key).ok()?;
+                // Native TEMP/TMP are already handled by GetTempPathW.
+                (!value.is_empty() && (*key == "TMPDIR" || value.starts_with('/')))
+                    .then(|| path::resolve(&cwd, &value))
+            })))
+        };
         let code = applets::run(argv, inherited_extra_fds.as_deref());
         shell::flush_out();
         std::process::exit(code);
@@ -506,7 +521,23 @@ fn run_standby() -> ! {
     shell::INHERITED_ENCODED.store(false, std::sync::atomic::Ordering::Relaxed);
 
     if !cwd.is_empty() {
-        let native_cwd = path::to_native(&cwd);
+        #[cfg(windows)]
+        let _tmp = path::bind_temp(path::TEMP_VARS.iter().find_map(|key| {
+            let (_, value) = env_pairs.iter().rev().find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())?;
+            Some(std::path::PathBuf::from(path::to_native(value)))
+        }));
+        let base = std::env::current_dir().unwrap_or_default();
+        let native_cwd = path::resolve(&base, &cwd);
+        #[cfg(windows)]
+        let native_cwd = {
+            // SetCurrentDirectoryW trims the final component even with a
+            // verbatim prefix unless it is followed by a directory separator.
+            let mut dir = native_cwd;
+            if matches!(dir.as_os_str().as_encoded_bytes().last(), Some(b'.' | b' ')) {
+                dir.as_mut_os_string().push("\\");
+            }
+            dir
+        };
         if let Err(e) = std::env::set_current_dir(&native_cwd) {
             eprintln!("flash-sh: {}: {}", cwd, shell::io_err_text(&e));
             std::process::exit(1);
