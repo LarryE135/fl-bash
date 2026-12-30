@@ -116,7 +116,8 @@ fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool) -> io::Result<()> {
                             && !r"#$*+-./:?@\_".contains(c))
                 })
         } else {
-            bytes.contains(&b' ') || bytes.contains(&b'\t')
+            // Quote all ASCII whitespace so MSYS2/Cygwin children preserve embedded \n/\r/\v/\f.
+            bytes.iter().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
         };
     const SLASH: u16 = b'\\' as u16;
     const QUOTE: u16 = b'"' as u16;

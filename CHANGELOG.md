@@ -15,7 +15,7 @@ All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in 
 - **Static read-only checker and AST inspector (`--check=read-only` / `--inspect` / `FSC1`).**
   - Close lexical/parsing bypasses across `sed` (text escapes, bracket escapes, regex flags, comments), `awk` (multiline/`-e` redirections, `switch`/`case` regex parsing), option-value `--` consumption (`git grep`, `sort`, `jq`), `git` abbreviations/optional flags/glob arguments, `find` / `uniq` operands, and fix `[` builtin false-positive denial while descending into denied compound commands during `--inspect`.
 - **Shell core and built-in applets.**
-  - Fix associative-array fast-path double evaluation, scoped `PATH` resolution for disabled builtins and pipeline applets, `basename`/`dirname` Windows root and `//` fast-path parity, `HOME='' cd`, bracket-aware literal extglob parsing, `eval`/`execfail`/shebang/WindowsApps alias handling, and `POSIXLY_CORRECT` `du` default block size.
+  - Fix associative-array fast-path double evaluation, scoped `PATH` resolution for disabled builtins and pipeline applets, `basename`/`dirname` Windows root and `//` fast-path parity, `HOME='' cd`, bracket-aware literal extglob parsing, `eval`/`execfail`/shebang/WindowsApps alias handling, Windows `argv` quoting for embedded ASCII whitespace (`\n`/`\r`/`\v`/`\f`) across MSYS2 children, and `POSIXLY_CORRECT` `du` default block size.
   - Fix `diff -u`/`-c` with `-I`/`-B` hunk slicing, `grep` small-file anchor fast path, late-NUL binary detection (>8 KiB), C-locale `-w`, and lone CR at EOF in input and pattern files; fix `find -exec +` Windows 32 KiB command-line batching, `find -ls`, `find -printf %m`, `ls -i`, `xargs`, and `sed y///` first-wins transliteration.
   - Fix built-in `jq` `NaN` comparison/sorting, `>2^53` integer precision in raw-predicate and update-chain fast paths, optional `.k?` semantics in slurp fast paths, and lone CR at EOF in `jq -R` named files; fix `awk`, `shuf`, `sort -g`, `tac`, `nl -i <neg>`, `comm`, `cmp`, `base64`, `date`/`TZ`, `env`, `whoami`, `md5sum`/`sha256sum`, and `touch -`.
 - **Standalone Windows MCP package (`fl-bash-mcp 1.2.6`).**
@@ -28,7 +28,7 @@ All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in 
 - Added 57 new regression tests across [round8_check.rs](tests/round8_check.rs), [round8_filters.rs](tests/round8_filters.rs), [round8_search_diff.rs](tests/round8_search_diff.rs), [round8_shell_core.rs](tests/round8_shell_core.rs), [round8_text_sys.rs](tests/round8_text_sys.rs), and [round8_fs.py](tests/windows/round8_fs.py).
 
 ### Verification
-- Windows GNU build passed 304 Rust tests (66 unit + 238 integration); Linux musl build passed 276 Rust tests (60 unit + 216 integration), 181/181 `jq`, and 17/17 process tests in WSL.
+- Windows GNU build passed 304 Rust tests (66 unit + 238 integration); Linux build passed 278 Rust tests (60 unit + 218 integration), 181/181 `jq`, 17/17 process tests, and 490/490 conformance.
 - Passed 517 Windows Agent checks (501 passed, 16 verified CRLF differences, 0 failed), 75/75 NTFS checks, 11/11 cross-volume FS checks, 30/30 `wintest.py`, 35/35 `job_control.py`, 181/181 `jq`, 0 new `compat-edge` differences, and 38/38 + 74/74 unpacked standalone MCP checks.
 - The Windows x64 size-optimized build (`BUILD_STD=1`) is 3,343,872 bytes (3.19 MiB), up 31.5 KiB from v1.2.5. Cargo dependencies are unchanged.
 
