@@ -13,7 +13,9 @@ fn run(script: &str, input: &[u8], code: i32, expected: &[u8]) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    if let Err(err) = child.stdin.take().unwrap().write_all(input) {
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{script}: {err}");
+    }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{script}: {out:?}");
     assert_eq!(out.stdout, expected, "{script}: {out:?}");
