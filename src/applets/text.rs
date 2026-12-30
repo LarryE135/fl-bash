@@ -1,7 +1,7 @@
 //! Lean, zero-extra-dep, in-process text & utility applets:
 //! `cat`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `tee`, `tac`, `paste`, `comm`,
 //! `nl`, `fold`, `join`, `split`, `shuf`, `base64`, `od`, `seq`, `expr`, `basename`, `dirname`, `yes`, `expand`.
-use crate::applets::grep::{bre_to_ere, ere_to_rust};
+use crate::applets::grep::{bre_to_ere, ere_to_rust_locale};
 use crate::path;
 use crate::shell::Io;
 use std::cmp::Ordering;
@@ -3388,11 +3388,16 @@ fn parse_general_num(b: &[u8]) -> (u8, f64) {
 // digits only on ties, keeping the decimal point and exponent out of the key.
 #[inline(never)]
 fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
-    if a == b || !value.is_finite() { return Ordering::Equal; }
+    if a == b { return Ordering::Equal; }
     fn parts(s: &[u8]) -> (i8, i64, &[u8]) {
         let s = s.trim_ascii_start();
         let neg = s.first() == Some(&b'-');
         let s = if matches!(s.first(), Some(b'+' | b'-')) { &s[1..] } else { s };
+        // A literal infinity sorts beyond all finite decimal exponents,
+        // including those that overflowed the f64 primary key.
+        if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"inf")) {
+            return (if neg { -2 } else { 2 }, 0, b"");
+        }
         let mut first = None;
         let mut last = 0;
         let mut dot = None;
@@ -6190,6 +6195,7 @@ pub fn uniq_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
     fn uniq_key_range(l: &[u8], skip_fields: usize, skip_chars: usize, check_chars: Option<usize>, c_locale: bool) -> (usize, usize) {
         let mut p = 0;
         for _ in 0..skip_fields {
+            if p == l.len() { break; }
             while p < l.len() && matches!(l[p], b' ' | b'\t' | b'\n') { p += 1; }
             while p < l.len() && !matches!(l[p], b' ' | b'\t' | b'\n') { p += 1; }
         }
@@ -8036,8 +8042,28 @@ pub fn tac(args: &[String], io: &Io, cwd: &Path) -> i32 {
         i += 1;
     }
     let re_sep = if regex_mode {
-        let pat = String::from_utf8_lossy(&sep);
-        match regex::bytes::Regex::new(&format!("\\A(?:{})", pat)) {
+        // Emacs uses escaped groups and alternation but bare + and ?.
+        let mut pat = String::from("\\A(?:");
+        let mut class = false;
+        let src = String::from_utf8_lossy(&sep);
+        let mut chars = src.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let Some(next) = chars.next() else { pat.push('\\'); break; };
+                    if class || !matches!(next, '(' | ')' | '|') { pat.push('\\'); }
+                    pat.push(next);
+                    continue;
+                }
+                '[' => class = true,
+                ']' => class = false,
+                '(' | ')' | '|' | '{' | '}' if !class => pat.push('\\'),
+                _ => {}
+            }
+            pat.push(c);
+        }
+        pat.push(')');
+        match regex::bytes::Regex::new(&pat) {
             Ok(r) => Some(r),
             Err(e) => {
                 io.errf(format_args!("tac: invalid regular expression: {}\n", e));
@@ -8769,6 +8795,12 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
     };
     let (mut bad1, mut bad2, mut seen_unpairable) = (false, false, false);
     while has1 || has2 {
+        // Check the first unpaired record against the matched prefix before
+        // advancing either reader. Identical unsorted inputs remain valid.
+        let ord = if !has1 { Ordering::Greater }
+            else if !has2 { Ordering::Less }
+            else { cmp_l(&cur1, &cur2) };
+        seen_unpairable |= ord != Ordering::Equal;
         if order_mode == 1 || (order_mode == 0 && seen_unpairable) {
             if !bad1 && has1 && has_prev1 && cmp_l(&cur1, &prev1) == Ordering::Less {
                 let _ = out.flush();
@@ -8787,12 +8819,8 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 }
             }
         }
-        let ord = if !has1 { Ordering::Greater }
-            else if !has2 { Ordering::Less }
-            else { cmp_l(&cur1, &cur2) };
         match ord {
             Ordering::Less => {
-                seen_unpairable = true;
                 c1 += 1;
                 if !s1 {
                     if let Err(e) = out.write_all(&cur1).and_then(|_| out.write_all(&sep_b)) { return finish_w(io, "comm", Err(e), 0); }
@@ -8802,7 +8830,6 @@ pub fn comm_with_locale(args: &[String], io: &Io, cwd: &Path, collate_loc: Optio
                 has1 = match read_rec_err(&mut rd1, sep, &mut cur1, io, "comm", &files[0], &mut out) { Ok(b) => b, Err(()) => return 1 };
             }
             Ordering::Greater => {
-                seen_unpairable = true;
                 c2 += 1;
                 if !s2 {
                     if let Err(e) = out.write_all(p2).and_then(|_| out.write_all(&cur2)).and_then(|_| out.write_all(&sep_b)) {
@@ -8908,7 +8935,7 @@ fn parse_nl_style(s: &str, which: &str, c_locale: bool, io: &Io) -> Option<NlSty
         "t" => Some(NlStyle::NonEmpty),
         "n" => Some(NlStyle::None),
         _ if s.starts_with('p') => {
-            let pat = nl_dot_not_null(&ere_to_rust(&bre_to_ere(&s[1..])));
+            let pat = nl_dot_not_null(&ere_to_rust_locale(&bre_to_ere(&s[1..]), c_locale));
             match regex::bytes::RegexBuilder::new(&pat).unicode(!c_locale).build() {
                 Ok(re) => Some(NlStyle::Regex(re)),
                 Err(_) => { io.err("nl: Invalid regular expression\n"); None }
@@ -8973,7 +9000,7 @@ pub fn nl_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i
                         Err(_) => return bad_nl("starting line number", v),
                     },
                     b'i' => match v.parse::<i64>() {
-                        Ok(n) if n > 0 => incr = n,
+                        Ok(n) => incr = n,
                         _ => return bad_nl("line number increment", v),
                     },
                     _ => return false,
@@ -10519,6 +10546,11 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
         }
     }
+    // A suffix alone cannot exceed the maximum path, even on extended Windows paths.
+    if suf_len > 32_767 {
+        io.err("split: memory exhausted\n");
+        return 1;
+    }
     let suffix_auto = !explicit_suf_len && suffix_start.is_none() && chunks_mode.is_none();
     let mut auto_prefix = String::new();
     let mut cur_suf_len = suf_len;
@@ -10868,7 +10900,7 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let (lo_s, hi_s) = v.split_once('-').ok_or_else(|| format!("invalid input range: '{}'", v))?;
         let lo = lo_s.parse::<u64>().map_err(|_| format!("invalid input range: '{}'", v))?;
         let hi = hi_s.parse::<u64>().map_err(|_| format!("invalid input range: '{}'", v))?;
-        if hi < lo {
+        if hi.saturating_add(1) < lo {
             return Err(format!("invalid input range: '{}'", v));
         }
         Ok((lo, hi))
@@ -11024,206 +11056,127 @@ pub fn shuf(args: &[String], io: &Io, cwd: &Path) -> i32 {
     // A zero-size sample opens neither input nor random source. Still
     // honor -o below, including truncation of an existing output file.
     if head_count == Some(0) { rand_src = None; }
-    let mut rand_bytes: Option<(Vec<u8>, usize)> = if let Some(ref rs) = rand_src {
-        match input_file(rs, io, cwd) {
-            Ok(mut f) => {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                while buf.len() < 65536 {
-                    match f.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => { crate::applets::err_io(io, "shuf", rs, &e); return 1; }
+    let mut source = if let Some(rs) = &rand_src {
+        match open_reader(rs, io, cwd, "shuf") {
+            Ok(f) => Some(BufReader::new(f)),
+            Err(_) => return 1,
+        }
+    } else { None };
+    let mut st = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
+        ^ ((std::process::id() as u64) << 32) ^ 0x9e3779b97f4a7c15;
+    if st == 0 { st = 1; }
+    // Retain unused entropy across draws. A byte can supply eight binary
+    // choices, and a singleton never needs a byte, even on the final swap.
+    let (mut value, mut available) = (0u128, 1u128);
+    let mut choose = |count: u128| -> Result<u64, ()> {
+        if count == 1 { return Ok(0); }
+        let Some(reader) = &mut source else {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            return Ok(((st as u128 * count) >> 64) as u64);
+        };
+        loop {
+            while available < count {
+                let mut byte = [0];
+                if let Err(e) = reader.read_exact(&mut byte) {
+                    let name = rand_src.as_deref().unwrap();
+                    if e.kind() == ErrorKind::UnexpectedEof {
+                        io.errf(format_args!("shuf: '{}': end of file\n", name));
+                    } else {
+                        crate::applets::err_io(io, "shuf", name, &e);
                     }
-                }
-                Some((buf, 0))
-            }
-            Err(e) => { crate::applets::err_io(io, "shuf", rs, &e); return 1; }
-        }
-    } else {
-        None
-    };
-
-    let sep = if zero { 0u8 } else { b'\n' };
-
-    let mut st: u64 = if let Some((ref buf, _)) = rand_bytes {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in buf {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        if h == 0 { 0x9e3779b97f4a7c15 } else { h }
-    } else {
-        let s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-            ^ ((std::process::id() as u64) << 32) ^ 0x9e3779b97f4a7c15;
-        if s == 0 { 1 } else { s }
-    };
-    let mut next_rand = || -> Result<u64, ()> {
-        if let Some((ref buf, ref mut pos)) = rand_bytes {
-            if *pos >= buf.len() {
-                if buf.is_empty() {
                     return Err(());
                 }
-                // Deterministic xorshift seeded from random-source bytes if exhausted past 64 KiB
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
-                return Ok(st);
+                value = (value << 8) | byte[0] as u128;
+                available <<= 8;
             }
-            let take = (buf.len() - *pos).min(8);
-            let mut raw = [0u8; 8];
-            raw[..take].copy_from_slice(&buf[*pos..*pos + take]);
-            *pos += take;
-            return Ok(u64::from_le_bytes(raw));
+            let groups = available / count;
+            let usable = groups * count;
+            if value < usable {
+                let draw = value % count;
+                value /= count;
+                available = groups;
+                return Ok(draw as u64);
+            }
+            // Recycle the incomplete group instead of biasing low indices.
+            value -= usable;
+            available -= usable;
         }
-        st ^= st << 13;
-        st ^= st >> 7;
-        st ^= st << 17;
-        Ok(st)
     };
 
-    #[inline]
-    fn push_u64_sep(out: &mut Vec<u8>, mut v: u64, sep: u8) {
-        let mut tmp = [0u8; 21];
-        let mut k = 20usize;
-        tmp[k] = sep;
-        if v == 0 {
-            k -= 1;
-            tmp[k] = b'0';
-        } else {
-            while v > 0 {
-                k -= 1;
-                tmp[k] = b'0' + (v % 10) as u8;
-                v /= 10;
-            }
-        }
-        out.extend_from_slice(&tmp[k..]);
-    }
-
-    let mut out_bytes: Vec<u8>;
-    if head_count == Some(0) {
-        out_bytes = Vec::new();
-    } else if let Some((lo, hi)) = range {
-        let span = (hi as u128 - lo as u128) + 1;
-        let lim_u128 = match head_count {
-            Some(n) => if repeat { n as u128 } else { (n as u128).min(span) },
-            None => span,
-        };
-        let lim = lim_u128.min(usize::MAX as u128) as usize;
-        out_bytes = Vec::with_capacity(lim.saturating_mul(12).min(64 * 1024 * 1024));
-        if repeat {
-            for _ in 0..lim {
-                let Ok(rv) = next_rand() else {
-                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                    return 1;
-                };
-                let v = lo.wrapping_add(((rv as u128) % span) as u64);
-                push_u64_sep(&mut out_bytes, v, sep);
-            }
-        } else if (lim as u128).saturating_mul(4) < span {
-            // Sparse partial Fisher-Yates for small -n over a large -i range (O(n) time & memory).
-            let mut swaps: rustc_hash::FxHashMap<u64, u64> =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(lim.saturating_mul(2), Default::default());
-            for idx in 0..lim as u64 {
-                let Ok(rv) = next_rand() else {
-                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                    return 1;
-                };
-                let rem = span - idx as u128;
-                let j = idx + ((rv as u128) % rem) as u64;
-                let vj = swaps.get(&j).copied().unwrap_or_else(|| lo.wrapping_add(j));
-                let vi = swaps.get(&idx).copied().unwrap_or_else(|| lo.wrapping_add(idx));
-                if j != idx {
-                    swaps.insert(j, vi);
-                }
-                push_u64_sep(&mut out_bytes, vj, sep);
-            }
-        } else {
-            let n = span as usize;
-            let mut nums: Vec<u64> = (lo..=hi).collect();
-            for idx in 0..lim {
-                let Ok(rv) = next_rand() else {
-                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                    return 1;
-                };
-                let j = idx + ((rv as usize) % (n - idx));
-                nums.swap(idx, j);
-                push_u64_sep(&mut out_bytes, nums[idx], sep);
-            }
-        }
+    let sep = if zero { 0 } else { b'\n' };
+    let owned_data;
+    let mut items: Vec<&[u8]> = if head_count == Some(0) || range.is_some() {
+        Vec::new()
+    } else if echo_mode {
+        rest.iter().map(|s| s.as_bytes()).collect()
     } else {
-        let owned_data: Vec<u8>;
-        let mut items: Vec<&[u8]> = if echo_mode {
-            owned_data = Vec::new();
-            rest.iter().map(|s| s.as_bytes()).collect()
-        } else {
-            let inp = rest.first().map(|s| s.as_str()).unwrap_or("-");
-            owned_data = match read_all_input(inp, io, cwd, "shuf") { Ok(d) => d, Err(()) => return 1 };
-            split_records(&owned_data, sep)
-        };
-        if repeat {
-            if items.is_empty() {
-                if head_count != Some(0) {
-                    io.err("shuf: no lines to repeat\n");
-                    return 1;
-                }
-                out_bytes = Vec::new();
-            } else {
-                let lim = head_count.unwrap_or(items.len());
-                let cap = if !owned_data.is_empty() && lim == items.len() {
-                    owned_data.len() + 1
-                } else {
-                    lim.saturating_mul(24).min(64 * 1024 * 1024)
-                };
-                out_bytes = Vec::with_capacity(cap);
-                for _ in 0..lim {
-                    let Ok(rv) = next_rand() else {
-                        io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                        return 1;
-                    };
-                    let idx = (rv as usize) % items.len();
-                    out_bytes.extend_from_slice(items[idx]);
-                    out_bytes.push(sep);
-                }
-            }
-        } else {
-            let n = items.len();
-            let lim = head_count.map_or(n, |k| k.min(n));
-            let cap = if !owned_data.is_empty() && lim == n {
-                owned_data.len() + 1
-            } else {
-                lim.saturating_mul(32).min(64 * 1024 * 1024)
-            };
-            out_bytes = Vec::with_capacity(cap);
-            for idx in 0..lim {
-                let Ok(rv) = next_rand() else {
-                    io.errf(format_args!("shuf: {}: end of file\n", rand_src.as_deref().unwrap_or("")));
-                    return 1;
-                };
-                let j = idx + ((rv as usize) % (n - idx));
-                items.swap(idx, j);
-                out_bytes.extend_from_slice(items[idx]);
-                out_bytes.push(sep);
-            }
-        }
+        let inp = rest.first().map(|s| s.as_str()).unwrap_or("-");
+        owned_data = match read_all_input(inp, io, cwd, "shuf") { Ok(d) => d, Err(()) => return 1 };
+        split_records(&owned_data, sep)
+    };
+    let span = range.map_or(items.len() as u128, |(lo, hi)| hi as u128 + 1 - lo as u128);
+    if repeat && span == 0 && head_count != Some(0) {
+        io.err("shuf: no lines to repeat\n");
+        return 1;
     }
 
-    if let Some(of) = out_file {
-        if let Some(fd) = dev_out_fd(&of) {
-            let Some(fh) = io.fds[fd].as_deref() else { return 1 };
-            let mut bw = BufWriter::with_capacity(64 * 1024, fh);
-            return finish_w(io, "shuf", bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0);
+    // Open -o only after reading the input, since they may be the same file.
+    let file;
+    let output = match out_file.as_deref() {
+        Some(name) if dev_out_fd(name).is_none() => {
+            file = match File::create(path::resolve(cwd, name)) {
+                Ok(f) => f,
+                Err(e) => { crate::applets::err_io(io, "shuf", name, &e); return 1; }
+            };
+            &file
         }
-        let p = path::resolve(cwd, &of);
-        if let Err(e) = std::fs::write(&p, &out_bytes) {
-            crate::applets::err_io(io, "shuf", &of, &e);
-            return 1;
+        name => {
+            let fd = name.and_then(dev_out_fd).unwrap_or(1);
+            let Some(f) = io.fds[fd].as_deref() else { return 1; };
+            f
         }
-        return 0;
+    };
+    let mut out = BufWriter::with_capacity(64 * 1024, output);
+    let mut left = head_count.map(|n| n as u128);
+    if !repeat { left = Some(left.unwrap_or(span).min(span)); }
+    // Partial Fisher-Yates uses a sparse swap table for small samples and
+    // ranges too large to materialize. Repeated draws need no table.
+    let sparse = !repeat && (left.unwrap() * 4 < span || span > 1 << 24);
+    let mut swaps = rustc_hash::FxHashMap::default();
+    let mut nums = match range {
+        Some((lo, hi)) if !repeat && !sparse => (lo..=hi).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let mut start = 0u128;
+    while left != Some(0) {
+        let Ok(draw) = choose(span - start) else { return finish_w(io, "shuf", out.flush(), 1); };
+        let i = start as u64;
+        let j = i + draw;
+        let result = if let Some((lo, _)) = range {
+            let v = if repeat {
+                lo + j
+            } else if sparse {
+                let vi = swaps.remove(&i).unwrap_or(lo + i);
+                if i == j { vi } else { swaps.insert(j, vi).unwrap_or(lo + j) }
+            } else {
+                nums.swap(i as usize, j as usize);
+                nums[i as usize]
+            };
+            write!(out, "{}{}", v, sep as char)
+        } else {
+            let item = if repeat { items[j as usize] } else {
+                items.swap(i as usize, j as usize);
+                items[i as usize]
+            };
+            out.write_all(item).and_then(|_| out.write_all(&[sep]))
+        };
+        if let Err(e) = result { return finish_w(io, "shuf", Err(e), 0); }
+        if !repeat { start += 1; }
+        if let Some(n) = &mut left { *n -= 1; }
     }
-    let Some(mut bw) = out_writer(io) else { return 1 };
-    finish_w(io, "shuf", bw.write_all(&out_bytes).and_then(|_| bw.flush()), 0)
+    finish_w(io, "shuf", out.flush(), 0)
 }
 
 // ========================================================================= base64
@@ -11664,7 +11617,8 @@ pub fn base64(args: &[String], io: &Io, cwd: &Path) -> i32 {
         } else if wrap == 0 {
             vec![0u8; (chunk_cap / 3) * 4]
         } else {
-            Vec::with_capacity((chunk_cap / 3) * 4 + (chunk_cap * 4) / (3 * wrap) + 4)
+            let encoded = (chunk_cap / 3) * 4;
+            Vec::with_capacity(encoded + encoded / wrap + 4)
         };
         #[cfg(target_arch = "x86_64")]
         let has_avx2 = std::is_x86_feature_detected!("avx2");
@@ -13803,6 +13757,7 @@ struct BreParser<'a> {
     cs: Vec<u32>,
     pos: usize,
     groups: usize,
+    depth: usize,
     _m: std::marker::PhantomData<&'a ()>,
 }
 
@@ -13813,7 +13768,7 @@ impl<'a> BreParser<'a> {
         } else {
             expr_decode_units(pat)
         };
-        Self { cs, pos: 0, groups: 0, _m: std::marker::PhantomData }
+        Self { cs, pos: 0, groups: 0, depth: 0, _m: std::marker::PhantomData }
     }
     fn peek_u(&self) -> Option<u32> { self.cs.get(self.pos).copied() }
     fn peek2_u(&self) -> Option<u32> { self.cs.get(self.pos + 1).copied() }
@@ -13844,7 +13799,10 @@ impl<'a> BreParser<'a> {
                         self.pos += 2;
                         self.groups += 1;
                         let gid = self.groups;
+                        if self.depth >= 96 { return Err("regular expression too deeply nested".into()); }
+                        self.depth += 1;
                         let body = self.parse_alt(true)?;
+                        self.depth -= 1;
                         if self.peek() != Some('\\') || self.peek2() != Some(')') {
                             return Err("Unmatched ( or \\(".into());
                         }
@@ -14218,6 +14176,7 @@ fn expr_match(s: &str, pat: &str, c_locale: bool) -> Result<String, String> {
 }
 
 struct ExprParser<'a> {
+    depth: usize,
     toks: &'a [String],
     pos: usize,
     c_locale: bool,
@@ -14330,6 +14289,13 @@ impl<'a> ExprParser<'a> {
         Ok(l)
     }
     fn parse_prim(&mut self, eval: bool) -> Result<String, String> {
+        if self.depth >= 64 { return Err("expression too deeply nested".into()); }
+        self.depth += 1;
+        let result = self.primary(eval);
+        self.depth -= 1;
+        result
+    }
+    fn primary(&mut self, eval: bool) -> Result<String, String> {
         let t = self.next().ok_or("syntax error: missing argument")?.to_string();
         match t.as_str() {
             "(" => {
@@ -14411,7 +14377,7 @@ pub fn expr_with_locale(args: &[String], io: &Io, c_locale: bool) -> i32 {
         io.err("expr: missing operand\n");
         return 2;
     }
-    let mut p = ExprParser { toks, pos: 0, c_locale };
+    let mut p = ExprParser { toks, pos: 0, depth: 0, c_locale };
     match p.parse_or(true) {
         Ok(val) => {
             if p.pos < p.toks.len() {
@@ -14439,6 +14405,43 @@ pub fn expr_with_locale(args: &[String], io: &Io, c_locale: bool) -> i32 {
 }
 
 // ========================================================================= basename / dirname / yes
+
+// Preserve a double-slash root, but collapse three or more leading slashes.
+fn trim_path_end(p: &mut Vec<u8>) {
+    if !p.is_empty() {
+        let end = p.iter().rposition(|&b| b != b'/').map_or(if p.len() == 2 { 2 } else { 1 }, |i| i + 1);
+        p.truncate(end);
+    }
+}
+
+pub(crate) fn basename_bytes(s: &str, suffix: Option<&[u8]>) -> Vec<u8> {
+    let mut p = path::raw_path_with_slashes(s);
+    trim_path_end(&mut p);
+    if p.last() != Some(&b'/') {
+        if let Some(i) = p.iter().rposition(|&b| b == b'/') {
+            p.drain(..=i);
+        }
+        if let Some(suf) = suffix {
+            if p.len() > suf.len() && p.ends_with(suf) {
+                p.truncate(p.len() - suf.len());
+            }
+        }
+    }
+    p
+}
+
+pub(crate) fn dirname_bytes(s: &str) -> Vec<u8> {
+    let mut p = path::raw_path_with_slashes(s);
+    trim_path_end(&mut p);
+    if let Some(i) = p.iter().rposition(|&b| b == b'/') {
+        p.truncate(i + 1);
+        trim_path_end(&mut p);
+    } else if !(path::IS_WIN && p.len() == 2 && p[0].is_ascii_alphabetic() && p[1] == b':') {
+        p.clear();
+        p.push(b'.');
+    }
+    p
+}
 
 pub fn basename_with_posix(args: &[String], io: &Io, _posixly_correct: bool) -> i32 {
     let (mut multi, mut zero) = (false, false);
@@ -14510,27 +14513,7 @@ pub fn basename_with_posix(args: &[String], io: &Io, _posixly_correct: bool) -> 
     let mut out = Vec::new();
     let raw_suf = suffix.as_deref().map(crate::shell::decode_raw_bytes);
     for s in ops {
-        let norm = path::raw_path_with_slashes(&s);
-        let mut raw_b = if norm.is_empty() {
-            Vec::new()
-        } else {
-            let mut end = norm.len();
-            while end > 0 && norm[end - 1] == b'/' {
-                end -= 1;
-            }
-            if end == 0 {
-                vec![b'/']
-            } else {
-                let start = norm[..end].iter().rposition(|&b| b == b'/').map_or(0, |k| k + 1);
-                norm[start..end].to_vec()
-            }
-        };
-        if let Some(ref suf) = raw_suf {
-            if !suf.is_empty() && raw_b.len() > suf.len() && raw_b.ends_with(suf.as_ref()) {
-                raw_b.truncate(raw_b.len() - suf.len());
-            }
-        }
-        out.extend_from_slice(&raw_b);
+        out.extend_from_slice(&basename_bytes(&s, raw_suf.as_deref()));
         out.push(sep);
     }
     if io.write(1, &out) { 0 } else { SIGPIPE }
@@ -14567,33 +14550,7 @@ pub fn dirname_with_posix(args: &[String], io: &Io, posixly_correct: bool) -> i3
     let sep = if zero { b'\0' } else { b'\n' };
     let mut out: Vec<u8> = Vec::new();
     for s in ops {
-        let norm = path::raw_path_with_slashes(&s);
-        if norm.is_empty() {
-            out.push(b'.');
-        } else {
-            let mut end = norm.len();
-            while end > 0 && norm[end - 1] == b'/' {
-                end -= 1;
-            }
-            if end == 0 {
-                out.push(b'/');
-            } else {
-                match norm[..end].iter().rposition(|&b| b == b'/') {
-                    None => out.push(b'.'),
-                    Some(idx) => {
-                        let mut d_end = idx;
-                        while d_end > 0 && norm[d_end - 1] == b'/' {
-                            d_end -= 1;
-                        }
-                        if d_end == 0 {
-                            out.push(b'/');
-                        } else {
-                            out.extend_from_slice(&norm[..d_end]);
-                        }
-                    }
-                }
-            }
-        }
+        out.extend_from_slice(&dirname_bytes(&s));
         out.push(sep);
     }
     if io.write(1, &out) { 0 } else { SIGPIPE }
@@ -14719,13 +14676,25 @@ fn parse_expand_tabs(
     true
 }
 
-fn push_spaces(obuf: &mut Vec<u8>, mut n: u64) {
+fn push_spaces(out: &mut &std::fs::File, obuf: &mut Vec<u8>, mut n: u64) -> std::io::Result<()> {
+    // Stream oversized tab stops. The reader can finish early (e.g. head -c).
+    if n >= 65536 {
+        out.write_all(obuf)?;
+        obuf.clear();
+        obuf.resize(65536, b' ');
+        while n >= 65536 {
+            out.write_all(obuf)?;
+            n -= 65536;
+        }
+        obuf.clear();
+    }
     const SPACES: [u8; 64] = [b' '; 64];
     while n > 0 {
         let take = n.min(SPACES.len() as u64) as usize;
         obuf.extend_from_slice(&SPACES[..take]);
         n -= take as u64;
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -14972,7 +14941,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                                             Some(w) => w - (col % w),
                                             None => tabs.spaces_at(col),
                                         };
-                                        push_spaces(&mut obuf, sp);
+                                        if let Err(e) = push_spaces(&mut out_f, &mut obuf, sp) { return finish_w(io, "expand", Err(e), st); }
                                         col = col.saturating_add(sp);
                                     }
                                     b'\n' => {
@@ -15035,7 +15004,7 @@ pub fn expand_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) 
                                 Some(w) => w - (col % w),
                                 None => tabs.spaces_at(col),
                             };
-                            push_spaces(&mut obuf, sp);
+                            if let Err(e) = push_spaces(&mut out_f, &mut obuf, sp) { return finish_w(io, "expand", Err(e), st); }
                             col = col.saturating_add(sp);
                             pos += 1;
                         }

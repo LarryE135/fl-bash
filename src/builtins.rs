@@ -191,7 +191,15 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
             if src.trim().is_empty() {
                 return Ok(0);
             }
-            return sh.run_source_incremental(&src, io, false, false, Some("eval"));
+            // Pipeline workers have smaller stacks than the main thread.
+            if sh.eval_depth >= 64 {
+                sh.errmsg(io, "eval: maximum nesting level exceeded");
+                return Ok(1);
+            }
+            sh.eval_depth += 1;
+            let result = sh.run_source_incremental(&src, io, false, false, Some("eval"));
+            sh.eval_depth -= 1;
+            return result;
         }
         "source" | "." => return source(sh, args, io),
         "test" => {
@@ -2693,7 +2701,8 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
                         let t = match arg.map(str::trim) {
-                            None | Some("-1") | Some("-2") => now,
+                            None | Some("-1") => now,
+                            Some("-2") => sh.start_epoch,
                             Some(a) => {
                                 let (n, ok) = parse_int_arg(a, sh, &mut c_locale, &mut errs);
                                 if !ok {
@@ -2982,20 +2991,6 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
 
 // -------------------------------------------------------------------- cd
 
-fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
-    let c = std::fs::canonicalize(p)?;
-    #[cfg(windows)]
-    {
-        let s = c.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            if !stripped.starts_with("UNC\\") {
-                return Ok(PathBuf::from(stripped));
-            }
-        }
-    }
-    Ok(c)
-}
-
 fn cd_allows_cdpath(target: &str) -> bool {
     if target.is_empty() || target == "-" || target == "." || target == ".." {
         return false;
@@ -3017,6 +3012,9 @@ fn cd_allows_cdpath(target: &str) -> bool {
 
 fn cd_logical_path(cwd: &Path, target: &str) -> Result<PathBuf, &'static str> {
     let raw = path::resolve_lexical(cwd, target);
+    if path::IS_WIN && !raw.is_absolute() {
+        return Err("No such file or directory");
+    }
     let mut cur = PathBuf::new();
     for comp in raw.components() {
         use std::path::Component::*;
@@ -3042,6 +3040,7 @@ fn cd_logical_path(cwd: &Path, target: &str) -> Result<PathBuf, &'static str> {
 }
 
 fn cd_impl(sh: &mut Shell, target: &str, physical: bool, use_cdpath: bool, cmd_name: &str, io: &Io) -> i32 {
+    use crate::path::canonicalize_clean;
     let mut print = false;
     let mut resolved: Option<PathBuf> = None;
 
@@ -3112,7 +3111,7 @@ fn cd_impl(sh: &mut Shell, target: &str, physical: bool, use_cdpath: bool, cmd_n
             }
         }
     };
-    if err_why.is_some() || !p.is_dir() {
+    if err_why.is_some() || (path::IS_WIN && !p.is_absolute()) || !p.is_dir() {
         let why = err_why.unwrap_or_else(|| if p.exists() { "Not a directory" } else { "No such file or directory" });
         sh.errf(io, format_args!("{}: {}: {}", cmd_name, target, why));
         return 1;
@@ -3160,6 +3159,7 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         None => {
             use_cdpath = false;
             match sh.get_str("HOME") {
+                Some(h) if h.is_empty() => return 0,
                 Some(h) => h,
                 None => {
                     sh.errmsg(io, "cd: HOME not set");
@@ -3348,14 +3348,23 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
     }
     if items.is_empty() {
         let mut out = String::new();
+        let selected = |v: &Var| {
+            (!export || v.exported) && (!readonly || v.readonly)
+                && (!flags_on.contains('a') || matches!(v.val, Value::Arr(_)))
+                && (!flags_on.contains('A') || matches!(v.val, Value::Assoc(_)))
+                && (!flags_on.contains('i') || v.integer)
+                && (!flags_on.contains('n') || cmd == "export" || v.nref)
+                && (!flags_on.contains('l') || v.case == b'l')
+                && (!flags_on.contains('u') || v.case == b'u')
+                && (!flags_on.contains('c') || v.case == b'c')
+        };
         if cmd == "local" {
             // Print ONLY variables in the current function's local frame (never globals/env).
             if let Some(Some(frame)) = sh.locals.last() {
                 let mut vars: Vec<(&String, &Var)> = frame.iter().collect();
                 crate::applets::sort_cold(&mut vars, |a, b| a.0.cmp(b.0));
                 for (k, v) in vars {
-                    if export && !v.exported { continue; }
-                    if readonly && !v.readonly { continue; }
+                    if !selected(v) { continue; }
                     out.push_str(&describe_var(k, v));
                     out.push('\n');
                 }
@@ -3364,12 +3373,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
         }
         // print variables
         for (k, v) in sorted_vars(sh) {
-            if (export || cmd == "export") && !v.exported {
-                continue;
-            }
-            if readonly && !v.readonly {
-                continue;
-            }
+            if !selected(v) { continue; }
             out.push_str(&describe_var(k, v));
             out.push('\n');
         }
@@ -3390,14 +3394,21 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             }
             DeclArg::Assign(a) => (a.name.clone(), Some(AssignRef::Borrow(a))),
             DeclArg::Word(w) => {
-                if let Some(eq) = w.find('=') {
+                let eq = match w.find(['[', '=']) {
+                    Some(o) if w.as_bytes()[o] == b'[' => crate::expand::subscript_end(&w, o).and_then(|end| {
+                        let eq = end + usize::from(w[end..].starts_with('+'));
+                        (w.as_bytes().get(eq) == Some(&b'=')).then_some(eq)
+                    }),
+                    other => other,
+                };
+                if let Some(eq) = eq {
                     let (n, v) = w.split_at(eq);
                     let (n, append) = match n.strip_suffix('+') {
                         Some(x) => (x.to_string(), true),
                         None => (n.to_string(), false),
                     };
                     let (n, index) = match n.find('[') {
-                        Some(o) => (n[..o].to_string(), Some(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(n[o + 1..].trim_end_matches(']').to_string())] })),
+                        Some(o) => (n[..o].to_string(), Some(crate::ast::Word { parts: vec![crate::ast::WordPart::SQ(n[o + 1..n.len() - 1].to_string())] })),
                         None => (n, None),
                     };
                     let a = Assign {
@@ -3512,17 +3523,30 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
                     binding.val = Value::Str(target);
                     binding.unset = false;
                 }
-                if export || unexport { binding.exported = !unexport; }
+                if export || unexport { binding.mark_export(!unexport); }
                 binding.readonly |= readonly;
             } else {
                 let mut v = Var { nref: true, unset: assign.is_none(), ..Var::new(target) };
-                if export || unexport { v.exported = !unexport; }
+                if export || unexport { v.mark_export(!unexport); }
                 v.readonly |= readonly;
                 sh.globals.insert(name.clone(), v);
             }
             sh.has_nref = true;
             continue;
         }
+        // Attribute changes (except +/-n) and creation of missing bindings
+        // belong to the referent. Keep the original assignment for expansion.
+        let name = if !global && sh.has_nref {
+            match sh.ref_name_checked(&name) {
+                Some(target) if target != name && crate::parser::is_name(target) => target.to_owned(),
+                None => {
+                    sh.errf(io, format_args!("{}: {}: circular name reference", cmd, name));
+                    st = 1;
+                    continue;
+                }
+                _ => name,
+            }
+        } else { name };
         if flags_off.contains('r') && !flags_on.contains('r') && sh.binding(&name, global).is_some_and(|v| v.readonly) {
             sh.err_kv2(io, cmd, &(name), "readonly variable");
             st = 1;
@@ -3638,18 +3662,18 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg<'_>>, io: &Io) -> R<
             if let Some(v) = sh.binding_mut(&name, global) {
                 v.val = tv.val.clone();
                 v.unset = false;
-                if promote_export { v.exported = true; }
+                if promote_export { v.mark_export(true); }
             } else {
                 let mut nv = tv.clone();
-                nv.exported = promote_export;
+                nv.mark_export(promote_export);
                 sh.globals.insert(name.clone(), nv);
             }
         } else if (export || readonly) && sh.binding(&name, global).is_none() {
             sh.globals.insert(name.clone(), Var { unset: true, ..Var::new(String::new()) });
         }
         if export || unexport || readonly {
-            if let Some(v) = if global { sh.globals.get_mut(&name) } else { sh.lookup_mut_raw(&name) } {
-                if export || unexport { v.exported = !unexport; }
+            if let Some(v) = sh.binding_mut(&name, global) {
+                if export || unexport { v.mark_export(!unexport); }
                 v.readonly |= readonly;
             }
         }
@@ -3853,7 +3877,7 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
 }
 
 #[inline(never)]
-fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+pub(crate) fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     if args.is_empty() {
         for (k, v) in sorted_vars(sh) {
             if let Some(s) = v.scalar() {
@@ -4320,7 +4344,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
                 }
             }
             #[cfg(windows)]
-            { op == "-c" && path::is_null_link(&p()) }
+            { op == "-c" && (p() == Path::new("NUL") || path::is_null_link(&p())) }
             #[cfg(not(any(unix, windows)))]
             { op == "-c" && a == "/dev/null" }
         }
@@ -6014,6 +6038,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
     let mut got_delim = false;
     let mut eof = false;
     let mut escaped_positions: Vec<usize> = Vec::new();
+    let byte_count = nchars.is_some() && sh.shell_is_c_locale();
     if let Some(in_bytes) = inline_input {
         buf.clear();
         let skip_nul = exact || delim != Some(0);
@@ -6110,7 +6135,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
                 };
                 buf.push(b);
                 if nchars.is_some() {
-                    if !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
+                    if !byte_count && !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
                         continue;
                     }
                     chars += 1;
@@ -6216,7 +6241,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
             };
             buf.push(b);
             if nchars.is_some() {
-                if !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
+                if !byte_count && !b.is_ascii() && std::str::from_utf8(&buf[start..]).is_err_and(|e| e.error_len().is_none()) {
                     continue;
                 }
                 chars += 1;
@@ -6822,7 +6847,7 @@ fn unset_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 }
                 (crate::expand::ElemTarget::Var(_), _) => {}
             }
-        } else if let Err(e) = sh.unset_raw(a) {
+        } else if let Err(e) = sh.unset_var(a) {
             sh.err_kv(io, "unset", &(e));
             st = 1;
         }

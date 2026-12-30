@@ -151,8 +151,8 @@ fn same_dir_entry(a: &Path, b: &Path) -> bool {
         {
             // Check the (often absent) destination first. With one link the
             // ID is unambiguous. For hard links also compare stored names.
-            let Some((dev, ino, links)) = file_id_nlink(b, false) else { return false };
-            if !file_id_nlink(a, false).is_some_and(|(d, i, _)| (d, i) == (dev, ino)) {
+            let Some((dev, ino, links)) = file_id_nlink(&nb, false) else { return false };
+            if !file_id_nlink(&na, false).is_some_and(|(d, i, _)| (d, i) == (dev, ino)) {
                 return false;
             }
             if links == 1 { return true; }
@@ -182,12 +182,16 @@ fn win_case_eq(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> bool {
     }
 }
 
-// An 8.3 alias must never enable the case-only rename exception.
+// FindFirstFileW rejects trailing separators. Compare the requested name
+// with the stored long name, even if the source was given as an 8.3 alias.
+// Never rename the long entry to a case variant of its short alias.
 fn win_case_rename(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     if let (Some(x), Some(y)) = (a.file_name(), b.file_name()) {
-        return x != y && win_case_eq(x, y) && same_dir_entry(a, b)
-            && win_entry_names(a).is_some_and(|(stored, _)| win_case_eq(x, &stored));
+        return x != y && same_dir_entry(a, b)
+            && win_entry_names(&path::normalize(a)).is_some_and(|(stored, _)| {
+                win_case_eq(y, &stored) && (y != stored || win_case_eq(x, &stored))
+            });
     }
     #[cfg(not(windows))]
     let _ = (a, b);
@@ -400,6 +404,39 @@ pub fn mkdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
 
 // ========================================================================= rmdir
 
+// RemoveDirectoryW denies removal of a read-only directory or junction.
+// Retry on the entry's own handle without touching any target attributes.
+pub(super) fn remove_dir_entry(p: &Path) -> std::io::Result<()> {
+    let r = fs::remove_dir(p);
+    #[cfg(windows)]
+    if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+        use std::os::windows::{fs::{FileTypeExt, OpenOptionsExt}, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let f = OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+        let m = f.metadata()?;
+        if m.permissions().readonly() && (m.is_dir() || m.file_type().is_symlink_dir()) {
+            let info = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            };
+            // SAFETY: f owns a live DELETE handle and info has the layout
+            // required by FileDispositionInfoEx for the duration of the call.
+            if unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileDispositionInfoEx,
+                (&info as *const FILE_DISPOSITION_INFO_EX).cast(), std::mem::size_of_val(&info) as u32) } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+    }
+    r
+}
+
+fn remove_entry(p: &Path) -> std::io::Result<()> {
+    fs::remove_file(p).or_else(|_| remove_dir_entry(p))
+}
+
 #[inline(never)]
 pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let (mut parents, mut ignore_non_empty, mut verbose) = (false, false, false);
@@ -448,13 +485,18 @@ pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             let trimmed = cur_disp.trim_end_matches(is_sep);
             let is_dot = trimmed == "."
+                || (path::drive_relative(trimmed) && matches!(&trimmed[2..], "" | "." | ".."))
                 || trimmed.ends_with("/.")
                 || (path::IS_WIN && trimmed.ends_with("\\."));
             let res = if is_dot {
                 Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid argument"))
             } else {
                 let p = path::resolve_decoded(cwd, &cur_disp);
-                fs::remove_dir(&p)
+                if path::IS_WIN && p.is_symlink() {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "Not a directory"))
+                } else {
+                    remove_dir_entry(&p)
+                }
             };
             match res {
                 Ok(()) => {}
@@ -474,7 +516,11 @@ pub fn rmdir(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 Some(0) => None,
                 Some(idx) => {
                     let par_s = trimmed[..idx].trim_end_matches(is_sep);
-                    if par_s.is_empty() { None } else { Some(par_s.to_string()) }
+                    if par_s.is_empty() || (path::drive_relative(par_s) && par_s.len() == 2) {
+                        None
+                    } else {
+                        Some(par_s.to_string())
+                    }
                 }
                 None => None,
             };
@@ -522,7 +568,7 @@ fn remove_tree_dev(p: &Path, disp: Option<&str>, force: bool, verbose: bool, roo
     let ft = meta.file_type();
     if ft.is_symlink() {
         #[cfg(windows)]
-        let r = fs::remove_file(p).or_else(|_| fs::remove_dir(p));
+        let r = remove_entry(p);
         #[cfg(not(windows))]
         let r = fs::remove_file(p);
         if r.is_ok() && verbose {
@@ -558,7 +604,7 @@ fn remove_tree_dev(p: &Path, disp: Option<&str>, force: bool, verbose: bool, roo
         if let Some(e) = first_err {
             return Err(e);
         }
-        let r = fs::remove_dir(p);
+        let r = remove_dir_entry(p);
         if r.is_ok() && verbose {
             if let (Some(io), Some(d)) = (io, disp) {
                 io.outf(format_args!("removed directory '{}'\n", d));
@@ -590,7 +636,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
             return Ok(false);
         }
         #[cfg(windows)]
-        let r = fs::remove_file(p).or_else(|_| fs::remove_dir(p));
+        let r = remove_entry(p);
         #[cfg(not(windows))]
         let r = fs::remove_file(p);
         if r.is_ok() && verbose {
@@ -630,7 +676,7 @@ fn remove_tree_interactive(p: &Path, disp: &str, force: bool, verbose: bool, roo
         if !confirm_prompt(io, format_args!("rm: remove directory '{}'? ", disp)) {
             return Ok(empty);
         }
-        let r = fs::remove_dir(p);
+        let r = remove_dir_entry(p);
         if r.is_ok() && verbose {
             io.outf(format_args!("removed directory '{}'\n", disp));
         }
@@ -791,7 +837,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
         let res = if ft.is_symlink() {
             #[cfg(windows)]
             {
-                fs::remove_file(&p).or_else(|_| fs::remove_dir(&p))
+                remove_entry(&p)
             }
             #[cfg(not(windows))]
             {
@@ -801,7 +847,7 @@ pub fn rm(args: &[String], io: &Io, cwd: &Path) -> i32 {
             if recursive {
                 remove_tree_dev(&p, Some(&f), force, verbose, root_dev.as_ref(), Some(io))
             } else if dir_ok {
-                fs::remove_dir(&p)
+                remove_dir_entry(&p)
             } else {
                 io.errf(format_args!("rm: cannot remove '{}': Is a directory\n", f));
                 st = 1;
@@ -858,6 +904,7 @@ enum CpDeref {
 
 #[derive(Clone)]
 struct CpOpts {
+    moving: bool,
     recursive: bool,
     force: bool,
     remove_destination: bool,
@@ -968,15 +1015,15 @@ impl Outputs {
     }
 
     fn record(&mut self, key: Option<std::ffi::OsString>, dst: &Path, idx: usize, backup: BackupMode) {
-        // Also protect explicit --parents outputs, which have no basename key.
+        // A later backup must not displace a previous output.
         if self.protected.len() > 1 && matches!(backup, BackupMode::Simple | BackupMode::Existing) {
             self.protected.push(dst.to_owned());
         }
         if let Some(key) = key {
             // A replacement can change the spelling of an existing entry.
-            if path::IS_WIN && dst.file_name() != Some(key.as_os_str()) {
+            if path::IS_WIN && dst.file_name() != Path::new(&key).file_name() {
                 if let Some(name) = dst.file_name() {
-                    self.written.insert(name.into(), idx);
+                    self.written.insert(Path::new(&key).with_file_name(name).into_os_string(), idx);
                 }
             }
             self.written.insert(key, idx);
@@ -1009,7 +1056,9 @@ fn unique_sibling_path(dst: &Path, tag: &str) -> PathBuf {
 // suffixes containing a directory component. Neither a junction nor an
 // alternate data stream may redirect a generated name on Windows.
 fn compute_backup_path(dst: &Path, mode: BackupMode, suffix: &str) -> Result<PathBuf, String> {
-    let mut name = dst.as_os_str().to_os_string();
+    // A trailing separator must not turn "dst~" into "dst/~".
+    let leaf = dst.file_name().ok_or_else(|| format!("cannot backup '{}': Invalid argument", dst.display()))?;
+    let mut name = dst.with_file_name(leaf).into_os_string();
     if matches!(mode, BackupMode::Existing | BackupMode::Numbered) {
         let next = next_numbered_backup(dst).map_err(|e| format!("cannot backup '{}': {}", dst.display(), io_err(&e)))?;
         if let Some(n) = next.or_else(|| (mode == BackupMode::Numbered).then(|| "1".to_string())) {
@@ -1105,10 +1154,15 @@ impl StagedBackup {
     }
 
     pub(crate) fn commit(self) {
+        let _ = self.finish();
+    }
+
+    fn finish(self) -> std::io::Result<()> {
         if let Some(tmp) = self.saved_old_bp {
             // Never recursively delete a backup path (non-empty dirs are rejected in `stage`).
-            let _ = fs::remove_file(&tmp).or_else(|_| fs::remove_dir(&tmp));
+            remove_entry(&tmp)?;
         }
+        Ok(())
     }
 
     pub(crate) fn rollback(self) {
@@ -1137,7 +1191,7 @@ pub(crate) fn commit_replace_entry(tmp_new: &Path, dst: &Path) -> std::io::Resul
         let _ = fs::rename(&old, dst);
         return Err(err);
     }
-    fs::remove_file(&old).or_else(|_| fs::remove_dir(&old))
+    remove_entry(&old)
 }
 
 fn is_cross_device_err(e: &std::io::Error) -> bool {
@@ -1161,6 +1215,10 @@ fn has_trailing_slash(s: &str) -> bool {
 
 fn trailing_dot_component(s: &str) -> Option<&'static str> {
     let dec = path::decode_path(s);
+    let dec = if path::drive_relative(&dec) {
+        if dec.len() == 2 { return Some("."); }
+        &dec[2..]
+    } else { &dec };
     let trimmed = dec.trim_end_matches(|c| c == '/' || (path::IS_WIN && c == '\\'));
     let last = trimmed.rsplit(|c| c == '/' || (path::IS_WIN && c == '\\')).next().unwrap_or("");
     match last {
@@ -1186,7 +1244,7 @@ fn install_output(tmp: &Path, dst: &Path, dst_disp: &str, backup: Result<Option<
         Ok(())
     });
     if result.is_err() {
-        let _ = fs::remove_file(tmp).or_else(|_| fs::remove_dir(tmp));
+        let _ = remove_entry(tmp);
     }
     result
 }
@@ -1262,20 +1320,11 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
             }
             dst_exists = true;
         }
-        let target = fs::read_link(src).map_err(|e| CopyErr::Msg(io_err(&e)))?;
-        #[cfg(windows)]
-        let src_is_dir_link = {
-            use std::os::windows::fs::FileTypeExt;
-            smeta.file_type().is_symlink_dir()
-        };
-        #[cfg(not(windows))]
-        let src_is_dir_link = false;
-        if dst_exists {
-            let tmp_link = unique_sibling_path(dst, "cp");
-            make_symlink_inner(&target, &tmp_link, src_is_dir_link).map_err(|e| CopyErr::Msg(io_err(&e)))?;
+        let tmp_link = dst_exists.then(|| unique_sibling_path(dst, "cp"));
+        copy_link(src, tmp_link.as_deref().unwrap_or(dst), &smeta)
+            .map_err(|e| copy_io_err("cannot copy symbolic link", src_disp, &e))?;
+        if let Some(tmp_link) = tmp_link {
             install_copy(&tmp_link, Some(src), dst, dst_disp, opts, extra_sources)?;
-        } else {
-            make_symlink_inner(&target, dst, src_is_dir_link).map_err(|e| CopyErr::Msg(io_err(&e)))?;
         }
         if opts.verbose {
             io.outf(format_args!("'{}' -> '{}'\n", src_disp, dst_disp));
@@ -1325,6 +1374,10 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
             let sp_child = path::win_verbatim_if_trailing(src.join(&fname));
             let dp_child = path::win_verbatim_if_trailing(dst.join(&fname));
             if let Err(err) = copy_one(&sp_child, &dp_child, &join_disp(src_disp, &fstr), &join_disp(dst_disp, &fstr), opts, false, io, hlinks, extra_sources) {
+                if opts.moving {
+                    r = Err(err);
+                    break;
+                }
                 if let CopyErr::Msg(msg) = err {
                     crate::applets::err_msg(io, "cp", &msg);
                 }
@@ -1333,6 +1386,9 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         }
         if canon.is_some() {
             CP_ANCESTORS.with(|a| a.borrow_mut().pop());
+        }
+        if opts.moving && r.is_err() {
+            return r;
         }
         // Creating children changes the parent mtime. Restore it last.
         preserve_dir(dst, &smeta, opts).map_err(|e| copy_io_err("preserving attributes for", dst_disp, &e))?;
@@ -1711,6 +1767,7 @@ impl TransferOpts {
 pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str>) -> i32 {
     let mut transfer = TransferOpts::default();
     let mut opts = CpOpts {
+        moving: false,
         recursive: false, force: false, remove_destination: false, inter: CpInter::Default, upd: CpUpd::All,
         preserve_mode: false, preserve_times: false, preserve_links: false, hard_link: false,
         verbose: false, deref: CpDeref::Default,
@@ -1885,7 +1942,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
     let mut hlinks = if opts.preserve_links && !opts.hard_link { Some(HardlinkMap::default()) } else { None };
     let top_deref = matches!(opts.deref, CpDeref::Always | CpDeref::CmdLine);
     let dst_dev_fd = if into_dir { None } else { cp_dst_dev_fd(&dst_str) };
-    let track = sources.len() > 1 && !parents && opts.inter != CpInter::No && opts.upd != CpUpd::None;
+    let track = sources.len() > 1 && opts.inter != CpInter::No && opts.upd != CpUpd::None;
     let mut outputs = Outputs::new(cwd, &sources);
     'sources: for (src_idx, s) in sources.into_iter().enumerate() {
         let resolved_sources = &outputs.protected;
@@ -1955,7 +2012,16 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             (dst_base.clone(), dst_str.clone())
         };
         let track_mode = if hlinks.is_some() { BackupMode::None } else { opts.backup };
-        let key = Outputs::key(&dp, track && !(opts.recursive && sp.is_dir()), track_mode);
+        let mut key = Outputs::key(&dp, track && !(opts.recursive && sp.is_dir()), track_mode);
+        // --parents can write the same basename under distinct directories.
+        // Resolve only the parent so aliases of a directory compare equal,
+        // without following a final symlink or collapsing distinct hard links.
+        if parents {
+            if let (Some(name), Some(parent)) = (&mut key, dp.parent()) {
+                let dir = fs::canonicalize(parent).unwrap_or_else(|_| path::normalize(parent));
+                *name = dir.join(&*name).into_os_string();
+            }
+        }
         if let Some(first) = outputs.previous(&key) {
             if opts.backup == BackupMode::Numbered {
                 // The previous output will move to a numbered backup. A later
@@ -2092,9 +2158,7 @@ fn is_inside(dst: &Path, src: &Path) -> bool {
 
 /// The last component is `.` or `..` (`.`, `./`, `a/..`, `../..`), which GNU rm refuses.
 fn is_dot_or_dotdot(f: &str) -> bool {
-    let t = f.trim_end_matches(|c| c == '/' || (path::IS_WIN && c == '\\'));
-    let last = t.rsplit(|c| c == '/' || (path::IS_WIN && c == '\\')).next().unwrap_or(t);
-    !t.is_empty() && (last == "." || last == "..")
+    trailing_dot_component(f).is_some()
 }
 
 /// `/` (or a Windows drive / share root such as `C:\`), after resolving `..` and symlinks.
@@ -2149,16 +2213,18 @@ fn parse_backup_mode(s: &str) -> Option<BackupMode> {
 fn next_numbered_backup(dp: &Path) -> std::io::Result<Option<String>> {
     let Some(fname) = dp.file_name().and_then(|n| n.to_str()) else { return Ok(None) };
     let parent = dp.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let prefix = format!("{}.~", fname);
     let mut max = Vec::new();
     for ent in fs::read_dir(parent)? {
         let name = ent?.file_name();
         let Some(s) = name.to_str() else { continue };
-        let Some(start) = s.get(..prefix.len()) else { continue };
-        if start != prefix && !(path::IS_WIN && start.eq_ignore_ascii_case(&prefix)) {
+        let Some((start, rest)) = s.rsplit_once(".~") else { continue };
+        if start != fname {
+            #[cfg(not(windows))]
             continue;
+            #[cfg(windows)]
+            if !win_case_eq(start.as_ref(), fname.as_ref()) { continue; }
         }
-        let Some(rest) = s[prefix.len()..].strip_suffix('~') else { continue };
+        let Some(rest) = rest.strip_suffix('~') else { continue };
         let digits = rest.as_bytes();
         if !rest.starts_with('0') && digits.iter().all(u8::is_ascii_digit)
             && (digits.len(), digits) > (max.len(), max.as_slice())
@@ -2265,6 +2331,18 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         io.err("mv: cannot combine --backup with --exchange, -n, or --update=none-fail\n");
         return 1;
     }
+    if strip_slashes {
+        let n = ops.len().saturating_sub(usize::from(target_dir.is_none()));
+        for s in &mut ops[..n] {
+            // Never turn C:\ into the drive-relative C: or strip a root.
+            let decoded = path::decode_path(s);
+            if Path::new(decoded.as_ref()).parent().is_some() {
+                let count = decoded.chars().rev().take_while(|&c| c == '/' || (path::IS_WIN && c == '\\')).count();
+                for _ in 0..count { s.pop(); }
+            }
+        }
+    }
+    let mut case_rename = false;
     let (sources, dst_str, into_dir) = if let Some(td) = target_dir {
         if ops.is_empty() {
             io.err("mv: missing file operand\n");
@@ -2284,9 +2362,9 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         let dst_p = path::resolve(cwd, &dst);
         // On case-insensitive Windows NTFS, `mv readme README` is a case-only rename of the same
         // directory entry, NOT moving `readme` into `README/readme`.
-        let win_case_rename_top = path::IS_WIN && ops.len() == 1
+        case_rename = path::IS_WIN && ops.len() == 1
             && win_case_rename(&path::resolve(cwd, &ops[0]), &dst_p);
-        let into = !no_target_dir && !win_case_rename_top && (ops.len() > 1 || dst_p.is_dir());
+        let into = !no_target_dir && !case_rename && (ops.len() > 1 || dst_p.is_dir());
         (ops, dst, into)
     };
     let dst_base = path::resolve(cwd, &dst_str);
@@ -2296,14 +2374,6 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
     }
     let mut st = 0;
     let track = sources.len() > 1 && inter != Inter::No && upd != Upd::None;
-    let mut sources = sources;
-    if strip_slashes {
-        for s in &mut sources {
-            while s.len() > 1 && has_trailing_slash(s) {
-                s.pop();
-            }
-        }
-    }
     let mut outputs = Outputs::new(cwd, &sources);
     for (src_idx, s) in sources.into_iter().enumerate() {
         let sp = outputs.protected[src_idx].clone();
@@ -2333,7 +2403,11 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             st = 1;
             continue;
         }
-        if !into_dir && !sp_meta.is_dir() && has_trailing_slash(&dst_str) {
+        #[cfg(windows)]
+        let dir_link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&sp_meta.file_type());
+        #[cfg(not(windows))]
+        let dir_link = false;
+        if !into_dir && !sp_meta.is_dir() && !(case_rename && dir_link) && has_trailing_slash(&dst_str) {
             io.errf(format_args!("mv: cannot move '{}' to '{}': Not a directory\n", s, dst_disp));
             st = 1;
             continue;
@@ -2344,10 +2418,16 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             st = 1;
             continue;
         }
-        let win_case_rename = !into_dir && win_case_rename(&sp, &dp);
+        // Moving a junction into its own target creates a self-referential
+        // loop, even with an explicit -t or an alias of the same directory.
+        if dir_link && !case_rename && dp.parent().is_some_and(|p| is_inside(p, &sp)) {
+            io.errf(format_args!("mv: cannot move '{}' to a subdirectory of itself, '{}'\n", s, dst_disp));
+            st = 1;
+            continue;
+        }
         // GNU: a directory cannot go below itself. Without this check the rename failed and
         // the copy fallback copied the directory into itself until paths grew too long.
-        if sp_meta.is_dir() && !win_case_rename && is_inside(&dp, &sp) {
+        if sp_meta.is_dir() && !case_rename && is_inside(&dp, &sp) {
             if fs::canonicalize(&dp).ok() != fs::canonicalize(&sp).ok() || !into_dir {
                 io.errf(format_args!("mv: cannot move '{}' to a subdirectory of itself, '{}'\n", s, dst_disp));
                 st = 1;
@@ -2356,10 +2436,9 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
         }
         let mut do_backup = false;
         let mut replace_empty_dir = false;
-        let mut dp_existed = false;
-        if !win_case_rename {
-        if let Ok(dp_meta) = fs::symlink_metadata(&dp) {
-            dp_existed = true;
+        // A directory case change does not overwrite a child. Regular
+        // files still obey the caller's overwrite policy.
+        if let Some(dp_meta) = fs::symlink_metadata(&dp).ok().filter(|_| !case_rename || sp_meta.is_file()) {
             if inter == Inter::No || upd == Upd::None {
                 continue;
             }
@@ -2370,7 +2449,7 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
             }
             let same_entry = same_dir_entry(&sp, &dp);
             let has_backup = backup != BackupMode::None;
-            if same_file_id(&sp, &dp, false, false) {
+            if !case_rename && same_file_id(&sp, &dp, false, false) {
                 if !(has_backup && !same_entry) {
                     io.errf(format_args!("mv: '{}' and '{}' are the same file\n", s, dst_disp));
                     st = 1;
@@ -2411,98 +2490,81 @@ pub fn mv_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 continue;
             }
         }
-        }
-        let mut staged_backup: Option<StagedBackup> = None;
-        if do_backup {
-            // Earlier operands that failed or were skipped are still inputs.
-            match stage_backup(Some(&sp), &dp, &dst_disp, backup, &backup_suffix, &outputs.protected, false) {
-                Ok(staged) => {
-                    staged_backup = staged;
-                    dp_existed = false;
+        // Copy into our own fresh directory. A partial tree is never visible
+        // at dp and failure cleanup never recursively deletes an existing dp.
+        let mut copy_dir = None;
+        let result = (|| -> Result<(), CopyErr> {
+            // When replacing a directory or making a backup, check the
+            // volumes before displacing the destination. Otherwise let the
+            // normal rename report EXDEV (including on mounted volumes).
+            let mut across = (do_backup || replace_empty_dir)
+                && matches!((file_id_nlink(&sp, false), dp.parent().and_then(|p| file_id_nlink(p, true))),
+                            (Some((a, _, _)), Some((b, _, _))) if a != b);
+            loop {
+                let tmp;
+                let from = if across {
+                    let dir = unique_sibling_path(&dp, "mv");
+                    crate::shell::create_private_temp_dir(&dir).map_err(|e| copy_io_err("cannot stage", &dst_disp, &e))?;
+                    tmp = dir.join("entry");
+                    copy_dir = Some(dir);
+                    let opts = CpOpts {
+                        moving: true, recursive: true, force: true, remove_destination: false,
+                        inter: CpInter::Default, upd: CpUpd::All, preserve_mode: true, preserve_times: true,
+                        preserve_links: true, hard_link: false, verbose: false, deref: CpDeref::Never,
+                        backup: BackupMode::None, backup_suffix: String::new(),
+                    };
+                    copy_one(&sp, &tmp, &s, &dst_disp, &opts, true, io, &mut Some(HardlinkMap::default()), &[])?;
+                    &tmp
+                } else {
+                    &sp
+                };
+                let staged = if do_backup {
+                    stage_backup(Some(&sp), &dp, &dst_disp, backup, &backup_suffix, &outputs.protected, false)?
+                } else if replace_empty_dir {
+                    Some(StagedBackup::stage(&dp, &unique_sibling_path(&dp, "old"), &dst_disp)?)
+                } else {
+                    None
+                };
+                if let Err(e) = commit_replace_entry(from, &dp) {
+                    if let Some(sb) = staged {
+                        sb.rollback();
+                    }
+                    if !across && is_cross_device_err(&e) {
+                        across = true;
+                        continue;
+                    }
+                    return Err(CopyErr::Msg(format!("cannot move '{}' to '{}': {}", s, dst_disp, io_err(&e))));
                 }
-                Err(msg) => {
-                    io.errf(format_args!("mv: {}\n", msg));
-                    st = 1;
-                    continue;
+                if let Some(sb) = staged {
+                    let cleanup = if replace_empty_dir { remove_dir_entry(&sb.bp) } else { sb.finish() };
+                    cleanup.map_err(|e| copy_io_err("cannot clean up backup for", &dst_disp, &e))?;
                 }
+                return Ok(());
+            }
+        })();
+        if let Some(tmp) = &copy_dir {
+            if let Err(e) = remove_tree(tmp, true) {
+                err_act(io, "mv: cannot remove", &tmp.to_string_lossy(), &e);
+                st = 1;
             }
         }
-        let mut staged_empty_dir: Option<PathBuf> = None;
-        if replace_empty_dir {
-            let tmp = unique_sibling_path(&dp, "old");
-            if let Err(e) = fs::rename(&dp, &tmp) {
-                err_act(io, "mv: cannot overwrite", &dst_disp, &e);
+        if let Err(e) = result {
+            if let CopyErr::Msg(msg) = e {
+                crate::applets::err_msg(io, "mv", &msg);
+            }
+            st = 1;
+            continue;
+        }
+        outputs.record(key, &dp, src_idx, backup);
+        if copy_dir.is_some() {
+            if let Err(e) = remove_tree(&sp, true) {
+                err_act(io, "mv: cannot remove", &s, &e);
                 st = 1;
                 continue;
             }
-            staged_empty_dir = Some(tmp);
-            dp_existed = false;
         }
-        let mut remove_src_err: Option<std::io::Error> = None;
-        let r = commit_replace_entry(&sp, &dp).or_else(|e| {
-            // Cross-device fallback ONLY on true EXDEV / ERROR_NOT_SAME_DEVICE errors.
-            if is_cross_device_err(&e) {
-                let mut old_dst_tmp: Option<PathBuf> = None;
-                if dp_existed && fs::symlink_metadata(&dp).is_ok() {
-                    let tmp = unique_sibling_path(&dp, "old");
-                    if fs::rename(&dp, &tmp).is_err() {
-                        return Err(e);
-                    }
-                    old_dst_tmp = Some(tmp);
-                }
-                let cp_opts = CpOpts {
-                    recursive: true, force: true, remove_destination: false, inter: CpInter::Default, upd: CpUpd::All,
-                    preserve_mode: true, preserve_times: true, preserve_links: true, hard_link: false,
-                    verbose: false, deref: CpDeref::Never,
-                    backup: BackupMode::None, backup_suffix: String::new(),
-                };
-                let mut hlinks = Some(HardlinkMap::default());
-                match copy_one(&sp, &dp, &s, &dst_disp, &cp_opts, true, io, &mut hlinks, &[]) {
-                    Ok(()) => {
-                        if let Some(tmp) = old_dst_tmp {
-                            let _ = fs::remove_file(&tmp).or_else(|_| fs::remove_dir(&tmp));
-                        }
-                        if let Err(re) = remove_tree(&sp, true) {
-                            remove_src_err = Some(re);
-                        }
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_file(&dp).or_else(|_| remove_tree(&dp, true));
-                        if let Some(tmp) = old_dst_tmp {
-                            let _ = fs::rename(&tmp, &dp);
-                        }
-                    }
-                }
-            }
-            Err(e)
-        });
-        match r {
-            Ok(()) => {
-                outputs.record(key, &dp, src_idx, backup);
-                if let Some(sb) = staged_backup {
-                    sb.commit();
-                }
-                if let Some(tmp) = staged_empty_dir {
-                    let _ = fs::remove_dir(&tmp);
-                }
-                if let Some(re) = remove_src_err {
-                    err_act(io, "mv: cannot remove", &s, &re);
-                    st = 1;
-                } else if verbose {
-                    io.outf(format_args!("renamed '{}' -> '{}'\n", s, dst_disp));
-                }
-            }
-            Err(e) => {
-                if let Some(tmp) = staged_empty_dir {
-                    let _ = fs::rename(&tmp, &dp);
-                }
-                if let Some(sb) = staged_backup {
-                    sb.rollback();
-                }
-                io.errf(format_args!("mv: cannot move '{}' to '{}': {}\n", s, dst_disp, io_err(&e)));
-                st = 1;
-            }
+        if verbose {
+            io.outf(format_args!("renamed '{}' -> '{}'\n", s, dst_disp));
         }
     }
     st
@@ -2638,11 +2700,15 @@ fn set_path_times(p: &Path, atime: Option<SystemTime>, mtime: Option<SystemTime>
             .access_mode(FILE_WRITE_ATTRIBUTES)
             .custom_flags(flags)
             .open(p)?;
-        let mut ft = fs::FileTimes::new();
-        if let Some(a) = atime { ft = ft.set_accessed(a); }
-        if let Some(m) = mtime { ft = ft.set_modified(m); }
-        file.set_times(ft)
+        touch_handle(&file, atime, mtime)
     }
+}
+
+fn touch_handle(file: &File, atime: Option<SystemTime>, mtime: Option<SystemTime>) -> std::io::Result<()> {
+    let mut ft = fs::FileTimes::new();
+    if let Some(a) = atime { ft = ft.set_accessed(a); }
+    if let Some(m) = mtime { ft = ft.set_modified(m); }
+    file.set_times(ft)
 }
 
 #[inline(never)]
@@ -2813,6 +2879,27 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
     let set_m = only_m || !only_a;
     let mut st = 0;
     for f in files {
+        if f == "-" {
+            if let Some(stdout) = io.get_fd(1) {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE};
+                    // Windows consoles and pipes do not have file timestamps.
+                    if matches!(unsafe { GetFileType(stdout.as_raw_handle()) }, FILE_TYPE_CHAR | FILE_TYPE_PIPE) {
+                        continue;
+                    }
+                }
+                if let Err(e) = touch_handle(stdout, set_a.then_some(target_a), set_m.then_some(target_m)) {
+                    err_act(io, "touch: setting times of", &f, &e);
+                    st = 1;
+                }
+            } else if !no_create {
+                io.err("touch: setting times of '-': Bad file descriptor\n");
+                st = 1;
+            }
+            continue;
+        }
         let p = path::resolve(cwd, &f);
         if no_deref {
             if no_create && fs::symlink_metadata(&p).is_err() {
@@ -2837,6 +2924,66 @@ pub fn touch_with_tz(args: &[String], io: &Io, cwd: &Path, tz: Option<&str>) -> 
 }
 
 // ========================================================================= ln
+
+fn copy_link(src: &Path, dst: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let dir = std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+    #[cfg(not(windows))]
+    let dir = { let _ = meta; false };
+    #[cfg(windows)]
+    if dir && copy_junction(src, dst)? {
+        return Ok(());
+    }
+    make_symlink_inner(&fs::read_link(src)?, dst, dir)
+}
+
+// Junctions can be copied without symlink privileges. Preserve the mount
+// point's exact print and substitute names, including for a dangling link.
+#[cfg(windows)]
+fn copy_junction(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(file: *mut c_void, code: u32, input: *const c_void, input_size: u32,
+            output: *mut c_void, output_size: u32, bytes: *mut u32, overlapped: *mut c_void) -> i32;
+    }
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x900a8;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x900a4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa0000003;
+    let source = OpenOptions::new().access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(src)?;
+    let mut data = vec![0u64; 2048]; // MAXIMUM_REPARSE_DATA_BUFFER_SIZE = 16 KiB
+    let mut bytes = 0;
+    // SAFETY: both calls are synchronous, with live handles, aligned data
+    // and byte counts bounded by the allocation. Only clone mount points.
+    if unsafe { DeviceIoControl(source.as_raw_handle(), FSCTL_GET_REPARSE_POINT, null(), 0,
+        data.as_mut_ptr().cast(), std::mem::size_of_val(&data[..]) as u32, &mut bytes, null_mut()) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if data[0] as u32 != IO_REPARSE_TAG_MOUNT_POINT {
+        return Ok(false);
+    }
+    if !(16..=16384).contains(&bytes) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let target = OpenOptions::new().create_new(true).write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS)
+        .attributes(FILE_ATTRIBUTE_DIRECTORY).open(dst)?;
+    let mut returned = 0;
+    if unsafe { DeviceIoControl(target.as_raw_handle(), FSCTL_SET_REPARSE_POINT, data.as_ptr().cast(),
+        bytes, null_mut(), 0, &mut returned, null_mut()) } == 0
+    {
+        let e = std::io::Error::last_os_error();
+        drop(target);
+        let _ = fs::remove_dir(dst);
+        return Err(e);
+    }
+    Ok(true)
+}
 
 #[cfg(windows)]
 fn normalize_win_symlink_target(target: &Path) -> PathBuf {
@@ -3219,6 +3366,8 @@ struct LsOpts {
     sep: char,
     c_locale: bool,
     long: bool,
+    inode: bool,
+    blocks: bool,
     comma: bool,
     quote: bool,
     escape: bool,
@@ -3359,6 +3508,7 @@ fn format_unix_perms(mode: u32) -> String {
 
 #[derive(Default)]
 struct LsIdCache {
+    ancestors: Vec<(u64, u64)>,
     #[cfg(unix)]
     users: Vec<(u32, String)>,
     #[cfg(unix)]
@@ -3416,11 +3566,56 @@ struct LsEntry {
     is_dir: bool,
     size: u64,
     mtime: SystemTime,
+    stats: LsStats,
+}
+
+#[derive(Default)]
+struct LsStats {
+    inode: u64,
+    links: u64,
+    allocated: u64,
+}
+
+impl LsEntry {
+    fn load_stats(&mut self, opts: LsOpts) {
+        if !(opts.inode || opts.long || opts.blocks) { return; }
+        let Some(m) = &self.meta else { return };
+        let s = &mut self.stats;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            s.inode = m.ino();
+            s.links = m.nlink();
+            s.allocated = m.blocks().saturating_mul(512);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FileStandardInfo, FILE_STANDARD_INFO};
+            s.links = 1;
+            s.allocated = m.len();
+            if !opts.inode && !m.is_file() { return; }
+            let Some(f) = open_for_id(&self.path, opts.deref) else { return };
+            if opts.inode {
+                if let Ok((_, ino, _)) = handle_id(&f) { s.inode = ino; }
+            }
+            if opts.blocks || opts.long {
+                let mut info = FILE_STANDARD_INFO::default();
+                // SAFETY: a live handle and a full, writable FILE_STANDARD_INFO.
+                if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FileStandardInfo,
+                    std::ptr::from_mut(&mut info).cast(), std::mem::size_of_val(&info) as u32) } != 0
+                {
+                    s.links = info.NumberOfLinks as u64;
+                    s.allocated = info.AllocationSize.max(0) as u64;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
 fn ls_needs_full_meta(opts: LsOpts) -> bool {
-    if opts.long || matches!(opts.sort_by, LsSort::Time | LsSort::Size) {
+    if opts.long || opts.inode || opts.blocks || matches!(opts.sort_by, LsSort::Time | LsSort::Size) {
         return true;
     }
     #[cfg(unix)]
@@ -3439,16 +3634,26 @@ fn ls_needs_ft(opts: LsOpts) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn fmt_ls_entry(
     out: &mut String,
-    name: &str,
-    p: &Path,
-    cached_ft: Option<fs::FileType>,
-    cached_meta: Option<&fs::Metadata>,
+    entry: &LsEntry,
     opts: LsOpts,
     time_fmt: Option<&str>,
     tz_env: Option<&str>,
     now_secs: i64,
     ids: &mut LsIdCache,
 ) {
+    let (name, p) = (entry.name.as_str(), entry.path.as_path());
+    let (cached_ft, cached_meta) = (entry.ft, entry.meta.as_ref());
+    if opts.inode {
+        let _ = write!(out, "{} ", entry.stats.inode);
+    }
+    if opts.blocks {
+        let allocated = entry.stats.allocated;
+        if opts.human {
+            let _ = write!(out, "{} ", human_size(allocated));
+        } else {
+            let _ = write!(out, "{} ", allocated.div_ceil(if opts.posix_blocks { 512 } else { 1024 }));
+        }
+    }
     let mut fetched_meta: Option<fs::Metadata> = None;
     let suffix = if opts.classify {
         let ft = cached_meta.map(|m| m.file_type()).or(cached_ft).or_else(|| {
@@ -3554,7 +3759,7 @@ fn fmt_ls_entry(
             "rw-r--r--"
         };
         let id = if opts.numeric_ids { "0" } else { "user" };
-        (s, 1u64, id, id)
+        (s, entry.stats.links, id, id)
     };
     let sz = m.len();
     let (mtime, mtime_ns) = systime_to_epoch(ls_time_of(&m, opts.time_kind));
@@ -3719,6 +3924,19 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
     }
 
     let need_meta = ls_needs_full_meta(opts);
+    // Track only the active chain. Distinct sibling aliases of a directory
+    // are legitimate operands, while following a link to a parent is a loop.
+    if opts.recursive && opts.deref {
+        let Some((dev, ino, _)) = file_id_nlink(p, true) else {
+            io.errf(format_args!("ls: cannot identify directory '{}'\n", disp));
+            return 2;
+        };
+        if ids.ancestors.contains(&(dev, ino)) {
+            io.errf(format_args!("ls: {}: not listing already-listed directory\n", disp));
+            return 2;
+        }
+        ids.ancestors.push((dev, ino));
+    }
     let mut st = 0;
     let mut entries: Vec<LsEntry> = Vec::new();
     if opts.all {
@@ -3726,13 +3944,13 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
         let dot_ft = dot_m.as_ref().map(|x| x.file_type());
         let dot_mt = dot_m.as_ref().map(|x| ls_time_of(x, opts.time_kind)).unwrap_or(UNIX_EPOCH);
         let dot_sz = dot_m.as_ref().map(|x| x.len()).unwrap_or(0);
-        entries.push(LsEntry { name: ".".into(), path: p.to_path_buf(), ft: dot_ft, meta: dot_m, is_dir: true, size: dot_sz, mtime: dot_mt });
+        entries.push(LsEntry { name: ".".into(), path: p.to_path_buf(), ft: dot_ft, meta: dot_m, is_dir: true, size: dot_sz, mtime: dot_mt, stats: LsStats::default() });
         let pp = p.join("..");
         let pdot_m = fs::metadata(&pp).ok();
         let pdot_ft = pdot_m.as_ref().map(|x| x.file_type());
         let pdot_mt = pdot_m.as_ref().map(|x| ls_time_of(x, opts.time_kind)).unwrap_or(UNIX_EPOCH);
         let pdot_sz = pdot_m.as_ref().map(|x| x.len()).unwrap_or(0);
-        entries.push(LsEntry { name: "..".into(), path: pp, ft: pdot_ft, meta: pdot_m, is_dir: true, size: pdot_sz, mtime: pdot_mt });
+        entries.push(LsEntry { name: "..".into(), path: pp, ft: pdot_ft, meta: pdot_m, is_dir: true, size: pdot_sz, mtime: pdot_mt, stats: LsStats::default() });
     }
     for ent in rd.flatten() {
         let name = ent.file_name().into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned());
@@ -3778,14 +3996,14 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
         } else {
             (raw_ft, None)
         };
-        let is_dir = ft.is_some_and(|t| t.is_dir());
+        let is_dir = ft.is_some_and(|t| t.is_dir()) || (opts.group_dirs_first && is_sym && ep.is_dir());
         let size = meta.as_ref().map(|x| x.len()).unwrap_or(0);
         let mtime = if opts.sort_by == LsSort::Time {
             meta.as_ref().map(|x| ls_time_of(x, opts.time_kind)).unwrap_or(UNIX_EPOCH)
         } else {
             UNIX_EPOCH
         };
-        entries.push(LsEntry { name, path: ep, ft, meta, is_dir, size, mtime });
+        entries.push(LsEntry { name, path: ep, ft, meta, is_dir, size, mtime, stats: LsStats::default() });
     }
     sort_ls_entries(&mut entries, opts);
     if show_hdr || opts.recursive {
@@ -3798,52 +4016,38 @@ fn list_dir(disp: &str, p: &Path, opts: LsOpts, time_fmt: Option<&str>, tz_env: 
     } else {
         *first = false;
     }
-    if opts.long {
-        #[cfg(unix)]
-        let total_blocks: u64 = {
-            use std::os::unix::fs::MetadataExt;
-            entries
-                .iter()
-                .map(|e| {
-                    e.meta
-                        .as_ref()
-                        .map(|x| if opts.posix_blocks { x.blocks() } else { (x.blocks() + 1) / 2 })
-                        .unwrap_or(0)
-                })
-                .sum()
-        };
-        #[cfg(not(unix))]
-        let total_blocks: u64 = entries
-            .iter()
-            .map(|e| if opts.posix_blocks { (e.size + 511) / 512 } else { (e.size + 1023) / 1024 })
-            .sum();
+    for e in &mut entries {
+        e.load_stats(opts);
+    }
+    if opts.long || opts.blocks {
+        let allocated = entries.iter().fold(0u64, |n, e| n.saturating_add(e.stats.allocated));
         if opts.human {
-            let block_sz: u64 = if opts.posix_blocks { 512 } else { 1024 };
-            let _ = write!(out, "total {}", human_size(total_blocks.saturating_mul(block_sz)));
+            let _ = write!(out, "total {}", human_size(allocated));
         } else {
-            let _ = write!(out, "total {}", total_blocks);
+            let _ = write!(out, "total {}", allocated.div_ceil(if opts.posix_blocks { 512 } else { 1024 }));
         }
         out.push(opts.sep);
     }
     if opts.comma && !opts.long {
         for (idx, e) in entries.iter().enumerate() {
             if idx > 0 { out.push_str(", "); }
-            fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt, tz_env, now_secs, ids);
+            fmt_ls_entry(out, e, opts, time_fmt, tz_env, now_secs, ids);
         }
         if !entries.is_empty() { out.push(opts.sep); }
     } else {
         for e in &entries {
-            fmt_ls_entry(out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt, tz_env, now_secs, ids);
+            fmt_ls_entry(out, e, opts, time_fmt, tz_env, now_secs, ids);
         }
     }
     if opts.recursive {
         for e in &entries {
-            if e.is_dir && e.name != "." && e.name != ".." {
+            if e.ft.is_some_and(|ft| ft.is_dir()) && e.name != "." && e.name != ".." {
                 let sub_disp = join_disp(disp, &e.name);
                 let r = list_dir(&sub_disp, &e.path, opts, time_fmt, tz_env, ignores, true, first, out, io, now_secs, ids);
                 if r > st { st = r; }
             }
         }
+        if opts.deref { ids.ancestors.pop(); }
     }
     st
 }
@@ -3857,7 +4061,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     let mut opts = LsOpts {
         ignore_backups: false, sep: '\n', c_locale: flags.contains('C'),
         all: false, almost_all: false, long: false, comma: false, quote: false, escape: false,
-        omit_owner: false, omit_group: false,
+        omit_owner: false, omit_group: false, inode: false, blocks: false,
         numeric_ids: false, deref: false, recursive: false, reverse: false,
         sort_by: LsSort::Default, time_kind: 'm', time_style: LsTimeStyle::Locale,
         human: false, dir_only: false,
@@ -3876,7 +4080,9 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
         } else if !done && a.starts_with('-') && a.len() > 1 {
             match a.as_str() {
                 "--all" => opts.all = true,
-                "--almost-all" => opts.almost_all = true,
+                "--almost-all" => { opts.almost_all = true; opts.all = false; }
+                "--inode" => opts.inode = true,
+                "--size" => opts.blocks = true,
                 "--ignore-backups" => opts.ignore_backups = true,
                 "--zero" => {
                     opts.sep = '\0';
@@ -3947,7 +4153,9 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         let c = cs[ci];
                         match c {
                             'a' => opts.all = true,
-                            'A' => opts.almost_all = true,
+                            'A' => { opts.almost_all = true; opts.all = false; }
+                            'i' => opts.inode = true,
+                            's' => opts.blocks = true,
                             'B' => opts.ignore_backups = true,
                             'l' => { opts.long = true; opts.comma = false; }
                             'm' => { opts.comma = true; opts.long = false; }
@@ -3971,7 +4179,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                             'h' => opts.human = true,
                             'd' => opts.dir_only = true,
                             'F' => opts.classify = true,
-                            'p' => opts.slash_dir = true,
+                            'p' => { opts.slash_dir = true; opts.classify = false; }
                             'I' => {
                                 let v: String = if ci + 1 < cs.len() {
                                     cs[ci + 1..].iter().collect()
@@ -3985,7 +4193,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                                 ignore_pats.push(v);
                                 break;
                             }
-                            'C' | 'x' | 'q' | 'i' | 's' | 'H' | 'k' => {
+                            'C' | 'x' | 'q' | 'H' | 'k' => {
                                 io.errf(format_args!("ls: unsupported option '-{}'\n", c));
                                 return 2;
                             }
@@ -4039,6 +4247,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                 is_dir: false,
                 size: 0,
                 mtime: UNIX_EPOCH,
+                stats: LsStats::default(),
             });
             continue;
         }
@@ -4063,10 +4272,12 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                 let ft = Some(m.file_type());
                 let size = m.len();
                 let mtime = ls_time_of(&m, opts.time_kind);
-                let ent = LsEntry { name: t.clone(), path: p, ft, meta: Some(m), is_dir, size, mtime };
+                let grouped = is_dir || (opts.group_dirs_first && m.is_symlink() && p.is_dir());
+                let mut ent = LsEntry { name: t.clone(), path: p, ft, meta: Some(m), is_dir: grouped, size, mtime, stats: LsStats::default() };
                 if is_dir && !opts.dir_only {
                     dirs.push(ent);
                 } else {
+                    ent.load_stats(opts);
                     files.push(ent);
                 }
             }
@@ -4081,13 +4292,13 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     if opts.comma && !opts.long && !files.is_empty() {
         for (idx, e) in files.iter().enumerate() {
             if idx > 0 { out.push_str(", "); }
-            fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
+            fmt_ls_entry(&mut out, e, opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
         }
         out.push(opts.sep);
         first = false;
     } else {
         for e in &files {
-            fmt_ls_entry(&mut out, &e.name, &e.path, e.ft, e.meta.as_ref(), opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
+            fmt_ls_entry(&mut out, e, opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
             first = false;
         }
     }
@@ -4233,6 +4444,9 @@ fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, log
     let trailing_slash = s.ends_with('/') || (cfg!(windows) && s.ends_with('\\'));
     let trailing_dot = ends_with_dot_comp(s);
     let abs = path::resolve_lexical(cwd, s);
+    if path::invalid_prefix(&abs) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
     if no_symlinks {
         return logical_abs_checked(&abs, trailing_slash, trailing_dot, mode, true);
     }
@@ -4242,9 +4456,7 @@ fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, log
     if mode != CanonMode::Missing && (!cfg!(windows) || !s.contains(".."))
         && !trailing_dot
     {
-        if let Ok(c) = fs::canonicalize(&target) {
-            let cs = c.to_string_lossy();
-            let clean = PathBuf::from(cs.strip_prefix(r"\\?\").unwrap_or(&cs));
+        if let Ok(clean) = path::canonicalize_clean(&target) {
             if trailing_slash && !clean.is_dir() {
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
             }
@@ -4340,9 +4552,7 @@ fn realpath_resolve(s: &str, cwd: &Path, mode: CanonMode, no_symlinks: bool, log
             }
         }
     }
-    if let Ok(c) = fs::canonicalize(&resolved) {
-        let cs = c.to_string_lossy();
-        let clean = PathBuf::from(cs.strip_prefix(r"\\?\").unwrap_or(&cs));
+    if let Ok(clean) = path::canonicalize_clean(&resolved) {
         if mode != CanonMode::Missing && need_dir_at_end && !clean.is_dir() {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "Not a directory"));
         }
@@ -4673,6 +4883,10 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         if path::IS_WIN { s.replace('\\', "/") } else { s.to_string() }
     };
     let default_tmp_with_disp = || -> (PathBuf, Option<String>) {
+        #[cfg(windows)]
+        if let Some(dir) = path::temp_override() {
+            return (dir, None);
+        }
         if let Some(v) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
             let vs = v.to_string_lossy().to_string();
             let dir = path::resolve(cwd, &vs);
@@ -4721,7 +4935,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         (Some(t), None) => {
             let t_dec = path::decode_path(&t);
-            if t_dec.contains('/') || (path::IS_WIN && t_dec.contains('\\')) {
+            if t_dec.contains('/') || (path::IS_WIN && t_dec.contains('\\')) || path::drive_relative(&t_dec) {
                 let rel_pfx = if !is_abs_str(&t_dec) {
                     let norm = norm_disp(&t_dec);
                     norm.rsplit_once('/').map(|(d, _)| format!("{}/", d))
@@ -4729,6 +4943,10 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
                     None
                 };
                 let p = path::resolve(cwd, &t);
+                if path::invalid_prefix(&p) {
+                    if !quiet { err_act(io, "mktemp: invalid template", &t, &std::io::ErrorKind::NotFound.into()); }
+                    return 1;
+                }
                 let dir = p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
                 let name = p
                     .file_name()
@@ -4774,6 +4992,10 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
     };
 
+    if path::invalid_prefix(&base_dir) || path::drive_relative(&template) {
+        if !quiet { crate::applets::err_val(io, "mktemp", "invalid template", &template); }
+        return 1;
+    }
     if has_explicit_suffix && !template.ends_with('X') {
         io.errf(format_args!("mktemp: with --suffix, template '{}' must end in X\n", template));
         return 1;
@@ -4827,7 +5049,7 @@ pub fn mktemp(args: &[String], io: &Io, cwd: &Path) -> i32 {
     for _ in 0..256 {
         let rand_part = crate::shell::random_alnum(xlen);
         let fname = format!("{}{}{}", prefix, rand_part, tail);
-        let candidate = base_dir.join(&fname);
+        let candidate = path::win_verbatim_if_trailing(base_dir.join(&fname));
         let disp_out = || match rel_disp_prefix {
             Some(ref pfx) => format!("{}{}", pfx, fname),
             None => path::to_posix(&candidate),
@@ -5218,7 +5440,6 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
     let mut human = DuHuman::None;
     let mut max_depth: Option<usize> = None;
     let mut saw_summarize = false;
-    let mut saw_max_depth = false;
     let mut block_size: u64 = env_bs.and_then(parse_block_size).unwrap_or(1024);
     let mut threshold: Option<(bool, u64)> = None;
     let mut exclude_pats: Vec<String> = Vec::new();
@@ -5230,7 +5451,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
         let a = args[i].as_str();
         if !done && a == "--" { done = true; }
         else if !done && a.starts_with('-') && a.len() > 1 {
-            if a == "--summarize" { max_depth = Some(0); saw_summarize = true; }
+            if a == "--summarize" { saw_summarize = true; }
             else if a == "--all" { all = true; }
             else if a == "--apparent-size" { apparent = true; }
             else if a == "--inodes" { inodes = true; }
@@ -5286,7 +5507,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 }
             } else if let Some(v) = a.strip_prefix("--max-depth=") {
                 match v.parse::<usize>() {
-                    Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
+                    Ok(n) => max_depth = Some(n),
                     Err(_) => {
                         crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                         return 1;
@@ -5297,7 +5518,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 i += 1;
                 let v = args.get(i).map(|s| s.as_str()).unwrap_or("");
                 match v.parse::<usize>() {
-                    Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
+                    Ok(n) => max_depth = Some(n),
                     Err(_) => {
                         crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                         return 1;
@@ -5327,7 +5548,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                 let mut k = 1;
                 while k < bs.len() {
                     match bs[k] {
-                        b's' => { max_depth = Some(0); saw_summarize = true; }
+                        b's' => saw_summarize = true,
                         b'a' => all = true,
                         b'h' => human = DuHuman::Binary,
                         b'k' => { block_size = 1024; human = DuHuman::None; }
@@ -5359,7 +5580,7 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
                         b'd' => {
                             let v = if k + 1 < bs.len() { &a[k + 1..] } else { i += 1; args.get(i).map(|s| s.as_str()).unwrap_or("") };
                             match v.parse::<usize>() {
-                                Ok(n) => { max_depth = Some(n); saw_max_depth = true; }
+                                Ok(n) => max_depth = Some(n),
                                 Err(_) => {
                                     crate::applets::err_val(io, "du", "invalid maximum depth", &(v));
                                     return 1;
@@ -5398,7 +5619,9 @@ pub fn du_with_block_env(args: &[String], io: &Io, cwd: &Path, env_bs: Option<&s
         io.err("du: cannot both summarize and show all entries\n");
         return 1;
     }
-    if saw_summarize && saw_max_depth {
+    if saw_summarize && max_depth.is_none() {
+        max_depth = Some(0);
+    } else if saw_summarize {
         if max_depth == Some(0) {
             io.err("du: warning: summarizing is the same as using --max-depth=0\n");
         } else {

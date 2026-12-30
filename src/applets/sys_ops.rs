@@ -74,21 +74,26 @@ fn last_weekday_of_month(y: i64, m: u32, wd_sun0: u32) -> i64 {
 #[derive(Clone, Copy)]
 enum DstRule {
     None,
-    Us, // 2nd Sun Mar 02:00 local std -> 1st Sun Nov 02:00 local dst
+    Us, // 02:00 local time; dates changed in 2007
     Eu, // last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC
     Au, // 1st Sun Oct 02:00 local std -> 1st Sun Apr 03:00 local dst
     Nz, // last Sun Sep 02:00 local std -> 1st Sun Apr 03:00 local dst
+}
+
+fn us_dst_at(t: i64, year: i64, std_off: i64, dst_off: i64) -> bool {
+    let (start, end) = if (1987..=2006).contains(&year) {
+        (nth_weekday_of_month(year, 4, 1, 0), last_weekday_of_month(year, 10, 0))
+    } else {
+        (nth_weekday_of_month(year, 3, 2, 0), nth_weekday_of_month(year, 11, 1, 0))
+    };
+    t >= start * 86400 + 7200 - std_off && t < end * 86400 + 7200 - dst_off
 }
 
 fn is_dst_at(unix_secs: i64, std_off: i64, rule: DstRule) -> bool {
     let (y, _, _) = civil_from_days((unix_secs + std_off).div_euclid(86400));
     match rule {
         DstRule::None => false,
-        DstRule::Us => {
-            let start = nth_weekday_of_month(y, 3, 2, 0) * 86400 + 2 * 3600 - std_off;
-            let end = nth_weekday_of_month(y, 11, 1, 0) * 86400 + 2 * 3600 - (std_off + 3600);
-            unix_secs >= start && unix_secs < end
-        }
+        DstRule::Us => us_dst_at(unix_secs, y, std_off, std_off + 3600),
         DstRule::Eu => {
             let start = last_weekday_of_month(y, 3, 0) * 86400 + 3600;
             let end = last_weekday_of_month(y, 10, 0) * 86400 + 3600;
@@ -277,54 +282,87 @@ fn lookup_iana_builtin(name: &str, unix_secs: i64) -> Option<(i64, String)> {
     None
 }
 
-/// Parse POSIX TZ format: STD[+/-]HH[:MM[:SS]][DST...] (POSIX sign is WEST of UTC).
-fn parse_posix_tz(t: &str, unix_secs: i64) -> Option<(i64, String)> {
-    let bytes = t.as_bytes();
-    let (name, rest) = if bytes.first() == Some(&b'<') {
-        let end = t.find('>')?;
-        (&t[1..end], &t[end + 1..])
-    } else {
-        let mut i = 0;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        if i == 0 || i == bytes.len() {
+// POSIX TZ clock values allow signs, minutes, and seconds. Transition
+// times may extend into the preceding or following week.
+fn tz_clock(s: &mut &str, max_hour: i64) -> Option<i64> {
+    fn number(s: &mut &str) -> Option<i64> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        let v = s[..n].parse().ok()?;
+        *s = &s[n..];
+        Some(v)
+    }
+    let sign = if s.starts_with('-') { -1 } else { 1 };
+    if s.starts_with(['+', '-']) { *s = &s[1..]; }
+    let hour = number(s)?;
+    if hour > max_hour { return None; }
+    let mut secs = hour * 3600;
+    for factor in [60, 1] {
+        let Some(t) = s.strip_prefix(':') else { break; };
+        *s = t;
+        let v = number(s)?;
+        if v > 59 { return None; }
+        secs += v * factor;
+    }
+    Some(sign * secs)
+}
+
+fn tz_transition(spec: &str, y: i64, before: i64) -> Option<i64> {
+    let (rule, secs) = if let Some((rule, mut time)) = spec.split_once('/') {
+        let secs = tz_clock(&mut time, 167)?;
+        if !time.is_empty() { return None; }
+        (rule, secs)
+    } else { (spec, 7200) };
+    let day = if let Some(mwd) = rule.strip_prefix('M') {
+        let mut p = mwd.split('.');
+        let m = p.next()?.parse::<u32>().ok()?;
+        let week = p.next()?.parse::<u32>().ok()?;
+        let wd = p.next()?.parse::<u32>().ok()?;
+        if p.next().is_some() || !(1..=12).contains(&m) || !(1..=5).contains(&week) || wd > 6 {
             return None;
         }
-        (&t[..i], &t[i..])
-    };
-    let (sign, num_start) = if let Some(r) = rest.strip_prefix('+') {
-        (-1i64, r)
-    } else if let Some(r) = rest.strip_prefix('-') {
-        (1i64, r)
+        if week == 5 { last_weekday_of_month(y, m, wd) } else { nth_weekday_of_month(y, m, week, wd) }
     } else {
-        (-1i64, rest)
+        // J1..J365 skips Feb 29. The zero-based 0..365 form counts it.
+        let julian = rule.starts_with('J');
+        let n = rule.strip_prefix('J').unwrap_or(rule).parse::<u32>().ok()?;
+        if n > 365 || (julian && n == 0) { return None; }
+        days_from_civil(y, 1, 1) + n as i64 - i64::from(julian)
+            + i64::from(julian && n >= 60 && is_leap(y))
     };
-    let nb = num_start.as_bytes();
-    let mut k = 0;
-    while k < nb.len() && (nb[k].is_ascii_digit() || nb[k] == b':') {
-        k += 1;
+    day.checked_mul(86400)?.checked_add(secs - before)
+}
+
+/// Parse STDoffset[DST[offset][,start[/time],end[/time]]]. POSIX offsets
+/// are west of UTC, while resolve_tz_at returns seconds east of UTC.
+fn parse_posix_tz(t: &str, unix_secs: i64) -> Option<(i64, String)> {
+    fn name(t: &str) -> Option<(&str, &str)> {
+        let (abbr, rest) = if let Some(t) = t.strip_prefix('<') {
+            t.split_once('>')?
+        } else {
+            t.split_at(t.bytes().take_while(u8::is_ascii_alphabetic).count())
+        };
+        (!abbr.is_empty()).then_some((abbr, rest))
     }
-    if k == 0 {
-        return None;
-    }
-    let mut parts = num_start[..k].split(':');
-    let h = parts.next()?.parse::<i64>().ok()?;
-    let m = parts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
-    let s = parts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
-    let std_off = sign * (h * 3600 + m * 60 + s);
-    let tail = &num_start[k..];
-    if !tail.is_empty() && tail.as_bytes()[0].is_ascii_alphabetic() {
-        let mut d_end = 0;
-        while d_end < tail.len() && tail.as_bytes()[d_end].is_ascii_alphabetic() {
-            d_end += 1;
-        }
-        let dst_name = &tail[..d_end];
-        if is_dst_at(unix_secs, std_off, DstRule::Us) {
-            return Some((std_off + 3600, dst_name.to_string()));
-        }
-    }
-    Some((std_off, name.to_string()))
+    let (std_name, mut rest) = name(t)?;
+    let std_off = -tz_clock(&mut rest, 24)?;
+    if rest.is_empty() { return Some((std_off, std_name.into())); }
+    let (dst_name, mut rest) = name(rest)?;
+    let dst_off = if rest.is_empty() || rest.starts_with(',') {
+        std_off + 3600
+    } else {
+        -tz_clock(&mut rest, 24)?
+    };
+    let year = civil_from_days(unix_secs.saturating_add(std_off).div_euclid(86400)).0;
+    let dst = if rest.is_empty() {
+        us_dst_at(unix_secs, year, std_off, dst_off)
+    } else {
+        let (a, b) = rest.strip_prefix(',')?.split_once(',')?;
+        let start = tz_transition(a, year, std_off)?;
+        let end = tz_transition(b, year, dst_off)?;
+        if start <= end { unix_secs >= start && unix_secs < end }
+        else { unix_secs >= start || unix_secs < end }
+    };
+    Some(if dst { (dst_off, dst_name.into()) } else { (std_off, std_name.into()) })
 }
 
 /// Resolve TZ offset in seconds east of UTC, plus zone name, at `unix_secs`.
@@ -784,7 +822,7 @@ fn parse_time_toks(toks: &[String], idx: usize) -> Option<(i64, i64, i64, u32, O
 
 /// Parse HH:MM[:SS][.frac][Z|±HH[:]MM] -> (h, min, sec, ns, explicit_tz_off)
 fn parse_time_tok(tok: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
-    if !tok.contains(':') {
+    if !tok.contains(':') || !tok.as_bytes()[0].is_ascii_digit() {
         return None;
     }
     let mut t = tok;
@@ -793,17 +831,8 @@ fn parse_time_tok(tok: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
         explicit_off = Some(0);
         t = r;
     } else if let Some(idx) = t.rfind(['+', '-']) {
-        if idx >= 4 {
-            let tz_s = &t[idx..];
-            let sign = if tz_s.starts_with('+') { 1i64 } else { -1 };
-            let z = tz_s[1..].replace(':', "");
-            if z.len() >= 2 && z.bytes().all(|b| b.is_ascii_digit()) {
-                let zh = z[..2].parse::<i64>().ok()?;
-                let zm = if z.len() >= 4 { z[2..4].parse::<i64>().ok()? } else { 0 };
-                explicit_off = Some(sign * (zh * 3600 + zm * 60));
-                t = &t[..idx];
-            }
-        }
+        explicit_off = Some(parse_tz_offset_tok(&t[idx..])?);
+        t = &t[..idx];
     }
     let tparts: Vec<&str> = t.split(':').collect();
     if !(tparts.len() == 2 || tparts.len() == 3) {
@@ -814,7 +843,7 @@ fn parse_time_tok(tok: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
     let mut sec: i64 = 0;
     let mut ns: u32 = 0;
     if tparts.len() == 3 {
-        if let Some((ss, fs)) = tparts[2].split_once('.') {
+        if let Some((ss, fs)) = tparts[2].split_once(['.', ',']) {
             sec = ss.parse().ok()?;
             if !fs.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -865,33 +894,47 @@ fn parse_tz_offset_tok(tok: &str) -> Option<i64> {
         .filter(|r| r.starts_with('+') || r.starts_with('-'))
         .unwrap_or(tok);
     let b = off_tok.as_bytes();
-    if b.len() >= 3 && (b[0] == b'+' || b[0] == b'-') {
+    if b.len() >= 2 && (b[0] == b'+' || b[0] == b'-') {
         let sign = if b[0] == b'+' { 1i64 } else { -1 };
-        let z = off_tok[1..].replace(':', "");
-        if (z.len() == 2 || z.len() == 4) && z.bytes().all(|c| c.is_ascii_digit()) {
-            let zh = z[..2].parse::<i64>().ok()?;
-            let zm = if z.len() == 4 { z[2..4].parse::<i64>().ok()? } else { 0 };
-            if zh <= 23 && zm <= 59 {
-                return Some(sign * (zh * 3600 + zm * 60));
-            }
+        let z = &off_tok[1..];
+        let (h, m) = if let Some((h, m)) = z.split_once(':') {
+            (h, m)
+        } else if z.len() <= 2 {
+            (z, "00")
+        } else if z.len() <= 4 && z.is_ascii() {
+            z.split_at(z.len() - 2)
+        } else {
+            return None;
+        };
+        if h.len() > 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let zh = h.parse::<i64>().ok()?;
+        let zm = m.parse::<i64>().ok()?;
+        if zh <= 23 && zm <= 59 {
+            return Some(sign * (zh * 3600 + zm * 60));
         }
     }
     None
 }
 
-/// Tokenize date spec by whitespace, splitting ONLY a leading ISO `YYYY-MM-DD[Tt]HH:...` at `T`/`t`.
+/// Split ISO date/time and attached quantities wherever they occur.
 fn tokenize_date_spec(spec: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for (idx, raw) in spec.split_whitespace().enumerate() {
-        if idx == 0 {
-            if let Some(tpos) = raw.find(['T', 't']) {
-                let left = &raw[..tpos];
-                let right = &raw[tpos + 1..];
-                if parse_iso_date_tok(left).is_some() && !right.is_empty() && right.as_bytes()[0].is_ascii_digit() {
-                    out.push(left.to_string());
-                    out.push(right.to_string());
-                    continue;
-                }
+    for raw in spec.split_whitespace() {
+        if let Some((left, right)) = raw.split_once(['T', 't']) {
+            if right.as_bytes().first().is_some_and(u8::is_ascii_digit) && parse_iso_date_tok(left).is_some() {
+                out.push(left.to_string());
+                out.push(right.to_string());
+                continue;
+            }
+        }
+        if let Some(i) = raw.find(|c: char| c.is_ascii_alphabetic()) {
+            let (n, unit) = raw.split_at(i);
+            if !n.is_empty() && is_rel_unit(unit) && decimal_seconds(n).is_some() {
+                out.push(n.to_string());
+                out.push(unit.to_string());
+                continue;
             }
         }
         out.push(raw.to_string());
@@ -902,7 +945,7 @@ fn tokenize_date_spec(spec: &str) -> Vec<String> {
 // Normalize the fraction to 0..1e9, including negative instants.
 fn decimal_seconds(token: &str) -> Option<(i64, u32)> {
     let Some((whole, frac)) = token.split_once(['.', ',']) else { return Some((token.parse().ok()?, 0)); };
-    let sec: i64 = if whole == "-" { 0 } else { whole.parse().ok()? };
+    let sec: i64 = whole.parse().ok()?;
     if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let mut ns = 0;
     for n in 0..9 {
@@ -925,6 +968,16 @@ pub(crate) fn parse_date_with_tz(spec: &str, tz_fixed: Option<i64>, tz_env: Opti
 
 #[inline(never)]
 pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Option<&str>, utc: bool, base: Option<(i64, u32)>) -> Result<(i64, u32), String> {
+    let bad_date = || format!("invalid date '{}'", spec);
+    let s = spec.trim();
+    // An inline TZ selects the input clock only. Output still uses the
+    // caller's zone (including date -u).
+    let (s, tz_fixed, tz_env, utc) = if let Some(rest) = s.strip_prefix("TZ=\"") {
+        let (zone, rest) = rest.split_once('"').ok_or_else(bad_date)?;
+        (rest.trim_start(), None, Some(zone), false)
+    } else {
+        (s, tz_fixed, tz_env, utc)
+    };
     let resolve_off = |t: i64| -> i64 {
         match tz_fixed {
             Some(off) => off,
@@ -940,7 +993,6 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     };
     let init_off = resolve_off(now_s);
 
-    let s = spec.trim();
     if s.is_empty() {
         let local_days = (now_s + init_off).div_euclid(86400);
         let wall = local_days * 86400;
@@ -949,7 +1001,6 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
         return Ok((wall - off, 0));
     }
 
-    let bad_date = || format!("invalid date '{}'", spec);
     if let Some(rest) = s.strip_prefix('@') {
         return decimal_seconds(rest).ok_or_else(bad_date);
     }
@@ -1158,6 +1209,19 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let sign = if ago { -sign } else { sign };
             consumed += usize::from(ago);
             let token = &toks[num_idx];
+            // A separate sign and integer immediately after a clock are a
+            // zone offset followed by one unit. Date-only "+ 1 week" and
+            // attached "-15 minutes" keep their relative meaning.
+            if num_idx != idx && explicit_off.is_none() && has_base_time && idx > 0
+                && token.bytes().all(|b| b.is_ascii_digit()) && parse_time_tok(&toks[idx - 1]).is_some()
+            {
+                explicit_off = Some(parse_tz_offset_tok(&format!("{}{}", low, token)).ok_or_else(bad_date)?);
+                if !apply_unit(if ago { -1 } else { 1 }, unit, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
+                    return Err(bad_date());
+                }
+                idx = consumed;
+                continue;
+            }
             if matches!(unit.to_ascii_lowercase().as_str(), "sec" | "secs" | "second" | "seconds") {
                 let (whole, frac) = decimal_seconds(token).ok_or_else(bad_date)?;
                 let nanos = i64::from(ns) + sign * i64::from(frac);
@@ -1296,23 +1360,6 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             }
             i += 1;
         }
-        let push_case = |out: &mut String, s: &str, up: bool, sw: bool| {
-            if up {
-                out.push_str(&s.to_ascii_uppercase());
-            } else if sw {
-                for ch in s.chars() {
-                    if ch.is_ascii_uppercase() {
-                        out.push(ch.to_ascii_lowercase());
-                    } else if ch.is_ascii_lowercase() {
-                        out.push(ch.to_ascii_uppercase());
-                    } else {
-                        out.push(ch);
-                    }
-                }
-            } else {
-                out.push_str(s);
-            }
-        };
         let mut explicit_width: Option<usize> = None;
         if i < cs.len() && cs[i].is_ascii_digit() {
             let mut w = 0usize;
@@ -1322,12 +1369,14 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             }
             explicit_width = Some(w.min(1024));
         }
+        if matches!(cs.get(i), Some('E' | 'O')) { i += 1; }
         if i >= cs.len() {
             for &ch in &cs[spec_start..] {
                 out.push(ch);
             }
             break;
         }
+        let field_start = out.len();
         match cs[i] {
             '%' => out.push('%'),
             'n' => out.push('\n'),
@@ -1365,15 +1414,15 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 }
             }
             's' => push_date_num(&mut out, unix_secs, 1, explicit_width, pad, if explicit_width.is_some() || pad.is_some() { '0' } else { '-' }),
-            'p' => push_case(&mut out, if hour < 12 { "AM" } else { "PM" }, upper, swap_case),
-            'P' => push_case(&mut out, if hour < 12 { "am" } else { "pm" }, upper, swap_case),
-            'a' => push_case(&mut out, DAYS_SHORT[wday as usize], upper, swap_case),
-            'A' => push_case(&mut out, DAYS_LONG[wday as usize], upper, swap_case),
-            'b' | 'h' => push_case(&mut out, MON_SHORT[(m - 1) as usize], upper, swap_case),
-            'B' => push_case(&mut out, MON_LONG[(m - 1) as usize], upper, swap_case),
+            'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            'P' => out.push_str(if hour < 12 { "am" } else { "pm" }),
+            'a' => out.push_str(DAYS_SHORT[wday as usize]),
+            'A' => out.push_str(DAYS_LONG[wday as usize]),
+            'b' | 'h' => out.push_str(MON_SHORT[(m - 1) as usize]),
+            'B' => out.push_str(MON_LONG[(m - 1) as usize]),
             'q' => push_date_num(&mut out, ((m - 1) / 3 + 1) as i64, 1, explicit_width, pad, '0'),
-            'w' => push_date_num(&mut out, wday as i64, 1, None, Some('-'), '0'),
-            'u' => push_date_num(&mut out, (if wday == 0 { 7 } else { wday }) as i64, 1, None, Some('-'), '0'),
+            'w' => push_date_num(&mut out, wday as i64, 1, explicit_width, pad, '0'),
+            'u' => push_date_num(&mut out, (if wday == 0 { 7 } else { wday }) as i64, 1, explicit_width, pad, '0'),
             'j' => push_date_num(&mut out, doy as i64, 3, explicit_width, pad, '0'),
             'F' => { use std::fmt::Write; let _ = write!(out, "{:04}-{:02}-{:02}", y, m, d); }
             'T' => { use std::fmt::Write; let _ = write!(out, "{:02}:{:02}:{:02}", hour, min, sec); }
@@ -1422,7 +1471,7 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                 let a = off.unsigned_abs();
                 let _ = write!(out, "{}{:02}{:02}", sign, a / 3600, (a % 3600) / 60);
             }
-            'Z' => push_case(&mut out, tz_name, upper, swap_case),
+            'Z' => out.push_str(tz_name),
             'c' => {
                 use std::fmt::Write;
                 let _ = write!(
@@ -1447,6 +1496,12 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                     out.push(ch);
                 }
             }
+        }
+        match cs[i] {
+            'p' | 'Z' if swap_case => out[field_start..].make_ascii_lowercase(),
+            'a' | 'A' | 'b' | 'B' | 'h' if swap_case || upper => out[field_start..].make_ascii_uppercase(),
+            'c' | 'Z' if upper => out[field_start..].make_ascii_uppercase(),
+            _ => {}
         }
         i += 1;
     }
@@ -1956,6 +2011,7 @@ struct EnvSpec {
 
 /// Split a GNU `env -S` / `--split-string` argument into separate arguments.
 fn split_env_string(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
+    let assignment = |s: &str| s.split_once('=').is_some_and(|(name, _)| crate::parser::is_name(name));
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
@@ -1978,12 +2034,16 @@ fn split_env_string(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<
             }
             continue;
         }
-        if !dq && ch.is_ascii_whitespace() {
+        // Keep the existing flash-sh extension for leading NAME=value
+        // assignments. After the command, unquoted \_ always separates args.
+        let split_space = ch == '\\' && cs.get(i + 1) == Some(&'_')
+            && !(assignment(&cur) && out.iter().all(|s| assignment(s)));
+        if !dq && (ch.is_ascii_whitespace() || split_space) {
             if in_word {
                 out.push(std::mem::take(&mut cur));
                 in_word = false;
             }
-            i += 1;
+            i += if ch == '\\' { 2 } else { 1 };
             continue;
         }
         if !dq && !in_word && ch == '#' {
@@ -2322,10 +2382,12 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         Err(c) => return c,
     };
     let base = if spec.ignore { Vec::new() } else { std::env::vars().collect() };
-    let env_list = build_env_list(base, &spec.unsets, spec.sets);
+    let mut env_list = build_env_list(base, &spec.unsets, spec.sets);
     if spec.cmd_args.is_empty() {
         return emit_env_list(env_list, spec.nul, io);
     }
+    // CreateProcessW rejects an empty key. Keep it for plain env output.
+    if path::IS_WIN { env_list.retain(|(k, _)| !k.is_empty()); }
     let prog = &spec.cmd_args[0];
     let rest = &spec.cmd_args[1..];
     let cwd = if let Some(ref d) = spec.chdir {
@@ -2555,24 +2617,50 @@ pub fn uname(args: &[String], io: &Io) -> i32 {
     if io.out(&out) { 0 } else { 141 }
 }
 
+#[cfg(windows)]
+fn account_name() -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetUserNameW(buf: *mut u16, len: *mut u32) -> i32;
+    }
+    let mut buf = [0u16; 257]; // UNLEN plus the terminating NUL
+    let mut len = buf.len() as u32;
+    if unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) } == 0 || len <= 1 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize - 1]))
+}
+
+#[cfg(unix)]
+fn account_name() -> Option<String> {
+    // Copy libc's shared passwd entry before another whoami can replace it.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let name = libc::getpwuid(libc::geteuid()).as_ref()?.pw_name;
+        if name.is_null() { return None; }
+        Some(std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned())
+    }
+}
+
 #[inline(never)]
 pub fn whoami(args: &[String], io: &Io) -> i32 {
-    if let Some(a) = args.first() {
-        if a == "--help" {
+    let end = args.first().is_some_and(|a| a == "--");
+    if let Some(a) = args.get(usize::from(end)) {
+        if !end && a == "--help" {
             io.out("Usage: whoami\n");
             return 0;
         }
-        if a == "--version" {
+        if !end && a == "--version" {
             io.out("whoami (flash-sh)\n");
             return 0;
         }
         crate::applets::err_extra(io, "whoami", &(a));
         return 1;
     }
-    let u = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "user".into());
+    let u = account_name()
+        .or_else(|| ["USERNAME", "USER", "LOGNAME"].iter().find_map(|k| std::env::var(k).ok()))
+        .unwrap_or_else(|| "user".into());
     if io.outf(format_args!("{}\n", u)) { 0 } else { 141 }
 }
 

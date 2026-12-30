@@ -208,7 +208,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                 killed_with_sig9 = true;
             }
             crate::proc::signal(&child, sig);
-            kill_deadline = kill_after.and_then(|k| crate::proc::safe_duration(k).and_then(|d| now.checked_add(d)));
+            kill_deadline = kill_after.filter(|&k| k > 0.0).and_then(|k| crate::proc::safe_duration(k).and_then(|d| now.checked_add(d)));
         }
         if let Some(kd) = kill_deadline {
             if now >= kd {

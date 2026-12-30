@@ -45,6 +45,12 @@ fn ext_close(chars: &[(char, bool)], open: usize) -> Option<usize> {
         if !q {
             match c {
                 '\\' => i += 1,
+                '[' => {
+                    if let Some((_, next)) = parse_class(chars, i) {
+                        i = next;
+                        continue;
+                    }
+                }
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
@@ -191,10 +197,19 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
 }
 
 fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: bool) -> bool {
-    let cl = if nocase { c.to_ascii_lowercase() } else { c };
-    let cu = if nocase { c.to_ascii_uppercase() } else { c };
+    let (cl, cu) = if !nocase {
+        (c, c)
+    } else if c.is_ascii() || c_locale {
+        (c.to_ascii_lowercase(), c.to_ascii_uppercase())
+    } else {
+        (c.to_lowercase().next().unwrap(), c.to_uppercase().next().unwrap())
+    };
     let m = items.iter().any(|it| match it {
-        ClassItem::Ch(x) => *x == c || (nocase && (*x == cl || *x == cu)),
+        ClassItem::Ch(x) => *x == c || (nocase && if c_locale || (x.is_ascii() && c.is_ascii()) {
+            *x == cl || *x == cu
+        } else {
+            x.to_lowercase().eq(c.to_lowercase())
+        }),
         ClassItem::Range(a, b) => (*a <= c && c <= *b) || (nocase && ((*a <= cl && cl <= *b) || (*a <= cu && cu <= *b))),
         ClassItem::Named(n) => {
             let named = |ch: char| match n.as_str() {
@@ -584,6 +599,19 @@ mod tests {
         assert!(compile_str("a*b*c").matches("aXXbYYc"));
         let q = compile(&[('*', true)]);
         assert!(q.matches("*") && !q.matches("x"));
+    }
+    #[test]
+    fn extglob_classes() {
+        for pat in ["@([)]|x)", "@([])]|x)", "@([!]]|x)", "@([^]]|x)"] {
+            assert!(compile_str(pat).matches(")"), "{pat}");
+        }
+        assert!(!compile_str("!([)])").matches(")"));
+        assert!(compile_str("!([)])").matches("x"));
+        for (pat, text) in [("[σ]*", "Σigma"), ("[д]*", "Дом"), ("*[É]*", "café"), ("[а-я]", "Д")] {
+            let mut p = compile_str(pat);
+            p.nocase = true;
+            assert!(p.matches(text));
+        }
     }
     #[test]
     fn prefix_suffix() {

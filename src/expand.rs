@@ -505,7 +505,7 @@ impl Shell {
             self.jobs.remember(sub.bashpid, st);
         } else {
             drop(f);
-            crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.clone(), io.clone());
+            crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.subshell_clone(), io.clone());
         }
         Ok(path::to_posix(&file))
     }
@@ -619,8 +619,16 @@ impl Shell {
         let is_builtin_fast = matches!(cmd, "echo" | "printf" | "basename" | "dirname" | "pwd" | "cat");
         let is_small_applet = matches!(
             cmd,
-            "wc" | "md5sum" | "sha256sum" | "readlink" | "realpath" | "uname" | "whoami" | "nproc" | "date" | "expr"
+            "wc" | "md5sum" | "sha256sum" | "uname" | "whoami" | "nproc" | "date" | "expr"
         );
+        if matches!(cmd, "echo" | "printf" | "pwd") && !self.is_builtin_enabled(cmd) {
+            return Ok(None);
+        }
+        if matches!(cmd, "cat" | "basename" | "dirname")
+            && (!crate::fast::enabled() || !matches!(self.resolve_command(cmd), crate::shell::Resolved::Applet))
+        {
+            return Ok(None);
+        }
         if !is_builtin_fast && !is_small_applet {
             return Ok(None);
         }
@@ -646,9 +654,18 @@ impl Shell {
                 }
             }
             let args = self.expand_words(&sc.words[1..], io)?;
-            if args.iter().any(|a| a.starts_with("/dev/"))
-                || (cmd == "wc" && args.iter().any(|a| a.starts_with("--files0-from")))
-                || (cmd == "expr" && args.iter().map(|a| a.len()).sum::<usize>() > 2048)
+            // The single-thread capture below cannot drain its pipe while writing.
+            // Check *expanded* operands. File lists, format strings and resolved
+            // paths with unbounded output use the normal concurrent reader.
+            if args.len() > 8 || args.iter().map(String::len).sum::<usize>() > 1024
+                || args.iter().any(|a| a.starts_with("/dev/"))
+                || !match cmd {
+                    "md5sum" | "sha256sum" => args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-" | "-b" | "-t")),
+                    "wc" => args.iter().all(|a| !a.starts_with("--files")),
+                    "date" => args.is_empty() || matches!(args.as_slice(), [f] if matches!(f.as_str(), "+%s" | "+%F" | "+%T")),
+                    "uname" | "nproc" | "whoami" | "expr" => true,
+                    _ => false,
+                }
             {
                 return Ok(None);
             }
@@ -735,25 +752,8 @@ impl Shell {
             }
             "basename" => {
                 if (args.len() == 1 || args.len() == 2) && !(args[0].starts_with('-') && args[0].len() > 1) {
-                    let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
-                    let b = if norm.is_empty() {
-                        String::new()
-                    } else {
-                        let t = norm.trim_end_matches('/');
-                        if t.is_empty() {
-                            "/".to_string()
-                        } else {
-                            t.rsplit('/').next().unwrap_or(t).to_string()
-                        }
-                    };
-                    let mut raw_b = crate::shell::decode_raw_bytes(&b).into_owned();
-                    if let Some(suf) = args.get(1) {
-                        let raw_suf = crate::shell::decode_raw_bytes(suf);
-                        if !raw_suf.is_empty() && raw_b.len() > raw_suf.len() && raw_b.ends_with(raw_suf.as_ref()) {
-                            raw_b.truncate(raw_b.len() - raw_suf.len());
-                        }
-                    }
-                    raw_b.push(b'\n');
+                    let suffix = args.get(1).map(|s| crate::shell::decode_raw_bytes(s));
+                    let raw_b = crate::applets::text::basename_bytes(&args[0], suffix.as_deref());
                     Ok(Some(self.finish_subst(raw_b, 0, io)))
                 } else {
                     Ok(None)
@@ -761,10 +761,7 @@ impl Shell {
             }
             "dirname" => {
                 if args.len() == 1 && !(args[0].starts_with('-') && args[0].len() > 1) {
-                    let norm = if path::IS_WIN { args[0].replace('\\', "/") } else { args[0].clone() };
-                    let out = crate::fast::dirname_of(&norm);
-                    let mut raw_out = crate::shell::decode_raw_bytes(&out).into_owned();
-                    raw_out.push(b'\n');
+                    let raw_out = crate::applets::text::dirname_bytes(&args[0]);
                     Ok(Some(self.finish_subst(raw_out, 0, io)))
                 } else {
                     Ok(None)
@@ -821,7 +818,7 @@ impl Shell {
             [WordPart::Lit(s)] | [WordPart::SQ(s)] => s.as_str(),
             _ => return Ok(None),
         };
-        if !matches!(cmd0, "echo" | "printf") {
+        if !matches!(cmd0, "echo" | "printf") || !self.is_builtin_enabled(cmd0) {
             return Ok(None);
         }
         if !self.funcs.is_empty() && self.funcs.contains_key(cmd0) {
@@ -898,8 +895,8 @@ impl Shell {
         let stdin_only_bounded = if matches!(cmd1, "md5sum" | "sha256sum") {
             args1.is_empty() || args1.iter().all(|a| a == "-" || a == "-b" || a == "-t")
         } else {
-            args1.iter().all(|a| a.starts_with('-') || a.bytes().all(|b| b.is_ascii_digit()))
-                && !args1.iter().any(|a| a == "-f" || a.starts_with("--files"))
+            // Even an all-digit operand may name an arbitrarily large file.
+            args1.iter().all(|a| matches!(a.as_str(), "-" | "-r" | "-u" | "-n" | "-c" | "-d" | "-f" | "-i" | "-z"))
         };
         if !stdin_only_bounded {
             return Ok(None);
@@ -1117,7 +1114,7 @@ impl Shell {
                         }
                     }
                 }
-                names.retain(|n| self.lookup(n).map_or(false, |v| !v.unset));
+                names.retain(|n| self.lookup_raw(n).is_some_and(|v| !v.unset));
                 crate::applets::sort_strs(&mut names);
                 self.emit_list(names, u8::from(*star), dq, acc);
                 return Ok(());
@@ -1597,7 +1594,9 @@ impl Shell {
         };
         match inner {
             "" => return Ok(Err(TargetErr::Invalid)),
-            "@" | "*" => return Ok(Ok(ElemTarget::All)),
+            "@" | "*" if !matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) => {
+                return Ok(Ok(ElemTarget::All));
+            }
             _ => {}
         }
         let w = match crate::parser::parse_subscript(inner) {
@@ -1953,7 +1952,7 @@ impl Shell {
                     let mut lpat = pattern::compile_ext(&lpat_chars, self.opts.extglob());
                     lpat.nocase = self.opts.nocasematch;
                     let rep = self.expand_tagged(rw, true, io)?;
-                    let expand_amp = rep.iter().any(|&(c, q)| !q && c == '&')
+                    let expand_amp = rep.iter().any(|&(c, q)| !q && matches!(c, '&' | '\\'))
                         && !self.opts.misc_shopt.iter().any(|x| x == "patsub_replacement");
                     let lrep = tagged_to_latin1_bytes(&rep);
                     let res = replace_pattern(&shell_str_to_latin1(&s), &lpat, pat_empty, &lrep, *mode, expand_amp);
@@ -2099,7 +2098,7 @@ impl Shell {
                 let mut pat = pattern::compile_ext(&pat_chars, self.opts.extglob());
                 pat.nocase = self.opts.nocasematch;
                 let rep = self.expand_tagged(rw, true, io)?;
-                let expand_amp = rep.iter().any(|&(c, q)| !q && c == '&')
+                let expand_amp = rep.iter().any(|&(c, q)| !q && matches!(c, '&' | '\\'))
                     && !self.opts.misc_shopt.iter().any(|x| x == "patsub_replacement");
                 replace_pattern(&s, &pat, pat_empty, &rep, *mode, expand_amp)
             }
@@ -2333,8 +2332,10 @@ impl Shell {
                     let mut np = pattern::compile_ext(&nc, extglob);
                     np.nocase = self.opts.nocaseglob;
                     np.c_locale = c_locale;
-                    let dot_ok_next = nc.first().map_or(false, |x| x.0 == '.') || self.opts.dotglob;
-                    Some((np, dot_ok_next))
+                    let explicit_dot = nc.first().is_some_and(|x| x.0 == '.');
+                    let include_dots = explicit_dot && !self.opts.globskipdots()
+                        && !self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty());
+                    Some((np, explicit_dot || self.opts.dotglob, include_dots))
                 } else {
                     None
                 }
@@ -2361,7 +2362,7 @@ impl Shell {
                     if !base.is_empty() && !root_native.is_dir() {
                         continue;
                     }
-                    if let Some((ref np, dot_ok_next)) = fused_next {
+                    if let Some((ref np, dot_ok_next, include_dots)) = fused_next {
                         let dot_dir = self.opts.dotglob;
                         let mut visited: Vec<std::path::PathBuf> = Vec::new();
                         let mut stack = vec![(base.clone(), root_native, 0usize)];
@@ -2372,6 +2373,11 @@ impl Shell {
                             let Ok(rd) = std::fs::read_dir(&d_native) else {
                                 continue;
                             };
+                            if include_dots {
+                                for dot in [".", ".."] {
+                                    if np.matches(dot) { next.push(join_glob(&d, dot)); }
+                                }
+                            }
                             for entry in rd.flatten() {
                                 let os_name = entry.file_name();
                                 let name = os_name.to_string_lossy();
@@ -3162,8 +3168,7 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
         } else {
             0
         };
-        let span = a.abs_diff(b) / (step as u64) + 1;
-        let cap = (span as usize).min(100_001);
+        let cap = (a.abs_diff(b) / step as u64).min(100_000) as usize + 1;
         out.reserve(cap);
         let mut x = a;
         let mut n = 0usize;
@@ -3513,7 +3518,38 @@ fn prompt_expand(s: &str, sh: &Shell) -> String {
         }
     }
     flush_oct(&mut o, &mut oct);
-    o
+    if sh.opts.shopt_enabled("promptvars") { prompt_vars(o, sh) } else { o }
+}
+
+/// Expand simple parameter references once. Trace prefixes are data and
+/// must never execute command substitutions or recursively trigger xtrace.
+pub(crate) fn prompt_vars(s: String, sh: &Shell) -> String {
+    if !s.contains('$') { return s; }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        rest = after;
+        if let Some(braced) = after.strip_prefix('{') {
+            if let Some((name, tail)) = braced.split_once('}') {
+                if crate::parser::is_name(name) {
+                    if let Some(v) = sh.get_str(name) { out.push_str(&v); }
+                    rest = tail;
+                    continue;
+                }
+            }
+        } else {
+            let end = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if crate::parser::is_name(&after[..end]) {
+                if let Some(v) = sh.get_str(&after[..end]) { out.push_str(&v); }
+                rest = &after[end..];
+                continue;
+            }
+        }
+        out.push('$');
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What an indirect expansion names (see `Shell::indirect_resolve`).
@@ -3568,26 +3604,32 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
 pub fn split_subscripted(t: &str) -> Option<(&str, &str)> {
     let open = t.find('[')?;
     let name = &t[..open];
-    if !crate::parser::is_name(name) || !t.ends_with(']') {
+    if !crate::parser::is_name(name) || subscript_end(t, open)? != t.len() {
         return None;
     }
+    Some((name, &t[open + 1..t.len() - 1]))
+}
+
+/// Byte offset just past a balanced subscript in a name supplied as data.
+pub(crate) fn subscript_end(t: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (i, c) in t[open..].char_indices() {
+    let mut quote = 0;
+    let mut it = t.bytes().enumerate().skip(open);
+    while let Some((i, c)) = it.next() {
         match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 && open + i != t.len() - 1 {
-                    return None;
-                }
+            b'\\' if quote != b'\'' => { it.next()?; }
+            c if c == quote => quote = 0,
+            _ if quote != 0 => {}
+            b'\'' | b'"' => quote = c,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 { return Some(i + 1); }
             }
             _ => {}
         }
     }
-    if depth != 0 {
-        return None;
-    }
-    Some((name, &t[open + 1..t.len() - 1]))
+    None
 }
 
 /// What a variable-name argument of `read`, `printf -v` or `unset` names.

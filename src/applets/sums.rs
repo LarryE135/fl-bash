@@ -270,17 +270,18 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let tag_prefix = format!("{} (", algo_upper);
     let mut overall_fail = false;
     for list in &files {
-        let mut text = String::new();
-        let r = if is_dev_stdin(list) {
+        let mut text = Vec::new();
+        let from_stdin = is_dev_stdin(list);
+        let r = if from_stdin {
             match io.fds[0].as_deref() {
                 Some(f) => {
                     let mut f = f;
-                    f.read_to_string(&mut text).map(|_| ())
+                    f.read_to_end(&mut text).map(|_| ())
                 }
                 None => Ok(()),
             }
         } else {
-            std::fs::read_to_string(crate::path::resolve(&ctx.cwd, list)).map(|t| text = t)
+            std::fs::read(crate::path::resolve(&ctx.cwd, list)).map(|t| text = t)
         };
         if let Err(e) = r {
             ctx.errf(format_args!("{}: {}", list, crate::shell::io_err_text(&e)));
@@ -290,8 +291,9 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         let disp_list = if list == "-" { "standard input" } else { list.as_str() };
         let (mut bad, mut unreadable, mut improper, mut verified, mut valid_lines) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
-        for (idx, line) in text.lines().enumerate() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
+        for (idx, raw) in text.split(|&b| b == b'\n').enumerate() {
+            let line = crate::shell::encode_raw_cow(raw);
+            let line = line.strip_suffix('\r').unwrap_or(&line);
             let trimmed = line.trim_start_matches([' ', '\t']);
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -319,6 +321,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             };
             let Some((want, real_name)) = parsed.and_then(|(want, raw_name)| {
                 let real = if escaped { unescape_name(raw_name)? } else { raw_name.to_string() };
+                if from_stdin && real == "-" { return None; }
                 Some((want, real))
             }) else {
                 improper += 1;
@@ -335,18 +338,22 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             } else {
                 real_name.as_str()
             };
+            let report = |out: &mut dyn Write, suffix: &[u8]| {
+                let _ = out.write_all(&crate::shell::decode_raw_bytes(disp_name));
+                let _ = out.write_all(suffix);
+            };
             match ctx.hash_operand_kind(&real_name) {
                 Ok(h) if h == want => {
                     verified += 1;
                     if !quiet && !status {
-                        let _ = writeln!(out, "{}: OK", disp_name);
+                        report(&mut out, b": OK\n");
                     }
                 }
                 Ok(_) => {
                     verified += 1;
                     bad += 1;
                     if !status {
-                        let _ = writeln!(out, "{}: FAILED", disp_name);
+                        report(&mut out, b": FAILED\n");
                     }
                 }
                 Err((not_found, e)) => {
@@ -357,7 +364,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     let _ = out.flush();
                     ctx.errf(format_args!("{}: {}", disp_name, e));
                     if !status {
-                        let _ = writeln!(out, "{}: FAILED open or read", disp_name);
+                        report(&mut out, b": FAILED open or read\n");
                     }
                 }
             }
@@ -369,7 +376,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             continue;
         }
         if !status {
-            if improper > 0 && !warn {
+            if improper > 0 {
                 ctx.errf(format_args!("WARNING: {} line{} improperly formatted", improper, if improper == 1 { " is" } else { "s are" }));
             }
             if unreadable > 0 {

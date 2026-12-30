@@ -1113,8 +1113,11 @@ fn upstream_and_downstream_compat_regressions() {
         assert_eq!(rc, 0);
         assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "");
     }
-    let (_, _, rc) = run_with_err("find fdir -printf '%m\\n'", &td);
-    assert_ne!(rc, 0, "unsupported find -printf %m must fail");
+    let (modes, _, rc) = run_with_err("find fdir -printf '%m\\n'", &td);
+    assert_eq!(rc, 0);
+    assert!(!modes.is_empty() && std::str::from_utf8(&modes).unwrap().lines().all(|s| u16::from_str_radix(s, 8).is_ok_and(|m| m <= 0o7777)));
+    let (_, _, rc) = run_with_err("find fdir -printf '%Q\\n'", &td);
+    assert_ne!(rc, 0, "unsupported find -printf %Q must fail");
     std::fs::write(td.join("fdir/fivek.bin"), vec![b'x'; 5000]).unwrap();
     let (o, _, rc) = run_with_err("find fdir -name fivek.bin -printf '%k|%f\\n'", &td);
     assert_eq!(rc, 0);
@@ -1208,7 +1211,13 @@ fn upstream_and_downstream_compat_regressions() {
     assert_eq!(rc, 0);
     let (_, _, rc) = run_with_err("ls --time-style=bogus fdir", &td);
     assert_eq!(rc, 2);
-    let (_, _, rc) = run_with_err("ls -i fdir", &td);
+    let (o, _, rc) = run_with_err("ls -i old.txt old_hard.txt", &td);
+    assert_eq!(rc, 0);
+    let ids: Vec<u64> = String::from_utf8_lossy(&o).lines()
+        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids[0] > 0 && ids[0] == ids[1]);
+    let (_, _, rc) = run_with_err("ls --zzz-bogus fdir", &td);
     assert_eq!(rc, 2);
 
     // v1.0.2 (87cf3e6) protections must remain intact alongside compat fixes

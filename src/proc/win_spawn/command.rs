@@ -186,7 +186,12 @@ impl Launch {
         let mut line = Vec::new();
         let exe = if batch {
             line.extend("cmd.exe /e:ON /v:OFF /d /c \"\"".encode_utf16());
-            line.extend(user_path(&program).as_os_str().encode_wide());
+            for unit in user_path(&program).as_os_str().encode_wide() {
+                if unit == b'%' as u16 {
+                    line.extend("%%cd:~,".encode_utf16());
+                }
+                line.push(unit);
+            }
             system_dir(GetSystemDirectoryW)?.join("cmd.exe")
         } else {
             line.push(b'"' as u16);

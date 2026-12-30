@@ -216,6 +216,7 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
         std::env::var("TZ").ok()
     } else if name == "du" {
         ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
+            .or_else(|| std::env::var_os("POSIXLY_CORRECT").map(|_| "512".into()))
     } else if name == "wc" {
         let c = text::is_c_locale_env();
         let p = std::env::var_os("POSIXLY_CORRECT").is_some();

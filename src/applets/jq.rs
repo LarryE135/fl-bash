@@ -366,9 +366,6 @@ fn dec_parts(s: &str) -> Option<(bool, String, i64)> {
 #[inline(never)]
 fn cmp_num_dec(x: f64, lx: Option<&str>, y: f64, ly: Option<&str>) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::*;
-    if x.is_nan() || y.is_nan() {
-        return None;
-    }
     let sx = lx.map(|s| s.to_string()).or_else(|| x.is_finite().then(|| format!("{:e}", x)))?;
     let sy = ly.map(|s| s.to_string()).or_else(|| y.is_finite().then(|| format!("{:e}", y)))?;
     let (na, sa, ea) = dec_parts(&sx)?;
@@ -396,12 +393,24 @@ fn cmp_num(x: f64, lx: Option<&str>, y: f64, ly: Option<&str>) -> std::cmp::Orde
     if x > y {
         return std::cmp::Ordering::Greater;
     }
-    if lx != ly && (lx.is_some() || ly.is_some()) {
+    // Sorting and grouping require a total order, separately from ==, < etc.
+    if x.is_nan() || y.is_nan() {
+        return y.is_nan().cmp(&x.is_nan());
+    }
+    if lx != ly {
+        // Raw integer fields are represented without a literal. A short
+        // integer token on the other side is exact too, so an equal f64
+        // needs no decimal conversion or allocation in that common case.
+        if let (Some(s), None) | (None, Some(s)) = (lx, ly) {
+            if s.len() <= 15 && s.as_bytes().iter().all(u8::is_ascii_digit) {
+                return std::cmp::Ordering::Equal;
+            }
+        }
         if let Some(ord) = cmp_num_dec(x, lx, y, ly) {
             return ord;
         }
     }
-    x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+    std::cmp::Ordering::Equal
 }
 
 /// jq's total order: null < false < true < numbers < strings < arrays < objects.
@@ -496,19 +505,19 @@ enum FastEqVal<'a> {
     Str(&'a [u8]),
     Bool(bool),
     Null,
-    Num(f64),
+    Num(&'a J),
 }
 
 enum FastAtomOp<'a> {
     Eq(FastEqVal<'a>, bool),
     /// Numeric comparison against finite literal: 0=`<`, 1=`<=`, 2=`>`, 3=`>=`
-    NumCmp(u8, f64),
+    NumCmp(u8, &'a J),
     /// Bare truthiness check (`.k` or `.k | not`)
     Truthy(bool),
     /// String prefix/suffix/substring predicate: 0=`startswith`, 1=`endswith`, 2=`contains`
     StrPred(u8, &'a [u8]),
     /// Length comparison against finite literal: 0=`<`, 1=`<=`, 2=`>`, 3=`>=`, 4=`==`, 5=`!=`
-    LenCmp(u8, f64),
+    LenCmp(u8, &'a J),
 }
 
 struct FastRawAtom<'a> {
@@ -542,55 +551,8 @@ impl FastRawPred<'_> {
     }
 
     #[inline(always)]
-    fn matches_obj(&self, obj: &JObj) -> bool {
-        self.atoms.iter().all(|a| {
-            let key = std::str::from_utf8(a.key).unwrap_or("");
-            let val = obj.get(key).unwrap_or(&J::Null);
-            match &a.op {
-                FastAtomOp::Eq(ev, neg) => {
-                    let hit = match (ev, val) {
-                        (FastEqVal::Str(lit), J::Str(st)) => st.as_bytes() == *lit,
-                        (FastEqVal::Bool(eb), J::Bool(vb)) => eb == vb,
-                        (FastEqVal::Null, J::Null) => true,
-                        (FastEqVal::Num(en), J::Num(vn, _)) => en == vn,
-                        _ => false,
-                    };
-                    hit ^ *neg
-                }
-                FastAtomOp::NumCmp(c, rhs) => match val {
-                    J::Num(vn, _) => match *c {
-                        0 => *vn < *rhs,
-                        1 => *vn <= *rhs,
-                        2 => *vn > *rhs,
-                        _ => *vn >= *rhs,
-                    },
-                    J::Null | J::Bool(_) => *c <= 1,
-                    J::Str(_) | J::Arr(_) | J::Obj(_) => *c >= 2,
-                },
-                FastAtomOp::Truthy(neg) => val.truthy() ^ *neg,
-                FastAtomOp::StrPred(..) => false,
-                FastAtomOp::LenCmp(c, rhs) => match val {
-                    J::Null => cmp_len_op(*c, 0.0, *rhs),
-                    J::Arr(a) => cmp_len_op(*c, a.len() as f64, *rhs),
-                    J::Obj(o) => cmp_len_op(*c, o.len() as f64, *rhs),
-                    J::Str(s) => cmp_len_op(*c, s.chars().count() as f64, *rhs),
-                    J::Num(n, _) => cmp_len_op(*c, n.abs(), *rhs),
-                    J::Bool(_) => false,
-                },
-            }
-        })
-    }
-
-    #[inline(always)]
     fn missing_ok(&self) -> bool {
-        self.atoms.iter().all(|a| match &a.op {
-            FastAtomOp::Eq(FastEqVal::Null, neg) => !*neg,
-            FastAtomOp::Eq(_, neg) => *neg,
-            FastAtomOp::NumCmp(c, _) => *c <= 1,
-            FastAtomOp::Truthy(neg) => *neg,
-            FastAtomOp::StrPred(..) => false,
-            FastAtomOp::LenCmp(c, rhs) => cmp_len_op(*c, 0.0, *rhs),
-        })
+        self.atoms.iter().all(|a| fast_atom_missing_ok(&a.op) == Some(true))
     }
 
     #[inline(always)]
@@ -629,7 +591,7 @@ enum FastUpdateRhs<'a> {
     Field(&'a str),
     FieldLen(&'a str),
     FieldArrIdx(&'a str, i64),
-    FieldArith(&'a str, &'static str, f64, bool),
+    FieldArith(&'a str, &'static str, &'a J, bool),
     StrTransform(StrUpdateOp<'a>),
     ArrMap(MapScalarOp),
 }
@@ -666,7 +628,7 @@ enum FastObjVal<'a> {
     Field(&'a str),
     FieldLen(&'a str),
     FieldArrIdx(&'a str, i64),
-    FieldArith(&'a str, &'static str, f64, bool),
+    FieldArith(&'a str, &'static str, &'a J, bool),
 }
 
 enum FastInterpPart<'a> {
@@ -767,6 +729,87 @@ enum PredKeyRes {
     Fallback,
 }
 
+// A skipped record is None. A selected record whose optional field yields
+// no output has key [], distinct from [null] for a missing object member.
+enum SlurpKey {
+    Empty,
+    Scratch,
+    Value(J),
+}
+
+impl SlurpKey {
+    fn into_value(self, scratch: &str) -> Option<J> {
+        match self {
+            Self::Empty => None,
+            Self::Scratch => Some(J::Str(scratch.into())),
+            Self::Value(v) => Some(v),
+        }
+    }
+
+    fn compare(&self, scratch: &str, best: &Option<J>) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        match (self, best) {
+            (Self::Empty, None) => Equal,
+            (Self::Empty, Some(_)) => Less,
+            (_, None) => Greater,
+            (Self::Value(v), Some(b)) => cmp(v, b),
+            (Self::Scratch, Some(J::Str(s))) => scratch.as_bytes().cmp(s.as_bytes()),
+            (Self::Scratch, Some(J::Arr(_) | J::Obj(_))) => Less,
+            (Self::Scratch, Some(_)) => Greater,
+        }
+    }
+}
+
+fn read_slurp_key(
+    p: &mut Parser<'_>,
+    key: &str,
+    opt: bool,
+    pred: &Option<(FastRawPred<'_>, &F)>,
+    env: &Env,
+    scratch: &mut String,
+    err: &mut Option<String>,
+) -> Result<Option<SlurpKey>, String> {
+    if p.s.get(p.i) == Some(&b'{') {
+        if let Some((raw, _)) = pred {
+            match p.extract_top_field_str_or_val_with_pred(key.as_bytes(), raw, scratch)? {
+                PredKeyRes::Skipped => return Ok(None),
+                PredKeyRes::MatchedStr => return Ok(Some(SlurpKey::Scratch)),
+                PredKeyRes::MatchedVal(v) => return Ok(Some(SlurpKey::Value(v))),
+                PredKeyRes::Fallback => {}
+            }
+        } else {
+            let field = p.extract_top_field_str_or_val(key, scratch)?;
+            return Ok(Some(field.map_or(SlurpKey::Scratch, SlurpKey::Value)));
+        }
+    }
+    let v = p.value(0)?;
+    if let Some((_, filter)) = pred {
+        let mut keep = false;
+        if err.is_none() {
+            if let Err(e) = eval(filter, &v, env, &mut |cond| {
+                keep |= cond.truthy();
+                Ok(())
+            }) {
+                *err = Some(e.msg);
+            }
+        }
+        if !keep {
+            return Ok(None);
+        }
+    }
+    Ok(Some(match v {
+        J::Obj(obj) => SlurpKey::Value(obj.get(key).cloned().unwrap_or(J::Null)),
+        J::Null => SlurpKey::Value(J::Null),
+        _ if opt => SlurpKey::Empty,
+        other => {
+            if err.is_none() {
+                *err = Some(format!("Cannot index {} with string \"{}\"", other.kind(), key));
+            }
+            return Ok(None);
+        }
+    }))
+}
+
 enum ToEntriesPart<'a> {
     Lit(&'a str),
     Key,
@@ -780,15 +823,16 @@ enum PatchOutcome {
     Fallback,
 }
 
-#[inline(always)]
-fn cmp_len_op(c: u8, lhs: f64, rhs: f64) -> bool {
+#[inline]
+fn cmp_len_op(c: u8, lhs: f64, rhs: &J) -> bool {
+    let ord = cmp(&J::num(lhs), rhs);
     match c {
-        0 => lhs < rhs,
-        1 => lhs <= rhs,
-        2 => lhs > rhs,
-        3 => lhs >= rhs,
-        4 => lhs == rhs,
-        _ => lhs != rhs,
+        0 => ord.is_lt(),
+        1 => ord.is_le(),
+        2 => ord.is_gt(),
+        3 => ord.is_ge(),
+        4 => ord.is_eq(),
+        _ => !ord.is_eq(),
     }
 }
 
@@ -1221,7 +1265,8 @@ fn apply_arr_map_in_place(cur: &mut J, mop: MapScalarOp) -> bool {
 }
 
 #[inline]
-fn raw_slice_num_arith(raw: &[u8], op: &str, k: f64, lhs_is_lit: bool) -> Option<f64> {
+fn raw_slice_num_arith(raw: &[u8], op: &str, lit: &J, lhs_is_lit: bool) -> Option<f64> {
+    let J::Num(k, _) = *lit else { return None };
     let &first = raw.first()?;
     if !(first.is_ascii_digit() || first == b'-') {
         return None;
@@ -3785,8 +3830,8 @@ impl<'a> Parser<'a> {
                 self.i += 4;
                 Ok(Some((*neg, true)))
             }
-            (FastAtomOp::NumCmp(_, rhs), b'-' | b'0'..=b'9')
-            | (FastAtomOp::Eq(FastEqVal::Num(rhs), _), b'-' | b'0'..=b'9') => {
+            (FastAtomOp::NumCmp(_, _), b'-' | b'0'..=b'9')
+            | (FastAtomOp::Eq(FastEqVal::Num(_), _), b'-' | b'0'..=b'9') => {
                 let mut k = self.i;
                 let is_neg = s[k] == b'-';
                 if is_neg { k += 1; }
@@ -3808,16 +3853,7 @@ impl<'a> Parser<'a> {
                 {
                     self.i = k;
                     let vn = if is_neg { -(acc as f64) } else { acc as f64 };
-                    let ok = match &atom.op {
-                        FastAtomOp::NumCmp(c, _) => match *c {
-                            0 => vn < *rhs,
-                            1 => vn <= *rhs,
-                            2 => vn > *rhs,
-                            _ => vn >= *rhs,
-                        },
-                        FastAtomOp::Eq(FastEqVal::Num(_), neg) => (vn == *rhs) ^ *neg,
-                        _ => unreachable!(),
-                    };
+                    let ok = Self::eval_fast_atom_val(atom, &J::num(vn)).unwrap();
                     Ok(Some((ok, true)))
                 } else {
                     Ok(None)
@@ -4845,51 +4881,6 @@ impl<'a> Parser<'a> {
         fn atom_missing_ok(op: &FastAtomOp<'_>) -> Option<bool> {
             fast_atom_missing_ok(op)
         }
-        #[inline(always)]
-        fn atom_val_ok(op: &FastAtomOp<'_>, val: &J) -> Option<bool> {
-            match op {
-                FastAtomOp::Eq(ev, neg) => {
-                    let hit = match (ev, val) {
-                        (FastEqVal::Str(lit), J::Str(st)) => st.as_bytes() == *lit,
-                        (FastEqVal::Bool(eb), J::Bool(vb)) => eb == vb,
-                        (FastEqVal::Null, J::Null) => true,
-                        (FastEqVal::Num(en), J::Num(vn, _)) => en == vn,
-                        _ => false,
-                    };
-                    Some(hit ^ *neg)
-                }
-                FastAtomOp::NumCmp(c, rhs) => Some(match val {
-                    J::Num(vn, _) => match *c {
-                        0 => *vn < *rhs,
-                        1 => *vn <= *rhs,
-                        2 => *vn > *rhs,
-                        _ => *vn >= *rhs,
-                    },
-                    J::Null | J::Bool(_) => *c <= 1,
-                    J::Str(_) | J::Arr(_) | J::Obj(_) => *c >= 2,
-                }),
-                FastAtomOp::Truthy(neg) => Some(val.truthy() ^ *neg),
-                FastAtomOp::StrPred(kind, lit) => match val {
-                    J::Str(st) => {
-                        let sb = st.as_bytes();
-                        Some(match *kind {
-                            0 => sb.starts_with(lit),
-                            1 => sb.ends_with(lit),
-                            _ => lit.is_empty() || memchr::memmem::find(sb, lit).is_some(),
-                        })
-                    }
-                    _ => None,
-                },
-                FastAtomOp::LenCmp(c, rhs) => match val {
-                    J::Null => Some(cmp_len_op(*c, 0.0, *rhs)),
-                    J::Arr(a) => Some(cmp_len_op(*c, a.len() as f64, *rhs)),
-                    J::Obj(o) => Some(cmp_len_op(*c, o.len() as f64, *rhs)),
-                    J::Str(s) => Some(cmp_len_op(*c, s.chars().count() as f64, *rhs)),
-                    J::Num(n, _) => Some(cmp_len_op(*c, n.abs(), *rhs)),
-                    J::Bool(_) => None,
-                },
-            }
-        }
         let obj_start = self.i;
         self.i += 1; // skip '{'
         self.ws();
@@ -5032,8 +5023,8 @@ impl<'a> Parser<'a> {
                             self.i += 4;
                             inline_done = Some((*neg, Some(J::Null)));
                         }
-                        (FastAtomOp::NumCmp(_, rhs), b'-' | b'0'..=b'9')
-                        | (FastAtomOp::Eq(FastEqVal::Num(rhs), _), b'-' | b'0'..=b'9') => {
+                        (FastAtomOp::NumCmp(_, _), b'-' | b'0'..=b'9')
+                        | (FastAtomOp::Eq(FastEqVal::Num(_), _), b'-' | b'0'..=b'9') => {
                             let mut k = self.i;
                             let is_neg = s[k] == b'-';
                             if is_neg { k += 1; }
@@ -5055,16 +5046,7 @@ impl<'a> Parser<'a> {
                             {
                                 self.i = k;
                                 let vn = if is_neg { -(acc as f64) } else { acc as f64 };
-                                let ok = match &atom.op {
-                                    FastAtomOp::NumCmp(c, _) => match *c {
-                                        0 => vn < *rhs,
-                                        1 => vn <= *rhs,
-                                        2 => vn > *rhs,
-                                        _ => vn >= *rhs,
-                                    },
-                                    FastAtomOp::Eq(FastEqVal::Num(_), neg) => (vn == *rhs) ^ *neg,
-                                    _ => unreachable!(),
-                                };
+                                let ok = Self::eval_fast_atom_val(atom, &J::num(vn)).unwrap();
                                 let vopt = if ok && !any_false && matched_key.is_some() {
                                     Some(J::num(vn))
                                 } else {
@@ -5136,7 +5118,7 @@ impl<'a> Parser<'a> {
                     Some((b, v)) => (b, v),
                     None => {
                         let val = self.value(2)?;
-                        let Some(ok) = atom_val_ok(&atom.op, &val) else {
+                        let Some(ok) = Self::eval_fast_atom_val(atom, &val) else {
                             if let Some(old) = rc.take() {
                                 self.recycle_obj(old);
                             }
@@ -5166,7 +5148,7 @@ impl<'a> Parser<'a> {
                                 }
                                 FastAtomOp::Eq(FastEqVal::Bool(b), _) => J::Bool(*b),
                                 FastAtomOp::Eq(FastEqVal::Null, _) => J::Null,
-                                FastAtomOp::Eq(FastEqVal::Num(n), _) => J::num(*n),
+                                FastAtomOp::Eq(FastEqVal::Num(n), _) => (*n).clone(),
                                 _ => {
                                     if let Some(old) = rc.take() {
                                         self.recycle_obj(old);
@@ -5503,13 +5485,13 @@ impl<'a> Parser<'a> {
                     (FastEqVal::Str(sb), J::Str(s)) => s.as_bytes() == *sb,
                     (FastEqVal::Bool(b), J::Bool(vb)) => *vb == *b,
                     (FastEqVal::Null, J::Null) => true,
-                    (FastEqVal::Num(n), J::Num(vn, _)) => *vn == *n,
+                    (FastEqVal::Num(n), J::Num(..)) => cmp(val, n).is_eq(),
                     _ => false,
                 };
                 Some(eq ^ *neg)
             }
             FastAtomOp::NumCmp(c, rhs) => {
-                let ord = cmp(val, &J::num(*rhs));
+                let ord = cmp(val, rhs);
                 Some(match *c {
                     0 => ord == std::cmp::Ordering::Less,
                     1 => ord != std::cmp::Ordering::Greater,
@@ -5935,11 +5917,10 @@ impl<'a> Parser<'a> {
                     match find_slot(slots, rk.as_bytes()) {
                         Some(idx) => match &slots[idx] {
                             PatchSlot::Parsed { val, .. } => {
-                                let kv = J::num(k);
                                 let res = if lhs_is_lit {
-                                    arith(op, &kv, val)
+                                    arith(op, k, val)
                                 } else {
-                                    arith(op, val, &kv)
+                                    arith(op, val, k)
                                 };
                                 match res {
                                     Ok(v) => v,
@@ -5958,11 +5939,10 @@ impl<'a> Parser<'a> {
                             PatchSlot::RawArrCase { .. } => unreachable!(),
                         },
                         None => {
-                            let kv = J::num(k);
                             let res = if lhs_is_lit {
-                                arith(op, &kv, &J::Null)
+                                arith(op, k, &J::Null)
                             } else {
-                                arith(op, &J::Null, &kv)
+                                arith(op, &J::Null, k)
                             };
                             match res {
                                 Ok(v) => v,
@@ -8224,6 +8204,22 @@ fn merge_obj_recursive(a: &JObj, b: &JObj, depth: usize) -> Result<JObj, String>
     Ok(m)
 }
 
+// null is the identity for add. Keep the first non-null value verbatim
+// (including decimal spelling) until there is actual arithmetic to do.
+#[inline]
+fn add_value(acc: &mut J, item: &J) -> Result<(), String> {
+    match (&mut *acc, item) {
+        (_, J::Null) => {}
+        (J::Null, x) => *acc = x.clone(),
+        (J::Num(sum, lit), J::Num(x, _)) => {
+            *sum += *x;
+            *lit = None;
+        }
+        _ => *acc = arith("+", acc, item)?,
+    }
+    Ok(())
+}
+
 fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
     let bad = |verb: &str| -> Result<J, String> {
         Err(format!("{} ({}) and {} ({}) cannot be {}", a.kind(), short(a), b.kind(), short(b), verb))
@@ -8523,15 +8519,25 @@ fn eval_leaf_ref<'a>(f: &'a F, v: &'a J) -> Option<&'a J> {
 fn eval_bin_fast(o: &'static str, a: &F, b: &F, v: &J) -> Option<Result<J, JE>> {
     let l = eval_leaf_ref(a, v)?;
     let r = eval_leaf_ref(b, v)?;
-    Some(match o {
-        "==" => Ok(J::Bool(cmp(l, r).is_eq())),
-        "!=" => Ok(J::Bool(!cmp(l, r).is_eq())),
-        "<" => Ok(J::Bool(cmp(l, r).is_lt())),
-        "<=" => Ok(J::Bool(cmp(l, r).is_le())),
-        ">" => Ok(J::Bool(cmp(l, r).is_gt())),
-        ">=" => Ok(J::Bool(cmp(l, r).is_ge())),
-        _ => arith(o, l, r).map_err(JE::from),
-    })
+    Some(eval_binary(o, l, r))
+}
+
+fn eval_binary(o: &str, l: &J, r: &J) -> Result<J, JE> {
+    if !matches!(o, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+        return arith(o, l, r).map_err(JE::from);
+    }
+    if matches!(l, J::Num(n, _) if n.is_nan()) || matches!(r, J::Num(n, _) if n.is_nan()) {
+        return Ok(J::Bool(o == "!="));
+    }
+    let ord = cmp(l, r);
+    Ok(J::Bool(match o {
+        "==" => ord.is_eq(),
+        "!=" => !ord.is_eq(),
+        "<" => ord.is_lt(),
+        "<=" => ord.is_le(),
+        ">" => ord.is_gt(),
+        _ => ord.is_ge(),
+    }))
 }
 
 #[inline]
@@ -8634,9 +8640,7 @@ fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                         _ => None,
                     };
                     if let Some((J::Arr(arr), pred_opt, proj)) = fused_plan {
-                        let mut sum = 0.0f64;
-                        let mut any_num = false;
-                        let mut acc: Option<J> = None;
+                        let mut acc = J::Null;
                         let mut fast_ok = true;
                         for x in arr.iter() {
                             if let Some(pred) = pred_opt {
@@ -8654,26 +8658,10 @@ fn eval(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                                 fast_ok = false;
                                 break;
                             };
-                            match val {
-                                J::Null => {}
-                                J::Num(n, _) if acc.is_none() => {
-                                    sum += *n;
-                                    any_num = true;
-                                }
-                                other => {
-                                    let base = acc.take().unwrap_or_else(|| if any_num { J::num(sum) } else { J::Null });
-                                    acc = Some(arith("+", &base, other)?);
-                                    any_num = false;
-                                }
-                            }
+                            add_value(&mut acc, val)?;
                         }
                         if fast_ok {
-                            let res = match acc {
-                                Some(j) => j,
-                                None if any_num => J::num(sum),
-                                None => J::Null,
-                            };
-                            return out(res);
+                            return out(acc);
                         }
                     }
                 }
@@ -9336,15 +9324,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             let ls = collect(a, v, env)?;
             for r in &rs {
                 for l in &ls {
-                    out(match *o {
-                        "==" => J::Bool(cmp(l, r).is_eq()),
-                        "!=" => J::Bool(!cmp(l, r).is_eq()),
-                        "<" => J::Bool(cmp(l, r).is_lt()),
-                        "<=" => J::Bool(cmp(l, r).is_le()),
-                        ">" => J::Bool(cmp(l, r).is_gt()),
-                        ">=" => J::Bool(cmp(l, r).is_ge()),
-                        _ => arith(o, l, r)?,
-                    })?;
+                    out(eval_binary(o, l, r)?)?;
                 }
             }
             Ok(())
@@ -9530,45 +9510,17 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     })?;
                     return out(acc.unwrap_or(J::Null));
                 }
-                let fold_slice = |items: &[J]| -> Result<J, JE> {
-                    let mut idx = 0;
-                    while idx < items.len() && matches!(items[idx], J::Null) {
-                        idx += 1;
-                    }
-                    if idx >= items.len() {
-                        return Ok(J::Null);
-                    }
-                    if let J::Num(first, _) = items[idx] {
-                        let mut sum = first;
-                        let mut k = idx + 1;
-                        while k < items.len() {
-                            match items[k] {
-                                J::Num(x, _) => sum += x,
-                                J::Null => {}
-                                _ => {
-                                    let mut acc = J::num(sum);
-                                    for x in &items[k..] {
-                                        acc = arith("+", &acc, x)?;
-                                    }
-                                    return Ok(acc);
-                                }
-                            }
-                            k += 1;
-                        }
-                        return Ok(J::num(sum));
-                    }
-                    let mut acc = items[idx].clone();
-                    for x in &items[idx + 1..] {
-                        acc = arith("+", &acc, x)?;
-                    }
-                    Ok(acc)
-                };
+                let mut acc = J::Null;
                 match v {
-                    J::Arr(a) => out(fold_slice(a)?),
+                    J::Arr(a) => {
+                        for x in a.iter() {
+                            add_value(&mut acc, x)?;
+                        }
+                        out(acc)
+                    }
                     J::Obj(o) => {
-                        let mut acc = J::Null;
                         for (_, x) in o.iter() {
-                            acc = arith("+", &acc, x)?;
+                            add_value(&mut acc, x)?;
                         }
                         out(acc)
                     }
@@ -13092,13 +13044,11 @@ fn run_core(
             _ => None,
         }
     }
-    fn as_finite_num(f: &F) -> Option<f64> {
+    fn as_finite_num(f: &F) -> Option<&J> {
+        // Keep the literal through comparisons and null + number. Non-literal
+        // expressions (including unary minus) use normal evaluation.
         match f {
-            F::Lit(J::Num(n, _)) if n.is_finite() => Some(*n),
-            F::Neg(inner) => match &**inner {
-                F::Lit(J::Num(n, _)) if n.is_finite() => Some(-*n),
-                _ => None,
-            },
+            F::Lit(j @ J::Num(n, _)) if n.is_finite() => Some(j),
             _ => None,
         }
     }
@@ -13789,7 +13739,7 @@ fn run_core(
                                 J::Str(s) => FastEqVal::Str(s.as_bytes()),
                                 J::Bool(b) => FastEqVal::Bool(*b),
                                 J::Null => FastEqVal::Null,
-                                J::Num(n, _) if !n.is_nan() => FastEqVal::Num(*n),
+                                J::Num(n, _) if !n.is_nan() => FastEqVal::Num(j),
                                 _ => return None,
                             };
                             Some(FastRawAtom { key: ks.as_bytes(), op: FastAtomOp::Eq(val, negate) })
@@ -13808,9 +13758,8 @@ fn run_core(
                             let F::Index(t, k, false) = x else { return None };
                             if !matches!(**t, F::Identity) { return None; }
                             let F::Lit(J::Str(ks)) = &**k else { return None };
-                            let F::Lit(J::Num(n, _)) = y else { return None };
-                            if !n.is_finite() { return None; }
-                            Some(FastRawAtom { key: ks.as_bytes(), op: FastAtomOp::NumCmp(code, *n) })
+                            let n = as_finite_num(y)?;
+                            Some(FastRawAtom { key: ks.as_bytes(), op: FastAtomOp::NumCmp(code, n) })
                         };
                         let flipped = match cmp_code { 0 => 2, 1 => 3, 2 => 0, _ => 1 };
                         if let Some(atom) = as_cmp(a, b, cmp_code).or_else(|| as_cmp(b, a, flipped)) {
@@ -13850,6 +13799,13 @@ fn run_core(
         }
         let mut atoms = Vec::with_capacity(4);
         if collect_atoms(pred, &mut atoms) && !atoms.is_empty() {
+            // Raw scanners can reject in JSON key order. A later false
+            // operand must never hide an earlier error-producing operation.
+            if atoms[..atoms.len() - 1].iter().any(|a| {
+                matches!(a.op, FastAtomOp::StrPred(..) | FastAtomOp::LenCmp(..))
+            }) {
+                return None;
+            }
             let mut key_mask = 0u64;
             for a in &atoms {
                 key_mask |= fast_key_bit(a.key);
@@ -14268,12 +14224,10 @@ fn run_core(
             is_max: bool,
             pred: Option<(FastRawPred<'a>, &'a F)>,
         },
-        /// `map(select(.p == LIT) | .k) | add` or `[.[] | select(.p == LIT) | .k] | add`
-        SelectEqFieldAdd(&'a str, bool, FastRawPred<'a>, Vec<Rc<str>>),
         /// `[map(select(pred)) |] map(.k) | unique` or `[.[] | .k] | unique`
         MapFieldUnique { key: &'a str, opt: bool, pred: Option<(FastRawPred<'a>, &'a F)> },
         /// `[map(select(pred)) |] unique_by(.k) | length` or `map(.k) | unique | length`
-        MapFieldUniqueLen { key: &'a str, opt: bool, pred: Option<(FastRawPred<'a>, &'a F)> },
+        MapFieldUniqueLen { key: &'a str, opt: bool, by: bool, pred: Option<(FastRawPred<'a>, &'a F)> },
         /// `[map(select(pred)) |] unique_by(.k)`
         UniqueByField { key: &'a str, opt: bool, pred: Option<(FastRawPred<'a>, &'a F)> },
         /// `map(select(pred)) | length` or `[.[] | select(pred)] | length`
@@ -14457,7 +14411,7 @@ fn run_core(
     fn extract_select_eq_field<'a>(
         lhs: &'a F,
         extract_eq: &dyn Fn(&'a F) -> Option<FastRawPred<'a>>,
-    ) -> Option<(&'a str, bool, FastRawPred<'a>, Vec<Rc<str>>)> {
+    ) -> Option<(&'a str, bool, FastRawPred<'a>, &'a F)> {
         let body: &F = match lhs {
             F::Call("map", args) if args.len() == 1 => &args[0],
             F::Collect(Some(inner)) => match &**inner {
@@ -14472,25 +14426,12 @@ fn run_core(
             return None;
         }
         let eq_pred = extract_eq(&sargs[0])?;
-        if eq_pred.has_str_pred() {
-            return None;
-        }
         let F::Index(base, kf, opt) = &**proj else { return None };
         if !matches!(**base, F::Identity) {
             return None;
         }
         let F::Lit(J::Str(ks)) = &**kf else { return None };
-        let mut wanted = Vec::with_capacity(eq_pred.atoms.len() + 1);
-        for a in &eq_pred.atoms {
-            let pk = std::str::from_utf8(a.key).ok()?;
-            if !wanted.iter().any(|w: &Rc<str>| w.as_ref() == pk) {
-                wanted.push(Rc::from(pk));
-            }
-        }
-        if !wanted.iter().any(|w: &Rc<str>| w.as_ref() == ks.as_ref()) {
-            wanted.push(Rc::clone(ks));
-        }
-        Some((ks.as_ref(), *opt, eq_pred, wanted))
+        Some((ks.as_ref(), *opt, eq_pred, &sargs[0]))
     }
     fn slice_const_i64(f: &F) -> Option<i64> {
         match f {
@@ -14593,8 +14534,8 @@ fn run_core(
                         return SlurpFast::MapFieldAdd { key: ks, opt, pred };
                     }
                     if pred.is_none() {
-                        if let Some((ks, opt, eq_pred, wanted)) = extract_select_eq_field(s0, extract_eq) {
-                            return SlurpFast::SelectEqFieldAdd(ks, opt, eq_pred, wanted);
+                        if let Some((key, opt, raw, filter)) = extract_select_eq_field(s0, extract_eq) {
+                            return SlurpFast::MapFieldAdd { key, opt, pred: Some((raw, filter)) };
                         }
                     }
                 }
@@ -14621,7 +14562,7 @@ fn run_core(
                 }
                 if matches!(s1, F::Call("length", args) if args.is_empty()) {
                     if let Some((ks, opt)) = extract_single_field_arg(s0, "unique_by") {
-                        return SlurpFast::MapFieldUniqueLen { key: ks, opt, pred };
+                        return SlurpFast::MapFieldUniqueLen { key: ks, opt, by: true, pred };
                     }
                 }
                 if let Some((ks, opt)) = extract_single_field_arg(s0, "sort_by") {
@@ -14671,7 +14612,7 @@ fn run_core(
                     && matches!(s2, F::Call("length", args) if args.is_empty())
                 {
                     if let Some((ks, opt)) = extract_map_field(s0) {
-                        return SlurpFast::MapFieldUniqueLen { key: ks, opt, pred };
+                        return SlurpFast::MapFieldUniqueLen { key: ks, opt, by: false, pred };
                     }
                 }
                 if matches!(s1, F::Call("reverse", args) if args.is_empty()) {
@@ -14933,11 +14874,10 @@ fn run_core(
                         }
                         FastUpdateRhs::FieldArith(rk, op, k, lhs_is_lit) => {
                             let src = jo.get(rk).unwrap_or(J_NULL);
-                            let kv = J::num(k);
                             let res = if lhs_is_lit {
-                                arith(op, &kv, src)
+                                arith(op, k, src)
                             } else {
-                                arith(op, src, &kv)
+                                arith(op, src, k)
                             };
                             match res {
                                 Ok(av) => av,
@@ -15589,9 +15529,7 @@ fn run_core(
         }
         let mut all = vec![];
         // Streaming accumulators for `SlurpFast` (zero per-record `JObj` / `Vec<J>` allocation).
-        let mut sf_add_num_sum = 0.0f64;
-        let mut sf_add_has_num = false;
-        let mut sf_add_gen: Option<J> = None;
+        let mut sf_sum = J::Null;
         let mut sf_gb_str: rustc_hash::FxHashMap<Rc<str>, usize> = rustc_hash::FxHashMap::default();
         let mut sf_gb_other: Vec<(J, usize)> = Vec::new();
         struct GroupAggSlot {
@@ -15611,24 +15549,13 @@ fn run_core(
             }
             fn add_val_at(&mut self, si: usize, op: GroupAggOp<'_>, val_opt: Option<&J>, err_out: &mut Option<String>) {
                 match op {
-                    GroupAggOp::MapAdd(_) => match val_opt {
-                        None | Some(J::Null) => {}
-                        Some(J::Num(n, _)) if self.gen[si].is_none() => {
-                            self.num_acc[si] += *n;
-                            self.has_num[si] = true;
-                        }
-                        Some(other) => {
-                            let cur = match self.gen[si].take() {
-                                Some(g) => g,
-                                None if self.has_num[si] => J::num(self.num_acc[si]),
-                                None => J::Null,
-                            };
-                            match arith("+", &cur, other) {
-                                Ok(nv) => self.gen[si] = Some(nv),
-                                Err(e) => *err_out = Some(e),
+                    GroupAggOp::MapAdd(_) => {
+                        if let Some(val) = val_opt {
+                            if let Err(e) = add_value(self.gen[si].get_or_insert(J::Null), val) {
+                                *err_out = Some(e);
                             }
                         }
-                    },
+                    }
                     GroupAggOp::MapMax(_) | GroupAggOp::MapMin(_) => {
                         let is_max = matches!(op, GroupAggOp::MapMax(_));
                         if self.gen[si].is_none() {
@@ -15697,19 +15624,19 @@ fn run_core(
         let mut sf_gba_other: Vec<(J, GroupAggSlot)> = Vec::new();
         let mut sf_ub_num: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
         let mut sf_ub_num_degraded = false;
+        let mut sf_ub_empty: Option<usize> = None;
         let mut sf_ub_null: Option<usize> = None;
         let mut sf_ub_false: Option<usize> = None;
         let mut sf_ub_true: Option<usize> = None;
         let mut sf_ub_arena: Vec<u8> = Vec::new();
         let mut sf_ub_spans: Vec<(usize, usize)> = Vec::new();
-        let mut sf_topk: Vec<(J, usize, Vec<u8>)> = Vec::new();
+        let mut sf_topk: Vec<(Option<J>, usize, Vec<u8>)> = Vec::new();
         let mut sf_topk_worst: usize = 0;
         let mut sf_topk_seq: usize = 0;
         let mut sf_sel_count: usize = 0;
         let mut sf_add_count: usize = 0;
         let mut sf_idx_raw: Option<Vec<u8>> = None;
-        let mut sf_mm_best: Option<(J, Vec<u8>)> = None;
-        let mut sf_mm_val: Option<J> = None;
+        let mut sf_mm_best: Option<(Option<J>, Vec<u8>)> = None;
         let mut sf_scratch = String::new();
         let mut sf_runtime_err: Option<String> = None;
         'files: for f in &files {
@@ -16033,163 +15960,19 @@ fn run_core(
                     | SlurpFast::MapFieldAvg { key: ks, opt, pred } => {
                         let ks = *ks;
                         let opt = *opt;
-                        let val_res: Result<Option<J>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(J::Str(Rc::<str>::from(sf_scratch.as_str())))),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(kv)),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(kv)
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
+                        let val_res = if pred.is_none() && p.s.get(p.i) == Some(&b'{') {
                             p.extract_top_field(ks).map(Some)
                         } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => J::Null,
-                                _ if opt => J::Null,
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    J::Null
-                                }
-                            }))
+                            read_slurp_key(&mut p, ks, opt, pred, &env, &mut sf_scratch, &mut sf_runtime_err)
+                                .map(|key| key.and_then(|k| k.into_value(&sf_scratch)))
                         };
                         match val_res {
                             Ok(None) => continue,
                             Ok(Some(v)) => {
                                 sf_add_count += 1;
                                 if sf_runtime_err.is_none() {
-                                    match v {
-                                        J::Null => {}
-                                        J::Num(n, _) if sf_add_gen.is_none() => {
-                                            sf_add_num_sum += n;
-                                            sf_add_has_num = true;
-                                        }
-                                        other => {
-                                            let cur = match sf_add_gen.take() {
-                                                Some(g) => g,
-                                                None if sf_add_has_num => J::num(sf_add_num_sum),
-                                                None => J::Null,
-                                            };
-                                            match arith("+", &cur, &other) {
-                                                Ok(nv) => sf_add_gen = Some(nv),
-                                                Err(e) => sf_runtime_err = Some(e),
-                                            }
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                errw_flush(io, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
-                                parse_failed = true;
-                                break 'files;
-                            }
-                        }
-                    }
-                    SlurpFast::SelectEqFieldAdd(ks, opt, eq_pred, wanted) => {
-                        let ks = *ks;
-                        let opt = *opt;
-                        let val_res = if p.s.get(p.i) == Some(&b'{') {
-                            match p.extract_top_fields_eq(wanted, eq_pred) {
-                                Ok(ExtractEqRes::Matched(rc)) => {
-                                    let fv = rc.get(ks).cloned().unwrap_or(J::Null);
-                                    p.recycle_obj(rc);
-                                    Ok(Some(fv))
-                                }
-                                Ok(ExtractEqRes::Fallback(rc)) => {
-                                    let res = if eq_pred.matches_obj(&rc) {
-                                        Some(rc.get(ks).cloned().unwrap_or(J::Null))
-                                    } else {
-                                        None
-                                    };
-                                    p.recycle_obj(rc);
-                                    Ok(res)
-                                }
-                                Ok(ExtractEqRes::Skipped) => Ok(None),
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            p.value(0).map(|v| match v {
-                                J::Null => {
-                                    if eq_pred.missing_ok() { Some(J::Null) } else { None }
-                                }
-                                other => {
-                                    if sf_runtime_err.is_none() && !opt {
-                                        let pk = eq_pred.atoms.first().and_then(|a| std::str::from_utf8(a.key).ok()).unwrap_or("");
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            pk
-                                        ));
-                                    }
-                                    None
-                                }
-                            })
-                        };
-                        match val_res {
-                            Ok(None) => continue,
-                            Ok(Some(v)) => {
-                                if sf_runtime_err.is_none() {
-                                    match v {
-                                        J::Null => {}
-                                        J::Num(n, _) if sf_add_gen.is_none() => {
-                                            sf_add_num_sum += n;
-                                            sf_add_has_num = true;
-                                        }
-                                        other => {
-                                            let cur = match sf_add_gen.take() {
-                                                Some(g) => g,
-                                                None if sf_add_has_num => J::num(sf_add_num_sum),
-                                                None => J::Null,
-                                            };
-                                            match arith("+", &cur, &other) {
-                                                Ok(nv) => sf_add_gen = Some(nv),
-                                                Err(e) => sf_runtime_err = Some(e),
-                                            }
-                                        }
+                                    if let Err(e) = add_value(&mut sf_sum, &v) {
+                                        sf_runtime_err = Some(e);
                                     }
                                 }
                                 continue;
@@ -16353,67 +16136,15 @@ fn run_core(
                     }
                     SlurpFast::GroupByAgg { key: ks, pred, .. } => {
                         let ks = *ks;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
+                        let key_res = read_slurp_key(
+                            &mut p, ks, false, pred, &env, &mut sf_scratch, &mut sf_runtime_err,
+                        );
                         match key_res {
                             Ok(None) => continue,
-                            Ok(Some(None)) => {
+                            Ok(Some(SlurpKey::Empty)) => {
+                                continue;
+                            }
+                            Ok(Some(SlurpKey::Scratch)) => {
                                 if sf_runtime_err.is_none() {
                                     if let Some(c) = sf_gb_str.get_mut(sf_scratch.as_str()) {
                                         *c += 1;
@@ -16423,7 +16154,7 @@ fn run_core(
                                 }
                                 continue;
                             }
-                            Ok(Some(Some(kv))) => {
+                            Ok(Some(SlurpKey::Value(kv))) => {
                                 if sf_runtime_err.is_none() {
                                     if let J::Str(s) = kv {
                                         if let Some(c) = sf_gb_str.get_mut(s.as_ref()) {
@@ -16450,72 +16181,21 @@ fn run_core(
                         }
                     }
                     SlurpFast::MapFieldUnique { key: ks, opt, pred }
-                    | SlurpFast::MapFieldUniqueLen { key: ks, opt, pred } => {
+                    | SlurpFast::MapFieldUniqueLen { key: ks, opt, pred, .. } => {
                         let ks = *ks;
                         let opt = *opt;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                _ if opt => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
+                        let key_res = read_slurp_key(
+                            &mut p, ks, opt, pred, &env, &mut sf_scratch, &mut sf_runtime_err,
+                        );
                         match key_res {
                             Ok(None) => continue,
-                            Ok(Some(None)) => {
+                            Ok(Some(SlurpKey::Empty)) => {
+                                if matches!(slurp_fast, SlurpFast::MapFieldUniqueLen { by: true, .. }) {
+                                    sf_ub_empty = Some(0);
+                                }
+                                continue;
+                            }
+                            Ok(Some(SlurpKey::Scratch)) => {
                                 if sf_runtime_err.is_none() {
                                     if !sf_gb_str.contains_key(sf_scratch.as_str()) {
                                         sf_gb_str.insert(Rc::<str>::from(sf_scratch.as_str()), 1);
@@ -16523,7 +16203,7 @@ fn run_core(
                                 }
                                 continue;
                             }
-                            Ok(Some(Some(kv))) => {
+                            Ok(Some(SlurpKey::Value(kv))) => {
                                 if sf_runtime_err.is_none() {
                                     match kv {
                                         J::Str(s) => {
@@ -16564,66 +16244,9 @@ fn run_core(
                         let ks = *ks;
                         let opt = *opt;
                         let rec_start = p.i;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                _ if opt => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
+                        let key_res = read_slurp_key(
+                            &mut p, ks, opt, pred, &env, &mut sf_scratch, &mut sf_runtime_err,
+                        );
                         let rec_end = p.i;
                         match key_res {
                             Ok(None) => continue,
@@ -16637,41 +16260,46 @@ fn run_core(
                                         ridx
                                     };
                                     match k_opt {
-                                        None => {
+                                        SlurpKey::Empty => {
+                                            if sf_ub_empty.is_none() {
+                                                sf_ub_empty = Some(push_rec(&mut sf_ub_arena, &mut sf_ub_spans));
+                                            }
+                                        }
+                                        SlurpKey::Scratch => {
                                             if !sf_gb_str.contains_key(sf_scratch.as_str()) {
                                                 let ridx = push_rec(&mut sf_ub_arena, &mut sf_ub_spans);
                                                 sf_gb_str.insert(Rc::<str>::from(sf_scratch.as_str()), ridx);
                                             }
                                         }
-                                        Some(J::Str(s)) => {
+                                        SlurpKey::Value(J::Str(s)) => {
                                             if !sf_gb_str.contains_key(s.as_ref()) {
                                                 let ridx = push_rec(&mut sf_ub_arena, &mut sf_ub_spans);
                                                 sf_gb_str.insert(s, ridx);
                                             }
                                         }
-                                        Some(J::Null) => {
+                                        SlurpKey::Value(J::Null) => {
                                             if sf_ub_null.is_none() {
                                                 sf_ub_null = Some(push_rec(&mut sf_ub_arena, &mut sf_ub_spans));
                                             }
                                         }
-                                        Some(J::Bool(false)) => {
+                                        SlurpKey::Value(J::Bool(false)) => {
                                             if sf_ub_false.is_none() {
                                                 sf_ub_false = Some(push_rec(&mut sf_ub_arena, &mut sf_ub_spans));
                                             }
                                         }
-                                        Some(J::Bool(true)) => {
+                                        SlurpKey::Value(J::Bool(true)) => {
                                             if sf_ub_true.is_none() {
                                                 sf_ub_true = Some(push_rec(&mut sf_ub_arena, &mut sf_ub_spans));
                                             }
                                         }
-                                        Some(J::Num(f, None)) if f.is_finite() && !sf_ub_num_degraded => {
+                                        SlurpKey::Value(J::Num(f, None)) if f.is_finite() && !sf_ub_num_degraded => {
                                             let bits = (if f == 0.0 { 0.0 } else { f }).to_bits();
                                             if !sf_ub_num.contains_key(&bits) {
                                                 let ridx = push_rec(&mut sf_ub_arena, &mut sf_ub_spans);
                                                 sf_ub_num.insert(bits, ridx);
                                             }
                                         }
-                                        Some(other) => {
+                                        SlurpKey::Value(other) => {
                                             if matches!(other, J::Num(..)) && !sf_ub_num_degraded {
                                                 for (bits, ridx) in sf_ub_num.drain() {
                                                     sf_gb_other.push((J::num(f64::from_bits(bits)), ridx));
@@ -16703,66 +16331,9 @@ fn run_core(
                         let take_last = *take_last;
                         let limit = *limit;
                         let rec_start = p.i;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                _ if opt => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
+                        let key_res = read_slurp_key(
+                            &mut p, ks, opt, pred, &env, &mut sf_scratch, &mut sf_runtime_err,
+                        );
                         let rec_end = p.i;
                         match key_res {
                             Ok(None) => continue,
@@ -16770,14 +16341,11 @@ fn run_core(
                                 if sf_runtime_err.is_none() && limit > 0 {
                                     let seq = sf_topk_seq;
                                     sf_topk_seq += 1;
-                                    let cmp_rec = |a: &(J, usize, Vec<u8>), b: &(J, usize, Vec<u8>)| {
-                                        cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1))
+                                    let cmp_rec = |a: &(Option<J>, usize, Vec<u8>), b: &(Option<J>, usize, Vec<u8>)| {
+                                        cmp_key_vecs(a.0.as_slice(), b.0.as_slice()).then_with(|| a.1.cmp(&b.1))
                                     };
                                     if sf_topk.len() < limit {
-                                        let kv = match k_opt {
-                                            Some(v) => v,
-                                            None => J::Str(Rc::<str>::from(sf_scratch.as_str())),
-                                        };
+                                        let kv = k_opt.into_value(&sf_scratch);
                                         sf_topk.push((kv, seq, data[rec_start..rec_end].to_vec()));
                                         if sf_topk.len() == limit {
                                             let mut wi = 0usize;
@@ -16793,27 +16361,14 @@ fn run_core(
                                         }
                                     } else {
                                         let w = &sf_topk[sf_topk_worst];
-                                        let ord = match &k_opt {
-                                            Some(kv) => cmp(kv, &w.0).then_with(|| seq.cmp(&w.1)),
-                                            None => {
-                                                let o = match &w.0 {
-                                                    J::Str(ws) => sf_scratch.as_bytes().cmp(ws.as_bytes()),
-                                                    J::Null | J::Bool(_) | J::Num(..) => std::cmp::Ordering::Greater,
-                                                    J::Arr(_) | J::Obj(_) => std::cmp::Ordering::Less,
-                                                };
-                                                o.then_with(|| seq.cmp(&w.1))
-                                            }
-                                        };
+                                        let ord = k_opt.compare(&sf_scratch, &w.0).then_with(|| seq.cmp(&w.1));
                                         let better = if take_last {
                                             ord == std::cmp::Ordering::Greater
                                         } else {
                                             ord == std::cmp::Ordering::Less
                                         };
                                         if better {
-                                            let kv = match k_opt {
-                                                Some(v) => v,
-                                                None => J::Str(Rc::<str>::from(sf_scratch.as_str())),
-                                            };
+                                            let kv = k_opt.into_value(&sf_scratch);
                                             sf_topk[sf_topk_worst] = (kv, seq, data[rec_start..rec_end].to_vec());
                                             let mut wi = 0usize;
                                             for idx in 1..sf_topk.len() {
@@ -16840,198 +16395,35 @@ fn run_core(
                             }
                         }
                     }
-                    SlurpFast::MinMaxByField { key: ks, opt, is_max, pred } => {
+                    SlurpFast::MinMaxByField { key: ks, opt, is_max, pred }
+                    | SlurpFast::MapFieldMinMax { key: ks, opt, is_max, pred } => {
+                        let by = matches!(slurp_fast, SlurpFast::MinMaxByField { .. });
                         let ks = *ks;
                         let opt = *opt;
                         let is_max = *is_max;
                         let rec_start = p.i;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                _ if opt => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
+                        let key_res = read_slurp_key(
+                            &mut p, ks, opt, pred, &env, &mut sf_scratch, &mut sf_runtime_err,
+                        );
                         let rec_end = p.i;
                         match key_res {
                             Ok(None) => continue,
                             Ok(Some(k_opt)) => {
                                 if sf_runtime_err.is_none() {
+                                    if !by && matches!(k_opt, SlurpKey::Empty) {
+                                        continue;
+                                    }
                                     let replace = match &sf_mm_best {
                                         None => true,
                                         Some((best_k, _)) => {
-                                            let ord = match &k_opt {
-                                                Some(kv) => cmp(kv, best_k),
-                                                None => match best_k {
-                                                    J::Str(bs) => sf_scratch.as_bytes().cmp(bs.as_bytes()),
-                                                    J::Null | J::Bool(_) | J::Num(..) => std::cmp::Ordering::Greater,
-                                                    J::Arr(_) | J::Obj(_) => std::cmp::Ordering::Less,
-                                                },
-                                            };
+                                            let ord = k_opt.compare(&sf_scratch, best_k);
                                             (is_max && !ord.is_lt()) || (!is_max && ord.is_lt())
                                         }
                                     };
                                     if replace {
-                                        let kv = match k_opt {
-                                            Some(v) => v,
-                                            None => J::Str(Rc::<str>::from(sf_scratch.as_str())),
-                                        };
-                                        sf_mm_best = Some((kv, data[rec_start..rec_end].to_vec()));
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                errw_flush(io, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
-                                parse_failed = true;
-                                break 'files;
-                            }
-                        }
-                    }
-                    SlurpFast::MapFieldMinMax { key: ks, opt, is_max, pred } => {
-                        let ks = *ks;
-                        let opt = *opt;
-                        let is_max = *is_max;
-                        let key_res: Result<Option<Option<J>>, String> = if let Some((raw_pred, pred_f)) = pred {
-                            let fast_res = if p.s.get(p.i) == Some(&b'{') {
-                                p.extract_top_field_str_or_val_with_pred(ks.as_bytes(), raw_pred, &mut sf_scratch)
-                            } else {
-                                Ok(PredKeyRes::Fallback)
-                            };
-                            match fast_res {
-                                Ok(PredKeyRes::Skipped) => Ok(None),
-                                Ok(PredKeyRes::MatchedStr) => Ok(Some(None)),
-                                Ok(PredKeyRes::MatchedVal(kv)) => Ok(Some(Some(kv))),
-                                Ok(PredKeyRes::Fallback) => p.value(0).map(|v| {
-                                    let mut keep = false;
-                                    if sf_runtime_err.is_none() {
-                                        if let Err(e) = eval(pred_f, &v, &env, &mut |cond| {
-                                            if cond.truthy() { keep = true; }
-                                            Ok(())
-                                        }) {
-                                            sf_runtime_err = Some(e.msg);
-                                        }
-                                    }
-                                    if !keep {
-                                        return None;
-                                    }
-                                    let kv = match v {
-                                        J::Obj(rc) => rc.get(ks).cloned().unwrap_or(J::Null),
-                                        J::Null => J::Null,
-                                        _ if opt => J::Null,
-                                        other => {
-                                            if sf_runtime_err.is_none() {
-                                                sf_runtime_err = Some(format!(
-                                                    "Cannot index {} with string \"{}\"",
-                                                    other.kind(),
-                                                    ks
-                                                ));
-                                            }
-                                            J::Null
-                                        }
-                                    };
-                                    Some(Some(kv))
-                                }),
-                                Err(e) => Err(e),
-                            }
-                        } else if p.s.get(p.i) == Some(&b'{') {
-                            p.extract_top_field_str_or_val(ks, &mut sf_scratch).map(Some)
-                        } else {
-                            p.value(0).map(|v| Some(match v {
-                                J::Null => Some(J::Null),
-                                _ if opt => Some(J::Null),
-                                other => {
-                                    if sf_runtime_err.is_none() {
-                                        sf_runtime_err = Some(format!(
-                                            "Cannot index {} with string \"{}\"",
-                                            other.kind(),
-                                            ks
-                                        ));
-                                    }
-                                    Some(J::Null)
-                                }
-                            }))
-                        };
-                        match key_res {
-                            Ok(None) => continue,
-                            Ok(Some(k_opt)) => {
-                                if sf_runtime_err.is_none() {
-                                    let replace = match &sf_mm_val {
-                                        None => true,
-                                        Some(best_k) => {
-                                            let ord = match &k_opt {
-                                                Some(kv) => cmp(kv, best_k),
-                                                None => match best_k {
-                                                    J::Str(bs) => sf_scratch.as_bytes().cmp(bs.as_bytes()),
-                                                    J::Null | J::Bool(_) | J::Num(..) => std::cmp::Ordering::Greater,
-                                                    J::Arr(_) | J::Obj(_) => std::cmp::Ordering::Less,
-                                                },
-                                            };
-                                            (is_max && !ord.is_lt()) || (!is_max && ord.is_lt())
-                                        }
-                                    };
-                                    if replace {
-                                        let kv = match k_opt {
-                                            Some(v) => v,
-                                            None => J::Str(Rc::<str>::from(sf_scratch.as_str())),
-                                        };
-                                        sf_mm_val = Some(kv);
+                                        let kv = k_opt.into_value(&sf_scratch);
+                                        let raw = if by { data[rec_start..rec_end].to_vec() } else { Vec::new() };
+                                        sf_mm_best = Some((kv, raw));
                                     }
                                 }
                                 continue;
@@ -17762,17 +17154,13 @@ fn run_core(
         }
         if o.slurp && !parse_failed {
             match &slurp_fast {
-                SlurpFast::MapFieldAdd { .. } | SlurpFast::SelectEqFieldAdd(_, _, _, _) => {
+                SlurpFast::MapFieldAdd { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, &mut out);
                         io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
                         last_err = true;
                     } else {
-                        let res = match sf_add_gen {
-                            Some(g) => g,
-                            None if sf_add_has_num => J::num(sf_add_num_sum),
-                            None => J::Null,
-                        };
+                        let res = sf_sum;
                         last = Some(res.truthy());
                         match (&res, o.raw) {
                             (J::Str(s), true) => out.push_str(s),
@@ -17817,7 +17205,8 @@ fn run_core(
                         io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
                         last_err = true;
                     } else {
-                        let res = J::num((sf_gb_str.len() + sf_ub_num.len() + sf_gb_other.len()) as f64);
+                        let count = sf_gb_str.len() + sf_ub_num.len() + sf_gb_other.len();
+                        let res = J::num((count + usize::from(sf_ub_empty.is_some())) as f64);
                         last = Some(true);
                         dump(&mut out, &res, indent, 0, o.sort_keys);
                         if !o.join {
@@ -17833,6 +17222,9 @@ fn run_core(
                         last_err = true;
                     } else {
                         let mut ordered_ridxs: Vec<usize> = Vec::with_capacity(sf_ub_spans.len());
+                        if let Some(r) = sf_ub_empty {
+                            ordered_ridxs.push(r);
+                        }
                         if let Some(r) = sf_ub_null {
                             ordered_ridxs.push(r);
                         }
@@ -17905,7 +17297,7 @@ fn run_core(
                         io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
                         last_err = true;
                     } else {
-                        sf_topk.sort_by(|a, b| cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
+                        sf_topk.sort_by(|a, b| cmp_key_vecs(a.0.as_slice(), b.0.as_slice()).then_with(|| a.1.cmp(&b.1)));
                         if *reverse_out {
                             sf_topk.reverse();
                         }
@@ -18000,12 +17392,7 @@ fn run_core(
                         io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
                         last_err = true;
                     } else {
-                        let sum_v = match sf_add_gen {
-                            Some(g) => g,
-                            None if sf_add_has_num => J::num(sf_add_num_sum),
-                            None => J::Null,
-                        };
-                        match arith("/", &sum_v, &J::num(sf_add_count as f64)) {
+                        match arith("/", &sf_sum, &J::num(sf_add_count as f64)) {
                             Ok(res) => {
                                 last = Some(res.truthy());
                                 match (&res, o.raw) {
@@ -18052,7 +17439,7 @@ fn run_core(
                         io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
                         last_err = true;
                     } else {
-                        let res = sf_mm_val.unwrap_or(J::Null);
+                        let res = sf_mm_best.and_then(|(v, _)| v).unwrap_or(J::Null);
                         last = Some(res.truthy());
                         match (&res, o.raw) {
                             (J::Str(s), true) => out.push_str(s),

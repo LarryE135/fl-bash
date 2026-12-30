@@ -2,7 +2,7 @@
 //! Operates directly on raw byte slices (`Vec<u8>`) via `regex::bytes::Regex` so non-UTF-8
 //! encodings (such as GBK on Windows) pass through untouched without U+FFFD corruption.
 //! Includes a compact zero-dependency backtracking matcher for patterns containing `\1..\9`.
-use crate::applets::grep::{bre_to_ere, ere_to_rust};
+use crate::applets::grep::{bre_to_ere, ere_to_rust_locale};
 use crate::path;
 use crate::shell::Io;
 use regex::bytes::{CaptureLocations, Regex as BytesRegex, RegexBuilder};
@@ -341,11 +341,12 @@ pub(crate) fn pcre_preprocess(pat: &str) -> String {
     out
 }
 
-/// Returns `true` if `pat` contains an unescaped PCRE `\K` match-reset outside `[...]`.
-pub(crate) fn has_pcre_reset_k(pat: &str) -> bool {
+/// Validate all match resets before grep rewrites a simple prefix into a DFA.
+pub(crate) fn pcre_reset_k(pat: &str) -> Result<bool, &'static str> {
     if !pat.contains("\\K") {
-        return false;
+        return Ok(false);
     }
+    let mut found = false;
     let cs: Vec<char> = pat.chars().collect();
     let mut i = 0usize;
     let mut in_br = false;
@@ -354,7 +355,24 @@ pub(crate) fn has_pcre_reset_k(pat: &str) -> bool {
         if !in_br {
             if c == '\\' && i + 1 < cs.len() {
                 if cs[i + 1] == 'K' {
-                    return true;
+                    found = true;
+                    let mut j = i + 2;
+                    let repeated = match cs.get(j) {
+                        Some('?' | '*' | '+') => true,
+                        Some('{') if cs.get(j + 1).is_some_and(char::is_ascii_digit) => {
+                            j += 1;
+                            while cs.get(j).is_some_and(char::is_ascii_digit) { j += 1; }
+                            if cs.get(j) == Some(&',') {
+                                j += 1;
+                                while cs.get(j).is_some_and(char::is_ascii_digit) { j += 1; }
+                            }
+                            cs.get(j) == Some(&'}')
+                        }
+                        _ => false,
+                    };
+                    if repeated {
+                        return Err("quantifier does not follow a repeatable item");
+                    }
                 }
                 i += 2;
                 continue;
@@ -374,7 +392,7 @@ pub(crate) fn has_pcre_reset_k(pat: &str) -> bool {
         }
         i += 1;
     }
-    false
+    Ok(found)
 }
 
 #[derive(Clone)]
@@ -512,6 +530,7 @@ pub(crate) struct BackrefRegex {
     icase: bool,
     multiline: bool,
     pcre: bool,
+    c_locale: bool,
     anchored_start: bool,
     /// Optional exact literal anchored to the match start (at byte offset `-prefix_offset`,
     /// where `0` is a direct leading literal and `> 0` is a leading fixed-width positive lookbehind).
@@ -722,6 +741,7 @@ impl BrCompiler {
             icase,
             multiline,
             pcre,
+            c_locale: false,
             anchored_start,
             prefix_lit,
             req_finders,
@@ -1363,8 +1383,19 @@ impl Drop for BrFrameGuard {
 }
 
 impl BackrefRegex {
-    pub(crate) fn compile_ere(ere: &str, icase: bool, multiline: bool, pcre: bool) -> Result<Self, String> {
-        BrParser::parse(ere, icase, multiline, pcre)
+    pub(crate) fn compile_ere(ere: &str, icase: bool, c_locale: bool, pcre: bool) -> Result<Self, String> {
+        let mut re = BrParser::parse(ere, icase, false, pcre)?;
+        re.c_locale = c_locale;
+        Ok(re)
+    }
+
+    #[inline]
+    fn advance(&self, hay: &[u8], pos: usize) -> Option<usize> {
+        if self.c_locale {
+            (pos < hay.len()).then_some(pos + 1)
+        } else {
+            next_unit(hay, pos).map(|(_, adv)| pos + adv)
+        }
     }
 
     #[inline]
@@ -1433,7 +1464,7 @@ impl BackrefRegex {
                     return Ok(None);
                 }
                 if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
-                    && (!word || !prev_is_word(hay, pos, self.pcre))
+                    && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
                 {
                     if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                         return Ok(Some((f.reset_start.unwrap_or(pos), end)));
@@ -1446,7 +1477,7 @@ impl BackrefRegex {
         let mut pos = start;
         loop {
             if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
-                && (!word || !prev_is_word(hay, pos, self.pcre))
+                && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
             {
                 if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                     return Ok(Some((f.reset_start.unwrap_or(pos), end)));
@@ -1455,27 +1486,28 @@ impl BackrefRegex {
             if pos >= hay.len() {
                 return Ok(None);
             }
-            let Some((_, adv)) = next_unit(hay, pos) else {
+            let Some(next) = self.advance(hay, pos) else {
                 return Ok(None);
             };
-            pos += adv;
+            pos = next;
         }
     }
 
-    pub(crate) fn matches_full(&self, hay: &[u8]) -> Result<bool, String> {
+    pub(crate) fn full_span(&self, hay: &[u8]) -> Result<Option<(usize, usize)>, String> {
         if !self.check_req_finders(hay, 0) {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some((ref pf, 0)) = self.prefix_lit {
             if !hay.starts_with(pf.needle()) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let mut steps = 0usize;
         let ncaps = self.num_groups + 1;
         let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
         let f = fg.get_mut();
-        Ok(self.exec_at(hay, 0, 0, Some(hay.len()), false, false, false, &mut steps, f)?.is_some())
+        Ok(self.exec_at(hay, 0, 0, Some(hay.len()), false, false, false, &mut steps, f)?
+            .map(|end| (f.reset_start.unwrap_or(0).min(end), end)))
     }
 
     /// Iterative heap-backed backtracking VM for patterns with `\1..\9` or PCRE lookaround.
@@ -1548,10 +1580,10 @@ impl BackrefRegex {
             if pos >= hay.len() {
                 return Ok(None);
             }
-            let Some((_, adv)) = next_unit(hay, pos) else {
+            let Some(next) = self.advance(hay, pos) else {
                 return Ok(None);
             };
-            pos += adv;
+            pos = next;
         }
     }
 
@@ -1594,7 +1626,7 @@ impl BackrefRegex {
                 match self.prog[pc] {
                     BrInst::Match => {
                         if require_end_at.map_or(true, |end| pos == end)
-                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre))
+                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre || self.c_locale))
                         {
                             if !longest {
                                 return Ok(Some(pos));
@@ -1694,7 +1726,7 @@ impl BackrefRegex {
                             let search_start = if min == 0 {
                                 Some(pos)
                             } else {
-                                next_unit(hay, pos).map(|(_, adv)| pos + adv)
+                                self.advance(hay, pos)
                             };
                             if let Some(ss) = search_start {
                                 match self.prog.get(exit) {
@@ -1938,7 +1970,7 @@ impl BackrefRegex {
                         }
                     }
                     BrInst::WordBound(want) => {
-                        let is_b = prev_is_word(hay, pos, self.pcre) != cur_is_word(hay, pos, self.pcre);
+                        let is_b = prev_is_word(hay, pos, self.pcre || self.c_locale) != cur_is_word(hay, pos, self.pcre || self.c_locale);
                         if is_b == want {
                             pc += 1;
                             continue;
@@ -1951,8 +1983,8 @@ impl BackrefRegex {
                         continue;
                     }
                     BrInst::Any => {
-                        if let Some((_, adv)) = next_unit(hay, pos) {
-                            pos += adv;
+                        if let Some(next) = self.advance(hay, pos) {
+                            pos = next;
                             pc += 1;
                             continue;
                         }
@@ -2107,8 +2139,8 @@ impl TransMap {
             for (i, slot) in lut.iter_mut().enumerate() {
                 *slot = i as u8;
             }
-            // Last mapping wins on duplicate source characters, matching GNU sed.
-            for &(f, t) in pairs.iter() {
+            // The first mapping wins for duplicate source characters.
+            for &(f, t) in pairs.iter().rev() {
                 lut[f as usize] = t as u8;
             }
             Some(lut)
@@ -2186,12 +2218,12 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
         let br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
         return Ok(SedRegex::Backref(Arc::new(br)));
     }
-    let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust(&e));
+    let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&e, true));
     let posix_alts = if e.contains('|') {
         crate::applets::grep::expand_posix_alts_caps(&e, 16).and_then(|(total_caps, alts)| {
             let mut v = Vec::with_capacity(alts.len());
             for (a, map) in alts {
-                let ar = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust(&a));
+                let ar = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&a, true));
                 let fr = FastRegex::new_with_alts(ar, icase, multiline, None, c_locale).ok()?;
                 if fr.utf8.captures_len() != map.len() {
                     return None;
@@ -3450,7 +3482,7 @@ fn translate_bytes(pat: &[u8], tm: &TransMap) -> Vec<u8> {
         let b = pat[i];
         if b < 0x80 {
             let c = b as char;
-            if let Some((_, to)) = map.iter().rfind(|(from, _)| *from == c) {
+            if let Some((_, to)) = map.iter().find(|(from, _)| *from == c) {
                 out.extend_from_slice(to.encode_utf8(&mut cbuf).as_bytes());
             } else {
                 out.push(b);
@@ -3469,7 +3501,7 @@ fn translate_bytes(pat: &[u8], tm: &TransMap) -> Vec<u8> {
             }
         }
         if let Some((c, len)) = decoded {
-            if let Some((_, to)) = map.iter().rfind(|(from, _)| *from == c) {
+            if let Some((_, to)) = map.iter().find(|(from, _)| *from == c) {
                 out.extend_from_slice(to.encode_utf8(&mut cbuf).as_bytes());
             } else {
                 out.extend_from_slice(&pat[i..i + len]);
@@ -3575,7 +3607,12 @@ impl<'a> LineSource<'a> {
                             continue;
                         }
                     }
-                    match sed_open_file(&p) {
+                    let opened = if path::invalid_prefix(&p) {
+                        Err((false, format!("can't read {}: No such file or directory", name)))
+                    } else {
+                        sed_open_file(&p)
+                    };
+                    match opened {
                         Ok(f) => {
                             self.cur_name = name;
                             self.cur = Some(Box::new(BufReader::with_capacity(self.capacity, f)));
@@ -3666,6 +3703,7 @@ enum Flow {
 
 #[derive(Default)]
 struct SedRun {
+    line_length: Option<usize>,
     // The file offsets and pending separators survive -s/-i file boundaries.
     wfiles: Vec<(String, BufWriter<File>, bool)>,
     quit: bool,
@@ -4056,11 +4094,11 @@ impl<'a> ExecState<'a> {
                     }
                 }
                 Action::List(width_opt) => {
-                    let width = width_opt.unwrap_or(70);
+                    let width = width_opt.or(self.run.line_length).unwrap_or(70);
                     let mut out_s = String::new();
                     let mut col = 0usize;
                     let mut push_tok = |tok: &str| {
-                        if width > 0 && col > 0 && col + tok.len() >= width {
+                        if width > 0 && col + tok.len() >= width {
                             out_s.push_str("\\\n");
                             col = 0;
                         }
@@ -4091,9 +4129,8 @@ impl<'a> ExecState<'a> {
                             }
                         }
                     }
-                    if width > 0 && col >= width {
-                        out_s.push_str("\\\n");
-                    }
+                    // GNU folds before a token, even the first oversized
+                    // escape. The final '$' always follows the last token.
                     out_s.push('$');
                     self.write_line(out_s.as_bytes(), true).map_err(sed_write_error)?;
                 }
@@ -6003,10 +6040,11 @@ fn try_fast_trans(
                     }
                     unterminated_out = false;
                 }
+                // File boundaries depend on the input delimiter, even when y produces LF.
+                last_byte = Some(buf[n - 1]);
                 for b in &mut buf[..n] {
                     *b = lut[*b as usize];
                 }
-                last_byte = Some(buf[n - 1]);
                 if let Err(e) = out.write_all(&buf[..n]) {
                     return Some(Err(sed_write_error(e)));
                 }
@@ -6028,7 +6066,7 @@ fn try_fast_trans(
     }
     let mut lead_hit = [false; 256];
     let mut rules: Vec<([u8; 4], u8, [u8; 4], u8)> = Vec::with_capacity(tm.pairs.len());
-    for &(fc, tc) in tm.pairs.iter().rev() {
+    for &(fc, tc) in &tm.pairs {
         let mut fb = [0u8; 4];
         let fl = fc.encode_utf8(&mut fb).len() as u8;
         if rules.iter().any(|&(sb, sl, _, _)| sl == fl && sb[..sl as usize] == fb[..fl as usize]) {
@@ -9218,6 +9256,16 @@ pub fn run_with_env(
             separate = true;
         } else if a == "--unbuffered" || a == "-u" {
             run.unbuffered = true;
+        } else if a == "--line-length" || a.starts_with("--line-length=") {
+            let val = a.strip_prefix("--line-length=").or_else(|| {
+                i += 1;
+                args.get(i).map(String::as_str)
+            });
+            let Some(val) = val else {
+                io.err("sed: option '--line-length' requires an argument\n");
+                return 1;
+            };
+            run.line_length = Some(val.parse().unwrap_or(0));
         } else if a == "--in-place" {
             in_place = Some(String::new());
         } else if let Some(suf) = a.strip_prefix("--in-place=") {
@@ -9272,6 +9320,20 @@ pub fn run_with_env(
                     b'z' => sep = 0,
                     b's' => separate = true,
                     b'u' => run.unbuffered = true,
+                    b'l' => {
+                        let val = if k + 1 < bytes.len() {
+                            &a[k + 1..]
+                        } else {
+                            i += 1;
+                            let Some(val) = args.get(i) else {
+                                io.err("sed: option requires an argument -- 'l'\n");
+                                return 1;
+                            };
+                            val
+                        };
+                        run.line_length = Some(val.parse().unwrap_or(0));
+                        break;
+                    }
                     b'i' => {
                         in_place = Some(a[k + 1..].to_string());
                         break;
@@ -9366,7 +9428,7 @@ pub fn run_with_env(
                     return 4;
                 }
                 Err(e) => {
-                    io.errf(format_args!("sed: {}\n", sed_cant_read(p, &e)));
+                    io.errf(format_args!("sed: {}\n", sed_cant_read(std::path::Path::new(fname), &e)));
                     exit_code = 2;
                     continue;
                 }
@@ -9464,7 +9526,7 @@ pub fn run_with_env(
     }
 
     let mut unterminated_out = false;
-    let r = match if has_non_stdin_dev_fd || run.unbuffered {
+    let r = match if has_non_stdin_dev_fd || run.unbuffered || fast_inputs.iter().flatten().any(|p| path::invalid_prefix(p)) {
         None
     } else {
         try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)

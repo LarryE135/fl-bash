@@ -1485,6 +1485,21 @@ impl Parser {
         Ok(Command::Simple(sc))
     }
 
+    // parse_parts visits only unquoted, unescaped delimiters at this level.
+    // Nested indices are literal input to the arithmetic/associative evaluator.
+    fn index_parts(&mut self, mode: Mode) -> PResult<Vec<WordPart>> {
+        let depth = std::cell::Cell::new(0usize);
+        self.parse_parts(mode, &|p| {
+            match p.peek() {
+                Some('[') => depth.set(depth.get() + 1),
+                Some(']') if depth.get() == 0 => return true,
+                Some(']') => depth.set(depth.get() - 1),
+                _ => {}
+            }
+            false
+        })
+    }
+
     fn try_assignment(&mut self) -> PResult<Option<Assign>> {
         // NAME= / NAME+= / NAME[sub]=
         let start = self.pos;
@@ -1501,7 +1516,7 @@ impl Parser {
         if self.peek() == Some('[') {
             self.pos += 1;
             // quotes work in a subscript (h['a]b']=1, h["$k"]=1), as in bash
-            let parts = self.parse_parts(Mode::Param, &|p: &Parser| p.peek() == Some(']'))?;
+            let parts = self.index_parts(Mode::Param)?;
             if self.peek() != Some(']') {
                 self.pos = start;
                 return Ok(None);
@@ -1535,7 +1550,7 @@ impl Parser {
                         // spaces inside `[...]` (e.g. `declare -A m=([a b]=1)` or `a=([1 + 2]=x)`).
                         let elem_start = self.pos;
                         self.pos += 1;
-                        let key_parts = self.parse_parts(Mode::Param, &|p: &Parser| p.peek() == Some(']'))?;
+                        let key_parts = self.index_parts(Mode::Param)?;
                         if self.peek() == Some(']') {
                             self.pos += 1;
                             let eq_tok = if self.starts_with("+=") {
@@ -1642,8 +1657,20 @@ impl Parser {
                 push_lit(&mut parts, '(');
                 self.pos += 2;
                 loop {
-                    let inner = self.parse_parts(Mode::Normal, &|p: &Parser| {
-                        p.peek().map_or(true, |c| matches!(c, ')' | '|' | '\n'))
+                    // A ')' or '|' inside a bracket expression is data.
+                    let class = std::cell::Cell::new(None);
+                    let inner = self.parse_parts(Mode::Normal, &|p| {
+                        if let Some(first) = class.get() {
+                            if p.pos > first && p.peek() == Some(']') { class.set(None); }
+                            return false;
+                        }
+                        if p.peek() == Some('[') {
+                            let first = p.pos + 1 + usize::from(matches!(p.peek_at(1), Some('!' | '^')));
+                            if p.s.get(first + 1..).is_some_and(|s| s.contains(&']')) {
+                                class.set(Some(first));
+                            }
+                        }
+                        matches!(p.peek(), Some(')' | '|' | '\n'))
                     })?;
                     parts.extend(inner);
                     match self.peek() {
@@ -1879,7 +1906,8 @@ impl Parser {
             Some('[') => {
                 // old-style $[expr]
                 self.pos += 2;
-                let ps = self.parse_parts(Mode::Arith, &|p: &Parser| p.peek() == Some(']'))?;
+                let ps = self.index_parts(Mode::Arith)?;
+                if self.peek() != Some(']') { return self.err("missing closing ']'"); }
                 self.pos += 1;
                 parts.push(WordPart::Arith(Word { parts: ps }));
             }
@@ -2214,7 +2242,7 @@ impl Parser {
                 self.pos += 2;
                 sub = Subscript::Star;
             } else {
-                let ps = self.parse_parts(Mode::Param, &|p: &Parser| p.peek() == Some(']'))?;
+                let ps = self.index_parts(Mode::Param)?;
                 if self.peek() != Some(']') || ps.is_empty() {
                     return self.defer_bad_subst(open_pos);
                 }

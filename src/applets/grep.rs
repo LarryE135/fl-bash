@@ -440,7 +440,7 @@ pub(crate) fn rewrite_raw_tunnel_in_regex(s: &str) -> String {
 /// GNU grep BRE/ERE -> Rust regex syntax: unlike `awk`/`sed`, GNU grep BRE/ERE treats
 /// `\t`, `\n`, `\r`, `\f`, `\v`, `\a` outside bracket expressions as literal letters rather
 /// than control characters (only `-P` interprets them as C/Perl escapes).
-fn grep_ere_to_rust(ere: &str) -> String {
+fn grep_ere_to_rust(ere: &str, c_locale: bool) -> String {
     let mut cleaned = String::with_capacity(ere.len());
     let cs: Vec<char> = ere.chars().collect();
     let mut i = 0usize;
@@ -486,11 +486,44 @@ fn grep_ere_to_rust(ere: &str) -> String {
         cleaned.push(ch);
         i += 1;
     }
-    rewrite_raw_tunnel_in_regex(&ere_to_rust(&cleaned))
+    rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&cleaned, c_locale))
 }
 
 /// POSIX ERE -> Rust regex syntax (bracket expressions, `\<` `\>`, literal `{`).
 pub fn ere_to_rust(s: &str) -> String {
+    ere_to_rust_locale(s, false)
+}
+
+// The slim regex build has no Unicode general-category tables. Reuse Rust's
+// character predicates, building only the requested non-ASCII ranges once.
+fn unicode_class(name: &str) -> &'static str {
+    use std::sync::OnceLock;
+    static RANGES: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+    let (idx, test): (usize, fn(char) -> bool) = match name {
+        "alpha" => (0, char::is_alphabetic),
+        "alnum" => (1, char::is_alphanumeric),
+        "upper" => (2, char::is_uppercase),
+        "lower" => (3, char::is_lowercase),
+        _ => return "",
+    };
+    RANGES[idx].get_or_init(|| {
+        let mut out = String::new();
+        let mut chars = ('\u{80}'..=char::MAX).peekable();
+        while let Some(lo) = chars.next() {
+            if !test(lo) { continue; }
+            let mut hi = lo;
+            while let Some(c) = chars.next_if(|&c| test(c)) { hi = c; }
+            out.push(lo);
+            if hi != lo {
+                out.push('-');
+                out.push(hi);
+            }
+        }
+        out
+    })
+}
+
+pub(crate) fn ere_to_rust_locale(s: &str, c_locale: bool) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::new();
     let mut i = 0;
@@ -535,6 +568,9 @@ pub fn ere_to_rust(s: &str) -> String {
                         let inner: String = c[j + 2..k.min(c.len())].iter().collect();
                         if kind == ':' {
                             cls.push_str(&format!("[:{}:]", inner));
+                            if !c_locale {
+                                cls.push_str(unicode_class(&inner));
+                            }
                         } else {
                             cls.push_str(&regex::escape(&inner));
                         }
@@ -715,7 +751,7 @@ impl IcaseLit {
     }
 
     #[inline]
-    fn find(&self, buf: &[u8], pos: usize, word: bool) -> Option<(usize, usize)> {
+    fn find(&self, buf: &[u8], pos: usize, word: bool, ascii_only: bool) -> Option<(usize, usize)> {
         let nlen = self.lower.len();
         if buf.len().saturating_sub(pos) < nlen {
             return None;
@@ -733,7 +769,7 @@ impl IcaseLit {
             let ms = p + rel;
             let me = ms + nlen;
             if buf[ms..me].eq_ignore_ascii_case(&self.lower)
-                && (!word || (!is_word_before(buf, ms) && !is_word_after(buf, me)))
+                && (!word || (!is_word_before(buf, ms, ascii_only) && !is_word_after(buf, me, ascii_only)))
             {
                 return Some((ms, me));
             }
@@ -744,7 +780,7 @@ impl IcaseLit {
 }
 
 /// Fallback lookup for multi-pattern `grep -wF`: when the longest fixed pattern matching at
-/// offset `s` fails the right word boundary (`is_word_after(line, e)`), any shorter fixed pattern
+/// offset `s` fails the right word boundary (`is_word_after(line, e, ascii_only)`), any shorter fixed pattern
 /// matching at `s` must be a strict prefix of `line[s..e]` ending at a valid right word boundary.
 struct FixedWordFallback {
     icase: bool,
@@ -782,14 +818,14 @@ impl FixedWordFallback {
         Self { icase, set, min_len, unicode_icase }
     }
 
-    fn find_shorter_word(&self, line: &[u8], s: usize, max_end: usize) -> Option<usize> {
+    fn find_shorter_word(&self, line: &[u8], s: usize, max_end: usize, ascii_only: bool) -> Option<usize> {
         if max_end <= s || s + self.min_len >= max_end {
             return None;
         }
         let low = s + self.min_len;
         if !self.icase {
             for end in (low..max_end).rev() {
-                if !is_word_after(line, end) && self.set.contains(&line[s..end]) {
+                if !is_word_after(line, end, ascii_only) && self.set.contains(&line[s..end]) {
                     return Some(end);
                 }
             }
@@ -800,14 +836,14 @@ impl FixedWordFallback {
             let mut lower = Vec::with_capacity(slice.len());
             lower.extend(slice.iter().map(|b| b.to_ascii_lowercase()));
             for end in (low..max_end).rev() {
-                if !is_word_after(line, end) && self.set.contains(&lower[..end - s]) {
+                if !is_word_after(line, end, ascii_only) && self.set.contains(&lower[..end - s]) {
                     return Some(end);
                 }
             }
             return None;
         }
         for end in (low..max_end).rev() {
-            if is_word_after(line, end) {
+            if is_word_after(line, end, ascii_only) {
                 continue;
             }
             let cand = &line[s..end];
@@ -1067,7 +1103,7 @@ impl MultiLit {
     }
 
     #[inline]
-    fn find(&self, buf: &[u8], mut pos: usize, word: bool) -> Option<(usize, usize)> {
+    fn find(&self, buf: &[u8], mut pos: usize, word: bool, ascii_only: bool) -> Option<(usize, usize)> {
         match &self.0 {
             MultiLitKind::SmallFirst { lits, firsts, n_first } => {
                 let n = buf.len();
@@ -1080,12 +1116,12 @@ impl MultiLit {
                     };
                     let idx = pos + rel;
                     let fb = buf[idx];
-                    if !word || !is_word_before(buf, idx) {
+                    if !word || !is_word_before(buf, idx, ascii_only) {
                         let tail = &buf[idx..];
                         for lit in lits {
                             if lit[0] == fb && tail.starts_with(lit) {
                                 let end = idx + lit.len();
-                                if !word || !is_word_after(buf, end) {
+                                if !word || !is_word_after(buf, end, ascii_only) {
                                     return Some((idx, end));
                                 }
                             }
@@ -1108,7 +1144,7 @@ impl MultiLit {
                 while pos < n {
                     let rel = finder.find(&buf[pos..])?;
                     let hit = pos + rel;
-                    if !word || !is_word_before(buf, hit) {
+                    if !word || !is_word_before(buf, hit, ascii_only) {
                         let after_pfx = hit + plen;
                         if after_pfx < n {
                             let (bo, bl) = buckets[buf[after_pfx] as usize];
@@ -1120,14 +1156,14 @@ impl MultiLit {
                                     let tail = &sufs_buf[so as usize..se as usize];
                                     if rem1.starts_with(tail) {
                                         let mend = after_pfx + 1 + tail.len();
-                                        if !word || !is_word_after(buf, mend) {
+                                        if !word || !is_word_after(buf, mend, ascii_only) {
                                             return Some((hit, mend));
                                         }
                                     }
                                 }
                             }
                         }
-                        if *has_empty && (!word || !is_word_after(buf, after_pfx)) {
+                        if *has_empty && (!word || !is_word_after(buf, after_pfx, ascii_only)) {
                             return Some((hit, after_pfx));
                         }
                     }
@@ -1518,12 +1554,12 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 #[inline]
-fn is_word_before(hay: &[u8], pos: usize) -> bool {
+fn is_word_before(hay: &[u8], pos: usize, ascii_only: bool) -> bool {
     if pos == 0 {
         return false;
     }
     let b = hay[pos - 1];
-    if b < 0x80 {
+    if ascii_only || b < 0x80 {
         return is_word_byte(b);
     }
     let mut s = pos - 1;
@@ -1537,12 +1573,12 @@ fn is_word_before(hay: &[u8], pos: usize) -> bool {
 }
 
 #[inline]
-fn is_word_after(hay: &[u8], pos: usize) -> bool {
+fn is_word_after(hay: &[u8], pos: usize, ascii_only: bool) -> bool {
     if pos >= hay.len() {
         return false;
     }
     let b = hay[pos];
-    if b < 0x80 {
+    if ascii_only || b < 0x80 {
         return is_word_byte(b);
     }
     let end = (pos + 4).min(hay.len());
@@ -1679,18 +1715,14 @@ impl GrepRegex {
     }
     fn is_backref_match(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> bool {
         if self.line_match {
-            brs.iter().any(|br| br.matches_full(line).unwrap_or(false))
+            brs.iter().any(|br| br.full_span(line).ok().flatten().is_some())
         } else {
             brs.iter().any(|br| br.find_span_at(line, 0, self.word, false).ok().flatten().is_some())
         }
     }
     fn find_backref_spans(&self, brs: &[crate::applets::sed::BackrefRegex], line: &[u8]) -> Vec<(usize, usize)> {
         if self.line_match {
-            return if brs.iter().any(|br| br.matches_full(line).unwrap_or(false)) {
-                vec![(0, line.len())]
-            } else {
-                Vec::new()
-            };
+            return brs.iter().filter_map(|br| br.full_span(line).ok().flatten()).min().into_iter().collect();
         }
         let mut spans = Vec::new();
         let mut pos = 0usize;
@@ -1698,6 +1730,8 @@ impl GrepRegex {
             let mut best: Option<(usize, usize)> = None;
             for br in brs {
                 if let Ok(Some((s, e))) = br.find_span_at(line, pos, self.word, true) {
+                    let e = e.min(line.len());
+                    let s = s.min(e);
                     best = match best {
                         None => Some((s, e)),
                         Some((bs, be)) if s < bs || (s == bs && e > be) => Some((s, e)),
@@ -1736,7 +1770,7 @@ impl GrepRegex {
                 let Some(rel) = f.find(&line[pos..]) else { return false };
                 let s = pos + rel;
                 let e = s + needle.len();
-                if !is_word_before(line, s) && !is_word_after(line, e) {
+                if !is_word_before(line, s, self.bytes_only) && !is_word_after(line, e, self.bytes_only) {
                     return true;
                 }
                 pos = next_char_pos(line, s);
@@ -1744,14 +1778,14 @@ impl GrepRegex {
             return false;
         }
         if let Some(ref ml) = self.multi_lit {
-            return ml.find(line, 0, true).is_some();
+            return ml.find(line, 0, true, self.bytes_only).is_some();
         }
         if let Some(ref alts) = self.posix_alts {
             for alt in alts {
                 let mut pos = 0usize;
                 while pos <= line.len() {
                     let Some(m) = alt.find_at(line, pos) else { break };
-                    if !is_word_before(line, m.start()) && !is_word_after(line, m.end()) {
+                    if !is_word_before(line, m.start(), self.bytes_only) && !is_word_after(line, m.end(), self.bytes_only) {
                         return true;
                     }
                     pos = next_char_pos(line, m.start());
@@ -1764,12 +1798,12 @@ impl GrepRegex {
         while pos <= line.len() {
             let Some(m) = re.find_at(line, pos) else { return false };
             let (s, e) = (m.start(), m.end());
-            if !is_word_before(line, s) {
-                if !is_word_after(line, e) {
+            if !is_word_before(line, s, self.bytes_only) {
+                if !is_word_after(line, e, self.bytes_only) {
                     return true;
                 }
                 if let Some(ref fw) = self.fixed_word {
-                    if fw.find_shorter_word(line, s, e).is_some() {
+                    if fw.find_shorter_word(line, s, e, self.bytes_only).is_some() {
                         return true;
                     }
                 }
@@ -1792,7 +1826,7 @@ impl GrepRegex {
                     while p <= line.len() {
                         let Some(m) = alt.find_at(line, p) else { break };
                         let (s, e) = (m.start(), m.end());
-                        if self.word && (is_word_before(line, s) || is_word_after(line, e)) {
+                        if self.word && (is_word_before(line, s, self.bytes_only) || is_word_after(line, e, self.bytes_only)) {
                             p = next_char_pos(line, s);
                             continue;
                         }
@@ -1814,7 +1848,7 @@ impl GrepRegex {
         }
         let re = self.pick(line);
         if let Some(kpre) = self.reset_k_prefix_len {
-            return re.find_iter(line).map(|m| (m.start() + kpre, m.end())).collect();
+            return re.find_iter(line).map(|m| (m.start().saturating_add(kpre).min(m.end()), m.end())).collect();
         }
         if let Some(g) = self.reset_k_cap {
             let mut spans = Vec::new();
@@ -1837,14 +1871,14 @@ impl GrepRegex {
         while pos <= line.len() {
             let Some(m) = re.find_at(line, pos) else { break };
             let (s, e) = (m.start(), m.end());
-            if !is_word_before(line, s) {
-                if !is_word_after(line, e) {
+            if !is_word_before(line, s, self.bytes_only) {
+                if !is_word_after(line, e, self.bytes_only) {
                     spans.push((s, e));
                     pos = if e > s { e } else { next_char_pos(line, s) };
                     continue;
                 }
                 if let Some(ref fw) = self.fixed_word {
-                    if let Some(se) = fw.find_shorter_word(line, s, e) {
+                    if let Some(se) = fw.find_shorter_word(line, s, e, self.bytes_only) {
                         spans.push((s, se));
                         pos = if se > s { se } else { next_char_pos(line, s) };
                         continue;
@@ -1862,7 +1896,7 @@ impl GrepRegex {
         }
         if ascii_hint {
             if let Some(ref il) = self.icase_lit {
-                return il.find(line, 0, self.word).is_some();
+                return il.find(line, 0, self.word, self.bytes_only).is_some();
             }
         }
         if self.word {
@@ -1872,7 +1906,7 @@ impl GrepRegex {
             return if self.exact_lit { line == f.needle() } else { f.find(line).is_some() };
         }
         if let Some(ref ml) = self.multi_lit {
-            return ml.find(line, 0, false).is_some();
+            return ml.find(line, 0, false, self.bytes_only).is_some();
         }
         if self.bytes_only || ascii_hint {
             self.utf8.is_match(line)
@@ -1904,7 +1938,7 @@ impl GrepRegex {
             return None;
         }
         if let Some(ref il) = self.icase_lit {
-            return il.find(buf, pos, self.word);
+            return il.find(buf, pos, self.word, self.bytes_only);
         }
         if let Some(ref f) = self.lit {
             if self.word {
@@ -1914,7 +1948,7 @@ impl GrepRegex {
                     let rel = f.find(&buf[p..])?;
                     let ms = p + rel;
                     let me = ms + needle.len();
-                    if !is_word_before(buf, ms) && !is_word_after(buf, me) {
+                    if !is_word_before(buf, ms, self.bytes_only) && !is_word_after(buf, me, self.bytes_only) {
                         return Some((ms, me));
                     }
                     p = next_char_pos(buf, ms);
@@ -1949,7 +1983,7 @@ impl GrepRegex {
             return None;
         }
         if let Some(ref ml) = self.multi_lit {
-            return ml.find(buf, pos, self.word);
+            return ml.find(buf, pos, self.word, self.bytes_only);
         }
         if let Some(ref pc) = self.prefix_class {
             return pc.find_at(buf, pos);
@@ -1971,6 +2005,7 @@ struct Opts {
     quiet: bool,
     nomsg: bool,
     recursive: bool,
+    dereference: bool,
     dir_skip: bool,
     only: bool,
     word: bool,
@@ -2065,7 +2100,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 "invert-match" => "v", "ignore-case" => "i", "line-number" => "n",
                 "count" => "c", "files-with-matches" => "l", "files-without-match" => "L",
                 "quiet" | "silent" => "q", "no-messages" => "s",
-                "recursive" | "dereference-recursive" => "r", "only-matching" => "o",
+                "recursive" => "r", "dereference-recursive" => "R", "only-matching" => "o",
                 "word-regexp" => "w", "line-regexp" => "x", "with-filename" => "H",
                 "no-filename" => "h", "extended-regexp" => "E", "fixed-strings" => "F",
                 "basic-regexp" => "G", "perl-regexp" => "P", "text" => "a", "binary" => "U",
@@ -2169,7 +2204,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 'l' | 'L' => { o.list = c == 'l'; o.list_non = !o.list; }
                 'q' => o.quiet = true,
                 's' => o.nomsg = true,
-                'r' | 'R' => { o.recursive = true; o.dir_skip = false; }
+                'r' | 'R' => { o.recursive = true; o.dereference = c == 'R'; o.dir_skip = false; }
                 'o' => o.only = true,
                 'w' => o.word = true,
                 'x' => o.line = true,
@@ -2303,11 +2338,23 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
     };
     let pat_src: &[String] = if o.mode == 'P' { &pcre_pre } else { &patterns };
     let pat_lines: Vec<&str> = pat_src.iter().flat_map(|p| p.split('\n')).collect();
+    let mut reset_k = false;
+    if o.mode == 'P' {
+        for p in &pat_lines {
+            match crate::applets::sed::pcre_reset_k(p) {
+                Ok(found) => reset_k |= found,
+                Err(msg) => {
+                    eprintln!("grep: {}", msg);
+                    return 2;
+                }
+            }
+        }
+    }
     let use_backref = o.mode != 'F' && !pat_lines.is_empty() && pat_lines.iter().any(|p| match o.mode {
         'E' => crate::applets::sed::has_backref(p),
         'P' => {
             crate::applets::sed::has_backref(p)
-                || crate::applets::sed::has_pcre_reset_k(p)
+                || reset_k
                 || p.contains("(?=")
                 || p.contains("(?!")
                 || p.contains("(?<=")
@@ -2319,7 +2366,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
         let mut brs = Vec::with_capacity(pat_lines.len());
         let mut ok = true;
         for p in &pat_lines {
-            match crate::applets::sed::BackrefRegex::compile_ere(p, o.icase, false, true) {
+            match crate::applets::sed::BackrefRegex::compile_ere(p, o.icase, c_locale, true) {
                 Ok(br) => brs.push(br),
                 Err(_) => {
                     ok = false;
@@ -2355,7 +2402,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 let allow_whole = !o.zero && !o.invert && !o.line && !o.word && !o.icase && !o.initial_tab;
                 if is_fixed_lit {
                     let src = format!("{}{}", pre, suf);
-                    let mut gr = GrepRegex::new(src, false, false, None, None, None, false, false, allow_whole, None, None).ok()?;
+                    let mut gr = GrepRegex::new(src, c_locale, false, None, None, None, false, false, allow_whole, None, None).ok()?;
                     gr.reset_k_prefix_len = Some(pre.len());
                     Some(gr)
                 } else {
@@ -2367,7 +2414,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                     src.push_str("(?P<__fl_k>");
                     src.push_str(suf);
                     src.push(')');
-                    let mut gr = GrepRegex::new(src, false, false, None, None, None, false, false, allow_whole, None, None).ok()?;
+                    let mut gr = GrepRegex::new(src, c_locale, false, None, None, None, false, false, allow_whole, None, None).ok()?;
                     let g_idx = gr
                         .utf8
                         .capture_names()
@@ -2419,7 +2466,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 'E' | 'P' => (*p).to_string(),
                 _ => bre_to_ere(p),
             };
-            match crate::applets::sed::BackrefRegex::compile_ere(&ere, o.icase, false, o.mode == 'P') {
+            match crate::applets::sed::BackrefRegex::compile_ere(&ere, o.icase, c_locale, o.mode == 'P') {
                 Ok(br) => brs.push(br),
                 Err(e) => {
                     eprintln!("grep: {}", e);
@@ -2461,9 +2508,9 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
             if multi { src.push_str("(?:"); }
             match o.mode {
                 'F' => src.push_str(&escape_fixed_raw(p)),
-                'E' => src.push_str(&grep_ere_to_rust(p)),
+                'E' => src.push_str(&grep_ere_to_rust(p, c_locale)),
                 'P' => src.push_str(&rewrite_raw_tunnel_in_regex(p)),
-                _ => src.push_str(&grep_ere_to_rust(&bre_to_ere(p))),
+                _ => src.push_str(&grep_ere_to_rust(&bre_to_ere(p), c_locale)),
             }
             if multi { src.push(')'); }
         }
@@ -2600,7 +2647,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                     if o.zero { bsrc.push_str("(?s)"); }
                     if o.icase { bsrc.push_str("(?i)"); }
                     if o.line { bsrc.push_str("^(?:"); }
-                    bsrc.push_str(&grep_ere_to_rust(&b));
+                    bsrc.push_str(&grep_ere_to_rust(&b, c_locale));
                     if o.line { bsrc.push_str(")$"); }
                     match regex::bytes::RegexBuilder::new(&bsrc).multi_line(false).unicode(!bytes_only).build() {
                         Ok(r) => compiled.push(r),
@@ -2688,7 +2735,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
             if !is_dev_stdin(&f) {
                 let p = rp(&f);
                 if p.is_dir() {
-                    walk(&f, &p, implicit_dot, &o, &inc_pats, &exc_pats, &exc_dir_pats, &mut targets);
+                    err |= walk(&f, &p, implicit_dot, &o, &inc_pats, &exc_pats, &exc_dir_pats, &mut targets, &mut Vec::new());
                     continue;
                 }
             }
@@ -2847,16 +2894,24 @@ fn walk(
     exc_pats: &[crate::pattern::Pattern],
     exc_dir_pats: &[crate::pattern::Pattern],
     out: &mut Vec<(String, Option<std::path::PathBuf>, Option<u64>)>,
-) {
+    ancestors: &mut Vec<(u64, u64)>,
+) -> bool {
+    let mut err = false;
+    let id = if o.dereference { super::fs_ops::file_id_nlink(dir_path, true).map(|(v, i, _)| (v, i)) } else { None };
+    if id.is_some_and(|id| ancestors.contains(&id)) {
+        if !o.nomsg { eprintln!("grep: {}: warning: recursive directory loop", dir); }
+        return false;
+    }
     let mut entries: Vec<_> = match std::fs::read_dir(dir_path) {
         Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
         Err(e) => {
             if !o.nomsg {
                 eprintln!("grep: {}: {}", dir, crate::shell::io_err_text(&e));
             }
-            return;
+            return true;
         }
     };
+    if let Some(id) = id { ancestors.push(id); }
     crate::applets::sort_dir_entries(&mut entries);
     for e in entries {
         let os_name = e.file_name();
@@ -2868,16 +2923,27 @@ fn walk(
         } else {
             format!("{}/{}", dir, name)
         };
-        let ft = match e.file_type() {
+        let mut ft = match e.file_type() {
             Ok(t) => t,
             Err(_) => continue,
         };
+        let followed = ft.is_symlink() && o.dereference;
+        if followed {
+            match crate::path::win_verbatim_if_trailing(e.path()).metadata() {
+                Ok(meta) => ft = meta.file_type(),
+                Err(e) => {
+                    if !o.nomsg { eprintln!("grep: {}: {}", full, crate::shell::io_err_text(&e)); }
+                    err = true;
+                    continue;
+                }
+            }
+        }
         if ft.is_dir() {
             if exc_dir_pats.iter().any(|g| g.matches(&name)) {
                 continue;
             }
             let sub_path = crate::path::win_verbatim_if_trailing(dir_path.join(&os_name));
-            walk(&full, &sub_path, false, o, inc_pats, exc_pats, exc_dir_pats, out);
+            err |= walk(&full, &sub_path, false, o, inc_pats, exc_pats, exc_dir_pats, out, ancestors);
         } else if ft.is_file() {
             if !inc_pats.is_empty() && !inc_pats.iter().any(|g| g.matches(&name)) {
                 continue;
@@ -2885,9 +2951,12 @@ fn walk(
             if exc_pats.iter().any(|g| g.matches(&name)) {
                 continue;
             }
-            out.push((full, Some(crate::path::win_verbatim_if_trailing(dir_path.join(&os_name))), e.metadata().ok().map(|m| m.len())));
+            let len = if followed { None } else { e.metadata().ok().map(|m| m.len()) };
+            out.push((full, Some(crate::path::win_verbatim_if_trailing(dir_path.join(&os_name))), len));
         }
     }
+    if id.is_some() { ancestors.pop(); }
+    err
 }
 
 struct ErrSink<'a>(Option<&'a std::fs::File>);
@@ -2938,6 +3007,9 @@ fn open_grep_file(p: &std::path::Path) -> Result<std::fs::File, String> {
     match crate::path::open_read(p) {
         #[cfg(windows)]
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_dir() => Err("Is a directory".into()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && p.is_symlink() && !p.exists() =>
+            Err("No such file or directory".into()),
         #[cfg(not(windows))]
         Ok(fh) if fh.metadata().is_ok_and(|m| m.is_dir()) => Err("Is a directory".into()),
         Ok(fh) => Ok(fh),
@@ -2988,11 +3060,6 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
         return None;
     }
     let mut probe = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 8192];
-    let hn = probe.read(&mut head).ok()?;
-    if o.bin_mode != BinMode::Text && memchr::memchr(0, &head[..hn]).is_some() {
-        return None;
-    }
     let mut pts = Vec::with_capacity(nt + 1);
     pts.push(0u64);
     let mut scan_buf = [0u8; 16 * 1024];
@@ -3038,6 +3105,10 @@ fn parallel_count_file(re: &GrepRegex, path: &std::path::Path, file_len: u64, o:
                     };
                     rem -= n;
                     let avail_s = &buf[..n];
+                    // Fall back to the binary-aware scanner if any worker finds a NUL.
+                    if o.bin_mode != BinMode::Text && memchr::memchr(0, avail_s).is_some() {
+                        return Err(());
+                    }
                     let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail_s.is_ascii();
                     let mut pos = 0usize;
                     if !carry.is_empty() {
@@ -3163,41 +3234,18 @@ fn scan_regular_file(
             }
             {
                 small_buf.truncate(got);
-                // Fast whole-file rejection (and direct `-l` acceptance) for small files:
-                // skips binary check, StreamState setup, and line splitting when needle is
-                // absent, or emits filename immediately on exact single-line literal `-l` hit.
+                // Reject absent literals early. Anchored hits still need both line boundaries.
                 if !o.invert && !o.list_non && !o.count && !o.zero {
                     if let Some(ref finder) = re.lit {
                         if finder.find(small_buf).is_none() {
                             return Ok(false);
                         }
-                        if o.list
-                            && re.exact_lit
-                            && !re.word
-                            && !o.line
-                            && !o.only
-                            && !o.quiet
-                            && o.max.is_none()
-                            && !small_buf.is_empty()
-                            && !finder.needle().is_empty()
-                            && !finder.needle().contains(&b'\n')
-                            && !finder.needle().contains(&b'\r')
-                        {
-                            if o.bin_mode == BinMode::WithoutMatch && memchr::memchr(0, small_buf).is_some() {
-                                return Ok(false);
-                            }
-                            let term = if o.null { b"\0".as_slice() } else { b"\n".as_slice() };
-                            if out.write_all(name.as_bytes()).is_err() || out.write_all(term).is_err() {
-                                return Err(141);
-                            }
-                            return Ok(true);
-                        }
                     } else if let Some(ref ml) = re.multi_lit {
-                        if ml.find(small_buf, 0, false).is_none() {
+                        if ml.find(small_buf, 0, false, false).is_none() {
                             return Ok(false);
                         }
                     } else if let Some(ref il) = re.icase_lit {
-                        if small_buf.is_ascii() && il.find(small_buf, 0, false).is_none() {
+                        if small_buf.is_ascii() && il.find(small_buf, 0, false, false).is_none() {
                             return Ok(false);
                         }
                     } else if let Some(ref brs) = re.backref {
@@ -3337,7 +3385,7 @@ impl StreamState {
             }
             if o.only && !o.invert {
                 for (ms, me) in re.find_spans(line) {
-                    if ms == me {
+                    if ms >= me || me > line.len() {
                         continue;
                     }
                     let r = print_line(out, name, show_name, o, cur + 1, line_offset + ms as u64, &line[ms..me], ':', None);
@@ -3409,10 +3457,39 @@ fn grep_stream(
     err_out: &mut dyn Write,
 ) -> Result<bool, i32> {
     let delim = if o.zero { 0 } else { b'\n' };
-    let binary = !o.zero && o.bin_mode != BinMode::Text && {
-        let b = rd.fill_buf().map_err(|e| grep_read_error(o, name, err_out, e))?;
-        memchr::memchr(0, &b[..b.len().min(8192)]).is_some()
-    };
+    // -I can invalidate even an early -q/-l match. Probe a regular file
+    // without retaining it; only non-seekable -I input needs replay storage.
+    let probe = !o.zero && o.bin_mode != BinMode::Text && o.max != Some(0);
+    let mut binary = false;
+    if probe && o.bin_mode == BinMode::WithoutMatch {
+        if let Input::Buf(reader) = rd {
+            use std::io::{Seek, SeekFrom};
+            let seekable = crate::builtins::is_seekable_file(reader.get_ref());
+            let mut replay = Vec::new();
+            let mut consumed = 0;
+            loop {
+                let buf = reader.fill_buf().map_err(|e| grep_read_error(o, name, err_out, e))?;
+                if buf.is_empty() { break; }
+                if memchr::memchr(0, buf).is_some() {
+                    binary = true;
+                    break;
+                }
+                if !seekable { replay.extend_from_slice(buf); }
+                let n = buf.len();
+                reader.consume(n);
+                consumed += n as i64;
+            }
+            if !binary {
+                if !seekable {
+                    let mut input = Input::Slice(std::io::Cursor::new(replay.as_slice()));
+                    return grep_stream(re, &mut input, name, stdin, show_name, o, any_printed, out, err_out);
+                }
+                reader.seek(SeekFrom::Current(-consumed)).map_err(|e| grep_read_error(o, name, err_out, e))?;
+            }
+        } else {
+            binary = memchr::memchr(0, rd.fill_buf().unwrap()).is_some();
+        }
+    }
     let sep = if o.null { "\0" } else { ":" };
     let mut state = StreamState {
         binary,
@@ -3452,6 +3529,9 @@ fn grep_stream(
                 Ok(b) => b,
                 Err(e) => return Err(grep_read_error(o, name, err_out, e)),
             };
+            if probe && o.bin_mode == BinMode::Binary && !state.binary && memchr::memchr(0, avail).is_some() {
+                state.binary = true;
+            }
             // Check ASCII once per buffer (skipped altogether for literal or byte-only patterns).
             let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail.is_ascii();
             let mut pos = 0usize;
@@ -3459,7 +3539,7 @@ fn grep_stream(
 
             // Whole-buffer SIMD fast path for `grep -o` (streams 256 KiB chunks directly via
             // `find_iter` without per-line splitting or per-line Vec allocation).
-            if whole_only_mode {
+            if whole_only_mode && !state.binary {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
@@ -3514,7 +3594,7 @@ fn grep_stream(
                             } else if let Some(ref ml) = re.multi_lit.as_ref().filter(|_| use_multi_lit_only) {
                                 let mut p = 0usize;
                                 while p < complete.len() {
-                                    let Some((ms, me)) = ml.find(complete, p, false) else { break };
+                                    let Some((ms, me)) = ml.find(complete, p, false, false) else { break };
                                     state.count += 1;
                                     only_buf.extend_from_slice(&complete[ms..me]);
                                     only_buf.push(b'\n');
@@ -3545,7 +3625,7 @@ fn grep_stream(
                                         if end > cls_s && (slen == 0 || complete[end..].starts_with(&pc.suffix)) {
                                             let me = end + slen;
                                             state.count += 1;
-                                            let ms = hit + kpre;
+                                            let ms = hit.saturating_add(kpre).min(me);
                                             if ms < me {
                                                 only_buf.extend_from_slice(&complete[ms..me]);
                                                 only_buf.push(b'\n');
@@ -3579,7 +3659,7 @@ fn grep_stream(
                                             p += 1;
                                         }
                                         state.count += 1;
-                                        let ms = s + kpre;
+                                        let ms = s.saturating_add(kpre).min(p);
                                         if ms < p {
                                             only_buf.extend_from_slice(&complete[ms..p]);
                                             only_buf.push(b'\n');
@@ -3631,7 +3711,7 @@ fn grep_stream(
                             } else if let Some(kpre) = re.reset_k_prefix_len {
                                 for m in re.utf8.find_iter(complete) {
                                     state.count += 1;
-                                    let ms = m.start() + kpre;
+                                    let ms = m.start().saturating_add(kpre).min(m.end());
                                     let me = m.end();
                                     if ms < me {
                                         only_buf.extend_from_slice(&complete[ms..me]);
@@ -3710,7 +3790,7 @@ fn grep_stream(
             // Whole-buffer SIMD jump path for `-C`/`-A`/`-B` context mode: skips non-matching
             // spans inside 256 KiB chunks via `find_whole` and only extracts the last `o.before`
             // lines before each hit (or chunk end).
-            if whole_ctx_skip {
+            if whole_ctx_skip && !state.binary {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
@@ -3888,7 +3968,7 @@ fn grep_stream(
 
             // Whole-buffer SIMD fast path: scan entire newline-terminated chunk without
             // splitting non-matching lines; computes line numbers only on matching hits.
-            if whole_buf_mode {
+            if whole_buf_mode && !state.binary {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
@@ -4013,7 +4093,7 @@ fn grep_stream(
             while stop.is_none() && pos < avail.len() {
                 if let Some(rel) = memchr::memchr(delim, &avail[pos..]) {
                     let end = pos + rel;
-                    if fast_plain && carry.is_empty() {
+                    if fast_plain && !state.binary && carry.is_empty() {
                         let raw = &avail[pos..end];
                         let line = if cfg!(windows) && !o.binary_raw { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
                         if re.is_match_ascii(line, chunk_ascii) != o.invert {
@@ -4134,7 +4214,7 @@ fn print_line(
     if let Some((re, body)) = color_re {
         let mut last = 0usize;
         for (ms, me) in re.find_spans(body) {
-            if ms == me {
+            if ms < last || ms >= me || me > line.len() {
                 continue;
             }
             out.write_all(&line[last..ms])?;

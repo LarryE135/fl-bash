@@ -58,6 +58,55 @@ fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), (cha
     Ok((out, false))
 }
 
+// Keep an escaped newline in the item; the subsequent quote parser removes
+// the backslash. A doubled backslash leaves the following newline unescaped.
+fn logical_lines(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if input.is_empty() { return None; }
+        for (i, _) in input.match_indices('\n') {
+            let line = input[..i].strip_suffix('\r').unwrap_or(&input[..i]);
+            if line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
+                input = &input[i + 1..];
+                return Some(line);
+            }
+        }
+        Some(std::mem::take(&mut input))
+    })
+}
+
+fn trace_command(argv: &[String]) -> String {
+    let mut out = String::new();
+    for arg in argv {
+        if !out.is_empty() { out.push(' '); }
+        if arg.is_empty() {
+            out.push_str("''");
+        } else if !arg.starts_with(['#', '~']) && !arg.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || "!\"$&'()*;<=>?[\\^|`".contains(c)
+        }) {
+            out.push_str(arg);
+        } else if arg.contains('\'') && !arg.contains(['"', '$', '\\', '`']) && !arg.chars().any(char::is_control) {
+            out.push('"');
+            out.push_str(arg);
+            out.push('"');
+        } else {
+            let mut quoted = false;
+            for c in arg.chars() {
+                if c.is_control() {
+                    if quoted { out.push('\''); quoted = false; }
+                    out.push_str("$'");
+                    out.extend(c.escape_default());
+                    out.push('\'');
+                } else {
+                    if !quoted { out.push('\''); quoted = true; }
+                    if c == '\'' { out.push_str("'\\''"); } else { out.push(c); }
+                }
+            }
+            if quoted { out.push('\''); }
+        }
+    }
+    out
+}
+
 fn unescape_replace_line(line: &str) -> Result<String, char> {
     let mut out = String::with_capacity(line.len());
     let mut q: Option<char> = None;
@@ -178,7 +227,7 @@ fn win_arg_utf16_len(s: &str) -> usize {
 /// Platform safe upper bound on command-line length.
 /// - Windows: `CreateProcessW` hard limit is 32,767 UTF-16 code units; reserve wrapper + safety margin.
 /// - Unix: GNU xargs default cap of 128 KiB minus current environment bytes and headroom.
-fn os_arg_limits() -> (usize, usize) {
+pub(super) fn os_arg_limits() -> (usize, usize) {
     if crate::path::IS_WIN {
         let exe_u16 = std::env::current_exe()
             .ok()
@@ -205,7 +254,7 @@ fn cmd_utf16_len(argv: &[String]) -> usize {
     }
 }
 
-fn arg_utf16_cost(s: &str) -> usize {
+pub(super) fn arg_utf16_cost(s: &str) -> usize {
     if crate::path::IS_WIN { win_arg_utf16_len(s) } else { 0 }
 }
 
@@ -387,9 +436,11 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
 /// Launch a real command directly. Only shell builtins and exported
 /// functions need a wrapper. This distinguishes failure to start a program
 /// from a successful launch followed by exit 126 or 127.
-fn run_cmd_xargs(argv: &[String]) -> i32 {
-    if let Some(code) = try_run_cmd_inproc(argv) {
-        return code;
+fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
+    if slot.is_none() {
+        if let Some(code) = try_run_cmd_inproc(argv) {
+            return code;
+        }
     }
     let Some(name) = argv.first() else { return 0 };
     let sh = crate::shell::Shell::new("xargs", vec![]);
@@ -407,6 +458,9 @@ fn run_cmd_xargs(argv: &[String]) -> i32 {
             return code;
         }
     };
+    if let Some((name, index)) = slot {
+        cmd.env(name, index.to_string());
+    }
     match crate::proc::status(&mut cmd) {
         Ok(s) => match crate::proc::status_code(s) {
             126 | 127 => 123,
@@ -434,7 +488,7 @@ fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io, ct
         _ => {}
     }
     let r = crate::fast::try_run_stateless(argv, cwd, ctx, child_io)
-        .unwrap_or_else(|| run_cmd_xargs(argv));
+        .unwrap_or_else(|| run_cmd_xargs(argv, None));
     crate::shell::flush_out();
     r
 }
@@ -465,6 +519,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
     let mut maxl: Option<usize> = None;
     let mut maxs: Option<usize> = None;
     let mut maxp: usize = 1;
+    let mut slot_var = None;
     let mut repl: Option<String> = None;
     let mut eof_str: Option<String> = None;
     let mut arg_file: Option<String> = None;
@@ -527,7 +582,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                 maxn = None;
                 maxl = None;
             } else if let Some(v) = a.strip_prefix("--replace=") {
-                repl = Some(if v.is_empty() { "{}".into() } else { v.to_string() });
+                repl = Some(v.to_string());
                 maxn = None;
                 maxl = None;
             } else if a == "--no-run-if-empty" {
@@ -550,6 +605,13 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                     },
                     None => { req_arg("--max-procs"); return 1; }
                 }
+            } else if a == "--process-slot-var" || a.starts_with("--process-slot-var=") {
+                let Some(v) = long_val(&mut i, "--process-slot-var") else { req_arg("--process-slot-var"); return 1; };
+                if v.is_empty() || v.contains(['=', '\0']) {
+                    write_err("xargs: invalid process slot variable name");
+                    return 1;
+                }
+                slot_var = Some(v);
             } else if let Some(v) = a.strip_prefix("--eof=") {
                 eof_str = if v.is_empty() { None } else { Some(v.to_string()) };
             } else if a == "--eof" {
@@ -658,6 +720,10 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
         }
         i += 1;
     }
+    if repl.as_deref() == Some("") {
+        write_err("xargs: command too long");
+        return 1;
+    }
     let mut cmd: Vec<String> = args[i..].to_vec();
     if cmd.is_empty() {
         cmd.push("echo".into());
@@ -702,17 +768,17 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
     let mut st = 0;
     let mut queued: Vec<Vec<String>> = Vec::new();
     let parallel = maxp != 1;
-    let exec_argv = |argv: &[String]| -> i32 {
+    let exec_argv = |argv: &[String], index: usize| -> i32 {
         match &child_io {
             Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
-            None => run_cmd_xargs(argv),
+            None => run_cmd_xargs(argv, slot_var.as_deref().map(|name| (name, index))),
         }
     };
     let run_one = |argv: &[String], st: &mut i32| -> bool {
         if trace {
-            write_err(&argv.join(" "));
+            write_err(&trace_command(argv));
         }
-        let r = exec_argv(argv);
+        let r = exec_argv(argv, 0);
         if r == 127 || r == 126 {
             *st = r;
             return true;
@@ -747,10 +813,10 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
         let abort = AtomicBool::new(false);
         let status = Mutex::new(*st);
         let trace_lock = Mutex::new(());
-        let child_io_ref = &child_io;
+        let exec_argv = &exec_argv;
         let write_err_ref = &write_err;
         std::thread::scope(|s| {
-            for _ in 0..workers {
+            for slot in 0..workers {
                 let batches = &batches;
                 let next = &next;
                 let abort = &abort;
@@ -767,12 +833,9 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                     let argv = &batches[idx];
                     if trace {
                         let _g = trace_lock.lock().unwrap();
-                        write_err_ref(&argv.join(" "));
+                        write_err_ref(&trace_command(argv));
                     }
-                    let r = match child_io_ref {
-                        Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
-                        None => run_cmd_xargs(argv),
-                    };
+                    let r = exec_argv(argv, slot);
                     if r == 127 || r == 126 {
                         let mut g = status.lock().unwrap();
                         if !abort.swap(true, Ordering::AcqRel) {
@@ -837,7 +900,7 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
             }
             return finish(queued, &mut st);
         }
-        for raw_line in input.split('\n') {
+        for raw_line in logical_lines(&input) {
             let raw_line = raw_line.trim_end_matches('\r');
             let trimmed = raw_line.trim_start_matches(|c| c == ' ' || c == '\t');
             if trimmed.is_empty() {
@@ -875,6 +938,8 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
     let mut bad_quote = None;
     let mut items: Vec<String> = match delim {
         Some(d) => {
+            // A delimited record is one logical line, including empty records.
+            maxn = maxn.or(maxl);
             let mut v: Vec<String> = input.split(d).map(|s| s.to_string()).collect();
             if v.last().map_or(false, |s| s.is_empty()) {
                 v.pop();
@@ -888,8 +953,9 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                 let mut lines: Vec<String> = Vec::new();
                 let mut cur_ln = String::new();
                 let mut continuing = false;
-                for raw_ln in input.lines() {
+                for raw_ln in logical_lines(&input) {
                     let ln = raw_ln.trim_end_matches('\r');
+                    if ln.trim_matches([' ', '\t']).is_empty() { continue; }
                     if continuing {
                         cur_ln.push(' ');
                         cur_ln.push_str(ln);
@@ -937,6 +1003,9 @@ fn run_impl(args: Vec<String>, inproc: Option<(&crate::shell::Io, &Path)>, ctx: 
                         if hit_eof {
                             eof_hit = true;
                             if parsed.is_empty() {
+                                if li == 0 && !noempty {
+                                    dispatch(&mut queued, cmd.clone(), &mut st);
+                                }
                                 break;
                             }
                         }

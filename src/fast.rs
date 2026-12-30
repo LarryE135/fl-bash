@@ -15,7 +15,7 @@ pub fn enabled() -> bool {
 fn awk_needs_shell_env(args: &[String]) -> bool {
     args.iter().any(|a| {
         a.contains("ENVIRON")
-            || a.contains("system")
+            || a.contains("system") || a.contains("getline") || a.contains('@')
             || a.contains("strftime") || a.contains("mktime")
             || a.contains('|')
             || a == "-f"
@@ -27,7 +27,9 @@ fn awk_needs_shell_env(args: &[String]) -> bool {
 
 fn jq_needs_shell_env(args: &[String]) -> bool {
     args.iter().any(|a| {
-        a.contains("ENV") || a == "-f" || a == "--from-file" || a.starts_with("--from-file=")
+        a.contains("ENV") || a.contains("env")
+            || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+            || a == "--from-file" || a.starts_with("--from-file=")
     })
 }
 
@@ -130,6 +132,10 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
 /// Run a stateless built-in applet without needing a `&Shell` reference.
 pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io) -> Option<i32> {
     let args = &argv[1..];
+    if io.fds[1].is_none() && matches!(argv[0].as_str(), "cat" | "tr") {
+        io.errf(format_args!("{}: write error: Bad file descriptor\n", argv[0]));
+        return Some(1);
+    }
     match argv[0].as_str() {
         // Text utilities
         "cat" => Some(text::cat(args, io, cwd)),
@@ -188,7 +194,7 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "awk" | "gawk" if !awk_needs_shell_env(args) => Some(crate::applets::awk::run(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "diff" => Some(crate::applets::diff::run(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
         "jq" if !jq_needs_shell_env(args) => Some(crate::applets::jq::run(args.to_vec(), io, cwd.to_path_buf())),
-        "cygpath" => Some(crate::path::cygpath(args, io)),
+        "cygpath" => Some(crate::path::cygpath(args, io, cwd)),
         "md5sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Md5, args.to_vec(), io, cwd.to_path_buf())),
         "sha256sum" => Some(crate::applets::sums::run(crate::applets::sums::Algo::Sha256, args.to_vec(), io, cwd.to_path_buf())),
         "nproc" => Some(small::nproc_with_omp(args, io, tz)),
@@ -237,7 +243,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
         "date" | "touch" => sh.get_exported("TZ", temps),
         "du" => ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| {
             temps.iter().rev().find(|(tk, _)| tk == k).map(|(_, v)| v.clone()).or_else(|| sh.get_str(k))
-        }),
+        }).or_else(|| sh.get_exported("POSIXLY_CORRECT", temps).map(|_| "512".into())),
         "wc" => {
             let c = sh.is_c_locale(temps);
             let p = temps.iter().any(|(k, _)| k == "POSIXLY_CORRECT") || sh.get_str("POSIXLY_CORRECT").is_some();
@@ -342,33 +348,12 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
     }
 }
 
-pub fn dirname_of(s: &str) -> String {
-    if s.is_empty() {
-        return ".".into();
-    }
-    let t = s.trim_end_matches('/');
-    if t.is_empty() {
-        return "/".into();
-    }
-    match t.rfind('/') {
-        None => ".".into(),
-        Some(i) => {
-            let d = t[..i].trim_end_matches('/');
-            if d.is_empty() {
-                "/".into()
-            } else {
-                d.to_string()
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod t {
     #[test]
     fn dirname() {
         for (a, b) in [("a/b", "a"), ("/a", "/"), ("a", "."), ("/", "/"), ("a/b/", "a"), ("//a//b//", "//a"), ("", ".")] {
-            assert_eq!(super::dirname_of(a), b, "{}", a);
+            assert_eq!(super::text::dirname_bytes(a), b.as_bytes(), "{}", a);
         }
     }
 }

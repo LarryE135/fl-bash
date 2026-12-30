@@ -158,6 +158,52 @@ fn decode_native_path(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
 }
 
+// Shell exports are scoped to one command and its worker threads. Mutating
+// the process environment here would leak into other shells and requests.
+#[cfg(windows)]
+thread_local! {
+    static TEMP_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+pub struct TempScope(Option<PathBuf>);
+
+#[cfg(windows)]
+pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
+
+#[cfg(windows)]
+impl Drop for TempScope {
+    fn drop(&mut self) {
+        TEMP_ROOT.set(self.0.take());
+    }
+}
+
+#[cfg(windows)]
+pub fn temp_override() -> Option<PathBuf> {
+    TEMP_ROOT.with_borrow(Clone::clone)
+}
+
+#[cfg(windows)]
+pub fn bind_temp(root: Option<PathBuf>) -> TempScope {
+    TempScope(TEMP_ROOT.replace(root))
+}
+
+#[cfg(windows)]
+pub fn shell_temp(sh: &crate::shell::Shell) -> Option<TempScope> {
+    let changed = sh.rare.as_ref()?.temp_changed;
+    if changed == 0 { return None; }
+    // Resolve TMPDIR=/tmp/sub against the process root exactly once, even
+    // inside nested stages which already have a shell override in scope.
+    let scope = bind_temp(None);
+    let root = TEMP_VARS.iter().enumerate().find_map(|(i, k)| {
+        if changed & (1 << i) == 0 { return None; }
+        let v = sh.get_exported(k, &[]).filter(|s| !s.is_empty())?;
+        Some(resolve(&sh.cwd, &v))
+    });
+    TEMP_ROOT.set(root);
+    Some(scope)
+}
+
 /// `/c/foo/bar` -> `C:\foo\bar`; `/tmp/x` -> `%TEMP%\x`; `/dev/null` -> `NUL`. Other strings unchanged.
 /// Tests can supply a fixed temp root. Only /tmp needs a system query, and a
 /// standby request can replace the environment before its first conversion.
@@ -179,8 +225,15 @@ fn posix_to_native_w(s: &str, win: bool, tmp: Option<&str>) -> String {
         let tmp = match tmp {
             Some(t) => t,
             None => {
-                temp = std::env::temp_dir();
+                #[cfg(windows)]
+                let root = temp_override();
+                #[cfg(not(windows))]
+                let root = None;
+                temp = root.unwrap_or_else(std::env::temp_dir);
                 dir = temp.to_string_lossy();
+                if s == "/tmp" && temp.parent().is_none() {
+                    return dir.into_owned();
+                }
                 dir.trim_end_matches(['\\', '/'])
             }
         };
@@ -194,13 +247,15 @@ pub fn native_to_posix_w(s: &str, win: bool) -> String {
     if !win {
         return s.to_string();
     }
+    if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+        return format!("//{}", share.replace('\\', "/"));
+    }
     let s = s.strip_prefix(r"\\?\").unwrap_or(s);
     let b = s.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
         let drive = (b[0] as char).to_ascii_lowercase();
         let rest = s[2..].replace('\\', "/");
-        let rest = rest.trim_end_matches('/');
-        return if rest.is_empty() { format!("/{}", drive) } else { format!("/{}{}", drive, if rest.starts_with('/') { rest.to_string() } else { format!("/{}", rest) }) };
+        return format!("/{}{}", drive, rest.trim_end_matches('/'));
     }
     s.replace('\\', "/")
 }
@@ -311,6 +366,21 @@ pub fn join_raw(dir: &Path, rel: &str) -> PathBuf {
 
 pub fn to_posix(p: &Path) -> String {
     native_to_posix_w(&p.to_string_lossy(), IS_WIN)
+}
+
+// A verbatim name ending in a space or dot can alias an unrelated file
+// once its prefix is stripped. Keep the prefix through all filesystem I/O.
+pub fn canonicalize_clean(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    if !has_win_trailing_space_or_dot(&c) {
+        if let Some(s) = c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            if matches!(s.as_bytes().get(1), Some(b':')) {
+                return Ok(PathBuf::from(s));
+            }
+        }
+    }
+    Ok(c)
 }
 
 #[cfg(windows)]
@@ -429,9 +499,41 @@ pub fn invalid_prefix(p: &Path) -> bool {
     { let _ = p; false }
 }
 
+// Path::join replaces its base for a drive-relative operand ("C:file").
+// Only the shell's current drive has a known working directory. Never use
+// the host process's stale per-drive directory for another drive.
+pub fn drive_relative(s: &str) -> bool {
+    let b = s.as_bytes();
+    IS_WIN && b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
 fn resolve_native(cwd: &Path, n: &str) -> PathBuf {
+    resolve_native_inner(cwd, n, false)
+}
+
+fn resolve_native_inner(cwd: &Path, n: &str, lexical: bool) -> PathBuf {
     #[cfg(windows)]
-    if n.as_bytes().contains(&b'.') {
+    let n = if drive_relative(n) {
+        use std::path::{Component, Prefix};
+        let drive = match cwd.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d),
+                _ => None,
+            },
+            _ => None,
+        };
+        if !cwd.is_absolute() || drive != Some(n.as_bytes()[0].to_ascii_uppercase())
+            || matches!(Path::new(&n[2..]).components().next(), Some(Component::Prefix(_))) {
+            return PathBuf::from(INVALID_PREFIX);
+        }
+        if n.len() == 2 { return cwd.to_owned(); }
+        &n[2..]
+    } else { n };
+    #[cfg(not(windows))]
+    let _ = lexical;
+    #[cfg(windows)]
+    if !lexical && n.as_bytes().contains(&b'.') {
         let trimmed = n.trim_end_matches(['/', '\\']);
         let final_dot = trimmed.ends_with("/.") || trimmed.ends_with(r"\.");
         if final_dot || (n.contains("..") && n.split(['/', '\\']).any(|c| c == "..")) {
@@ -450,7 +552,11 @@ fn join_native(cwd: &Path, n: &str) -> PathBuf {
         return PathBuf::new();
     }
     let p = Path::new(n);
-    let out = if p.is_absolute() || n == "NUL" {
+    #[cfg(windows)]
+    if n.eq_ignore_ascii_case("NUL") || n.eq_ignore_ascii_case("./NUL") || n.eq_ignore_ascii_case(r".\NUL") {
+        return PathBuf::from("NUL");
+    }
+    let out = if p.is_absolute() {
         p.to_path_buf()
     } else if IS_WIN && (n.starts_with('/') || n.starts_with('\\')) {
         // rooted but no drive: use the cwd's drive prefix if present
@@ -524,7 +630,7 @@ pub fn resolve(cwd: &Path, s: &str) -> PathBuf {
 /// Logical cd and realpath interpret "." and ".." themselves.
 pub fn resolve_lexical(cwd: &Path, s: &str) -> PathBuf {
     if IS_WIN && s.contains('.') {
-        return join_native(cwd, &to_native(s));
+        return resolve_native_inner(cwd, &to_native(s), true);
     }
     resolve(cwd, s)
 }
@@ -792,7 +898,7 @@ mod tests {
 
 /// `cygpath [-u|-w|-m|-a] PATH...` like Git for Windows: -u -> /c/x, -w -> C:\x, -m -> C:/x.
 #[inline(never)]
-pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
+pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
     let mut mode = 'u';
     let mut abs = false;
     let mut paths = vec![];
@@ -840,8 +946,12 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
     for p in paths {
         let mut p = p;
         if abs {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            p = resolve(&cwd, &p).to_string_lossy().to_string();
+            let path = resolve_lexical(cwd, &p);
+            if invalid_prefix(&path) {
+                io.errf(format_args!("cygpath: '{}': No such file or directory\n", p));
+                return 1;
+            }
+            p = normalize(&path).to_string_lossy().to_string();
         } else if IS_WIN && crate::shell::has_raw_tunnel(&p) {
             p = decode_native_path(&p).into_owned();
         }
@@ -850,7 +960,7 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io) -> i32 {
             'w' => native.replace('/', "\\"),
             'm' => native.replace('\\', "/"),
             _ => {
-                if native.as_bytes().get(1) == Some(&b':') {
+                if native.as_bytes().get(1) == Some(&b':') || native.starts_with(r"\\?\") {
                     native_to_posix_w(&native, true)
                 } else {
                     p.replace('\\', "/")

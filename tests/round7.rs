@@ -325,7 +325,7 @@ fn find_printf_uses_the_operand_and_byte_width_even_for_partial_utf8() {
     for locale in ["C", "C.UTF-8"] {
         w.output(
             &format!(r"LC_ALL={locale} find tree -type f -printf '%5.3f|%-4.2P|%.0f|%04s\0'"),
-            b"  \xe4\xb8\xad|\xe4\xb8  ||0003\0",
+            b"  \xe4\xb8\xad|\xe4\xb8  ||   3\0",
         );
         w.output(
             &format!(r"LC_ALL={locale} find more -type f -printf '%.3f\0' >result"),

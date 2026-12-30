@@ -61,6 +61,7 @@ enum E {
     Empty,
     Print(bool /*0*/),
     Printf(String),
+    Ls,
     Delete,
     Exec { cmd: Vec<String>, plus: bool, confirm: bool, in_dir: bool },
     Prune,
@@ -190,7 +191,7 @@ fn printf_needs_meta(fmt: &str) -> bool {
             continue;
         }
         if b[i] == b'%' && i + 1 < b.len() {
-            if matches!(b[i + 1], b's' | b'k' | b'T' | b't') {
+            if matches!(b[i + 1], b's' | b'k' | b'T' | b't' | b'm' | b'M') {
                 return true;
             }
             i += 2;
@@ -206,7 +207,7 @@ fn expr_needs_meta(e: &E) -> bool {
     match e {
         E::Comma(a, b) | E::And(a, b) | E::Or(a, b) => expr_needs_meta(a) || expr_needs_meta(b),
         E::Not(a) => expr_needs_meta(a),
-        E::Size(..) | E::Time(..) | E::Newer(..) | E::Perm(..) | E::Readable | E::Writable | E::Executable | E::Empty => true,
+        E::Size(..) | E::Time(..) | E::Newer(..) | E::Perm(..) | E::Readable | E::Writable | E::Executable | E::Empty | E::Ls => true,
         E::Printf(fmt) => printf_needs_meta(fmt),
         _ => false,
     }
@@ -547,6 +548,8 @@ struct Parser<'a> {
     explicit_depth: bool,
     has_prune: bool,
     has_action: bool,
+    has_ls: bool,
+    has_delete: bool,
     follow: FollowMode,
     xdev: bool,
     regextype: RegexType,
@@ -655,7 +658,7 @@ impl<'a> Parser<'a> {
                     RegexType::Bre => crate::applets::grep::bre_to_ere(&v),
                     RegexType::Ere => v,
                 };
-                let mut body = crate::applets::grep::ere_to_rust(&ere);
+                let mut body = crate::applets::grep::ere_to_rust_locale(&ere, self.c_locale);
                 // GNU find has no Perl \d or \D shorthand.
                 if body.contains('\\') {
                     let mut out = String::with_capacity(body.len());
@@ -671,9 +674,6 @@ impl<'a> Parser<'a> {
                         out.push(c);
                     }
                     body = out;
-                }
-                if !self.c_locale && body.contains("[:alpha:]") {
-                    body = body.replace("[:alpha:]", r"[\w&&[^\d_]]");
                 }
                 let flags = match (t == "-iregex", self.c_locale) {
                     (true, true) => "(?i-u)",
@@ -773,6 +773,7 @@ impl<'a> Parser<'a> {
             }
             "-delete" => {
                 self.has_action = true;
+                self.has_delete = true;
                 self.depth_first = true;
                 E::Delete
             }
@@ -828,7 +829,12 @@ impl<'a> Parser<'a> {
                 E::True
             }
             "-noleaf" | "-nowarn" | "-warn" | "-ignore_readdir_race" => E::True,
-            "-nouser" | "-nogroup" | "-ls" => {
+            "-ls" => {
+                self.has_action = true;
+                self.has_ls = true;
+                E::Ls
+            }
+            "-nouser" | "-nogroup" => {
                 return Err(format!("unsupported predicate `{}'", t));
             }
             "-user" | "-group" | "-uid" | "-gid" | "-inum" | "-fstype" | "-fprint" => {
@@ -891,7 +897,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         paths.push(".".into());
     }
     let rest = &args[i..];
-    let mut p = Parser { a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, explicit_depth: false, has_prune: false, has_action: false, follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
+    let mut p = Parser { a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, explicit_depth: false, has_prune: false, has_action: false, has_ls: false, has_delete: false, follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
     let mut expr = if rest.is_empty() {
         E::True
     } else {
@@ -905,6 +911,12 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
     };
     if p.i < rest.len() {
         io.errf(format_args!("find: paths must precede expression: `{}'\n", rest[p.i]));
+        return 1;
+    }
+    // Preserve the existing fail-closed behavior for -ls combined with
+    // -delete. Previously this expression could never remove any entries.
+    if p.has_ls && p.has_delete {
+        io.err("find: combining -ls with -delete is unsupported\n");
         return 1;
     }
     if p.depth_first && !p.explicit_depth && p.has_prune {
@@ -934,7 +946,11 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
     for root in &paths {
         let root_disp = crate::path::decode_path(root);
         let native = crate::path::resolve(cwd, root).to_string_lossy().to_string();
-        let root_meta = match ctx.meta(&native, 0) {
+        // A trailing slash resolves the command-line link as a directory,
+        // without changing the policy for its children or the next operand.
+        let slash = root_disp.ends_with('/');
+        ctx.follow = if slash && p.follow == FollowMode::Never { FollowMode::CommandLine } else { p.follow };
+        let root_meta = match if slash { std::fs::metadata(&native) } else { ctx.meta(&native, 0) } {
             Ok(m) => m,
             Err(_) => {
                 ctx.errf(format_args!("find: ‘{}’: No such file or directory\n", root_disp));
@@ -957,19 +973,32 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         ctx.flush_output();
     }
     let batches = std::mem::take(&mut ctx.plus_batches);
-    for (cmd, files, dir_opt) in batches {
-        if files.is_empty() {
-            continue;
-        }
-        let mut argv = vec![];
-        for c in &cmd {
-            if c == "{}" {
-                argv.extend(files.iter().cloned());
-            } else {
-                argv.push(c.clone());
+    for (mut argv, files, dir_opt) in batches {
+        // The parser requires "{}" immediately before "+". Budget for the
+        // flash-sh wrapper, quoting and UTF-16 expansion just as xargs does.
+        argv.pop();
+        let fixed = argv.len();
+        let (byte_limit, win_limit) = super::xargs::os_arg_limits();
+        let limit = if cfg!(windows) { win_limit } else { byte_limit };
+        let cost = |s: &str| if cfg!(windows) { super::xargs::arg_utf16_cost(s) } else { s.len() + 1 };
+        let base: usize = argv.iter().map(|s| cost(s)).sum();
+        let mut used = base;
+        for file in files {
+            let len = cost(&file);
+            if used + len > limit && argv.len() > fixed {
+                if run_cmd_in(&argv, dir_opt.as_deref()) != 0 { ctx.status = 1; }
+                argv.truncate(fixed);
+                used = base;
             }
+            if used + len > limit {
+                ctx.errf(format_args!("find: argument list too long\n"));
+                ctx.status = 1;
+                continue;
+            }
+            used += len;
+            argv.push(file);
         }
-        if run_cmd_in(&argv, dir_opt.as_deref()) != 0 {
+        if argv.len() > fixed && run_cmd_in(&argv, dir_opt.as_deref()) != 0 {
             ctx.status = 1;
         }
     }
@@ -1247,13 +1276,7 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
                 return (false, false);
             };
             let target = if m.is_dir() { *dm } else { *fm };
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                m.mode() & 0o7777
-            };
-            #[cfg(not(unix))]
-            let mode = win_synth_mode(native, m);
+            let mode = file_mode(native, m);
             let ok = match kind {
                 PermMatch::Exact => mode == target,
                 PermMatch::All => (mode & target) == target,
@@ -1324,6 +1347,14 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
             }
             (true, false)
         }
+        E::Ls => {
+            let Ok(m) = info.meta(native, depth, ctx) else { return (false, false) };
+            if let Err(e) = list_entry(native, disp, m, ctx) {
+                ctx.output_failed(e);
+                return (false, false);
+            }
+            (true, false)
+        }
         E::Delete => {
             let (is_real_dir, is_sym) = match info.ft {
                 Some(ft) => (ft.is_dir(), ft.is_symlink()),
@@ -1333,12 +1364,12 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
                 },
             };
             let r = if is_real_dir {
-                std::fs::remove_dir(native)
+                super::fs_ops::remove_dir_entry(Path::new(native))
             } else {
                 std::fs::remove_file(native).or_else(|e| {
                     // On Windows, a directory symlink / junction is removed via remove_dir (removes the link only).
                     if cfg!(windows) && is_sym {
-                        std::fs::remove_dir(native)
+                        super::fs_ops::remove_dir_entry(Path::new(native))
                     } else {
                         Err(e)
                     }
@@ -1359,31 +1390,31 @@ fn eval(e: &E, root: &str, disp: &str, native: &str, depth: usize, info: &mut En
                     return (false, false);
                 }
             }
-            if *plus {
-                let (dir_opt, item) = if *in_dir {
-                    let p = Path::new(native);
-                    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
-                    (Some(parent), format!("./{}", basename(disp)))
+            let rel;
+            let (dir, item) = if *in_dir {
+                let name = printf_basename(disp);
+                let p = Path::new(native);
+                let parent = if name.trim_end_matches('/') == "." {
+                    p
                 } else {
-                    (None, disp.to_string())
+                    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
                 };
-                if let Some(b) = ctx.plus_batches.iter_mut().find(|(c, _, d)| c == cmd && *d == dir_opt) {
-                    b.1.push(item);
+                rel = format!("./{}", name);
+                (Some(parent), rel.as_str())
+            } else {
+                (None, disp)
+            };
+            if *plus {
+                if let Some(b) = ctx.plus_batches.iter_mut().find(|(c, _, d)| c == cmd && d.as_deref() == dir) {
+                    b.1.push(item.to_string());
                 } else {
-                    ctx.plus_batches.push((cmd.clone(), vec![item], dir_opt));
+                    ctx.plus_batches.push((cmd.clone(), vec![item.to_string()], dir.map(Path::to_path_buf)));
                 }
                 return (true, false);
             }
             if !ctx.flush_output() { return (false, false); }
-            if *in_dir {
-                let p = Path::new(native);
-                let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-                let rel = format!("./{}", basename(disp));
-                let argv: Vec<String> = cmd.iter().map(|c| c.replace("{}", &rel)).collect();
-                return (run_cmd_in(&argv, Some(parent)) == 0, false);
-            }
-            let argv: Vec<String> = cmd.iter().map(|c| c.replace("{}", disp)).collect();
-            (run_cmd(&argv) == 0, false)
+            let argv: Vec<String> = cmd.iter().map(|c| c.replace("{}", item)).collect();
+            (run_cmd_in(&argv, dir) == 0, false)
         }
     }
 }
@@ -1404,10 +1435,76 @@ fn ftype_char(m: &std::fs::Metadata) -> char {
     ftype_char_ft(m.file_type())
 }
 
+fn file_mode(native: &str, m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = native;
+        m.mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if m.is_symlink() { 0o777 } else { win_synth_mode(native, m) }
+    }
+}
+
+fn symbolic_mode(mode: u32, m: &std::fs::Metadata) -> String {
+    let mut out = String::with_capacity(10);
+    out.push(if m.is_file() { '-' } else { ftype_char(m) });
+    for (shift, special, set, unset) in [(6, 0o4000, 's', 'S'), (3, 0o2000, 's', 'S'), (0, 0o1000, 't', 'T')] {
+        let bits = mode >> shift;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        out.push(match (mode & special != 0, bits & 1 != 0) {
+            (true, true) => set, (true, false) => unset, (false, true) => 'x', _ => '-',
+        });
+    }
+    out
+}
+
+fn list_entry(native: &str, disp: &str, m: &std::fs::Metadata, ctx: &mut Ctx<'_>) -> std::io::Result<()> {
+    let (_, ino, links) = super::fs_ops::file_id_nlink(Path::new(native), !m.is_symlink()).unwrap_or_default();
+    let mode = symbolic_mode(file_mode(native, m), m);
+    let (secs, nanos) = meta_time_epoch(m, 'm').unwrap_or_default();
+    let (off, tz, _) = super::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
+    let age = systime_to_epoch(ctx.now).0 - secs;
+    let fmt = if (0..15_778_476).contains(&age) { "%b %e %H:%M" } else { "%b %e  %Y" };
+    let stamp = super::sys_ops::format_date(fmt, secs, nanos, off, &tz);
+    #[cfg(unix)]
+    let (user, group) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.uid(), m.gid())
+    };
+    #[cfg(not(unix))]
+    let (user, group) = ("user", "user");
+    write!(ctx.out, "{:9} {:6} {} {:3} {:8} {:8} {:8} {} ", ino, allocated_kib(native, m), mode, links, user, group, m.len(), stamp)?;
+    let mut filename = |s: &str, prefix: &[u8]| -> std::io::Result<()> {
+        ctx.out.write_all(prefix)?;
+        for c in s.chars() {
+            match c {
+                ' ' | '\\' => write!(ctx.out, "\\{}", c)?,
+                '\n' => ctx.out.write_all(b"\\n")?,
+                '\t' => ctx.out.write_all(b"\\t")?,
+                c if c.is_ascii_control() => write!(ctx.out, "\\{:03o}", c as u8)?,
+                _ => write!(ctx.out, "{}", c)?,
+            }
+        }
+        Ok(())
+    };
+    filename(disp, b"")?;
+    if m.is_symlink() {
+        if let Ok(target) = std::fs::read_link(native) {
+            filename(&target.to_string_lossy().replace('\\', "/"), b" -> ")?;
+        }
+    }
+    writeln!(ctx.out)
+}
+
 struct FindFmtSpec {
     left: bool,
     zero: bool,
     plus: bool,
+    alt: bool,
     space: bool,
     width: Option<usize>,
     prec: Option<usize>,
@@ -1418,14 +1515,14 @@ struct FindFmtSpec {
 
 fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, String> {
     let mut j = pct_idx + 1;
-    let (mut left, mut zero, mut plus, mut space) = (false, false, false, false);
+    let (mut left, mut zero, mut plus, mut space, mut alt) = (false, false, false, false, false);
     while j < cs.len() {
         match cs[j] {
             '-' => left = true,
             '0' => zero = true,
             '+' => plus = true,
             ' ' => space = true,
-            '#' => {}
+            '#' => alt = true,
             _ => break,
         }
         j += 1;
@@ -1455,10 +1552,11 @@ fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, St
     };
     j += 1;
     match dir {
-        'p' | 'f' | 'P' | 'H' | 'h' | 's' | 'd' | 'y' | 'l' | 'k' | 't' | '%' => Ok(FindFmtSpec {
+        'p' | 'f' | 'P' | 'H' | 'h' | 's' | 'd' | 'y' | 'Y' | 'm' | 'M' | 'n' | 'l' | 'k' | 't' | '%' => Ok(FindFmtSpec {
             left,
             zero,
             plus,
+            alt,
             space,
             width,
             prec,
@@ -1480,6 +1578,7 @@ fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, St
                 left,
                 zero,
                 plus,
+                alt,
                 space,
                 width,
                 prec,
@@ -1540,7 +1639,10 @@ fn validate_find_printf(fmt: &str) -> Result<(), String> {
             i += 2;
             continue;
         }
-        if cs[i] == '%' && i + 1 < cs.len() {
+        if cs[i] == '%' {
+            if i + 1 == cs.len() {
+                return Err("error: % at end of format string".into());
+            }
             let sp = parse_find_printf_spec(&cs, i)?;
             i = sp.next_idx;
             continue;
@@ -1612,11 +1714,38 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
                     }
                     's' => {
                         let len = info.meta(native, depth, ctx).map(|m| m.len()).unwrap_or(0);
-                        (len.to_string(), 1)
+                        // GNU formats st_size as a decimal string, so the 0 flag is ignored.
+                        (len.to_string(), 0)
+                    }
+                    'Y' => {
+                        let ty = match std::fs::metadata(native) {
+                            Ok(m) => ftype_char(&m),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 'N',
+                            #[cfg(unix)]
+                            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => 'L',
+                            #[cfg(windows)]
+                            Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32) => 'L',
+                            Err(_) => '?',
+                        };
+                        (ty.to_string(), 0)
+                    }
+                    'm' | 'M' => {
+                        let val = info.meta(native, depth, ctx).map(|m| {
+                            let mode = file_mode(native, m);
+                            if sp.dir == 'M' { symbolic_mode(mode, m) }
+                            else if sp.alt && mode != 0 { format!("0{:o}", mode) }
+                            else { format!("{:o}", mode) }
+                        }).unwrap_or_default();
+                        (val, u8::from(sp.dir == 'm'))
+                    }
+                    'n' => {
+                        let follow = info.file_type(native, depth, ctx).is_some_and(|ft| !ft.is_symlink());
+                        let count = super::fs_ops::file_id_nlink(Path::new(native), follow).map_or(0, |id| id.2);
+                        (count.to_string(), 0)
                     }
                     'k' => {
                         let kb = info.meta(native, depth, ctx).map(|m| allocated_kib(native, m)).unwrap_or(0);
-                        (kb.to_string(), 1)
+                        (kb.to_string(), 0)
                     }
                     'l' => {
                         let s = std::fs::read_link(native)
@@ -1626,20 +1755,21 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &str, depth: usize, in
                     }
                     'd' => (depth.to_string(), 2),
                     'y' => (info.file_type(native, depth, ctx).map(ftype_char_ft).unwrap_or('U').to_string(), 0),
-                    'T' => {
-                        let secs = info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-                        let sub = sp.sub.unwrap_or('@');
+                    'T' | 't' => {
+                        let (secs, ns) = info.meta(native, depth, ctx).ok().and_then(|m| meta_time_epoch(m, 'm')).unwrap_or_default();
+                        let sub = sp.sub.unwrap_or('c');
                         if sub == '@' {
-                            (secs.to_string(), 0)
+                            // SystemTime is normalized to floor(seconds) and positive nanos.
+                            let stamp = if secs < 0 && ns != 0 {
+                                format!("-{}.{:09}0", -(secs + 1), 1_000_000_000 - ns)
+                            } else {
+                                format!("{}.{:09}0", secs, ns)
+                            };
+                            (stamp, 0)
                         } else {
-                            let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
-                            (crate::applets::sys_ops::format_date(&format!("%{}", sub), secs, 0, off, &tz_name), 0)
+                            let (off, tz_name, _) = super::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
+                            (super::sys_ops::format_date(&format!("%{}", sub), secs, ns, off, &tz_name), 0)
                         }
-                    }
-                    't' => {
-                        let secs = info.meta(native, depth, ctx).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-                        let (off, tz_name, _) = crate::applets::sys_ops::resolve_tz_at(ctx.tz.as_deref(), false, secs);
-                        (crate::applets::sys_ops::format_date("%c", secs, 0, off, &tz_name), 0)
                     }
                     '%' => ("%".to_string(), 0),
                     x => (format!("%{}", x), 0),
@@ -1698,10 +1828,6 @@ fn try_run_cmd_inproc(argv: &[String], dir: Option<&Path>) -> Option<i32> {
 
 /// Run a command through a fresh flash-sh (or in-process for simple builtins/stateless applets)
 /// so applets and PATH are resolved the same way.
-pub fn run_cmd(argv: &[String]) -> i32 {
-    run_cmd_in(argv, None)
-}
-
 fn run_cmd_in(argv: &[String], dir: Option<&Path>) -> i32 {
     if let Some(code) = try_run_cmd_inproc(argv, dir) {
         return code;

@@ -132,6 +132,11 @@ impl Stdio {
         let mut src_to_copy: Vec<(HANDLE, HANDLE)> = Vec::with_capacity(6);
         let process = unsafe { GetCurrentProcess() };
         for i in 0..3 {
+            // A closed output descriptor must fail writes, unlike a NUL sink.
+            if i != 0 && io.fds[i].is_none() {
+                result.slots[i] = INVALID_HANDLE_VALUE;
+                continue;
+            }
             let mut source = io.fds[i].as_ref().map_or(null_mut(), |f| f.as_raw_handle());
             let device;
             if usable(source) {

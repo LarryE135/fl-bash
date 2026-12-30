@@ -161,8 +161,14 @@ fn main() {
                         'l' | 'i' => {}
                         'o' | 'O' => {
                             let Some(name) = args.next() else {
-                                eprintln!("flash-sh: -{}: option requires an argument", c);
-                                std::process::exit(2);
+                                if c == 'O' {
+                                    let flags = ["-p".into()];
+                                    builtins::shopt(&mut sh, if on { &[] } else { &flags }, &io);
+                                } else {
+                                    let _ = builtins::set_builtin(&mut sh, &[if on { "-o" } else { "+o" }.into()], &io);
+                                }
+                                shell::flush_out();
+                                return;
                             };
                             if c == 'O' && !name.starts_with('-') {
                                 let flag = if on { "-s" } else { "-u" };
@@ -264,6 +270,10 @@ fn main() {
 
 /// Both CLI and standby checks terminate here, without entering the execution path.
 fn finish_check(src: &str, mode: check::CheckMode, json: bool) -> ! {
+    // CLI and FSC1 accept only complete, NUL-free UTF-8 scripts.
+    if src.contains('\0') || shell::has_raw_bytes(src) {
+        std::process::exit(2);
+    }
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let (rep, code) = check::analyze(src, mode);
     if json {
@@ -437,12 +447,10 @@ fn run_standby() -> ! {
                 std::process::exit(2);
             };
             // A short length must never yield a verdict for just a prefix of the script.
-            if !matches!(stdin.read(&mut [0]), Ok(0)) || bytes.contains(&0) {
+            if !matches!(stdin.read(&mut [0]), Ok(0)) {
                 std::process::exit(2);
             }
             let src = shell::encode_raw_vec(bytes);
-            // Reject non-UTF-8 bytes while preserving literal Unicode in the raw-byte range.
-            if shell::has_raw_bytes(&src) { std::process::exit(2); }
             finish_check(&src, mode, true);
         }
         _ => std::process::exit(2),
@@ -477,9 +485,8 @@ fn run_standby() -> ! {
         if ck.is_empty() || ck.contains('=') || ck.contains('\0') {
             continue;
         }
-        let keep = env_pairs.iter().any(|(nk, _)| {
-            if path::IS_WIN { nk.eq_ignore_ascii_case(ck) } else { nk == ck }
-        });
+        // SetEnvironmentVariableW preserves the spelling of an existing key.
+        let keep = env_pairs.iter().any(|(nk, _)| nk == ck);
         if !keep {
             std::env::remove_var(ck);
         }
@@ -488,9 +495,7 @@ fn run_standby() -> ! {
         if nk.is_empty() || nk.contains('=') || nk.contains('\0') || nv.contains('\0') {
             continue;
         }
-        let same = cur.iter().any(|(ck, cv)| {
-            (if path::IS_WIN { ck.eq_ignore_ascii_case(nk) } else { ck == nk }) && cv == nv
-        });
+        let same = cur.iter().any(|(ck, cv)| ck == nk && cv == nv);
         if !same {
             std::env::set_var(nk, nv);
         }

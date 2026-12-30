@@ -168,7 +168,6 @@ struct WordInfo {
     dynamic: bool,
     has_unquoted_glob: bool,
     has_unquoted_brace: bool,
-    quoted: bool,
 }
 
 impl Checker {
@@ -212,19 +211,11 @@ impl Checker {
                 }
                 info.text.push_str(s);
             }
-            WordPart::SQ(s) => {
-                info.quoted = true;
-                info.text.push_str(s);
-            }
+            WordPart::SQ(s) | WordPart::ExtQuote(_, s) => info.text.push_str(s),
             WordPart::DQ(parts) => {
-                info.quoted = true;
                 for sub in parts {
                     self.inspect_part(sub, true, info);
                 }
-            }
-            WordPart::ExtQuote(_, decoded) => {
-                info.quoted = true;
-                info.text.push_str(decoded);
             }
             WordPart::Param(_) => {
                 info.dynamic = true;
@@ -232,23 +223,26 @@ impl Checker {
                 self.add_feature("$");
                 self.deny("parameter expansion is fail-closed in read-only mode");
             }
-            WordPart::CmdSub(_) => {
+            WordPart::CmdSub(body) => {
                 info.dynamic = true;
                 self.dynamic = true;
                 self.add_feature("$()");
                 self.deny("command substitution is fail-closed in read-only mode");
+                self.visit_program(body);
             }
-            WordPart::ProcSub(_, _) => {
+            WordPart::ProcSub(body, _) => {
                 info.dynamic = true;
                 self.dynamic = true;
                 self.add_feature("<()");
                 self.deny("process substitution is fail-closed in read-only mode");
+                self.visit_program(body);
             }
-            WordPart::Arith(_) => {
+            WordPart::Arith(expr) => {
                 info.dynamic = true;
                 self.dynamic = true;
                 self.add_feature("$(())");
                 self.deny("arithmetic expansion is fail-closed in read-only mode");
+                self.inspect_word(expr);
             }
             WordPart::Tilde(_) => {
                 info.dynamic = true;
@@ -292,9 +286,10 @@ impl Checker {
     fn visit_command(&mut self, cmd: &Command) {
         match cmd {
             Command::Simple(sc) => self.visit_simple(sc),
-            Command::FuncDef(_, _, _) => {
+            Command::FuncDef(_, body, _) => {
                 self.add_feature("funcdef");
                 self.deny("function definition is not allowed in read-only mode");
+                self.visit_command(body);
             }
             Command::Compound(c, redirs) => {
                 self.check_redirs(redirs);
@@ -313,25 +308,48 @@ impl Checker {
                         self.add_command("[[");
                         self.visit_cond(expr);
                     }
-                    Compound::Subshell(_) => {
+                    Compound::Subshell(body) => {
                         self.add_feature("()");
                         self.deny("subshell '( ... )' is fail-closed in read-only mode");
+                        self.visit_program(body);
                     }
-                    Compound::For(..) | Compound::ArithFor(..) => {
+                    Compound::For(_, words, body) => {
                         self.add_feature("for");
                         self.deny("for loop is fail-closed in read-only mode");
+                        for w in words.iter().flatten() {
+                            self.inspect_word(w);
+                        }
+                        self.visit_program(body);
                     }
-                    Compound::While(_, _, until) => {
+                    Compound::ArithFor(init, test, step, body, _) => {
+                        self.add_feature("for");
+                        self.deny("for loop is fail-closed in read-only mode");
+                        for w in [init, test, step] {
+                            self.inspect_word(w);
+                        }
+                        self.visit_program(body);
+                    }
+                    Compound::While(cond, body, until) => {
                         self.add_feature(if *until { "until" } else { "while" });
                         self.deny("while/until loop is fail-closed in read-only mode");
+                        self.visit_program(cond);
+                        self.visit_program(body);
                     }
-                    Compound::Case(..) => {
+                    Compound::Case(word, arms) => {
                         self.add_feature("case");
                         self.deny("case statement is fail-closed in read-only mode");
+                        self.inspect_word(word);
+                        for (patterns, body, _) in arms {
+                            for pattern in patterns {
+                                self.inspect_word(pattern);
+                            }
+                            self.visit_program(body);
+                        }
                     }
-                    Compound::Arith(..) => {
+                    Compound::Arith(expr, _) => {
                         self.add_feature("(())");
                         self.deny("arithmetic command '(( ... ))' is not allowed in read-only mode");
+                        self.inspect_word(expr);
                     }
                 }
             }
@@ -395,15 +413,15 @@ impl Checker {
                     }
                 }
                 RedirOp::DupOut => {
-                    if is_fd_dup_target(&tinfo.text) || (r.fd.is_none() && tinfo.text == "/dev/null") {
-                        // Safe fd routing (2>&1, >&2, 2>&-) or >&/dev/null.
+                    if is_fd_dup_target(&tinfo.text) || (r.fd.is_none() && is_null_device(&tinfo.text)) {
+                        // Safe fd routing (2>&1, >&2, 2>&-) or discard.
                     } else {
                         self.add_feature(">");
                         self.deny(format!("output redirection '{}' writes to '{}'", op_s, tinfo.text));
                     }
                 }
                 RedirOp::Out | RedirOp::Append | RedirOp::Clobber | RedirOp::AndOut | RedirOp::AndAppend => {
-                    if tinfo.text != "/dev/null" {
+                    if !is_null_device(&tinfo.text) {
                         self.add_feature(">");
                         self.deny(format!("output redirection '{}' writes to '{}'", op_s, tinfo.text));
                     }
@@ -417,10 +435,23 @@ impl Checker {
     }
 
     fn visit_simple(&mut self, sc: &SimpleCmd) {
+        // Keep the outer command first, even when its assignments or arguments
+        // contain commands of their own. A dynamic head still has words to visit.
+        let head = sc.words.first().and_then(|w| {
+            let name = self.inspect_word(w);
+            if name.dynamic || (name.has_unquoted_glob && name.text != "[")
+                || name.has_unquoted_brace || name.text.is_empty()
+            {
+                self.deny("command name is dynamic or uses expansion");
+                return None;
+            }
+            self.add_command(&name.text);
+            Some(name.text)
+        });
         if !sc.assigns.is_empty() || !sc.decl_assigns.is_empty() {
             self.add_feature("assign");
             self.deny("variable assignment is not allowed in read-only mode");
-            for a in &sc.assigns {
+            for a in sc.assigns.iter().chain(sc.decl_assigns.iter().map(|(_, a)| a)) {
                 if let Some(idx) = &a.index {
                     let _ = self.inspect_word(idx);
                 }
@@ -441,38 +472,27 @@ impl Checker {
             }
             return;
         }
-        let head = self.inspect_word(&sc.words[0]);
-        let mut args = Vec::with_capacity(sc.words.len().saturating_sub(1));
+        let mut args = Vec::with_capacity(sc.words.len() - 1);
         for w in &sc.words[1..] {
-            args.push(self.inspect_word(w));
-        }
-
-        if head.dynamic || head.has_unquoted_glob || head.has_unquoted_brace || head.text.is_empty() {
-            self.deny("command name is dynamic or uses expansion");
-            return;
-        }
-        self.add_command(&head.text);
-        if head.text.contains('/') || head.text.contains('\\') || head.text.contains(':') {
-            self.deny(format!("path-qualified command '{}' is not allowed in read-only mode", head.text));
-            return;
-        }
-
-        // Guard arguments: reject brace expansion and option-injecting unquoted globs before `--`.
-        let mut after_dd = false;
-        for a in &args {
-            if !after_dd && !a.quoted && a.text == "--" {
-                after_dd = true;
-                continue;
-            }
+            let a = self.inspect_word(w);
             if a.has_unquoted_brace {
                 self.deny(format!("brace expansion in argument '{}' is fail-closed in read-only mode", a.text));
             }
-            if !after_dd && a.has_unquoted_glob && starts_with_glob_or_dash(&a.text) {
-                self.deny(format!("unquoted glob '{}' may expand to an option flag", a.text));
-            }
+            args.push(a);
         }
 
-        self.check_command_policy(&head.text, &args);
+        let Some(head) = head else { return };
+        if head.contains(['/', '\\', ':']) {
+            self.deny(format!("path-qualified command '{}' is not allowed in read-only mode", head));
+            return;
+        }
+        self.check_command_policy(&head, &args);
+    }
+
+    fn check_glob(&mut self, a: &WordInfo) {
+        if a.has_unquoted_glob && starts_with_glob_or_dash(&a.text) {
+            self.deny(format!("unquoted glob '{}' may expand to an option flag", a.text));
+        }
     }
 
     fn check_command_policy(&mut self, head: &str, args: &[WordInfo]) {
@@ -481,7 +501,7 @@ impl Checker {
             "true" | "false" | ":" | "pwd" | "echo" | "test" | "[" => {}
             "printf" => {
                 for a in args {
-                    if !a.quoted && a.text == "--" {
+                    if a.text == "--" {
                         break;
                     }
                     if a.text.starts_with("-v") {
@@ -498,69 +518,8 @@ impl Checker {
             | "rev" | "seq" | "basename" | "dirname" | "realpath" | "readlink" | "md5sum"
             | "sha256sum" | "du" | "nproc" | "uname" | "whoami" | "id" | "cmp" | "diff"
             | "od" | "grep" | "egrep" | "fgrep" => {}
-            // Inspection applets that in some implementations accept -o / --output
-            "base64" | "tr" | "fold" | "nl" | "cut" => {
-                if has_output_flag(args) {
-                    self.deny(format!("{} output flag (-o/--output) is not allowed in read-only mode", head));
-                }
-            }
-            "date" => {
-                for a in args {
-                    if !a.quoted && a.text == "--" {
-                        break;
-                    }
-                    if a.text == "-s" || a.text.starts_with("-s") || a.text == "--set" || a.text.starts_with("--set=") {
-                        self.deny("date -s/--set modifies system time");
-                        break;
-                    }
-                }
-            }
-            "sort" => {
-                for a in args {
-                    if !a.quoted && a.text == "--" {
-                        break;
-                    }
-                    if is_short_flag_with(&a.text, 'o')
-                        || a.text == "--output"
-                        || a.text.starts_with("--output=")
-                        || a.text == "--compress-program"
-                        || a.text.starts_with("--compress-program=")
-                    {
-                        self.deny("sort -o/--output/--compress-program is not allowed in read-only mode");
-                        break;
-                    }
-                }
-            }
-            "uniq" => {
-                let mut pos = 0usize;
-                let mut after_dd = false;
-                let mut skip_next = false;
-                for a in args {
-                    if a.has_unquoted_glob {
-                        self.deny("uniq with unquoted glob may expand to an output file operand");
-                        break;
-                    }
-                    if skip_next {
-                        skip_next = false;
-                        continue;
-                    }
-                    if !after_dd && !a.quoted && a.text == "--" {
-                        after_dd = true;
-                        continue;
-                    }
-                    if !after_dd && a.text.starts_with('-') && a.text != "-" {
-                        if matches!(a.text.as_str(), "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars") {
-                            skip_next = true;
-                        }
-                        continue;
-                    }
-                    pos += 1;
-                    if pos >= 2 {
-                        self.deny("uniq with two file arguments writes to the second file");
-                        break;
-                    }
-                }
-            }
+            "base64" | "tr" | "fold" | "nl" | "cut" | "sort" | "date" | "jq" => {}
+            "uniq" => return self.check_uniq(args),
             "find" => {
                 for a in args {
                     let t = a.text.as_str();
@@ -576,31 +535,106 @@ impl Checker {
             }
             "sed" => self.check_sed(args),
             "awk" | "gawk" | "mawk" | "nawk" => self.check_awk(args),
-            "jq" => {
-                for a in args {
-                    if !a.quoted && a.text == "--" {
-                        break;
-                    }
-                    let t = a.text.as_str();
-                    if is_short_flag_with(t, 'f')
-                        || is_short_flag_with(t, 'L')
-                        || t == "--from-file"
-                        || t.starts_with("--from-file=")
-                        || t == "--rawfile"
-                        || t.starts_with("--rawfile=")
-                        || t == "--slurpfile"
-                        || t.starts_with("--slurpfile=")
-                        || t == "--library-path"
-                        || t.starts_with("--library-path=")
-                    {
-                        self.deny(format!("jq option '{}' loads external script/library files", t));
-                        break;
-                    }
-                }
-            }
-            "git" => self.check_git(args),
+            "git" => return self.check_git(args),
             other => {
                 self.deny(format!("command '{}' is not in the read-only allowlist", other));
+                return;
+            }
+        }
+
+        // Scan flags and guard globs using the same option boundary. A value can
+        // itself be "--", or expand into more than one argument before dispatch.
+        let takes_value = match head {
+            "sort" => "kStTo",
+            "cut" => "bcdf",
+            "nl" => "bdfhilnsvw",
+            "base64" | "fold" => "w",
+            "awk" | "gawk" | "mawk" | "nawk" => "Fvef",
+            "sed" => "efl",
+            "jq" => "fL",
+            "date" => "dfrs",
+            "grep" | "egrep" | "fgrep" => "ABCDdefm",
+            _ => "",
+        };
+        let mut values = 0;
+        for a in args {
+            self.check_glob(a);
+            if values > 0 {
+                values -= 1;
+                continue;
+            }
+            let t = a.text.as_str();
+            if t == "--" && head != "find" {
+                break;
+            }
+            let (flags, needs_arg) = short_flags(t, takes_value);
+            values = match (head, t) {
+                ("sort", "--temporary-directory" | "--field-separator" | "--key" | "--batch-size"
+                    | "--buffer-size" | "--parallel" | "--random-source" | "--files0-from" | "--sort")
+                | ("awk" | "gawk" | "mawk" | "nawk", "--source" | "--field-separator" | "--assign")
+                | ("sed", "--expression")
+                | ("cut", "--bytes" | "--characters" | "--delimiter" | "--fields" | "--output-delimiter")
+                | ("date", "--date" | "--file" | "--reference")
+                | ("jq", "--indent") => 1,
+                ("jq", "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--argfile") => 2,
+                _ => usize::from(needs_arg),
+            };
+            let name = long_name(t);
+            match head {
+                "sort" if flags.contains('o') || matches!(name, "--output" | "--compress-program") => {
+                    self.deny("sort -o/--output/--compress-program is not allowed in read-only mode");
+                }
+                "base64" | "tr" | "fold" | "nl" | "cut" if flags.contains('o') || name == "--output" => {
+                    self.deny(format!("{} output flag (-o/--output) is not allowed in read-only mode", head));
+                }
+                "jq" if flags.contains(['f', 'L']) || matches!(name,
+                    "--from-file" | "--rawfile" | "--slurpfile" | "--argfile" | "--library-path") => {
+                    self.deny(format!("jq option '{}' loads external script/library files", t));
+                }
+                "date" if flags.contains('s') || name == "--set" => {
+                    self.deny("date -s/--set modifies system time");
+                }
+                _ => continue,
+            }
+            break;
+        }
+    }
+
+    fn check_uniq(&mut self, args: &[WordInfo]) {
+        let mut pos = 0;
+        let mut after_dd = false;
+        let mut skip_next = false;
+        for a in args {
+            if a.has_unquoted_glob {
+                self.deny("uniq with unquoted glob may expand to an output file operand");
+                return;
+            }
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let t = a.text.as_str();
+            if !after_dd {
+                if t == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if t.starts_with('-') && t != "-" {
+                    // --c also matches --count, and --skip- needs a field/char suffix.
+                    skip_next = short_flags(t, "fsw").1
+                        || (t.starts_with("--ch") && "--check-chars".starts_with(t))
+                        || (t.starts_with("--skip-f") && "--skip-fields".starts_with(t))
+                        || (t.starts_with("--skip-c") && "--skip-chars".starts_with(t));
+                    continue;
+                }
+                if pos == 0 && t.strip_prefix('+').is_some_and(is_digits) {
+                    continue;
+                }
+            }
+            pos += 1;
+            if pos >= 2 {
+                self.deny("uniq with two file arguments writes to the second file");
+                return;
             }
         }
     }
@@ -613,7 +647,7 @@ impl Checker {
         while i < args.len() {
             let a = &args[i];
             let t = a.text.as_str();
-            if !after_dd && !a.quoted && t == "--" {
+            if !after_dd && t == "--" {
                 after_dd = true;
                 i += 1;
                 continue;
@@ -723,7 +757,7 @@ impl Checker {
         while i < args.len() {
             let a = &args[i];
             let t = a.text.as_str();
-            if !after_dd && !a.quoted && t == "--" {
+            if !after_dd && t == "--" {
                 after_dd = true;
                 i += 1;
                 continue;
@@ -822,11 +856,8 @@ impl Checker {
             self.deny("awk missing program argument");
             return;
         }
-        for s in scripts {
-            if let Some(why) = awk_script_danger(s) {
-                self.deny(why);
-                return;
-            }
+        if let Some(why) = awk_script_danger(&scripts.join("\n")) {
+            self.deny(why);
         }
     }
 
@@ -873,22 +904,56 @@ impl Checker {
             self.deny(format!("git global option '{}' is fail-closed in read-only mode", t));
             return;
         }
+        for a in args.iter().take(i + 1) {
+            self.check_glob(a);
+        }
         let Some(sub) = args.get(i).map(|w| w.text.as_str()) else {
             // `git --version` / bare `git`
             return;
         };
         let sub_args = &args[i + 1..];
+        let short_values = match sub {
+            "grep" => "efABCm",
+            "hash-object" => "t",
+            "config" => "f",
+            "reflog" => "n",
+            _ => "",
+        };
+        let mut skip_value = false;
         for a in sub_args {
-            if !a.quoted && a.text == "--" {
+            self.check_glob(a);
+            if skip_value {
+                skip_value = false;
+                continue;
+            }
+            let t = a.text.as_str();
+            if t == "--" {
                 break;
             }
-            if a.text == "--output"
-                || a.text.starts_with("--output=")
-                || a.text == "--ext-diff"
-                || a.text == "--open-files-in-pager"
-                || a.text.starts_with("--open-files-in-pager=")
-                || (sub == "grep" && (a.text == "-O" || is_short_flag_with(&a.text, 'O')))
-            {
+            let (flags, needs_arg) = short_flags(t, short_values);
+            skip_value = needs_arg || match sub {
+                "grep" => ["--threads", "--parent-basename", "--max-depth", "--max-count",
+                    "--before-context", "--after-context", "--context", "--regexp", "--file"]
+                    .iter().any(|opt| git_prefix(t, opt)),
+                "hash-object" => git_prefix(t, "--path"),
+                "config" => matches!(t, "--file" | "--blob" | "--type" | "--default"),
+                "branch" | "tag" => matches!(t, "--sort" | "--format"),
+                "reflog" => matches!(t, "--max-count" | "--skip"),
+                "notes" => t == "--ref",
+                "interpret-trailers" => ["--trailer", "--where", "--if-exists", "--if-missing"]
+                    .iter().any(|opt| git_prefix(t, opt)),
+                _ => false,
+            };
+            let name = long_name(t);
+            let forbidden = match sub {
+                "grep" => flags.contains('O') || git_prefix(name, "--open-files-in-pager")
+                    || git_prefix(name, "--ext-diff") || git_prefix(name, "--textconv"),
+                "hash-object" => short_flags(t, "").0.contains('w'),
+                "interpret-trailers" => git_prefix(name, "--in-place"),
+                "fsck" | "fsck-objects" => git_prefix(name, "--lost-found"),
+                _ => false,
+            };
+            if forbidden || matches!(name, "--output" | "--ext-diff" | "--open-files-in-pager") {
                 self.deny(format!("git {} option '{}' may write files or run external helpers", sub, a.text));
                 return;
             }
@@ -913,6 +978,10 @@ fn redir_op_str(op: &RedirOp) -> &'static str {
         RedirOp::HereDoc => "<<",
         RedirOp::HereString => "<<<",
     }
+}
+
+fn is_null_device(s: &str) -> bool {
+    s == "/dev/null" || (cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
 }
 
 fn is_fd_dup_target(s: &str) -> bool {
@@ -964,21 +1033,26 @@ fn starts_with_glob_or_dash(s: &str) -> bool {
         || s.starts_with("+(")
 }
 
-fn is_short_flag_with(tok: &str, flag: char) -> bool {
-    tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 && tok[1..].contains(flag)
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn has_output_flag(args: &[WordInfo]) -> bool {
-    for a in args {
-        if !a.quoted && a.text == "--" {
-            break;
-        }
-        let t = a.text.as_str();
-        if t == "-o" || t == "--output" || t.starts_with("--output=") || is_short_flag_with(t, 'o') {
-            return true;
+fn long_name(t: &str) -> &str {
+    t.split_once('=').map_or(t, |(name, _)| name)
+}
+
+// Return the short flags up to and including the first value-taking one,
+// and whether its value must come from the following argument.
+fn short_flags<'a>(t: &'a str, takes_value: &str) -> (&'a str, bool) {
+    let Some(flags) = t.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+        return ("", false);
+    };
+    for (i, b) in flags.bytes().enumerate() {
+        if takes_value.as_bytes().contains(&b) {
+            return (&flags[..=i], i + 1 == flags.len());
         }
     }
-    false
+    (flags, false)
 }
 
 /// Strictly inspect a `sed` script for commands/flags that write files, read external files,
@@ -996,14 +1070,14 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 *i += 1;
                 return true;
             }
-            if ch == '\\' && *i + 1 < n {
+            if ch == '\\' && *i + 1 < n && !(in_br && chars[*i + 1] == ']') {
                 *i += 2;
                 continue;
             }
             if allow_bracket && !in_br && ch == '[' {
                 in_br = true;
                 *i += 1;
-                if *i < n && matches!(chars[*i], '^' | '!') {
+                if *i < n && chars[*i] == '^' {
                     *i += 1;
                 }
                 if *i < n && chars[*i] == ']' {
@@ -1060,23 +1134,14 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 i += 1;
                 continue;
             }
-            if ch == '/' {
+            if ch == '/' || (ch == '\\' && i + 1 < n) {
+                if ch == '\\' { i += 1; }
+                let d = chars[i];
                 i += 1;
-                if !skip_delim(&mut i, '/', true) {
-                    return true;
-                }
-                while i < n && matches!(chars[i], 'I' | 'i') {
-                    i += 1;
-                }
-                continue;
-            }
-            if ch == '\\' && i + 1 < n {
-                let d = chars[i + 1];
-                i += 2;
                 if !skip_delim(&mut i, d, true) {
                     return true;
                 }
-                while i < n && matches!(chars[i], 'I' | 'i') {
+                while i < n && matches!(chars[i], 'I' | 'M') {
                     i += 1;
                 }
                 continue;
@@ -1107,7 +1172,7 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 return true;
             }
             if cmd == 's' {
-                while i < n && !matches!(chars[i], ';' | '\n' | '\r' | '}') {
+                while i < n && !matches!(chars[i], ';' | '\n' | '\r' | '}' | '#') {
                     if matches!(chars[i], 'e' | 'w' | 'W') {
                         return true;
                     }
@@ -1117,9 +1182,17 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
             continue;
         }
         if matches!(cmd, 'a' | 'i' | 'c') {
+            // read_text_arg consumes an optional leading backslash before scanning text.
+            while i < n && matches!(chars[i], ' ' | '\t') { i += 1; }
+            if i < n && chars[i] == '\\' {
+                i += 1;
+                if i < n && chars[i] == '\r' { i += 1; }
+                if i < n && chars[i] == '\n' { i += 1; }
+            }
             while i < n {
-                if chars[i] == '\\' && i + 1 < n && chars[i + 1] == '\n' {
+                if chars[i] == '\\' && i + 1 < n {
                     i += 2;
+                    if chars[i - 1] == '\r' && i < n && chars[i] == '\n' { i += 1; }
                     continue;
                 }
                 if chars[i] == '\n' {
@@ -1142,9 +1215,13 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
 fn awk_script_danger(src: &str) -> Option<&'static str> {
     let bytes = src.as_bytes();
     let n = bytes.len();
-    let mut stripped = String::with_capacity(n);
     let mut i = 0usize;
     let mut operand = false;
+    let mut label_pos = true;
+    // Some(depth) while scanning print arguments. Parenthesized '>' is a comparison.
+    let mut print_depth: Option<usize> = None;
+    let mut continues = false;
+    let mut line_break = false;
 
     while i < n {
         let ch = bytes[i];
@@ -1157,7 +1234,6 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             continue;
         }
         if matches!(ch, b' ' | b'\t' | b'\r') {
-            stripped.push(' ');
             i += 1;
             continue;
         }
@@ -1168,11 +1244,20 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             continue;
         }
         if ch == b'\n' {
-            stripped.push('\n');
+            line_break = !continues && print_depth == Some(0);
             i += 1;
             operand = false;
+            label_pos = true;
             continue;
         }
+        // A source fragment may resume with a redirection or a ternary's colon.
+        if line_break && !matches!(ch, b'>' | b':') {
+            print_depth = None;
+        }
+        line_break = false;
+        continues = false;
+        let at_label = label_pos;
+        label_pos = matches!(ch, b'{' | b';' | b':');
         if ch == b'"' {
             i += 1;
             while i < n && bytes[i] != b'"' {
@@ -1186,7 +1271,6 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
                 return Some("awk script has unclosed string literal");
             }
             i += 1;
-            stripped.push_str("\"\"");
             operand = true;
             continue;
         }
@@ -1226,7 +1310,6 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
                 return Some("awk script has unclosed regex literal");
             }
             i += 1;
-            stripped.push_str("//");
             operand = true;
             continue;
         }
@@ -1242,103 +1325,104 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             if word == "getline" {
                 return Some("awk getline is fail-closed in read-only mode");
             }
-            stripped.push_str(word);
-            operand = !matches!(
-                word,
+            if matches!(word, "print" | "printf") {
+                print_depth = Some(0);
+            }
+            // Match awk's regex_ok: switch is a name, and case is special only at a label.
+            continues = word == "in";
+            operand = match word {
+                "case" => !at_label,
                 "return" | "print" | "printf" | "if" | "else" | "while" | "for" | "do"
-                    | "in" | "delete" | "exit" | "next" | "nextfile" | "switch" | "case"
-            );
+                | "in" | "delete" | "exit" | "next" | "nextfile" | "BEGIN" | "END"
+                | "BEGINFILE" | "ENDFILE" | "function" | "func" | "break" | "continue" => false,
+                _ => true,
+            };
             continue;
         }
         if ch.is_ascii_digit() || (ch == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
             while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                stripped.push(bytes[i] as char);
                 i += 1;
             }
             operand = true;
             continue;
         }
         if i + 1 < n && ((ch == b'+' && bytes[i + 1] == b'+') || (ch == b'-' && bytes[i + 1] == b'-')) {
-            stripped.push(ch as char);
-            stripped.push(ch as char);
             i += 2;
             operand = true;
             continue;
         }
-        // Safe to push ASCII or UTF-8 char
-        if ch == b'@' {
-            return Some("awk '@' directive (@load/@include) is fail-closed in read-only mode");
+        let next = bytes.get(i + 1);
+        match ch {
+            b'@' => return Some("awk '@' directive (@load/@include) is fail-closed in read-only mode"),
+            b';' | b'}' => print_depth = None,
+            b'(' => print_depth = print_depth.map(|d| d + 1),
+            b')' => print_depth = print_depth.map(|d| d.saturating_sub(1)),
+            b'|' if next == Some(&b'|') => i += 1,
+            b'|' => return Some("awk pipe/coprocess '|' executes external commands"),
+            b'>' if next == Some(&b'>') => return Some("awk append redirection '>>' writes to a file"),
+            b'>' if next != Some(&b'=') && print_depth == Some(0) => {
+                return Some("awk output redirection '>' writes to a file");
+            }
+            _ => {}
         }
-        let c = src[i..].chars().next().unwrap();
-        stripped.push(c);
-        i += c.len_utf8();
-        operand = matches!(c, ')' | ']' | '$');
-    }
-
-    // Scan stripped tokens for `>>`, single `|` / `|&`, and `print`/`printf` unparenthesized `>`.
-    let sb = stripped.as_bytes();
-    let sn = sb.len();
-    let mut k = 0usize;
-    let mut in_print = false;
-    let mut print_paren_depth = 0usize;
-    while k < sn {
-        let c = sb[k];
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let st = k;
-            while k < sn && (sb[k].is_ascii_alphanumeric() || sb[k] == b'_') {
-                k += 1;
-            }
-            let w = &stripped[st..k];
-            if w == "print" || w == "printf" {
-                in_print = true;
-                print_paren_depth = 0;
-            }
-            continue;
-        }
-        match c {
-            b';' | b'}' | b'\n' => {
-                in_print = false;
-                print_paren_depth = 0;
-                k += 1;
-            }
-            b'(' => {
-                if in_print {
-                    print_paren_depth += 1;
-                }
-                k += 1;
-            }
-            b')' => {
-                if in_print && print_paren_depth > 0 {
-                    print_paren_depth -= 1;
-                }
-                k += 1;
-            }
-            b'|' => {
-                if k + 1 < sn && sb[k + 1] == b'|' {
-                    k += 2; // logical OR `||`
-                } else {
-                    return Some("awk pipe/coprocess '|' executes external commands");
-                }
-            }
-            b'>' => {
-                if k + 1 < sn && sb[k + 1] == b'>' {
-                    return Some("awk append redirection '>>' writes to a file");
-                }
-                if k + 1 < sn && sb[k + 1] == b'=' {
-                    k += 2; // `>=` comparison
-                    continue;
-                }
-                if in_print && print_paren_depth == 0 {
-                    return Some("awk output redirection '>' writes to a file");
-                }
-                k += 1;
-            }
-            _ => {
-                k += 1;
-            }
-        }
+        continues = matches!(ch, b',' | b'?' | b':' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/'
+            | b'%' | b'^' | b'!' | b'~' | b'=' | b'<' | b'>' | b'[' | b'$');
+        operand = matches!(ch, b')' | b']' | b'$');
+        i += 1;
     }
     None
+}
+
+fn git_prefix(name: &str, option: &str) -> bool {
+    name.starts_with("--") && name.len() > 2 && option.starts_with(name)
+}
+
+// Without an explicit query mode, even two ordinary operands can set a value.
+fn git_config_query(args: &[WordInfo]) -> bool {
+    let mut arity = None;
+    let mut pos = 0;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let t = a.text.as_str();
+        let query = match t {
+            "--" => {
+                pos += it.len();
+                break;
+            }
+            "--list" => (0, 0),
+            "--get" | "--get-all" | "--get-regexp" => (1, 2),
+            "--get-urlmatch" => (2, 2),
+            "--file" | "--blob" | "--type" | "--default" => {
+                if it.next().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            "--local" | "--global" | "--system" | "--worktree" | "--includes" | "--no-includes"
+            | "--name-only" | "--show-origin" | "--show-scope" | "--null" | "--fixed-value"
+            | "--bool" | "--int" | "--bool-or-int" | "--path" | "--expiry-date" | "--no-type" => continue,
+            _ if matches!(long_name(t), "--file" | "--blob" | "--type" | "--default") => continue,
+            _ if t.starts_with("--") => return false,
+            _ if t.starts_with('-') && t != "-" => {
+                let (flags, needs_arg) = short_flags(t, "f");
+                if !flags.bytes().all(|b| b"flz".contains(&b)) || (needs_arg && it.next().is_none()) {
+                    return false;
+                }
+                if !flags.contains('l') {
+                    continue;
+                }
+                (0, 0)
+            }
+            _ => {
+                pos += 1;
+                continue;
+            }
+        };
+        if arity.replace(query).is_some() {
+            return false;
+        }
+    }
+    arity.is_some_and(|(min, max)| (min..=max).contains(&pos))
 }
 
 fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
@@ -1350,12 +1434,9 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
         "cherry", "check-ignore", "check-attr", "check-mailmap", "check-ref-format",
         "var", "version", "grep", "verify-commit", "verify-tag", "verify-pack",
         "get-tar-commit-id", "column", "stripspace", "show-index", "patch-id",
-        "fsck", "fsck-objects",
+        "fsck", "fsck-objects", "interpret-trailers", "hash-object",
     ];
     if GIT_RO_SUBS.contains(&sub) {
-        if matches!(sub, "fsck" | "fsck-objects") {
-            return !args.iter().any(|a| a.text == "--lost-found");
-        }
         return true;
     }
     let first = args.first().map(|w| w.text.as_str()).unwrap_or("");
@@ -1363,28 +1444,41 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
         "stash" => matches!(first, "list" | "show"),
         "worktree" => first == "list",
         "remote" => args.iter().all(|a| matches!(a.text.as_str(), "-v" | "--verbose")) || first == "get-url",
-        "reflog" => args.is_empty() || matches!(first, "show" | "exists") || args.iter().all(|a| a.text.starts_with('-')),
-        "replace" => matches!(first, "-l" | "--list"),
-        "notes" => args.is_empty() || matches!(first, "list" | "show"),
-        "hash-object" => !args.iter().any(|a| is_short_flag_with(&a.text, 'w')),
-        "interpret-trailers" => !args.iter().any(|a| a.text == "--in-place"),
-        "config" => {
-            if args.iter().any(|a| a.text == "-e" || a.text == "--edit" || is_short_flag_with(&a.text, 'e')) {
-                return false;
+        "reflog" => {
+            if matches!(first, "show" | "exists") {
+                return true;
             }
-            matches!(first, "get" | "list")
-                || args.iter().any(|a| {
-                    matches!(
-                        a.text.as_str(),
-                        "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
-                            | "--get-urlmatch" | "--get-color" | "--get-colorbool"
-                    )
-                })
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if matches!(a.text.as_str(), "-n" | "--max-count" | "--skip") {
+                    if !it.next().is_some_and(|v| is_digits(&v.text)) {
+                        return false;
+                    }
+                } else if !a.text.starts_with('-') {
+                    return false;
+                }
+            }
+            true
         }
+        "replace" => matches!(first, "-l" | "--list"),
+        "notes" => {
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if a.text == "--ref" {
+                    if it.next().is_none() {
+                        return false;
+                    }
+                } else if !a.text.starts_with("--ref=") {
+                    return matches!(a.text.as_str(), "list" | "show");
+                }
+            }
+            true
+        }
+        "config" => git_config_query(args),
         "submodule" => {
             let mut pos = Vec::new();
             for a in args {
-                if !a.quoted && a.text == "--" {
+                if a.text == "--" {
                     break;
                 }
                 if !a.text.starts_with('-') {
@@ -1396,13 +1490,17 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
             pos.first().copied().map_or(true, |p| matches!(p, "status" | "summary"))
         }
         "symbolic-ref" => {
-            let mut pos = 0usize;
+            let mut pos = 0;
+            let mut after_dd = false;
             for a in args {
-                if !a.quoted && a.text == "--" {
-                    break;
+                if a.has_unquoted_glob {
+                    return false;
                 }
-                if a.text.starts_with('-') {
-                    if matches!(a.text.as_str(), "-d" | "--delete" | "-m") || a.text.starts_with("-m") {
+                let t = a.text.as_str();
+                if !after_dd && t == "--" {
+                    after_dd = true;
+                } else if !after_dd && t.starts_with('-') && t != "-" {
+                    if !matches!(t, "-q" | "--quiet" | "--short" | "--recurse" | "--no-recurse") {
                         return false;
                     }
                 } else {
@@ -1413,69 +1511,46 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
         }
         "branch" | "tag" => {
             let mut has_list = false;
-            let mut pos = 0usize;
-            let mut i = 0;
-            while i < args.len() {
-                let t = args[i].text.as_str();
+            let mut pos = 0;
+            let mut it = args.iter().peekable();
+            while let Some(a) = it.next() {
+                let t = a.text.as_str();
                 if t == "--" {
-                    pos += args.len() - i - 1;
+                    pos += it.len();
                     break;
                 }
-                if t.starts_with('-') && t != "-" {
-                    if t == "-l" || t == "--list" {
-                        has_list = true;
-                        i += 1;
-                        continue;
-                    }
-                    let val_opt = matches!(
-                        t,
-                        "--contains" | "--no-contains" | "--merged" | "--no-merged"
-                            | "--points-at" | "--sort" | "--format" | "--column" | "--color"
-                    );
-                    if val_opt {
-                        i += 2;
-                        continue;
-                    }
-                    let ok_flag = if sub == "branch" {
-                        matches!(
-                            t,
-                            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
-                                | "-q" | "--quiet" | "--show-current" | "--no-color"
-                                | "--no-column" | "--no-abbrev" | "-i" | "--ignore-case"
-                                | "--omit-empty"
-                        ) || t.starts_with("--abbrev=")
-                            || t.starts_with("--contains=")
-                            || t.starts_with("--no-contains=")
-                            || t.starts_with("--merged=")
-                            || t.starts_with("--no-merged=")
-                            || t.starts_with("--points-at=")
-                            || t.starts_with("--sort=")
-                            || t.starts_with("--format=")
-                            || t.starts_with("--column=")
-                            || t.starts_with("--color=")
-                    } else {
-                        matches!(
-                            t,
-                            "-i" | "--ignore-case" | "--no-color" | "--no-column" | "--omit-empty"
-                        ) || (t.starts_with("-n") && t[2..].bytes().all(|b| b.is_ascii_digit()))
-                            || t.starts_with("--contains=")
-                            || t.starts_with("--no-contains=")
-                            || t.starts_with("--merged=")
-                            || t.starts_with("--no-merged=")
-                            || t.starts_with("--points-at=")
-                            || t.starts_with("--sort=")
-                            || t.starts_with("--format=")
-                            || t.starts_with("--column=")
-                            || t.starts_with("--color=")
-                    };
-                    if !ok_flag {
+                if !t.starts_with('-') || t == "-" {
+                    pos += 1;
+                } else if matches!(t, "-l" | "--list") {
+                    has_list = true;
+                } else if matches!(t, "--sort" | "--format") {
+                    if it.next().is_none() {
                         return false;
                     }
-                    i += 1;
-                    continue;
+                } else if sub == "tag" && t == "-n" {
+                    if it.peek().is_some_and(|a| is_digits(&a.text)) {
+                        it.next();
+                    }
+                } else if sub == "branch" && !t.starts_with("--") {
+                    let flags = &t[1..];
+                    if !flags.bytes().all(|b| b"arvliq".contains(&b)) {
+                        return false;
+                    }
+                    has_list |= flags.contains('l');
+                } else {
+                    // Optional long-option arguments may only be attached with '='.
+                    let common = matches!(t, "-i" | "--ignore-case" | "--no-color" | "--no-column" | "--omit-empty")
+                        || matches!(long_name(t), "--contains" | "--no-contains" | "--merged" | "--no-merged"
+                            | "--points-at" | "--abbrev" | "--sort" | "--format" | "--column" | "--color");
+                    let specific = if sub == "branch" {
+                        matches!(t, "--all" | "--remotes" | "--verbose" | "--quiet" | "--show-current" | "--no-abbrev")
+                    } else {
+                        t.strip_prefix("-n").is_some_and(is_digits)
+                    };
+                    if !common && !specific {
+                        return false;
+                    }
                 }
-                pos += 1;
-                i += 1;
             }
             pos == 0 || has_list
         }
