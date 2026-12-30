@@ -1,5 +1,7 @@
 # fl-bash 兼容性测试现状与跨设备续测指南
 
+> 当前最新版本为 **`v1.2.6`**（Windows x64 正式版 `flash-sh.exe` 为 3,343,872 字节，SHA-256 为 `c6b7bedf060be5a7a4e7d56ec3670aa0fe47a2d2f3bad9788f3ef958dd51d901`），集中修复 Windows NTFS/Junction/驱动器相对路径、大输出命令替换死锁、`grep`/`diff`/`jq`/`awk`/`expr`/`split` 崩溃与数据正确性、`--check=read-only`/`FSC1` 静态检查绕过，以及独立 MCP 运行时与审批分类器缺陷。
+
 > [Windows Agent 专项续测](logs/agent-windows-2026-12-29/) 覆盖 POSIX 工作流、NTFS 长短文件名和备份冲突、回车边界、原生子进程及独立 MCP。结果区分 v1.2.5 发布文件和本地修复构建。
 
 > [**v1.2.5 测试报告与日志**](logs/v1.2.5/) 收录 [908 项边界基线](logs/v1.2.5/compat-edge-all-diffs.json)、[第七轮逐例结果](logs/v1.2.5/round7-cases.csv)、[跨平台差异](logs/v1.2.5/conformance-diffs.json)和[性能样本与分析](logs/v1.2.5/performance.md)。Windows x64 正式版 `flash-sh.exe` 为 3,311,616 字节，SHA-256 为 `35e3017c57abb23c9e196387b8fbb31d2bb967d19c2b1d1cebb373ec686b44d6`。
@@ -83,6 +85,9 @@
     - [协议测试](../../tests/standby_check.rs) 覆盖两种检查模式、异常帧、长度上限和原有执行协议。917 个脚本分别使用两种模式，共 1,834 次检查，JSON、退出码和错误输出均与 `v1.2.4` 命令行静态检查一致，脚本和 `BASH_ENV` 均未执行。
     - [新增回归](../../tests/round7.rs) 覆盖关联数组赋值、备份与硬链接、交互答复、锁定读取、文本处理和内置 `jq`。第七轮 3,322 个场景中，两套参照结果一致的 3,199 项全部匹配，其中修复 343 项，原先一致的 2,856 项保持一致。另有 123 项参照分歧，其中 122 项维持原行为，`find -printf` 的 UTF-8 字节宽度用例与 Git Bash 一致。测试按退出码、输出、诊断有无、文件内容和硬链接关系比较，场景数不等同于独立缺陷数。
     - Windows GNU 发行测试 253 项、WSL musl 集成测试 169 项通过。Windows 精简版另通过 181 项内置 `jq` 测试、30 项平台测试和 35 项作业控制测试。`du` 的批量目录查询在 NTFS 上验证，其他文件系统可能需要逐个读取文件标识。
+24. **`v1.2.6`** 集中闭环第八轮 Windows NTFS、静态只读检查、Shell/Applet 边界与独立 MCP 反馈问题。
+    - 修复 NTFS Unicode 大小写/8.3 短名备份覆盖、目录与 Junction 尾随分隔符重命名（消除自指 Junction 环路）、驱动器相对路径 `C:file` 越界与跨盘 `mv -b -T` 回滚；修复 `grep -P \K` 越界崩溃、>256 KiB 命令替换死锁、`awk`/`expr` 嵌套栈溢出、`split -a` 无界分配；补齐 `--check=read-only` / `--inspect` / `FSC1` 在 `sed`/`awk`/`git`/`find`/`uniq`/选项值 `--` 上的全部绕过；修复 `diff -I`/`-B` 补丁切裂、`grep` 小文件锚点/晚 NUL/C-locale `-w`/EOF 独立 `\r`、`find -exec +` 32 KiB 切批、内置 `jq` `NaN`/`>2^53`/`.k?`/EOF `\r` 及多项 Shell 与 Applet 边界缺陷；同步升级独立 MCP（>24 KiB 自动走 `--standby` 避免 `ENAMETOOLONG`、清理 `GIT_CONFIG_PARAMETERS`/凭据键、收紧安全分类并消除日常误拦、审批卡控制字符转义）。
+    - 新增 [round8_check.rs](../../tests/round8_check.rs)、[round8_filters.rs](../../tests/round8_filters.rs)、[round8_search_diff.rs](../../tests/round8_search_diff.rs)、[round8_shell_core.rs](../../tests/round8_shell_core.rs)、[round8_text_sys.rs](../../tests/round8_text_sys.rs) 与 [round8_fs.py](../../tests/windows/round8_fs.py) 共 57 项回归测试。Windows GNU 发行测试 304 项、WSL musl 276 项（60 单元 + 216 集成）全部通过；Windows 精简版通过 517 项 Agent 专项（501 PASS + 16 已知 CRLF）、75 项 NTFS、11 项跨盘 FS、30 项 `wintest.py`、35 项 `job_control.py`、181 项 `jq`、`compat-edge` 0 新增差异，独立 MCP 解压后通过 38/38 自测与 74/74 扩展验证。Windows 精简版体积为 **`3,343,872 B`（3.19 MiB）**，零新增 Cargo 依赖。
 
 ## 1. v1.0.5 发布时全套件实测总览
 

@@ -14,9 +14,9 @@ Built as the open-source native shell interpreter behind the `fl-bash` plugin in
 
 ## Highlights
 
-- **Single static binary (~3.16 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
+- **Single static binary (~3.19 MiB)**: Only **17** normal Rust crate dependencies on `x86_64-pc-windows-gnu` (all permissive MIT / Apache-2.0 / Unlicense; zero uutils, ICU4X, MinGW runtime DLLs, or network DLLs).
   - Standard stable release build (`cargo build --release`): ~4.1 MB on Windows GNU x64
-  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.16 MiB** (`3,311,616 B` in `v1.2.5`)
+  - Nightly `build-std` size-optimized build (`BUILD_STD=1 ./build-dist.sh`): **3.19 MiB** (`3,343,872 B` in `v1.2.6`)
 - **Bash-compatible subset**: incremental line-by-line parsing, pipelines, redirections, heredocs & here-strings, process substitution `<(cmd)`, command substitution `$(...)`, parameter expansion (`${var:-x}`, `${#v}`, `${v%x}`, `${v//a/b}`, `${v:1:2}`, `${v@a}`), arithmetic `$((...))`, indexed & associative arrays, functions & `local` / `readonly -f` / `export -f`, `alias` / `unalias` / `BASH_ALIASES`, `[[ ]]` with `=~`, `trap`, `set -euo pipefail`, `shopt`, `read` (peek + deferred-drain without over-reading pipes/files), `mapfile` / `readarray`, `eval`, `source`, `getopts`, `time`, and streaming `-s` stdin.
 - **All-in-process built-in applets** (zero subprocess overhead for standard text/file pipelines, including in-process fast paths for `xargs` / `find -exec`):
   - Text & stream: `sed` (`regex::bytes` + iterative heap-stack backref VM, GNU `F`/`R`/`W`/`e`/`s///e`/`r /dev/stdin`/`l [WIDTH]`, `\u`/`\U`/`\l`/`\L`/`\E`, `\xHH`, chunked UTF-8 `y///`, SIMD `A,Bd`, GBK/raw-byte safe), `awk` / `gawk` (POSIX + common gawk extensions `BEGINFILE`/`ENDFILE`/`ERRNO`/`gensub`/`strtonum`/`patsplit`/`asort`/`asorti`/`PROCINFO["sorted_in"]`/`switch`/`@fn()`/`typeof`/`%n$`/`systime`/`strftime`/`mktime`/bitwise/`IGNORECASE`/dynamic `ARGV`, linear in-place string append, raw-byte / GBK safe), `grep` / `egrep` / `fgrep` (with `\1..\9` backreferences, `-P` lookahead/lookbehind, `\K`/`\Q..\E`/`\xHH` & SIMD prefiltering), `jq` (1.7 subset with `-f`/`--from-file`/`-M`/`-a`/`--raw-output0`/`--unbuffered`/`-R`/`-S`/`--indent`/`--tab`/`--args`/`--jsonargs`/`--slurpfile`/`--rawfile`, `try`/`catch`/`error`, `foreach`/`label`/`break`, destructuring `as`, regex `test`/`match`/`capture`/`sub`/`gsub`/`scan`/`splits`, path ops `path`/`paths`/`getpath`/`setpath`/`delpaths`/`walk`/`pick`, `@urid`/`trimstr`/`toboolean`/`map_values`/`IN`/`INDEX`/`JOIN`/`tostream`/`fromstream`/`input`/`inputs`, UTC date & math built-ins, streaming aggregations, and hash-indexed wide objects, 181/181 tests), `diff` (linear-space Myers, parallel `-rq`, `-u`/`-c`/`-e`/`-y`/`-W`/`-p`/`-F`/`--suppress-common-lines`/`--left-column`/`-q`/`-s`/`-r`/`-N`/`-x`/`-E`/`-Z`/`-I`), `sort` (parallel merge & min-heap streaming `-m`), `uniq`, `cut`, `tr`, `wc`, `head`, `tail` (including `-f`/`-F`), `tac`, `paste`, `comm`, `nl`, `fold`, `expand`, `join`, `split`, `od`, `shuf`, `cat`, `tee`, `seq`, `expr`, `yes`.
@@ -112,9 +112,9 @@ End-to-end round-trip over the `FSHR` + `FSH1` pipe frame protocol (same per-com
 
 ### Download Prebuilt Binary (Windows x64)
 
-For MCP clients, download `fl-bash-mcp-1.2.5-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
+For MCP clients, download `fl-bash-mcp-1.2.6-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases) and follow the included README (Node.js 22.15+). For standalone use, no Node.js runtime is needed.
 
-Download `flash-sh.exe` or `flash-sh-1.2.5-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
+Download `flash-sh.exe` or `flash-sh-1.2.6-win32-x64.zip` from [GitHub Releases](https://github.com/LarryE135/fl-bash/releases), verify the SHA-256 checksum (`SHA256SUMS.txt`), and run directly:
 
 ```powershell
 .\flash-sh.exe --version
@@ -147,7 +147,7 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-### Size-Optimized Release Build (Nightly + `rust-src`, ~3.16 MiB)
+### Size-Optimized Release Build (Nightly + `rust-src`, ~3.19 MiB)
 
 ```bash
 # Requires: rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src

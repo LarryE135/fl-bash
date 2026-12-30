@@ -2,16 +2,35 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
-## [Unreleased]
+## [1.2.6] - 2026-12-30
 
 ### Fixed
-- Windows `cp`, `mv` and `ln` check the stored directory entry when a backup or another output uses a Unicode case variant or an 8.3 alias. Separate hard links and distinct names such as `straße` and `STRASSE` remain independent.
-- Multi-source `cp`, `mv` and `ln` reject backups that would replace earlier outputs. `sed -i` refuses to back up over another input, including one already edited in the same invocation. Earlier successful operations remain in place.
-- `grep` preserves a lone CR at EOF when matching input and reading pattern files. Built-in `jq -R` keeps the final CR in unterminated lines from named files, including `inputs` and optimized field splitting.
+- **NTFS paths, junctions and batch backup safety.**
+  - Strip trailing separators before Windows case-only rename and directory-entry checks, fixing `mv sub/ SUB` and preventing `mv junc/ JUNC` from moving a junction into its own target directory.
+  - Windows `cp`, `mv` and `ln` check the stored directory entry when a backup or another output uses a Unicode case variant or an 8.3 alias. Separate hard links and distinct names such as `straße` and `STRASSE` remain independent.
+  - Multi-source `cp`, `mv` and `ln` reject backups that would replace earlier outputs. `sed -i` refuses to back up over another input, including one already edited in the same invocation. Earlier successful operations remain in place.
+  - Resolve Windows drive-relative paths (`C:file`) against `cwd` instead of silently targeting the parent directory, preserve `cwd` across `cd C:sub`, support cross-volume junction copies and atomic rollback on `mv -b -T` / `mv -T`, fix `cygpath` / `NUL` / `test -c` / `find -delete` on read-only directories and junctions, and respect scoped `TEMP`/`TMP`/`TMPDIR` for `/tmp`.
+- **Crashes, deadlocks and resource bounds.**
+  - Fix `grep -P` `\K` quantifier out-of-bounds panic, `try_fast_cmdsub` / `try_fast_cmdsub_pipe` deadlock on outputs exceeding 256 KiB, `split -a` unbounded suffix allocation, and add parser nesting guards plus iterative grouping in `awk` and `expr`.
+- **Static read-only checker and AST inspector (`--check=read-only` / `--inspect` / `FSC1`).**
+  - Close lexical/parsing bypasses across `sed` (text escapes, bracket escapes, regex flags, comments), `awk` (multiline/`-e` redirections, `switch`/`case` regex parsing), option-value `--` consumption (`git grep`, `sort`, `jq`), `git` abbreviations/optional flags/glob arguments, `find` / `uniq` operands, and fix `[` builtin false-positive denial while descending into denied compound commands during `--inspect`.
+- **Shell core and built-in applets.**
+  - Fix associative-array fast-path double evaluation, scoped `PATH` resolution for disabled builtins and pipeline applets, `basename`/`dirname` Windows root and `//` fast-path parity, `HOME='' cd`, bracket-aware literal extglob parsing, `eval`/`execfail`/shebang/WindowsApps alias handling, and `POSIXLY_CORRECT` `du` default block size.
+  - Fix `diff -u`/`-c` with `-I`/`-B` hunk slicing, `grep` small-file anchor fast path, late-NUL binary detection (>8 KiB), C-locale `-w`, and lone CR at EOF in input and pattern files; fix `find -exec +` Windows 32 KiB command-line batching, `find -ls`, `find -printf %m`, `ls -i`, `xargs`, and `sed y///` first-wins transliteration.
+  - Fix built-in `jq` `NaN` comparison/sorting, `>2^53` integer precision in raw-predicate and update-chain fast paths, optional `.k?` semantics in slurp fast paths, and lone CR at EOF in `jq -R` named files; fix `awk`, `shuf`, `sort -g`, `tac`, `nl -i <neg>`, `comm`, `cmp`, `base64`, `date`/`TZ`, `env`, `whoami`, `md5sum`/`sha256sum`, and `touch -`.
+- **Standalone Windows MCP package (`fl-bash-mcp 1.2.6`).**
+  - Route scripts >24 KiB automatically over `--standby` `FSH1` frames to avoid Windows 32 KiB `ENAMETOOLONG` on cold/fallback launches; strip `GIT_CONFIG_PARAMETERS` and credentialed `GIT_CONFIG_KEY_*` entries in child environments; return accurate `130`/`124` exit codes on abort/timeout.
+  - Harden `core.js`, `fl-bash-mcp.mjs`, and `approval-ui.js` to close indirect-execution, `.git/hooks`, glob-option, and stale-cwd bypasses, escape ANSI/CR/Bidi/ZWSP control sequences in approval cards, and eliminate everyday false-positive prompts (`//` literals, heredoc data bodies, `..` filenames, `FL_BASH_ALLOWED_DIRS`, POSIX paths, and 8.3 workspace aliases).
 
 ### Tests
 - Added [Windows Agent checks](docs/compat/logs/agent-windows-2026-12-29/) for shell workflows, file identity, raw lines and standalone MCP sessions. Windows CI runs the file and shell checks and verifies the bytes of known CRLF differences.
 - Windows timeout and interrupt tests now track their own child processes. Running the suite leaves unrelated ping sessions alone.
+- Added 57 new regression tests across [round8_check.rs](tests/round8_check.rs), [round8_filters.rs](tests/round8_filters.rs), [round8_search_diff.rs](tests/round8_search_diff.rs), [round8_shell_core.rs](tests/round8_shell_core.rs), [round8_text_sys.rs](tests/round8_text_sys.rs), and [round8_fs.py](tests/windows/round8_fs.py).
+
+### Verification
+- Windows GNU build passed 304 Rust tests (66 unit + 238 integration); Linux musl build passed 276 Rust tests (60 unit + 216 integration), 181/181 `jq`, and 17/17 process tests in WSL.
+- Passed 517 Windows Agent checks (501 passed, 16 verified CRLF differences, 0 failed), 75/75 NTFS checks, 11/11 cross-volume FS checks, 30/30 `wintest.py`, 35/35 `job_control.py`, 181/181 `jq`, 0 new `compat-edge` differences, and 38/38 + 74/74 unpacked standalone MCP checks.
+- The Windows x64 size-optimized build (`BUILD_STD=1`) is 3,343,872 bytes (3.19 MiB), up 31.5 KiB from v1.2.5. Cargo dependencies are unchanged.
 
 ## [1.2.5] - 2026-12-29
 
