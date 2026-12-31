@@ -67,12 +67,12 @@ fn awk_slash_after_unicode_identifier_is_division() {
 
 #[test]
 fn sed_control_escape_consumes_the_third_character() {
-    // The slash in \c/ is data, but the slash after \c\ terminates the replacement.
-    report(r"sed 's/x/\c/w/'", Allowed);
+    // GNU sed recognizes delimiters and line endings before expanding control escapes.
+    report(r"sed 's/x/\c/w/'", Denied);
     report(r"sed 's/x/\c\/w dir/out'", Denied);
     for cmd in ['a', 'i', 'c'] {
         report(&format!("sed '{cmd} text\\c\\\nw out'"), Denied);
-        report(&format!("sed '{cmd} text\\c\nw out'"), Allowed);
+        report(&format!("sed '{cmd} text\\c\nw out'"), Denied);
     }
 }
 

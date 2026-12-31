@@ -101,7 +101,7 @@ enum E {
     Assign(&'static str, String, Option<Box<E>>, Box<E>, u32),
     IncDec(bool /*pre*/, bool /*inc*/, String, Option<Box<E>>),
     Tern(Box<E>, Box<E>, Box<E>),
-    Comma(Box<E>, Box<E>),
+    Comma(Vec<E>),
     /// an array subscript: its own expression text, evaluated (and reported) on its own like bash
     SubSrc(String),
 }
@@ -375,13 +375,26 @@ impl P {
         matches!(self.peek(), Some(T::Op(o)) if matches!(*o, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^=" | "|="))
     }
     fn comma(&mut self) -> PR<E> {
-        let mut l = self.assign()?;
+        let first = self.assign()?;
+        if !self.is_op(",") {
+            return Ok(first);
+        }
+        // A left-deep tree would still recurse during evaluation and drop.
+        let mut terms = vec![first];
         while self.is_op(",") {
             self.bump()?;
-            let r = self.assign()?;
-            l = E::Comma(Box::new(l), Box::new(r));
+            terms.push(self.assign()?);
         }
-        Ok(l)
+        Ok(E::Comma(terms))
+    }
+    fn nested(&mut self, parse: impl FnOnce(&mut Self) -> PR<E>) -> PR<E> {
+        if self.depth >= 256 {
+            return self.err("expression recursion level exceeded");
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
     fn assign(&mut self) -> PR<E> {
         // lvalue op= expr
@@ -392,7 +405,7 @@ impl P {
             if let Some(T::Op(op)) = self.peek().cloned() {
                 if self.is_assign_op() {
                     self.bump()?;
-                    let r = self.assign()?;
+                    let r = self.nested(Self::assign)?;
                     let at = self.lasttp();
                     return Ok(E::Assign(op, name, idx, Box::new(r), at));
                 }
@@ -412,7 +425,7 @@ impl P {
             if self.peek().is_none() || self.is_op(":") {
                 return self.err("expression expected");
             }
-            let a = self.comma()?;
+            let a = self.nested(Self::comma)?;
             if !self.is_op(":") {
                 return self.err("`:' expected for conditional expression");
             }
@@ -420,13 +433,14 @@ impl P {
             if self.peek().is_none() {
                 return self.err("expression expected");
             }
-            let b = self.ternary()?;
+            let b = self.nested(Self::ternary)?;
             return Ok(E::Tern(Box::new(c), Box::new(a), Box::new(b)));
         }
         Ok(c)
     }
     fn binary(&mut self, min: u8) -> PR<E> {
         let mut l = self.unary()?;
+        let mut chain = self.depth;
         loop {
             let op = match self.peek() {
                 Some(T::Op(o)) => *o,
@@ -442,7 +456,11 @@ impl P {
             self.bump()?;
             // bash reports division by 0 at the divisor, other errors at the token it is on
             let rhs_at = self.lasttp();
-            let r = self.binary(if right { p } else { p + 1 })?;
+            chain += 1;
+            if chain > 256 {
+                return self.err("expression recursion level exceeded");
+            }
+            let r = self.nested(|s| s.binary(if right { p } else { p + 1 }))?;
             let at = if op == "/" || op == "%" { rhs_at } else { self.lasttp() };
             l = E::Bin(op, Box::new(l), Box::new(r), at);
         }
@@ -455,10 +473,7 @@ impl P {
         match self.peek().cloned() {
             Some(T::Op(o)) if matches!(o, "+" | "-" | "!" | "~") => {
                 self.bump()?;
-                self.depth += 1;
-                let e = self.unary();
-                self.depth -= 1;
-                Ok(E::Un(o, Box::new(e?)))
+                Ok(E::Un(o, Box::new(self.nested(Self::unary)?)))
             }
             Some(T::Op(o)) if o == "++" || o == "--" => {
                 self.bump()?;
@@ -495,10 +510,7 @@ impl P {
                     return self.err("expression recursion level exceeded");
                 }
                 self.bump()?;
-                self.depth += 1;
-                let e = self.comma();
-                self.depth -= 1;
-                let e = e?;
+                let e = self.nested(Self::comma)?;
                 if !self.is_op(")") {
                     return self.err("missing `)'");
                 }
@@ -1074,9 +1086,12 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
                 ev(b, env, d)?
             }
         }
-        E::Comma(a, b) => {
-            ev(a, env, d)?;
-            ev(b, env, d)?
+        E::Comma(terms) => {
+            let mut value = 0;
+            for term in terms {
+                value = ev(term, env, d)?;
+            }
+            value
         }
         E::SubSrc(t) => eval_depth(t, env, d + 1).map_err(EvE::Sub)?,
     })
@@ -1337,10 +1352,11 @@ fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut V
             ops[jz] = RegOp::JumpIfZero(else_pc);
             ops[jmp_end] = RegOp::Jump(end_pc);
         }
-        E::Comma(a, b) => {
-            compile_reg_expr(a, vars, written, ops)?;
-            ops.push(RegOp::Pop);
-            compile_reg_expr(b, vars, written, ops)?;
+        E::Comma(terms) => {
+            for (i, term) in terms.iter().enumerate() {
+                if i != 0 { ops.push(RegOp::Pop); }
+                compile_reg_expr(term, vars, written, ops)?;
+            }
         }
     }
     Some(())

@@ -418,12 +418,38 @@ fn part_src(p: &WordPart, out: &mut String) {
             out.push('"');
         }
         WordPart::Param(pe) => {
-            if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) {
+            if pe.unbraced && matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain) {
                 out.push('$');
                 out.push_str(&pe.name);
             } else {
                 out.push_str("${");
+                match pe.op {
+                    ParamOp::Length => out.push('#'),
+                    ParamOp::Indirect | ParamOp::Keys => out.push('!'),
+                    _ => {}
+                }
                 out.push_str(&pe.name);
+                match &pe.sub {
+                    Subscript::At => out.push_str("[@]"),
+                    Subscript::Star => out.push_str("[*]"),
+                    Subscript::Index(w) => { out.push('['); out.push_str(&word_src(w)); out.push(']'); }
+                    Subscript::None => {}
+                }
+                match &pe.op {
+                    ParamOp::Default(colon, w) | ParamOp::Assign(colon, w) | ParamOp::Error(colon, w) | ParamOp::Alt(colon, w) => {
+                        if *colon { out.push(':'); }
+                        out.push(match pe.op { ParamOp::Default(..) => '-', ParamOp::Assign(..) => '=', ParamOp::Error(..) => '?', _ => '+' });
+                        out.push_str(&word_src(w));
+                    }
+                    ParamOp::RemPrefix(long, w) | ParamOp::RemSuffix(long, w) => {
+                        let c = if matches!(pe.op, ParamOp::RemPrefix(..)) { '#' } else { '%' };
+                        out.push(c);
+                        if *long { out.push(c); }
+                        out.push_str(&word_src(w));
+                    }
+                    ParamOp::Transform(c) => { out.push('@'); out.push(*c); }
+                    _ => {}
+                }
                 out.push('}');
             }
         }
@@ -451,7 +477,7 @@ pub fn word_src(w: &Word) -> String {
     s
 }
 
-fn assign_src(a: &Assign) -> String {
+pub(crate) fn assign_src(a: &Assign) -> String {
     let mut s = a.name.clone();
     if let Some(ref idx) = a.index {
         s.push('[');
@@ -478,13 +504,38 @@ fn assign_src(a: &Assign) -> String {
 
 pub fn simple_cmd_src(sc: &SimpleCmd) -> String {
     let mut v: Vec<String> = sc.assigns.iter().map(assign_src).collect();
-    v.extend(sc.words.iter().map(word_src));
+    for (i, word) in sc.words.iter().enumerate() {
+        v.push(match sc.decl_assigns.iter().find(|(j, _)| *j == i) {
+            Some((_, a)) => assign_src(a),
+            None => word_src(word),
+        });
+    }
     v.join(" ")
+}
+
+pub fn cond_src(e: &CondExpr) -> String {
+    fn render(e: &CondExpr) -> String {
+        match e {
+            CondExpr::And(a, b) => format!("{} && {}", render(a), render(b)),
+            CondExpr::Or(a, b) => format!("{} || {}", render(a), render(b)),
+            CondExpr::Not(a) => format!("! {}", render(a)),
+            CondExpr::Word(w) => word_src(w),
+            CondExpr::Unary(op, w) => format!("{} {}", op, word_src(w)),
+            CondExpr::Binary(op, a, b) => format!("{} {} {}", word_src(a), op, word_src(b)),
+        }
+    }
+    format!("[[ {} ]]", render(e))
+}
+
+pub fn arith_src(w: &Word) -> String {
+    format!("(( {} ))", word_src(w).trim())
 }
 
 pub fn command_src(c: &Command) -> String {
     match c {
         Command::Simple(sc) => simple_cmd_src(sc),
+        Command::Compound(Compound::Cond(e, _), _) => cond_src(e),
+        Command::Compound(Compound::Arith(w, _), _) => arith_src(w),
         Command::Compound(..) => "{ ... }".into(),
         Command::FuncDef(n, _, src) => format!("{} () {}", n, src),
     }

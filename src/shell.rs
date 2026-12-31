@@ -380,6 +380,12 @@ impl Io {
             }
             if let Some(spec) = spec {
                 for entry in spec.split(',') {
+                    // Rust startup can fill missing standard descriptors with
+                    // /dev/null. Recover the actual shell view for our applets.
+                    if let Some(n) = entry.strip_prefix("closed=").and_then(|v| v.parse::<usize>().ok()) {
+                        if n < 3 { self.fds[n] = None; }
+                        continue;
+                    }
                     let Ok(fd) = entry.parse::<i32>() else { continue };
                     if fd >= 10 && fd <= 1023 {
                         let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -747,6 +753,7 @@ pub struct Var {
     pub exported: bool,
     pub readonly: bool,
     pub integer: bool,
+    pub traced: bool,
     pub case: u8, // 0, or the persistent declare -u/-l attribute
     /// `local x` without value: declared but unset
     pub unset: bool,
@@ -757,7 +764,7 @@ pub struct Var {
 impl Var {
     pub fn new(s: String) -> Var {
         Var {
-            val: Value::Str(s), exported: false, readonly: false, integer: false, case: 0, unset: false, nref: false,
+            val: Value::Str(s), exported: false, readonly: false, integer: false, traced: false, case: 0, unset: false, nref: false,
             #[cfg(windows)]
             export_order: 0,
         }
@@ -780,14 +787,25 @@ impl Var {
         if self.integer { flags.push('i'); }
         if self.nref { flags.push('n'); }
         if self.readonly { flags.push('r'); }
+        if self.traced { flags.push('t'); }
         if self.exported { flags.push('x'); }
         if self.case != 0 { flags.push(self.case as char); }
         flags
     }
     pub fn apply_case(case: u8, val: String) -> String {
+        // Bash applies towupper/towlower to each character independently.
+        fn simple(c: char, mut mapped: impl Iterator<Item = char>) -> char {
+            match (mapped.next(), mapped.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        }
         match case {
-            b'u' => val.to_uppercase(),
-            b'l' => val.to_lowercase(),
+            b'u' => val.chars().map(|c| simple(c, c.to_uppercase())).collect(),
+            b'l' => val.chars().map(|c| match c {
+                '\u{0130}' => 'i',
+                _ => simple(c, c.to_lowercase()),
+            }).collect(),
             b'c' => {
                 let mut chars = val.chars();
                 let Some(first) = chars.next() else { return val };
@@ -839,6 +857,9 @@ pub struct SetOpts {
     pub allexport: bool,
     pub nobraceexpand: bool,
     pub monitor: bool,
+    pub nohash: bool,
+    pub verbose: bool,
+    pub no_interactive_comments: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -891,6 +912,7 @@ pub struct FuncEntry {
     pub body: Arc<Command>,
     pub src: Arc<str>,
     pub def_source: Arc<str>,
+    pub traced: bool,
     pub exported: bool,
     pub readonly: bool,
 }
@@ -926,6 +948,11 @@ pub struct RareShell {
     #[cfg(windows)]
     pub temp_changed: u8,
     pub bash_command: String,
+    pub trace_sub_depth: usize,
+    #[cfg(unix)]
+    pub limits: HashMap<libc::c_int, libc::rlimit>,
+    #[cfg(unix)]
+    pub input_subs: Vec<(usize, Fd)>,
     pub temp_saved: Vec<(usize, Option<Fd>)>,
     pub pipe_outsubs: Vec<u32>,
     pub dir_stack: Vec<PathBuf>,
@@ -1033,7 +1060,7 @@ pub(crate) fn dev_std_fd(target: &str) -> Option<usize> {
         "/dev/stdin" => Some(0),
         "/dev/stdout" => Some(1),
         "/dev/stderr" => Some(2),
-        _ => target.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
+        _ => target.strip_prefix("/dev/fd/").or_else(|| target.strip_prefix("/proc/self/fd/"))?.parse::<usize>().ok(),
     }
 }
 
@@ -1149,6 +1176,7 @@ impl Shell {
                                         body: body.clone(),
                                         src: src.clone(),
                                         def_source: Arc::from("environment"),
+                                        traced: false,
                                         exported: true,
                                         readonly: false,
                                     }),
@@ -1159,7 +1187,9 @@ impl Shell {
                     }
                 }
             }
-            let k = if path::IS_WIN && k.eq_ignore_ascii_case("PATH") { "PATH".to_string() } else { k };
+            #[cfg(windows)]
+            let k = ["PATH", "COMSPEC", "SYSTEMROOT", "TEMP", "TMP", "PATHEXT"]
+                .iter().find(|key| k.eq_ignore_ascii_case(key)).map_or(k, |key| key.to_string());
             if k == "PATH" {
                 sh.inherited_path = Arc::from(v.as_str());
             }
@@ -1248,7 +1278,7 @@ impl Shell {
 
     // A local -n x=x forwards to the caller's x. Retain the frame limit
     // for both reads and writes so a second lookup cannot find the same ref.
-    // Other names still use dynamic scope, including ordinary nameref chains.
+    // Resolve a local reference from its declaring frame, skipping callee shadows.
     fn ref_target<'a>(&'a self, mut name: &'a str) -> Option<(&'a str, usize)> {
         let mut limit = self.locals.len();
         if !self.has_nref { return Some((name, limit)); }
@@ -1261,6 +1291,7 @@ impl Shell {
             };
             if t.is_empty() { return Some((name, limit)); }
             if t == name { limit = local?.0; }
+            else if let Some((frame, _)) = local { limit = frame + 1; }
             name = t;
         }
         None // circular or excessively deep reference chain
@@ -1705,6 +1736,27 @@ impl Shell {
         if self.has_nref && name.contains('[') {
             return Err(err_bad_sub(name, None));
         }
+        if name == "BASH_ALIASES" {
+            if key.is_empty() || key.contains([' ', '\t', '\n', '/', '=', '$', '`', '\'', '"']) {
+                return Err(format!("{}: invalid alias name", key));
+            }
+            let aliases = &mut self.rare.get_or_insert_with(Default::default).aliases;
+            if append { aliases.entry(key.into()).or_default().push_str(&val); }
+            else { aliases.insert(key.into(), val); }
+            return Ok(());
+        }
+        if name == "DIRSTACK" {
+            if let Some(r) = self.rare.as_deref_mut() {
+                let n = r.dir_stack.len() as i64;
+                let index = if idx < 0 { n + 1 + idx } else { idx };
+                if (1..=n).contains(&index) {
+                    let entry = &mut r.dir_stack[(n - index) as usize];
+                    let value = if append { path::to_posix(entry) + &val } else { val };
+                    *entry = path::resolve(&self.cwd, &value);
+                }
+            }
+            return Ok(());
+        }
         if name == "PIPESTATUS" {
             self.pipestatus_zero = false;
         }
@@ -1847,6 +1899,8 @@ impl Shell {
             _ => {}
         }
         self.globals.remove(name);
+        #[cfg(windows)]
+        self.globals.retain(|k, v| !v.exported || !k.eq_ignore_ascii_case(name));
         Ok(())
     }
 
@@ -2061,10 +2115,30 @@ impl Shell {
     }
 
     // Trace the command on the caller's descriptors, before its own redirections.
-    fn trace(&self, io: &Io, text: &str) {
-        let fd = self.get_str("BASH_XTRACEFD").and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| io.get_fd(n).is_some()).unwrap_or(2);
-        let mut line = self.get_str("PS4").map(|s| crate::expand::prompt_vars(s, self)).unwrap_or_else(|| "+ ".into());
+    fn trace_fd(&self, io: &Io) -> usize {
+        self.get_str("BASH_XTRACEFD").and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| io.get_fd(n).is_some()).unwrap_or(2)
+    }
+
+    fn trace(&mut self, io: &Io, text: &str) {
+        self.trace_to(io, self.trace_fd(io), text);
+    }
+
+    fn trace_to(&mut self, io: &Io, fd: usize, text: &str) {
+        let depth = self.source_depth + self.eval_depth as usize
+            + self.rare.as_deref().map_or(0, |r| r.trace_sub_depth);
+        let mut line = if let Some(ps4) = self.get_str("PS4") {
+            // Trace prefix expansions can execute commands. Suppress recursive
+            // tracing and keep their status out of assignment-only commands.
+            let saved = (self.status, self.cmdsubs, self.opts.xtrace);
+            self.opts.xtrace = false;
+            let result = crate::expand::prompt_expand(&ps4, self, io).unwrap_or(ps4);
+            (self.status, self.cmdsubs, self.opts.xtrace) = saved;
+            result
+        } else { "+ ".into() };
+        if depth > 0 {
+            if let Some(c) = line.chars().next() { line.insert_str(0, &c.to_string().repeat(depth)); }
+        }
         line.push_str(text);
         line.push('\n');
         io.write(fd, &decode_raw_bytes(&line));
@@ -2084,7 +2158,8 @@ impl Shell {
         if self.opts.errexit {
             s.push('e');
         }
-        s.push('h');
+        if !self.opts.nohash { s.push('h'); }
+        if self.opts.verbose { s.push('v'); }
         if self.opts.nounset {
             s.push('u');
         }
@@ -2184,6 +2259,11 @@ impl Shell {
                 self.run_andor(&item.cmd, io)
             };
             match res {
+                Err(Flow::Exit(s)) if self.opts.noexec => {
+                    *st = s;
+                    self.status = s;
+                    break;
+                }
                 Ok(s) => {
                     *st = s;
                     self.status = s;
@@ -2237,7 +2317,7 @@ impl Shell {
     ) -> R<i32> {
         self.observe_pipestatus |= src.contains("PIPESTATUS") || src.contains("eval") || src.contains("${!");
         if self.opts.noexec {
-            return match crate::parser::parse_script_with_warnings(src) {
+            return match crate::parser::parse_script_opts(src, Some(self.opts.extglob())) {
                 Ok((_, warnings)) => {
                     self.emit_parse_warnings(warnings, io);
                     Ok(0)
@@ -2263,11 +2343,18 @@ impl Shell {
         let mut ran_any = false;
         let start = if !file_top && err_prefix == Some("eval") { self.line.max(1) } else { 1 };
         let mut parser = crate::parser::Parser::new_with_line(src, start);
+        let mut lines = src.split_inclusive('\n');
         let out: R<i32> = (|| {
             loop {
                 parser.extglob = Some(self.opts.extglob());
                 parser.set_aliases(self.aliases_for_parser());
-                match parser.parse_next_line() {
+                let parsed = parser.parse_next_line();
+                // parse_next_line skips blank and comment lines before a command.
+                for line in lines.by_ref() {
+                    if self.opts.verbose { io.err(line); }
+                    if !line.trim().is_empty() && !line.trim_start().starts_with('#') { break; }
+                }
+                match parsed {
                     Ok(Some(items)) => {
                         let warns = parser.take_warnings();
                         if !warns.is_empty() {
@@ -2342,6 +2429,7 @@ impl Shell {
                                 s = rest.to_owned();
                             }
                         }
+                        if self.opts.verbose { io.err(&s); }
                         pending.push_str(&s);
                         false
                     }
@@ -2474,6 +2562,10 @@ impl Shell {
         if !sc.decl_assigns.is_empty() || sc.words.is_empty() {
             return None;
         }
+        #[cfg(unix)]
+        if sc.words.iter().any(|w| w.parts.iter().any(|p| matches!(p, WordPart::ProcSub(..)))) {
+            return None;
+        }
         // only when the command name is a plain word that is not a function / builtin
         let name = sc.words[0].as_plain()?;
         if self.funcs.contains_key(&name) || self.is_builtin_enabled(&name) || name == "timeout" || name.contains('=') {
@@ -2505,7 +2597,7 @@ impl Shell {
             Ok(c) => c,
             Err(_) => return None,
         };
-        match spawn_with_io(&mut cmd, &io2, proc::CommandKind::Background) {
+        match spawn_with_io_keep(&mut cmd, &io2, proc::CommandKind::Background, None, Some(self)) {
             Ok(c) => {
                 let pid = c.id();
                 let ctl = Arc::new(crate::jobs::JobCtl::default());
@@ -2698,6 +2790,18 @@ impl Shell {
         w.parts.iter().all(|p| pure_part(p, self.opts.nounset))
     }
 
+    // These applets currently read their settings via std::env. A changed
+    // export needs a private child environment, never a process-wide mutation
+    // that could race another pipeline stage or background job.
+    fn needs_applet_env(&self, name: &str) -> bool {
+        let changed = |key| self.get_exported(key, &[]) != std::env::var(key).ok();
+        match name {
+            "grep" | "egrep" | "fgrep" => changed("GREP_COLORS") || changed("GREP_COLOR"),
+            "diff" => changed("TZ"),
+            _ => false,
+        }
+    }
+
     /// Try to prepare a pipeline stage as a stateless in-process applet (avoids deep-cloning
     /// `Shell` env/funcs/aliases/traps). Returns `Ok(Some((argv, tz)))` if eligible,
     /// `Ok(None)` to use full subshell execution, or `Err(status)` if word expansion failed
@@ -2728,7 +2832,7 @@ impl Shell {
         if dev_special_enabled() && argv[1..].iter().any(|a| dev_kind(a).is_some()) {
             return Ok(None);
         }
-        if !crate::fast::is_stateless_applet(name, &argv[1..]) {
+        if self.needs_applet_env(name) || !crate::fast::is_stateless_applet(name, &argv[1..]) {
             return Ok(None);
         }
         let tz = crate::fast::applet_ctx(self, applets::xargs::context_name(&argv), &[]);
@@ -2744,7 +2848,7 @@ impl Shell {
     /// Run a single pure in-memory pipeline stage (`&[u8]` -> `Vec<u8>`) without OS pipes or threads.
     /// Returns `None` if the applet or its arguments require files, external env, or fallback.
     pub fn try_run_in_mem_stage(&self, name: &str, args: &[String], input: &[u8], io: &Io) -> Option<(Vec<u8>, i32)> {
-        if !crate::fast::is_stateless_applet(name, args) { return None; }
+        if self.needs_applet_env(name) || !crate::fast::is_stateless_applet(name, args) { return None; }
         if matches!(name, "awk" | "gawk") && args.iter().any(|a| a.contains(['>', '|'])) { return None; }
         let ctx = crate::fast::applet_ctx(self, name, &[]);
         match name {
@@ -2862,7 +2966,7 @@ impl Shell {
                     if all_ok && stages[..stages.len() - 1].iter().all(|(a, _)| Self::replay_safe_stage(&a[0])) {
                         if let Ok(args0) = self.expand_words(&sc0.words[1..], io) {
                             let produced = if n0 == "echo" {
-                                Some((builtins::echo_bytes(&args0, self.opts.xpg_echo), 0))
+                                Some((builtins::shell_echo_bytes(self, &args0), 0))
                             } else {
                                 builtins::printf_capture(self, &args0)
                             };
@@ -2939,6 +3043,11 @@ impl Shell {
         // the stages run at the same time (see builtins::Window: deferred `read` hand-back)
         builtins::hand_off_pipeline(io);
         let debug = !self.in_trap && self.traps.contains_key("DEBUG");
+        if !self.in_trap && (self.traps.contains_key("ERR") || self.traps.contains_key("EXIT")) {
+            if let Some(last) = cmds.last() {
+                self.rare.get_or_insert_with(Default::default).bash_command = crate::jobs::command_src(last);
+            }
+        }
         if (2..=8).contains(&n) && !lastpipe && !self.opts.pipefail && !debug && crate::fast::enabled() && !self.opts.xtrace {
             if let Some(res) = self.try_fuse_pipeline(cmds, io) {
                 return res;
@@ -2982,7 +3091,9 @@ impl Shell {
             if debug {
                 if let Command::Simple(sc) = &**cmd {
                     self.line = sc.line;
-                    match self.maybe_debug_simple(sc, io) {
+                    let result = self.maybe_debug_simple(sc, io);
+                    flush_out();
+                    match result {
                         Ok(Some(Ok(true))) => skip = true,
                         Ok(Some(Err(f))) | Err(f) => { last_flow = Some(f); break; }
                         _ => {}
@@ -3052,15 +3163,19 @@ impl Shell {
             let mut sub = self.subshell_clone();
             sub.jobs.inherit(&self.jobs);
             sub.paren_sub = false;
-            if debug && matches!(&**cmd, Command::Simple(_)) {
-                sub.traps.remove("DEBUG");
-            }
+            // The parent traced this command already. Keep inherited DEBUG
+            // active for nested calls and function bodies under functrace.
+            let traced = debug && matches!(&**cmd, Command::Simple(_));
             let cmd = Arc::clone(cmd);
             let ctl = crate::jobs::current();
             handles.push(StageWait::Thread(std::thread::spawn(move || {
                 crate::jobs::set_current(ctl);
                 let _um = crate::umask::scope(sub.umask);
-                let r = sub.run_child_command(&cmd, &mut io2);
+                let r = if traced {
+                    sub.run_stage_inner(&cmd, &mut io2, true).map(|(st, _)| st)
+                } else {
+                    sub.run_child_command(&cmd, &mut io2)
+                };
                 let st = match r {
                     Ok(s) => s,
                     Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
@@ -3134,6 +3249,10 @@ impl Shell {
     /// A group forwards the status of its last list, whose ERR / -e rules have
     /// already run. A failure opening the group's redirects is a new error.
     fn run_stage(&mut self, cmd: &Command, io: &mut Io) -> R<(i32, bool)> {
+        self.run_stage_inner(cmd, io, false)
+    }
+
+    fn run_stage_inner(&mut self, cmd: &Command, io: &mut Io, debug_done: bool) -> R<(i32, bool)> {
         #[cfg(windows)]
         let _tmp = path::shell_temp(self, &[]);
         if let Some(sig) = crate::jobs::cancelled() {
@@ -3152,7 +3271,7 @@ impl Shell {
         let r = match cmd {
             Command::Simple(sc) => {
                 let prev_bep = std::mem::replace(&mut self.bare_exec_persisted, false);
-                let res = self.run_simple(sc, io);
+                let res = self.run_simple(sc, io, debug_done);
                 let persisted = std::mem::replace(&mut self.bare_exec_persisted, prev_bep);
                 if persisted {
                     persist_outsubs_since(mark);
@@ -3181,6 +3300,7 @@ impl Shell {
                         body: body.clone(),
                         src: src.clone(),
                         def_source,
+                        traced: false,
                         exported,
                         readonly: false,
                     }),
@@ -3272,6 +3392,8 @@ impl Shell {
         if let Some(r) = self.rare.as_deref_mut() {
             r.temp_saved.clear();
             r.pipe_outsubs.clear();
+            #[cfg(unix)]
+            r.input_subs.clear();
         }
         loop {
             let Some(idx) = self.jobs.list.iter().position(|e| e.procsub) else {
@@ -3368,14 +3490,14 @@ impl Shell {
             Compound::Cond(e, line) => {
                 self.line = *line;
                 if !self.traps.is_empty() {
-                    match self.maybe_debug_cmd(|| "[[ ... ]]".to_string(), io)? {
+                    match self.maybe_debug_cmd(|| crate::jobs::cond_src(e), io)? {
                         Some(Ok(true)) => return Ok(0),
                         Some(Err(e)) => return Err(e),
                         _ => {}
                     }
                 }
                 if self.opts.xtrace {
-                    self.trace(io, "[[ ... ]]");
+                    self.trace(io, &crate::jobs::cond_src(e));
                 }
                 let r = self.eval_cond(e, io)?;
                 Ok(match r {
@@ -3387,12 +3509,13 @@ impl Shell {
             Compound::Arith(w, line) => Ok({
                 self.line = *line;
                 if !self.traps.is_empty() {
-                    match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
+                    match self.maybe_debug_cmd(|| crate::jobs::arith_src(w), io)? {
                         Some(Ok(true)) => return Ok(0),
                         Some(Err(e)) => return Err(e),
                         _ => {}
                     }
                 }
+                if self.opts.xtrace { self.trace(io, &crate::jobs::arith_src(w)); }
                 match self.arith_cmd(w, io)? {
                     Some(v) if v != 0 => 0,
                     _ => 1,
@@ -4554,7 +4677,7 @@ impl Shell {
                 let empty = cond.parts.is_empty() || matches!(cond_static, Some((_, None)));
                 if !empty {
                     if !self.traps.is_empty() {
-                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
+                        match self.maybe_debug_cmd(|| crate::jobs::arith_src(cond), io)? {
                             Some(Ok(true)) => {}
                             Some(Err(Flow::Break(n))) => {
                                 if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4643,7 +4766,7 @@ impl Shell {
                     Err(e) => return Err(e),
                 }
                 if !self.traps.is_empty() && !step.parts.is_empty() {
-                    match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
+                    match self.maybe_debug_cmd(|| crate::jobs::arith_src(step), io)? {
                         Some(Ok(true)) => continue,
                         Some(Err(Flow::Break(n))) => {
                             if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4677,7 +4800,7 @@ impl Shell {
         self.line = line;
         let mut st = 0;
         if !self.traps.is_empty() && !init.parts.is_empty() {
-            if matches!(self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)?, Some(Ok(true))) {
+            if matches!(self.maybe_debug_cmd(|| crate::jobs::arith_src(init), io)?, Some(Ok(true))) {
                 // skipped by extdebug
             } else if self.arith_cmd(init, io)?.is_none() {
                 return Ok(1);
@@ -4880,7 +5003,7 @@ impl Shell {
                 let empty = cond.parts.is_empty() || matches!(cond_static, Some((_, None)));
                 if !empty {
                     if !self.traps.is_empty() {
-                        match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
+                        match self.maybe_debug_cmd(|| crate::jobs::arith_src(cond), io)? {
                             Some(Ok(true)) => {}
                             Some(Err(Flow::Break(n))) => {
                                 if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -4937,7 +5060,7 @@ impl Shell {
                     Err(e) => return Err(e),
                 }
                 if !self.traps.is_empty() && !step.parts.is_empty() {
-                    match self.maybe_debug_cmd(|| "(( ... ))".to_string(), io)? {
+                    match self.maybe_debug_cmd(|| crate::jobs::arith_src(step), io)? {
                         Some(Ok(true)) => continue,
                         Some(Err(Flow::Break(n))) => {
                             if n > 1 { return Err(Flow::Break(n - 1)); }
@@ -5668,6 +5791,15 @@ impl Shell {
                 let v = self.expand_nosplit(w, io)?;
                 if op == "-v" {
                     let literal = matches!(w.parts.as_slice(), [WordPart::SQ(_) | WordPart::Lit(_)]);
+                    // Expanded array keys are data. Only the outer brackets
+                    // belong to the expression, even if the key contains quotes.
+                    if !literal {
+                        if let Some((name, key)) = v.strip_suffix(']').and_then(|s| s.split_once('[')) {
+                            if let Some(Var { val: Value::Assoc(m), unset: false, .. }) = self.lookup(name) {
+                                return Ok(Some(m.contains_key(key)));
+                            }
+                        }
+                    }
                     return Ok(Some(self.var_test_set_inner(&v, io, literal)?));
                 }
                 builtins::test_unary(self, io, op, &v)
@@ -5957,8 +6089,11 @@ impl Shell {
     #[cold]
     #[inline(never)]
     fn maybe_debug_cmd(&mut self, cmd_src: impl FnOnce() -> String, io: &mut Io) -> R<Option<Result<bool, Flow>>> {
-        if !self.in_trap && self.traps.contains_key("DEBUG") {
+        if !self.in_trap && !self.exit_trap_done && (self.traps.contains_key("DEBUG")
+            || self.traps.contains_key("EXIT") || self.traps.contains_key("ERR"))
+        {
             self.rare.get_or_insert_with(Default::default).bash_command = cmd_src();
+            if !self.traps.contains_key("DEBUG") { return Ok(None); }
             match self.run_trap("DEBUG", io) {
                 Ok(rc) => {
                     if self.opts.extdebug() && rc != 0 {
@@ -5983,9 +6118,9 @@ impl Shell {
         self.maybe_debug_cmd(|| crate::jobs::simple_cmd_src(sc), io)
     }
 
-    fn run_simple(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
+    fn run_simple(&mut self, sc: &SimpleCmd, io: &mut Io, debug_done: bool) -> R<i32> {
         self.line = sc.line;
-        let defer_flow = if !self.traps.is_empty() {
+        let defer_flow = if !debug_done && !self.traps.is_empty() {
             match self.maybe_debug_simple(sc, io)? {
                 Some(Ok(true)) => return Ok(0),
                 Some(Err(f)) => Some(f),
@@ -6009,6 +6144,7 @@ impl Shell {
             self.last_arg.clear();
         }
         let subs_before = self.cmdsubs;
+        let trace_fd = self.opts.xtrace.then(|| self.trace_fd(io));
         let mut st = 0;
         for a in &sc.assigns {
             if let Err(e) = self.do_assign(a, io, false)? {
@@ -6020,9 +6156,17 @@ impl Shell {
                     return Err(Flow::IntArith(1));
                 }
                 if e.contains("readonly") || e.ends_with(": bad array subscript") || e.ends_with(": circular name reference") {
+                    if self.opts.posix && e.ends_with(": readonly variable") { return Err(Flow::Exit(127)); }
                     return Err(Flow::CmdAbort(1));
                 }
                 st = 1;
+            }
+        }
+        if sc.assigns.iter().any(|a| a.name == "BASH_XTRACEFD") {
+            if let Some(val) = self.get_str("BASH_XTRACEFD").filter(|v| !v.is_empty()) {
+                if val.parse::<usize>().ok().and_then(|fd| io.get_fd(fd)).is_none() {
+                    self.errf(io, format_args!("BASH_XTRACEFD: {}: invalid value for trace file descriptor", val));
+                }
             }
         }
         if st == 0 && self.cmdsubs != subs_before {
@@ -6035,7 +6179,7 @@ impl Shell {
             };
             self.restore_temp_redirs(redir_mark, io);
         }
-        if self.opts.xtrace && !sc.assigns.is_empty() {
+        if let Some(fd) = trace_fd.filter(|_| !sc.assigns.is_empty()) {
             let mut t = String::new();
             for a in &sc.assigns {
                 if !t.is_empty() { t.push(' '); }
@@ -6045,7 +6189,7 @@ impl Shell {
                     t.push_str(&quote_for_trace(&v));
                 }
             }
-            self.trace(io, &t);
+            self.trace_to(io, fd, &t);
         }
         Ok(st)
     }
@@ -6294,22 +6438,41 @@ impl Shell {
         Ok(Assign { name: a.name.clone(), index, append: a.append, value })
     }
 
+    #[inline]
     fn run_simple_inner(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
+        #[cfg(unix)]
+        let inputs = self.rare.as_deref().map_or(0, |r| r.input_subs.len());
+        let r = self.dispatch_simple(sc, io);
+        #[cfg(unix)]
+        if let Some(r) = self.rare.as_deref_mut() {
+            for (fd, _) in r.input_subs.drain(inputs..) { io.set_fd(fd, None); }
+        }
+        r
+    }
+
+    fn dispatch_simple(&mut self, sc: &SimpleCmd, io: &mut Io) -> R<i32> {
         if sc.words.is_empty() {
             return self.run_assign_only(sc, io);
+        }
+        if self.opts.posix && !sc.assigns.is_empty() {
+            if let Some(a) = sc.assigns.iter().find(|a| self.lookup(&a.name).is_some_and(|v| v.readonly)) {
+                self.errmsg(io, &err_readonly(&a.name));
+                let special = sc.words[0].as_plain().is_some_and(|name| builtins::is_special_builtin(&name));
+                return Err(Flow::Exit(if special { 127 } else { 1 }));
+            }
         }
         if !sc.decl_assigns.is_empty() {
             // Common scalar local: expand the entire command before installing any shadows.
             if matches!(sc.words[0].parts.as_slice(), [WordPart::Lit(t)] if t == "local")
                 && self.func_depth > 0 && sc.redirs.is_empty() && sc.assigns.is_empty() && !self.opts.xtrace
-                && !self.has_nref && !self.opts.allexport && !self.opts.shopt_enabled("localvar_inherit")
+                && !self.has_nref && !self.opts.allexport && !self.opts.misc_shopt.iter().any(|s| s == "localvar_inherit")
                 && sc.decl_assigns.len() + 1 == sc.words.len()
                 && self.is_builtin_enabled("local") && !self.funcs.contains_key("local")
                 && sc.decl_assigns.iter().all(|(_, a)| !a.append && a.index.is_none()
                     && matches!(a.value, AssignValue::Scalar(_)) && !may_be_special_read(&a.name)
                     && !matches!(a.name.as_str(), "OPTIND" | "FUNCNEST" | "PATH" | "IFS" | "TMPDIR" | "TEMP" | "TMP")
                     && !self.locals.last().and_then(Option::as_ref).is_some_and(|f| f.contains_key(&a.name))
-                    && self.lookup_raw(&a.name).is_none_or(|v| matches!(v.val, Value::Str(_) | Value::Int(_))
+                    && self.lookup_below(&a.name, self.locals.len() - 1).is_none_or(|v| matches!(v.val, Value::Str(_) | Value::Int(_))
                         && !v.integer && !v.readonly && !v.nref && !v.exported && v.case == 0))
             {
                 let expand = |sh: &mut Self, a: &Assign| -> R<Var> {
@@ -6318,6 +6481,14 @@ impl Shell {
                         [WordPart::DQ(inner)] => inner.as_slice(),
                         parts => parts,
                     };
+                    if let [WordPart::Lit(s) | WordPart::SQ(s)] = parts {
+                        // Store canonical decimal literals inline, without setting
+                        // the integer attribute or losing leading zeroes.
+                        if let [d @ b'0'..=b'9'] = s.as_bytes() {
+                            return Ok(Var { val: Value::Int((d - b'0') as i64), ..Var::new(String::new()) });
+                        }
+                        return Ok(Var::new(s.clone()));
+                    }
                     if let [WordPart::Param(pe)] = parts {
                         if matches!(pe.sub, Subscript::None) && matches!(pe.op, ParamOp::Plain)
                             && matches!(pe.name.as_bytes(), [b'1'..=b'9'])
@@ -6365,7 +6536,15 @@ impl Shell {
                         }
                     }
                     if self.opts.xtrace {
-                        self.trace(io, &format!("{} ...", name));
+                        let mut line = name.clone();
+                        for arg in &dargs {
+                            line.push(' ');
+                            match arg {
+                                builtins::DeclArg::Word(w) => line.push_str(&quote_for_trace(w)),
+                                builtins::DeclArg::Assign(a) => line.push_str(&crate::jobs::assign_src(a)),
+                            }
+                        }
+                        self.trace(io, &line);
                     }
                     let temps = self.eval_prefix_assigns(&sc.assigns, io)?;
                     let redir_mark = match self.apply_temp_redirs(&sc.redirs, io) {
@@ -6396,6 +6575,9 @@ impl Shell {
                         self.with_temps(temps, |s| builtins::declare(s, &name, dargs, io))
                     };
                     self.restore_temp_redirs(redir_mark, io);
+                    if self.opts.posix && matches!(name.as_str(), "export" | "readonly") && matches!(r, Ok(2)) {
+                        return Err(Flow::Exit(2));
+                    }
                     return r;
                 }
             }
@@ -6645,6 +6827,12 @@ impl Shell {
             }
         }
         let mut argv = self.expand_words(&sc.words, io)?;
+        #[cfg(unix)]
+        if let Some(r) = self.rare.as_deref() {
+            for (fd, file) in &r.input_subs {
+                if io.get_fd(*fd).is_none() { io.set_fd(*fd, Some(file.clone())); }
+            }
+        }
         if argv.is_empty() {
             return self.run_assign_only(sc, io);
         }
@@ -6765,6 +6953,13 @@ impl Shell {
             };
             self.restore_temp_redirs(redir_mark, io);
             self.after_builtin(io)?;
+            // Usage errors in special builtins terminate a non-interactive POSIX shell.
+            // Ordinary failures (e.g. unset of a readonly name) still return a status.
+            if is_posix_special && matches!(name, "set" | "readonly" | "export" | "unset" | "times" | "trap")
+                && matches!(r, Ok(2))
+            {
+                return Err(Flow::Exit(2));
+            }
             return r;
         }
         let r = self.run_applet_or_external(&mut argv, &temps, io);
@@ -6786,7 +6981,7 @@ impl Shell {
                 win_unix_bin_cmd(&name_dec).filter(|c| applets::has(c))
             };
             if let Some(c) = cand {
-                if matches!(self.resolve_command_with_path(name, temp_path(temps)), Resolved::Applet) {
+                if matches!(self.resolve_prefixed(name, temps), Resolved::Applet) {
                     Some(c.to_string())
                 } else {
                     None
@@ -6818,7 +7013,7 @@ impl Shell {
         let name = argv[0].as_str();
         let res = if applet && name == "timeout" {
             Ok(crate::timeout::run(self, argv, temps, io))
-        } else if applet && crate::fast::enabled()
+        } else if applet && crate::fast::enabled() && !self.needs_applet_env(name)
             && temps.iter().all(|(k, _)| {
                 k.starts_with("LC_")
                     || k == "LANG"
@@ -6990,7 +7185,7 @@ impl Shell {
             (None, true) => Some(format!("-{}", rest[0])),
             (None, false) => None,
         };
-        let st = self.run_external_opts(rest, &temps, io, clear_env, eff_arg0.as_deref(), true)?;
+        let st = self.run_external_opts(rest, &temps, io, clear_env, eff_arg0.as_deref(), true, None)?;
         // A successful replacement exits in run_external_opts. Only lookup
         // and spawn failures reach this point, even inside an EXIT trap.
         if !self.paren_sub && self.opts.shopt_enabled("execfail") {
@@ -7050,8 +7245,8 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn run_func_with_traps(&mut self, body: &Command, io: &mut Io) -> R<i32> {
-        let entry_functrace = self.opts.functrace;
+    fn run_func_with_traps(&mut self, body: &Command, traced: bool, io: &mut Io) -> R<i32> {
+        let entry_functrace = self.opts.functrace || traced;
         let entry_errtrace = self.opts.errtrace;
         let (saved_debug, saved_return) = if !entry_functrace {
             (
@@ -7171,7 +7366,7 @@ impl Shell {
             }
             r
         } else {
-            self.run_func_with_traps(&entry.body, io)
+            self.run_func_with_traps(&entry.body, entry.traced, io)
         };
         if let Some(flags) = std::mem::replace(&mut self.local_opts, outer_opts) {
             if flags.posix != self.opts.posix { self.opts.inherit_errexit = flags.posix; }
@@ -7230,11 +7425,21 @@ impl Shell {
     }
 
     pub fn resolve_command_with_path(&self, name: &str, path_override: Option<&str>) -> Resolved {
+        self.resolve_command_env(name, path_override, None)
+    }
+
+    fn resolve_prefixed(&self, name: &str, temps: &[(String, String)]) -> Resolved {
+        let ext = temps.iter().rev().find(|(k, _)| path::IS_WIN && k.eq_ignore_ascii_case("PATHEXT"));
+        self.resolve_command_env(name, temp_path(temps), ext.map(|(_, v)| v.as_str()))
+    }
+
+    fn resolve_command_env(&self, name: &str, path_override: Option<&str>, ext_override: Option<&str>) -> Resolved {
+        let ext = ext_override.map(str::to_owned).unwrap_or_else(|| active_pathext(self));
         let name_dec = path::decode_path(name);
         let has_sep = name_dec.contains('/') || (path::IS_WIN && name_dec.contains('\\'));
         let lookup_name: &str = if has_sep {
             let p = path::resolve(&self.cwd, name);
-            if let Some(f) = find_exe_variant(&p, self) {
+            if let Some(f) = find_exe_with_ext(&p, self, &ext) {
                 return Resolved::Path(f);
             }
             if let Some(cmd) = win_unix_bin_cmd(&name_dec) {
@@ -7245,7 +7450,7 @@ impl Shell {
         } else {
             name
         };
-        if path_override.is_none() && !has_sep {
+        if path_override.is_none() && ext_override.is_none() && !has_sep && !self.opts.nohash {
             if let Some(p) = self.rare.as_deref().and_then(|r| r.hash_tbl.get(lookup_name)) {
                 let pb = path::resolve(&self.cwd, p);
                 if !crate::builtins::shopt_is_enabled(&self.opts, "checkhash")
@@ -7276,8 +7481,8 @@ impl Shell {
         // Remembered lookups (like bash's `hash`): a PATH search costs one file-system probe per
         // directory and per PATHEXT extension, hundreds on Windows. A hit is re-checked with a
         // single probe; the table is dropped when PATH (or, for relative entries, the cwd) changes.
-        if path_override.is_none() {
-            if let Some(cached) = cmd_cache_get(pathv, &self.cwd, lookup_name) {
+        if path_override.is_none() && !self.opts.nohash {
+            if let Some(cached) = cmd_cache_get(pathv, &ext, &self.cwd, lookup_name) {
                 return match cached {
                     Some(p) => Resolved::Path(p),
                     None if applet => Resolved::Applet,
@@ -7286,20 +7491,17 @@ impl Shell {
             }
         }
         for dir in split_path_list(pathv) {
-            if dir.is_empty() {
-                continue;
-            }
-            let d = path::resolve(&self.cwd, &dir);
-            if let Some(f) = find_exe_variant(&path::join_raw(&d, lookup_name), self) {
+            let d = if dir.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, &dir) };
+            if let Some(f) = find_exe_with_ext(&path::join_raw(&d, lookup_name), self, &ext) {
                 if path_override.is_none() {
-                    cmd_cache_put(pathv, &self.cwd, lookup_name, Some(&f));
+                    cmd_cache_put(pathv, &ext, &self.cwd, lookup_name, Some(&f));
                 }
                 return Resolved::Path(f);
             }
         }
         if applet {
             if path_override.is_none() && applets::path_first(lookup_name) {
-                cmd_cache_put(pathv, &self.cwd, lookup_name, None);
+                cmd_cache_put(pathv, &ext, &self.cwd, lookup_name, None);
             }
             return Resolved::Applet;
         }
@@ -7314,10 +7516,7 @@ impl Shell {
         let pathv = self.get_str("PATH").unwrap_or_default();
         let mut v: Vec<PathBuf> = vec![];
         for dir in split_path_list(&pathv) {
-            if dir.is_empty() {
-                continue;
-            }
-            let d = path::resolve(&self.cwd, &dir);
+            let d = if dir.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, &dir) };
             if let Some(f) = find_exe_variant(&path::join_raw(&d, name), self) {
                 if !v.contains(&f) {
                     v.push(f);
@@ -7336,7 +7535,7 @@ impl Shell {
     }
 
     pub fn build_command(&self, argv: &[String], temps: &[(String, String)]) -> Result<std::process::Command, (i32, String)> {
-        self.build_resolved(argv, temps, self.resolve_command_with_path(&argv[0], temp_path(temps)))
+        self.build_resolved(argv, temps, self.resolve_prefixed(&argv[0], temps))
     }
 
     pub(crate) fn build_resolved(&self, argv: &[String], temps: &[(String, String)], resolved: Resolved) -> Result<std::process::Command, (i32, String)> {
@@ -7438,6 +7637,8 @@ impl Shell {
                 cmd.arg0(a0);
             }
         }
+        // CreateProcess builds argv[0] from the executable. Never put an
+        // exec -a/-l override in argv[1] where it would change user arguments.
         #[cfg(not(unix))]
         let _ = arg0_override;
         cmd.current_dir(&self.cwd);
@@ -7445,6 +7646,19 @@ impl Shell {
         cmd.env_clear();
         let pass_encoded_env = is_applet || is_self_shell;
         let apply_env = |cmd: &mut std::process::Command, k: &str, v: &str| {
+            #[cfg(windows)]
+            if k.eq_ignore_ascii_case("HOME") && v.starts_with('/') {
+                cmd.env(k, path::to_native(v));
+                return;
+            }
+            #[cfg(windows)]
+            if !pass_encoded_env && k.eq_ignore_ascii_case("PATH") {
+                let dirs = split_path_list(v).into_iter().map(|d| {
+                    if d.starts_with('/') { path::to_native(&d) } else { d }
+                }).collect::<Vec<_>>();
+                cmd.env(k, dirs.join(";"));
+                return;
+            }
             if pass_encoded_env {
                 cmd.env(k, v);
                 return;
@@ -7499,7 +7713,11 @@ impl Shell {
     }
 
     pub fn run_external(&mut self, argv: &[String], temps: &[(String, String)], io: &mut Io) -> R<i32> {
-        self.run_external_opts(argv, temps, io, false, None, false)
+        self.run_external_opts(argv, temps, io, false, None, false, None)
+    }
+
+    pub fn run_external_search(&mut self, argv: &[String], io: &mut Io, search: Option<&str>) -> R<i32> {
+        self.run_external_opts(argv, &[], io, false, None, false, search)
     }
 
     fn run_external_opts(
@@ -7510,8 +7728,9 @@ impl Shell {
         clear_env: bool,
         arg0_override: Option<&str>,
         replacing: bool,
+        search: Option<&str>,
     ) -> R<i32> {
-        let path_override = temp_path(temps);
+        let path_override = search.or_else(|| temp_path(temps));
         let arg0_dec = path::decode_path(&argv[0]);
         let arg0_has_sep = arg0_dec.contains('/') || (path::IS_WIN && arg0_dec.contains('\\'));
         let checkhash = crate::builtins::shopt_is_enabled(&self.opts, "checkhash");
@@ -7528,7 +7747,8 @@ impl Shell {
                 r.hash_tbl.remove(&argv[0]);
             }
         }
-        let resolved = self.resolve_command_with_path(&argv[0], path_override);
+        let resolved = if search.is_some() { self.resolve_command_with_path(&argv[0], search) }
+            else { self.resolve_prefixed(&argv[0], temps) };
         if stale_hash {
             if let Resolved::Path(ref p) = resolved {
                 self.rare
@@ -7567,15 +7787,28 @@ impl Shell {
             })
             .map(|(_, v)| v == "1")
             .or_else(|| self.get_str("FLASH_SH_KEEP_DESCENDANTS").map(|v| v == "1"));
-        let child = spawn_with_io_keep(&mut cmd, io, proc::CommandKind::External, keep_desc);
+        let child = spawn_with_io_keep(&mut cmd, io, proc::CommandKind::External, keep_desc, Some(self));
+        #[cfg(unix)]
+        let child = child.or_else(|e| {
+            if e.raw_os_error() != Some(libc::ENOEXEC) { return Err(e); }
+            let script = std::path::Path::new(cmd.get_program());
+            let mut buf = [0; 1024];
+            let n = File::open(script)?.read(&mut buf)?;
+            if buf[..n].contains(&0) { return Err(e); }
+            let mut args = vec![argv[0].clone(), path::to_posix(script)];
+            args.extend_from_slice(&argv[1..]);
+            let mut fallback = self.build_resolved_opts(&args, temps, Resolved::SelfShell, clear_env, arg0_override)
+                .map_err(|(_, msg)| std::io::Error::other(msg))?;
+            spawn_with_io_keep(&mut fallback, io, proc::CommandKind::External, keep_desc, Some(self))
+        });
         drop(cmd);
         match child {
             Ok(mut c) => {
                 if replacing { self.exit_trap_done = true; }
                 let pid = c.id();
-                proc::set_fg_child(pid);
+                if self.subshell == 0 { proc::set_fg_child(pid); }
                 let st = c.wait().map(proc::status_code).unwrap_or(1);
-                proc::set_fg_child(0);
+                if self.subshell == 0 { proc::set_fg_child(0); }
                 proc::unregister(pid);
                 self.status = st;
                 if self.subshell > 0 || proc::has_pending_signal() {
@@ -7592,6 +7825,47 @@ impl Shell {
     }
 
     // ---------------------------------------------------------- redirections
+
+    pub(crate) fn input_substitution(&mut self, prog: &Arc<Program>, io: &Io) -> std::io::Result<Fd> {
+        let (rd, wr) = make_pipe()?;
+        flush_out();
+        builtins::hand_off(io);
+        let mut sub = self.subshell_clone();
+        sub.jobs.inherit(&self.jobs);
+        sub.paren_sub = true;
+        sub.opts.errexit &= sub.opts.inherit_errexit;
+        let mut io_w = io.clone();
+        io_w.fds[1] = Some(Arc::new(wr));
+        let prog = Arc::clone(prog);
+        let pid = crate::jobs::synthetic_id();
+        let ctl = Arc::new(crate::jobs::JobCtl::for_shell(&sub));
+        let ctl2 = Arc::clone(&ctl);
+        let handle = std::thread::spawn(move || {
+            crate::jobs::set_current(Some(ctl2));
+            let _um = crate::umask::scope(sub.umask);
+            let mark = outsub_mark();
+            let st = match sub.run_program(&prog, &mut io_w) {
+                Ok(s) => s,
+                Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
+                Err(_) => 0,
+            };
+            sub.status = st;
+            let st = sub.run_exit_trap(&mut io_w).unwrap_or(st);
+            flush_out();
+            sub.finish_procsub_jobs(&mut io_w);
+            run_outsubs_since(mark, true);
+            flush_out();
+            drop(io_w);
+            drop(sub);
+            crate::jobs::set_current(None);
+            st
+        });
+        self.jobs.add_procsub(pid, crate::jobs::Kind::Thread(Some(handle)), ctl, "<(...)".to_string());
+        self.last_bg = Some(pid);
+        let rd = Arc::new(rd);
+        builtins::register_owned(&rd);
+        Ok(rd)
+    }
 
     pub fn apply_redirs(&mut self, redirs: &[Redir], io: &Io) -> Result<Io, RedirErr> {
         let mut out = io.clone();
@@ -7692,43 +7966,8 @@ impl Shell {
                     if r.fd_var.is_some() {
                         fd = io.alloc_fd();
                     }
-                    let (rd, wr) = make_pipe().map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
-                    flush_out();
-                    builtins::hand_off(io);
-                    let mut sub = self.subshell_clone();
-                    sub.jobs.inherit(&self.jobs);
-                    sub.paren_sub = true;
-                    sub.opts.errexit &= sub.opts.inherit_errexit;
-                    let mut io_w = io.clone();
-                    io_w.fds[1] = Some(Arc::new(wr));
-                    let prog = Arc::clone(prog);
-                    let pid = crate::jobs::synthetic_id();
-                    let ctl = Arc::new(crate::jobs::JobCtl::for_shell(&sub));
-                    let ctl2 = Arc::clone(&ctl);
-                    let handle = std::thread::spawn(move || {
-                        crate::jobs::set_current(Some(ctl2));
-                        let _um = crate::umask::scope(sub.umask);
-                        let mark = outsub_mark();
-                        let st = match sub.run_program(&prog, &mut io_w) {
-                            Ok(s) => s,
-                            Err(Flow::Exit(s)) | Err(Flow::Return(s)) | Err(Flow::CmdAbort(s)) | Err(Flow::ArithAbort(s)) | Err(Flow::IntArith(s)) => s,
-                            Err(_) => 0,
-                        };
-                        sub.status = st;
-                        let st = sub.run_exit_trap(&mut io_w).unwrap_or(st);
-                        flush_out();
-                        sub.finish_procsub_jobs(&mut io_w);
-                        run_outsubs_since(mark, true);
-                        flush_out();
-                        drop(io_w);
-                        drop(sub);
-                        crate::jobs::set_current(None);
-                        st
-                    });
-                    self.jobs.add_procsub(pid, crate::jobs::Kind::Thread(Some(handle)), ctl, "<(...)".to_string());
-                    self.last_bg = Some(pid);
-                    let rd = Arc::new(rd);
-                    builtins::register_owned(&rd);
+                    let rd = self.input_substitution(prog, io)
+                        .map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
                     } else {
@@ -8361,6 +8600,35 @@ impl Shell {
         if let Some(Var { val: Value::Arr(m), .. }) = self.lookup(name) {
             if m.keys().next_back().is_some_and(|&k| k >= i64::MAX as usize) { return Ok(false); }
         }
+        if let [WordPart::DQ(inner)] = w.parts.as_slice() {
+            if let [WordPart::Param(pe)] = inner.as_slice() {
+                if matches!(pe.op, ParamOp::Plain) && (pe.name == "@" || matches!(pe.sub, Subscript::At)) {
+                    let Some(Var { val: Value::Arr(dst), readonly: false, integer: false, case: 0, unset: false, .. })
+                        = self.lookup(name) else { return Ok(false); };
+                    let next = dst.last_key_value().map_or(0, |(&k, _)| k + 1);
+                    if pe.name == "@" && matches!(pe.sub, Subscript::None) {
+                        if self.pos.len() > i64::MAX as usize - next + 1 { return Ok(false); }
+                        let args = std::mem::take(&mut self.pos);
+                        if let Some(Var { val: Value::Arr(dst), .. }) = self.lookup_mut_raw(name) {
+                            for (i, v) in args.iter().enumerate() { dst.insert(next + i, v.clone()); }
+                        }
+                        self.pos = args;
+                        return Ok(true);
+                    }
+                    if matches!(pe.sub, Subscript::At) && !may_be_special_read(&pe.name) {
+                        let Some(Var { val: Value::Arr(src), unset: false, .. }) = self.lookup(&pe.name)
+                            else { return Ok(false); };
+                        if src.len() > i64::MAX as usize - next + 1 { return Ok(false); }
+                        // Snapshot before writing so a+=("${a[@]}") also works.
+                        let values: Vec<_> = src.values().cloned().collect();
+                        if let Some(Var { val: Value::Arr(dst), .. }) = self.lookup_mut_raw(name) {
+                            for (i, v) in values.into_iter().enumerate() { dst.insert(next + i, v); }
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         let fast_val: Option<String> = match w.parts.as_slice() {
             [WordPart::Param(vp)]
                 if matches!(vp.sub, Subscript::None)
@@ -8556,7 +8824,7 @@ impl Shell {
                     if idx.parts.is_empty() {
                         return Ok(Err(format!("{}[]: bad array subscript", a.name)));
                     }
-                    let is_assoc = matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
+                    let is_assoc = a.name == "BASH_ALIASES" || matches!(self.binding(&a.name, global).map(|v| &v.val), Some(Value::Assoc(_)));
                     let (key, i) = if is_assoc {
                         let key = self.expand_nosplit(idx, io)?;
                         if !global && !a.append && !self.has_nref && !key.is_empty() {
@@ -8833,7 +9101,7 @@ impl Shell {
 
     /// Run the EXIT trap (once). Returns the exit status if the trap itself ran `exit N`.
     pub fn run_exit_trap(&mut self, io: &mut Io) -> Option<i32> {
-        if self.exit_trap_done {
+        if self.exit_trap_done || self.opts.noexec {
             return None;
         }
         if let Some(t) = self.traps.remove("EXIT") {
@@ -8879,6 +9147,8 @@ impl Shell {
         sub.bare_exec_persisted = false;
         if let Some(rare) = sub.rare.as_mut() {
             rare.exit_trap_status = None;
+            #[cfg(unix)]
+            rare.input_subs.clear();
             rare.temp_saved.clear();
             rare.pipe_outsubs.clear();
         }
@@ -8944,7 +9214,17 @@ impl Shell {
         crate::proc::set_has_trap(has_any);
         for &(num, name) in crate::jobs::SIGNALS {
             let ign = self.traps.get(name).is_some_and(|cmd| cmd.is_empty());
-            crate::proc::set_sig_ignored(num, ign);
+            #[cfg(unix)]
+            if !ign {
+                if self.traps.contains_key(name) {
+                    proc::install_trap_signal(num);
+                } else {
+                    proc::restore_default_signal(num);
+                }
+                continue;
+            }
+            // On Unix this installs SIG_IGN and updates the child disposition mask.
+            proc::set_sig_ignored(num, ign);
         }
     }
 
@@ -9157,7 +9437,6 @@ fn parse_cond_fast_cap1(pat: &str, nocase: bool) -> Option<CondFastCap1> {
 
 struct CondRegex {
     re: regex::Regex,
-    posix_alts: Option<(usize, Vec<(regex::Regex, Vec<usize>)>)>,
     fast_cap1: Option<CondFastCap1>,
     fixed_cap1: Option<(usize, usize)>,
     cap_locs: std::cell::RefCell<Option<regex::CaptureLocations>>,
@@ -9347,33 +9626,14 @@ fn cond_regex_get(raw: &str, nocase: bool) -> Option<std::rc::Rc<CondRegex>> {
             return hit;
         }
         let pat = crate::applets::grep::ere_to_rust(raw);
-        let src = if nocase { format!("(?i){}", pat) } else { pat.clone() };
-        let compiled = regex::Regex::new(&src).ok().map(|re| {
-            let posix_alts = crate::applets::grep::expand_posix_alts_caps(raw, 64).and_then(|(total_caps, branches)| {
-                let mut v = Vec::with_capacity(branches.len());
-                for (b, map) in branches {
-                    let bp = crate::applets::grep::ere_to_rust(&b);
-                    let bs = if nocase { format!("(?i){}", bp) } else { bp };
-                    let bre = regex::Regex::new(&bs).ok()?;
-                    if bre.captures_len() != map.len() {
-                        return None;
-                    }
-                    v.push((bre, map));
-                }
-                Some((total_caps, v))
+        let compiled = regex::RegexBuilder::new(&pat)
+            .case_insensitive(nocase)
+            .dot_matches_new_line(true)
+            .build().ok().map(|re| {
+                let fast_cap1 = parse_cond_fast_cap1(&pat, nocase);
+                let fixed_cap1 = if fast_cap1.is_none() { cond_single_fixed_cap1(&pat, nocase) } else { None };
+                std::rc::Rc::new(CondRegex { re, fast_cap1, fixed_cap1, cap_locs: std::cell::RefCell::new(None) })
             });
-            let fast_cap1 = if posix_alts.is_none() {
-                parse_cond_fast_cap1(&pat, nocase)
-            } else {
-                None
-            };
-            let fixed_cap1 = if posix_alts.is_none() && fast_cap1.is_none() {
-                cond_single_fixed_cap1(&pat, nocase)
-            } else {
-                None
-            };
-            std::rc::Rc::new(CondRegex { re, posix_alts, fast_cap1, fixed_cap1, cap_locs: std::cell::RefCell::new(None) })
-        });
         c.borrow_mut().insert(raw, nocase, compiled.clone());
         compiled
     })
@@ -9483,73 +9743,48 @@ fn clear_rematch(sh: &mut Shell) {
     let _ = sh.set_array("BASH_REMATCH", vec![]);
 }
 
-fn posix_spans_better(cand: &[Option<(usize, usize)>], best: &[Option<(usize, usize)>]) -> bool {
-    let (cs0, ce0) = cand[0].unwrap();
-    let (bs0, be0) = best[0].unwrap();
-    if cs0 != bs0 {
-        return cs0 < bs0;
-    }
-    if ce0 != be0 {
-        return ce0 > be0;
-    }
-    let n = cand.len().min(best.len());
-    for i in 1..n {
-        match (cand[i], best[i]) {
-            (Some((cs, ce)), Some((bs, be))) if (ce - cs) != (be - bs) => {
-                return (ce - cs) > (be - bs);
-            }
-            (Some(_), None) => return true,
-            (None, Some(_)) => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn cond_regex_match(sh: &mut Shell, io: &Io, l: &str, re_raw: &str, nocase: bool) -> Option<bool> {
-    if !l.is_ascii() && sh.shell_is_c_locale() {
-        let pat = crate::applets::grep::ere_to_rust_locale(re_raw, true);
-        let Ok(re) = regex::bytes::RegexBuilder::new(&pat).unicode(false).case_insensitive(nocase).build() else {
-            sh.errf(io, format_args!("[[: invalid regular expression '{}'", re_raw));
-            return None;
-        };
+    let c_locale = sh.shell_is_c_locale();
+    // Keep the compiled DFA and capture fast paths for the common subset
+    // where the shell ERE and regex crate grammars agree.
+    if !re_raw.is_ascii() || re_raw.contains(['\\', '|', '{']) || re_raw.contains("(?")
+        || re_raw.contains("[:") || re_raw.contains("[.") || re_raw.contains("[=")
+        || (c_locale && !l.is_ascii()) || has_raw_tunnel(l)
+    {
         let raw = decode_raw_bytes(l);
-        if let Some(caps) = re.captures(&raw) {
-            let values = caps.iter().map(|m| m.map(|m| encode_raw_bytes(m.as_bytes())).unwrap_or_default()).collect();
-            let _ = sh.set_array("BASH_REMATCH", values);
-            return Some(true);
-        }
-        clear_rematch(sh);
-        return Some(false);
+        let result = match std::str::from_utf8(&raw) {
+            Ok(text) => crate::applets::grep::posix_ere_match(re_raw, text, nocase, c_locale),
+            // The shared entry point takes &str. Validate the ERE there,
+            // then run its byte-capable VM directly on non-UTF-8 input.
+            Err(_) => crate::applets::grep::posix_ere_match(re_raw, "", nocase, c_locale)
+                .and_then(|_| crate::applets::sed::BackrefRegex::compile_ere(re_raw, nocase, c_locale, false)
+                    .and_then(|re| re.find_at(&raw, 0)).map_err(|_| ())),
+        };
+        return match result {
+            Ok(Some(spans)) => {
+                if has_raw_tunnel(l) || spans.iter().flatten().any(|&(s, e)| !l.is_char_boundary(s) || !l.is_char_boundary(e)) {
+                    let values = spans.into_iter().map(|span| {
+                        span.map_or_else(String::new, |(s, e)| encode_raw_bytes(&raw[s..e]))
+                    }).collect();
+                    let _ = sh.set_array("BASH_REMATCH", values);
+                } else {
+                    set_rematch_from_spans(sh, l, &spans);
+                }
+                Some(true)
+            }
+            Ok(None) => {
+                clear_rematch(sh);
+                Some(false)
+            }
+            Err(()) => {
+                sh.errf(io, format_args!("[[: invalid regular expression '{}'", re_raw));
+                None
+            }
+        };
     }
     match cond_regex_get(re_raw, nocase) {
         Some(cr) => {
-            if let Some((total_caps, ref alts)) = cr.posix_alts {
-                let mut best: Option<Vec<Option<(usize, usize)>>> = None;
-                let mut cand: Vec<Option<(usize, usize)>> = vec![None; total_caps];
-                for (alt, map) in alts {
-                    let mut locs = alt.capture_locations();
-                    if alt.captures_read(&mut locs, l).is_some() {
-                        cand.fill(None);
-                        for (li, &gi) in map.iter().enumerate() {
-                            cand[gi] = locs.get(li);
-                        }
-                        if best.as_ref().is_none_or(|b| posix_spans_better(&cand, b)) {
-                            best = Some(cand.clone());
-                        }
-                    }
-                }
-                match best {
-                    Some(spans) => {
-                        set_rematch_from_spans(sh, l, &spans);
-                        Some(true)
-                    }
-                    None => {
-                        clear_rematch(sh);
-                        Some(false)
-                    }
-                }
-            } else if let Some(ref fc) = cr.fast_cap1 {
+            if let Some(ref fc) = cr.fast_cap1 {
                 match fc.find(l) {
                     Some((fs, fe, cs, ce)) => {
                         set_rematch_pair(sh, &l[fs..fe], &l[cs..ce]);
@@ -9841,7 +10076,7 @@ pub(crate) fn spawn_with_io(
     io: &Io,
     kind: proc::CommandKind,
 ) -> std::io::Result<proc::Child> {
-    spawn_with_io_keep(cmd, io, kind, None)
+    spawn_with_io_keep(cmd, io, kind, None, None)
 }
 
 pub(crate) fn spawn_with_io_keep(
@@ -9849,6 +10084,7 @@ pub(crate) fn spawn_with_io_keep(
     io: &Io,
     kind: proc::CommandKind,
     keep_desc: Option<bool>,
+    _shell: Option<&Shell>,
 ) -> std::io::Result<proc::Child> {
     // the child (and whatever it leaves running) can read these: settle `read`'s window first
     // and never defer its hand-back on them again
@@ -9885,15 +10121,15 @@ pub(crate) fn spawn_with_io_keep(
                 }
             }
         }
-        if !keep_extra.is_empty() {
-            let high_fds: Vec<String> = keep_extra
-                .iter()
-                .filter(|(t, _)| *t >= 10)
-                .map(|(t, _)| t.to_string())
-                .collect();
-            if !high_fds.is_empty() {
-                cmd.env("FLASH_SH_EXTRA_FDS", high_fds.join(","));
+        let mut extra_spec: Vec<_> = keep_extra.iter().filter(|(t, _)| *t >= 10)
+            .map(|(t, _)| t.to_string()).collect();
+        if cmd.get_envs().any(|(k, v)| v.is_some() && (k == "FLASH_SH_APPLET" || k == "FLASH_SH_ENCODED")) {
+            for fd in 0..3 {
+                if io.fds[fd].is_none() { extra_spec.push(format!("closed={fd}")); }
             }
+        }
+        if !extra_spec.is_empty() { cmd.env("FLASH_SH_EXTRA_FDS", extra_spec.join(",")); }
+        if !keep_extra.is_empty() {
             let mut pair_buf = [(0i32, 0i32); 64];
             let pair_len = keep_extra.len().min(pair_buf.len());
             for (slot, (t, f)) in pair_buf.iter_mut().zip(keep_extra.iter()).take(pair_len) {
@@ -9939,6 +10175,36 @@ pub(crate) fn spawn_with_io_keep(
                 });
             }
         }
+        // Rust arranges stdin/out/err before pre_exec. Close the temporary
+        // null descriptors only after all additional descriptors are in place.
+        let closed = std::array::from_fn::<_, 3, _>(|i| io.fds[i].is_none());
+        let sub = _shell.filter(|s| s.subshell > 0);
+        let mut dispositions = Vec::new();
+        if let Some(sh) = sub {
+            for &(sig, name) in crate::jobs::SIGNALS {
+                if !matches!(sig, libc::SIGSTOP | libc::SIGKILL) && !proc::was_inherited_ignored(sig) {
+                    let ignored = sh.traps.get(name).is_some_and(String::is_empty);
+                    dispositions.push((sig, if ignored { libc::SIG_IGN } else { libc::SIG_DFL }));
+                }
+            }
+        }
+        let limits = sub.and_then(|s| s.rare.as_deref()).map(|r| r.limits.clone()).unwrap_or_default();
+        if closed.contains(&true) || sub.is_some() {
+            unsafe {
+                cmd.pre_exec(move || {
+                    for (fd, close) in closed.iter().enumerate() {
+                        if *close { libc::close(fd as i32); }
+                    }
+                    for &(sig, action) in &dispositions { libc::signal(sig, action); }
+                    for (&resource, limit) in &limits {
+                        if libc::setrlimit(resource as _, limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn()?;
         drop(keep_extra);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -9967,6 +10233,7 @@ pub(crate) fn win_unix_bin_cmd(name: &str) -> Option<&str> {
 }
 
 struct CmdCache {
+    ext: String,
     path: String,
     cwd: PathBuf,
     /// `Some(path)` = cached external executable on PATH; `None` = cached `path_first` applet fallback.
@@ -9979,10 +10246,10 @@ fn path_has_relative(pathv: &str) -> bool {
     split_path_list(pathv).iter().any(|d| d.is_empty() || !(d.starts_with('/') || std::path::Path::new(d).is_absolute()))
 }
 
-fn cmd_cache_get(pathv: &str, cwd: &std::path::Path, name: &str) -> Option<Option<PathBuf>> {
+fn cmd_cache_get(pathv: &str, ext: &str, cwd: &std::path::Path, name: &str) -> Option<Option<PathBuf>> {
     let g = CMD_CACHE.lock().ok()?;
     let c = g.as_ref()?;
-    if c.path != pathv || (c.cwd != cwd && path_has_relative(pathv)) {
+    if c.path != pathv || c.ext != ext || (c.cwd != cwd && path_has_relative(pathv)) {
         return None;
     }
     let (_, entry) = c.map.iter().find(|(k, _)| k == name)?;
@@ -9998,14 +10265,14 @@ fn cmd_cache_get(pathv: &str, cwd: &std::path::Path, name: &str) -> Option<Optio
     }
 }
 
-fn cmd_cache_put(pathv: &str, cwd: &std::path::Path, name: &str, p: Option<&std::path::Path>) {
+fn cmd_cache_put(pathv: &str, ext: &str, cwd: &std::path::Path, name: &str, p: Option<&std::path::Path>) {
     if let Ok(mut g) = CMD_CACHE.lock() {
         let fresh = match g.as_ref() {
-            Some(c) => c.path != pathv || c.cwd != cwd,
+            Some(c) => c.path != pathv || c.ext != ext || c.cwd != cwd,
             None => true,
         };
         if fresh {
-            *g = Some(CmdCache { path: pathv.to_string(), cwd: cwd.to_path_buf(), map: Vec::new() });
+            *g = Some(CmdCache { ext: ext.to_owned(), path: pathv.to_string(), cwd: cwd.to_path_buf(), map: Vec::new() });
         }
         if let Some(c) = g.as_mut() {
             let val = p.map(|x| x.to_path_buf());
@@ -10083,13 +10350,9 @@ pub fn split_path_list(v: &str) -> Vec<String> {
     }
 }
 
-fn pathext(sh: &Shell) -> Vec<String> {
-    sh.get_str("PATHEXT")
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+fn active_pathext(sh: &Shell) -> String {
+    if !path::IS_WIN { return String::new(); }
+    sh.get_str("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
 }
 
 fn temp_path(temps: &[(String, String)]) -> Option<&str> {
@@ -10097,6 +10360,10 @@ fn temp_path(temps: &[(String, String)]) -> Option<&str> {
 }
 
 fn find_exe_variant(p: &std::path::Path, sh: &Shell) -> Option<PathBuf> {
+    find_exe_with_ext(p, sh, &active_pathext(sh))
+}
+
+fn find_exe_with_ext(p: &std::path::Path, sh: &Shell, ext: &str) -> Option<PathBuf> {
     if !path::IS_WIN {
         if p.is_file() {
             #[cfg(unix)]
@@ -10112,7 +10379,7 @@ fn find_exe_variant(p: &std::path::Path, sh: &Shell) -> Option<PathBuf> {
         }
         return None;
     }
-    let exts = pathext(sh);
+    let exts: Vec<_> = ext.split(';').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
     let has_ext = p
         .extension()
         .map(|e| exts.contains(&format!(".{}", e.to_string_lossy().to_ascii_lowercase())))
@@ -10207,15 +10474,16 @@ fn shebang_for(p: &std::path::Path, sh: &Shell) -> Option<(PathBuf, Vec<String>,
     let mut f = File::open(p).ok()?;
     let mut buf = [0u8; 256];
     let n = f.read(&mut buf).ok()?;
-    if n < 2 || &buf[..2] != b"#!" {
+    let buf = buf[..n].strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf[..n]);
+    if !buf.starts_with(b"#!") {
         return None;
     }
-    let line = String::from_utf8_lossy(&buf[2..n]);
+    let line = String::from_utf8_lossy(&buf[2..]);
     let mut parts = shebang_words(line.lines().next()?)?.into_iter();
     let mut prog = parts.next()?;
     let mut env = ShebangEnv::default();
     let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_string();
-    if base(&prog) == "env" {
+    if matches!(prog.as_str(), "env" | "/usr/bin/env" | "/bin/env") {
         let mut options = true;
         loop {
             prog = parts.next()?;
@@ -10247,6 +10515,12 @@ fn shebang_for(p: &std::path::Path, sh: &Shell) -> Option<(PathBuf, Vec<String>,
         }
     }
     let rest = parts.collect();
+    if prog.contains(['/', '\\']) && !matches!(prog.as_str(),
+        "/bin/sh" | "/bin/bash" | "/usr/bin/sh" | "/usr/bin/bash" | "/bin/dash" | "/bin/zsh")
+    {
+        let explicit = path::resolve(&sh.cwd, &prog);
+        if explicit.is_file() { return Some((explicit, rest, env)); }
+    }
     let b = base(&prog);
     if matches!(b.as_str(), "sh" | "bash" | "dash" | "zsh" | "flash-sh") {
         return Some((std::env::current_exe().ok()?, rest, env));
@@ -10254,7 +10528,7 @@ fn shebang_for(p: &std::path::Path, sh: &Shell) -> Option<(PathBuf, Vec<String>,
     let fallbacks: &[&str] = if b.starts_with("python") { &["python", "py"] } else { &[] };
     let candidates = std::iter::once(b.as_str()).chain(fallbacks.iter().copied().filter(|&c| c != b));
     for c in candidates {
-        if let Resolved::Path(pp) = sh.resolve_command_with_path(c, temp_path(&env.vars)) {
+        if let Resolved::Path(pp) = sh.resolve_prefixed(c, &env.vars) {
             #[cfg(windows)]
             if c.starts_with("python") && is_windowsapps_alias(&pp) { continue; }
             return Some((pp, rest, env));
@@ -10263,7 +10537,7 @@ fn shebang_for(p: &std::path::Path, sh: &Shell) -> Option<(PathBuf, Vec<String>,
     None
 }
 
-pub fn quote_for_trace(s: &str) -> String {
+pub(crate) fn quote_for_trace(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-./=:,+@%^".contains(c)) {
         s.to_string()
     } else {

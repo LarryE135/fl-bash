@@ -58,6 +58,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let c: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out: Vec<Tok> = vec![];
+    let mut parens = Vec::new();
+    let mut header_end = None;
     let regex_ok = |out: &[Tok]| -> bool {
         match out.last() {
             Some(Tok::Name(n)) if n == "case" => matches!(
@@ -188,7 +190,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             out.push(Tok::Str(s));
             continue;
         }
-        if ch == '/' && regex_ok(&out) {
+        if ch == '/' && (header_end == Some(out.len()) || regex_ok(&out)) {
             let mut s = String::new();
             i += 1;
             let mut in_br = false;
@@ -302,6 +304,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let rest: String = c[i..(i + 3).min(c.len())].iter().collect();
         match OPS.iter().find(|o| rest.starts_with(**o)) {
             Some(o) => {
+                match *o {
+                    "(" => parens.push(matches!(out.last(), Some(Tok::Kw("if" | "while" | "for")))),
+                    ")" if parens.pop().unwrap_or(false) => header_end = Some(out.len() + 1),
+                    _ => {}
+                }
                 out.push(Tok::Op(o));
                 i += o.chars().count();
             }
@@ -314,6 +321,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 
 // ===================================================================== AST
 
+const MAX_CALL_DEPTH: usize = 2048;
 const LOCAL_BIT: u32 = 1 << 31;
 
 /// Where a variable/function lives, cached in the AST node on first use.
@@ -1417,6 +1425,17 @@ fn val_str_ref(s: &str) -> Val {
     Val::Str(Rc::new(s.to_string()))
 }
 
+fn signed_nonfinite(s: &[u8]) -> Option<f64> {
+    let value = if s[1..].eq_ignore_ascii_case(b"inf") {
+        f64::INFINITY
+    } else if s[1..].eq_ignore_ascii_case(b"nan") {
+        f64::NAN
+    } else {
+        return None;
+    };
+    Some(if s[0] == b'-' { -value } else { value })
+}
+
 fn looks_numeric(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let mut lo = 0usize;
@@ -1445,6 +1464,9 @@ fn looks_numeric(s: &str) -> Option<f64> {
     } else {
         false
     };
+    if i == 1 && b.len() == 4 && b[1].is_ascii_alphabetic() {
+        return signed_nonfinite(b);
+    }
     let ds = i;
     let mut acc: u64 = 0;
     while i < b.len() {
@@ -1542,6 +1564,9 @@ fn str_to_num(s: &str) -> f64 {
     } else {
         false
     };
+    if i != start && b.len() - start == 4 && b[i].is_ascii_alphabetic() {
+        return signed_nonfinite(&b[start..]).unwrap_or(0.0);
+    }
     let ds = i;
     let mut acc: u64 = 0;
     while i < b.len() && b[i].is_ascii_digit() {
@@ -1611,10 +1636,10 @@ fn push_case(out: &mut String, st: &str, lower: bool, c_locale: bool) {
 
 fn fmt_num(n: f64, fmt: &str) -> String {
     if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return if n.is_sign_negative() { "-nan".into() } else { "+nan".into() };
     }
     if n.is_infinite() {
-        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+        return if n < 0.0 { "-inf".into() } else { "+inf".into() };
     }
     if n == 0.0 {
         return "0".into();
@@ -1895,7 +1920,7 @@ fn push_float_formatted(out: &mut String, v: f64, conv: char, flags: u8, width: 
     }
     let sign = if v.is_sign_negative() {
         "-"
-    } else if (flags & F_PLUS) != 0 {
+    } else if (!v.is_finite() && !upper) || (flags & F_PLUS) != 0 {
         "+"
     } else if (flags & F_SPACE) != 0 {
         " "
@@ -2747,12 +2772,13 @@ fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
 /// Convert an AWK/gawk ERE (already passed through `awk_expand_num_escapes`) into Rust `regex`
 /// syntax. Unlike POSIX `grep`, AWK interprets C/gawk escapes both outside and inside `[...]`
 /// (`\a \b \f \n \r \t \v`, `\]`, `\-`, `\^`, `\\`, `\/`) and never treats `[!a]` as negation.
-fn awk_ere_to_rust_inner(s: &str) -> String {
+fn awk_ere_to_rust_inner(s: &str) -> Result<String, String> {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < c.len() {
         match c[i] {
+            '(' if c.get(i + 1) == Some(&'?') => return Err("invalid regexp: unexpected '?'".into()),
             '\\' if i + 1 < c.len() => {
                 match c[i + 1] {
                     '<' => o.push_str(r"\b{start}"),
@@ -2826,6 +2852,9 @@ fn awk_ere_to_rust_inner(s: &str) -> String {
                         }
                         let inner: String = c[j + 2..k.min(c.len())].iter().collect();
                         if kind == ':' {
+                            if !crate::applets::grep::is_posix_class(&inner) {
+                                return Err(format!("invalid character class name: {}", inner));
+                            }
                             cls.push_str(&format!("[:{}:]", inner));
                         } else {
                             cls.push_str(&regex::escape(&inner));
@@ -2856,6 +2885,9 @@ fn awk_ere_to_rust_inner(s: &str) -> String {
                 while j < c.len() && (c[j].is_ascii_digit() || c[j] == ',') {
                     j += 1;
                 }
+                if j == c.len() && c.get(i + 1).is_some_and(char::is_ascii_digit) {
+                    return Err("unterminated regexp interval".into());
+                }
                 if j < c.len() && c[j] == '}' && j > i + 1 && c[i + 1].is_ascii_digit() && !o.is_empty() {
                     o.extend(c[i..=j].iter());
                     i = j + 1;
@@ -2874,17 +2906,17 @@ fn awk_ere_to_rust_inner(s: &str) -> String {
             }
         }
     }
-    o
+    Ok(o)
 }
 
-fn awk_ere_to_rust(src: &str) -> String {
+fn awk_ere_to_rust(src: &str) -> Result<String, String> {
     let pre = awk_expand_num_escapes(src);
     awk_ere_to_rust_inner(&pre)
 }
 
 fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
     let pre = awk_expand_num_escapes(src);
-    let conv = awk_ere_to_rust_inner(&pre);
+    let conv = awk_ere_to_rust_inner(&pre)?;
     let re = regex::RegexBuilder::new(&conv)
         .dot_matches_new_line(true).case_insensitive(icase)
         .build()
@@ -2894,7 +2926,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
             let compiled: Option<Vec<(Regex, Vec<usize>)>> = alt_strs
                 .iter()
                 .map(|(a, map)| {
-                    let rpat = awk_ere_to_rust_inner(a);
+                    let rpat = awk_ere_to_rust_inner(a).ok()?;
                     let bre = regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()?;
                     if bre.captures_len() != map.len() {
                         return None;
@@ -2905,7 +2937,8 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
             if let Some(alts) = compiled {
                 let anc: Vec<(Option<u8>, Option<Regex>)> = alt_strs
                     .iter()
-                    .map(|(a, _)| {
+                    .enumerate()
+                    .map(|(alt_idx, (a, _))| {
                         let safe = !a.contains('^')
                             && !a.contains("\\b")
                             && !a.contains("\\B")
@@ -2913,7 +2946,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                             && !a.contains("\\>")
                             && !a.contains("\\y");
                         let are = if safe {
-                            let rpat = format!(r"\A(?:{})", awk_ere_to_rust_inner(a));
+                            let rpat = format!(r"\A(?:{})", alts[alt_idx].0.as_str());
                             regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()
                         } else {
                             None
@@ -4392,7 +4425,15 @@ impl std::io::BufRead for AwkRd {
     }
 }
 
+// Resolve subscripts once, including when a read or substitution falls back.
+enum Location<'a> {
+    Direct(&'a Expr),
+    Field(usize),
+    Element(Arr, String),
+}
+
 enum AwkOut<'a> {
+    Closed { attempted: bool },
     File(std::io::BufWriter<super::CheckedOutput<'a>>),
     Mem(Vec<u8>),
 }
@@ -4401,6 +4442,10 @@ impl std::io::Write for AwkOut<'_> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            AwkOut::Closed { attempted } => {
+                *attempted |= !buf.is_empty();
+                Ok(buf.len())
+            }
             AwkOut::File(w) => w.write(buf),
             AwkOut::Mem(v) => {
                 v.extend_from_slice(buf);
@@ -4411,6 +4456,7 @@ impl std::io::Write for AwkOut<'_> {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
+            AwkOut::Closed { .. } => self.write(buf).map(|_| ()),
             AwkOut::File(w) => w.write_all(buf),
             AwkOut::Mem(v) => {
                 v.extend_from_slice(buf);
@@ -4422,7 +4468,7 @@ impl std::io::Write for AwkOut<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             AwkOut::File(w) => w.flush(),
-            AwkOut::Mem(_) => Ok(()),
+            AwkOut::Closed { .. } | AwkOut::Mem(_) => Ok(()),
         }
     }
 }
@@ -4593,6 +4639,7 @@ struct Interp<'a> {
     io: &'a Io,
     cwd: std::path::PathBuf,
     env_override: Option<Vec<(String, String)>>,
+    environ_loaded: bool,
     // main input
     argv_idx: usize,
     any_file_opened: bool,
@@ -5081,9 +5128,6 @@ impl<'a> Interp<'a> {
     fn split_alt_mode(&mut self, rec: &str) -> Option<Vec<String>> {
         if self.field_mode == 1 {
             let fpat = self.sget_slot(self.sp.fpat);
-            if fpat.is_empty() {
-                return None;
-            }
             if rec.is_empty() {
                 return Some(Vec::new());
             }
@@ -5299,7 +5343,16 @@ impl<'a> Interp<'a> {
                     &fpat_owned
                 }
             };
-            if !fpat.is_empty() {
+            if fpat.is_empty() {
+                // Every boundary of a nonempty record matches, including both ends.
+                let len = if self.c_locale { rec.len() } else { rec.chars().count() };
+                self.nf = if len == 0 { 0 } else { len + 1 };
+                self.fields.truncate(1);
+                self.fields.resize_with(self.nf + 1, String::new);
+                self.fields[0] = rec;
+                self.fields_valid = true;
+                return;
+            } else {
                 let mut n = 0usize;
                 if !rec.is_empty() {
                     if let Some((r, csv_fast)) = self.get_cached_fpat(fpat, ic) {
@@ -5839,11 +5892,61 @@ impl<'a> Interp<'a> {
         self.record_valid = false;
     }
 
-    /// Zero-alloc in-place `sub`/`gsub` directly on `$k` (`k > 0`) or a plain scalar `Expr::Var`.
+    fn location<'e>(&mut self, expr: &'e Expr) -> EResult<Location<'e>> {
+        let (array, key) = match expr {
+            Expr::Group(e) => return self.location(e),
+            Expr::Field(e) => {
+                let n = self.eval_num(e)?;
+                if !(0.0..=1_000_000.0).contains(&n) {
+                    return Err(Ctl::Err(format!("attempt to access field {}", n)));
+                }
+                return Ok(Location::Field(n as usize));
+            }
+            Expr::Index(name, idx, slot) => {
+                let key = self.subscript(idx)?;
+                (self.get_array_at(name, slot)?, key)
+            }
+            Expr::ArrayItem(path) => self.array_location(path, true)?,
+            Expr::Var(name, slot) => {
+                let raw = self.resolve_slot(name, slot);
+                if matches!(self.cell_at(raw), Cell::Array(_) | Cell::Scalar(Val::Array(_))) {
+                    return Err(Ctl::Err(format!("fatal: attempt to use array {} in a scalar context", name)));
+                }
+                return Ok(Location::Direct(expr));
+            }
+            _ => return Ok(Location::Direct(expr)),
+        };
+        let current = array.borrow().get_val(&key);
+        match current {
+            Some(Val::Array(_)) => return Err(Ctl::Err("fatal: attempt to use array in a scalar context".into())),
+            None => array.borrow_mut().set_str(&key, Val::Uninit),
+            _ => {}
+        }
+        Ok(Location::Element(array, key))
+    }
+
+    fn read_location(&mut self, loc: &Location<'_>) -> EResult<Val> {
+        match loc {
+            Location::Direct(e) => self.eval(e),
+            Location::Field(k) => Ok(self.get_field(*k)),
+            Location::Element(a, key) => Ok(a.borrow().get_val(key).unwrap_or(Val::Uninit)),
+        }
+    }
+
+    fn write_location(&mut self, loc: &Location<'_>, value: Val) -> EResult<Val> {
+        match loc {
+            Location::Direct(e) => return self.assign(e, value),
+            Location::Field(k) => self.set_field(*k, str_of(&value, &self.convfmt())),
+            Location::Element(a, key) => a.borrow_mut().set_str(key, value.clone()),
+        }
+        Ok(value)
+    }
+
+    /// Zero-alloc in-place `sub`/`gsub` directly on `$k` or a plain scalar `Expr::Var`.
     /// Returns `Ok(Some(n))` when applied in place, `Ok(None)` to fall back to general eval/assign.
     fn try_sub_inplace(
         &mut self,
-        target: &Expr,
+        target: &Location<'_>,
         sr: Option<crate::applets::grep::SimpleRe<'_>>,
         re_opt: Option<&AwkRegex>,
         repl: &str,
@@ -5851,46 +5954,31 @@ impl<'a> Interp<'a> {
         ic: bool,
     ) -> EResult<Option<usize>> {
         match target {
-            Expr::Field(fe) => {
-                let k_opt = match &**fe {
-                    Expr::Num(fk) if *fk >= 1.0 && fk.is_finite() => Some((*fk as usize).min(1_000_000)),
-                    _ => {
-                        let fk = self.eval_num(fe)?;
-                        if fk >= 1.0 && fk.is_finite() {
-                            Some((fk as usize).min(1_000_000))
-                        } else {
-                            return Ok(None);
-                        }
-                    }
-                };
-                if let Some(k) = k_opt {
+            Location::Field(k) => {
+                let k = *k;
+                if k == 0 {
+                    self.ensure_record();
+                } else {
                     self.split_fields();
-                    if k <= self.nf {
-                        let mut buf = std::mem::take(&mut self.fmt_buf);
-                        buf.clear();
-                        let res = if let Some(sre) = sr {
-                            substitute_simple_into(sre, &self.fields[k], repl, global, ic, &mut buf)
-                        } else if let Some(re) = re_opt {
-                            Some(substitute_into(re, &self.fields[k], repl, global, ic, &mut buf))
-                        } else {
-                            None
-                        };
-                        if let Some(n) = res {
-                            if n > 0 {
-                                std::mem::swap(&mut self.fields[k], &mut buf);
-                                self.record_valid = false;
-                            }
-                            buf.clear();
-                            self.fmt_buf = buf;
-                            return Ok(Some(n));
-                        }
-                        buf.clear();
-                        self.fmt_buf = buf;
-                    }
+                    if k > self.nf { return Ok(None); }
                 }
-                Ok(None)
+                let mut buf = std::mem::take(&mut self.fmt_buf);
+                buf.clear();
+                let res = if let Some(sre) = sr {
+                    substitute_simple_into(sre, &self.fields[k], repl, global, ic, &mut buf)
+                } else {
+                    re_opt.map(|re| substitute_into(re, &self.fields[k], repl, global, ic, &mut buf))
+                };
+                if res.is_some_and(|n| n > 0) {
+                    std::mem::swap(&mut self.fields[k], &mut buf);
+                    if k == 0 { self.invalidate_fields(); }
+                    self.record_valid = k == 0;
+                }
+                buf.clear();
+                self.fmt_buf = buf;
+                Ok(res)
             }
-            Expr::Var(vn, vslot) if !special_scalar(vn) => {
+            Location::Direct(Expr::Var(vn, vslot)) if !special_scalar(vn) => {
                 let raw = self.resolve_slot(vn, vslot);
                 let mut buf = std::mem::take(&mut self.fmt_buf);
                 buf.clear();
@@ -6898,9 +6986,10 @@ impl<'a> Interp<'a> {
                         let updated = a.borrow_mut().update_num(&k, &op[..1], r)?;
                         return Ok(Val::Num(updated));
                     }
-                    let l = self.eval_num(lv)?;
+                    let loc = self.location(lv)?;
+                    let l = num_of(&self.read_location(&loc)?);
                     let v = Val::Num(arith(&op[..1], l, r)?);
-                    return self.assign(lv, v);
+                    return self.write_location(&loc, v);
                 }
                 if let Some(v) = self.try_self_concat(lv, rhs, true)? {
                     return Ok(v);
@@ -6932,26 +7021,26 @@ impl<'a> Interp<'a> {
                 let x = self.eval(a)?;
                 let y = self.eval(b)?;
                 let numeric = |v: &Val| matches!(v, Val::Num(_) | Val::StrNum(..) | Val::Uninit);
-                let ord = if numeric(&x) && numeric(&y) {
-                    num_of(&x).partial_cmp(&num_of(&y)).unwrap_or(std::cmp::Ordering::Equal)
+                let r = if numeric(&x) && numeric(&y) {
+                    cmp_num(op, num_of(&x), num_of(&y))
                 } else {
                     let cf = self.convfmt();
                     let sx = str_of(&x, &cf);
                     let sy = str_of(&y, &cf);
-                    if self.icase() {
+                    let ord = if self.icase() {
                         cmp_str_icase(&sx, &sy)
                     } else {
                         sx.cmp(&sy)
+                    };
+                    use std::cmp::Ordering::*;
+                    match *op {
+                        "<" => ord == Less,
+                        "<=" => ord != Greater,
+                        ">" => ord == Greater,
+                        ">=" => ord != Less,
+                        "==" => ord == Equal,
+                        _ => ord != Equal,
                     }
-                };
-                use std::cmp::Ordering::*;
-                let r = match *op {
-                    "<" => ord == Less,
-                    "<=" => ord != Greater,
-                    ">" => ord == Greater,
-                    ">=" => ord != Less,
-                    "==" => ord == Equal,
-                    _ => ord != Equal,
                 };
                 Val::Num(r as i32 as f64)
             }
@@ -7070,9 +7159,10 @@ impl<'a> Interp<'a> {
                     let (old, new) = a.borrow_mut().add_num(&k, *d as f64);
                     return Ok(Val::Num(if *pre { new } else { old }));
                 }
-                let old = self.eval_num(lv)?;
+                let loc = self.location(lv)?;
+                let old = num_of(&self.read_location(&loc)?);
                 let new = old + *d as f64;
-                self.assign(lv, Val::Num(new))?;
+                self.write_location(&loc, Val::Num(new))?;
                 Val::Num(if *pre { new } else { old })
             }
             Expr::Call(name, args, slot) => {
@@ -7130,7 +7220,7 @@ impl<'a> Interp<'a> {
     }
 
     fn push_call_frame(&mut self, fi: usize, args: &[Expr]) -> EResult<Vec<(usize, ArrayTarget)>> {
-        if self.frames.len() > 256 {
+        if self.frames.len() >= MAX_CALL_DEPTH {
             return Err(Ctl::Err("function call nesting too deep".into()));
         }
         let nparams = self.prog.funcs[fi].1.params.len();
@@ -7246,7 +7336,7 @@ impl<'a> Interp<'a> {
     }
 
     fn call_sort_cmp(&mut self, fi: usize, i1: &str, v1: &Val, i2: &str, v2: &Val) -> EResult<std::cmp::Ordering> {
-        if self.frames.len() > 256 {
+        if self.frames.len() >= MAX_CALL_DEPTH {
             return Err(Ctl::Err("function call nesting too deep".into()));
         }
         let nparams = self.prog.funcs[fi].1.params.len();
@@ -8161,98 +8251,16 @@ impl<'a> Interp<'a> {
                     return Err(Ctl::Err(format!("{}: missing arguments", name)));
                 };
                 let global = name == "gsub";
-                let is_field0 = match args.get(2) {
-                    None => true,
-                    Some(Expr::Field(fe)) => matches!(**fe, Expr::Num(k) if k == 0.0),
-                    _ => false,
-                };
-                if let Expr::Ere(i) = pat_expr {
-                    let pat_s = self.prog.regexes[*i].as_str();
-                    let repl_owned: String;
-                    let repl: &str = match args.get(1) {
-                        Some(Expr::Str(lit)) => lit.as_str(),
-                        None => "",
-                        _ => {
-                            repl_owned = s!(1);
-                            &repl_owned
-                        }
-                    };
-                    let ic = self.icase();
-                    if let Some(sr) = crate::applets::grep::parse_simple_re(pat_s) {
-                        if is_field0 {
-                            self.ensure_record();
-                            let mut buf = std::mem::take(&mut self.fmt_buf);
-                            buf.clear();
-                            let res = substitute_simple_into(sr, &self.fields[0], repl, global, ic, &mut buf);
-                            if let Some(n) = res {
-                                if n > 0 {
-                                    if self.fields.is_empty() {
-                                        self.fields.push(std::mem::take(&mut buf));
-                                    } else {
-                                        std::mem::swap(&mut self.fields[0], &mut buf);
-                                    }
-                                    self.invalidate_fields();
-                                    self.record_valid = true;
-                                }
-                                buf.clear();
-                                self.fmt_buf = buf;
-                                return Ok(Val::Num(n as f64));
-                            }
-                            buf.clear();
-                            self.fmt_buf = buf;
-                        } else {
-                            let target = args.get(2).unwrap();
-                            if let Some(n) = self.try_sub_inplace(target, Some(sr), None, repl, global, ic)? {
-                                return Ok(Val::Num(n as f64));
-                            }
-                            let tv = self.eval(target)?;
-                            let mut ttmp = String::new();
-                            let src = val_as_str(&tv, &cf, &mut ttmp);
-                            if let Some((res, n)) = substitute_simple(sr, src, repl, global, ic) {
-                                if n > 0 && is_lvalue(target) {
-                                    self.assign(target, val_str(res))?;
-                                }
-                                return Ok(Val::Num(n as f64));
-                            }
-                        }
-                    }
-                    let re = self.reg_at(*i)?;
-                    if is_field0 {
-                        self.ensure_record();
-                        let mut buf = std::mem::take(&mut self.fmt_buf);
-                        buf.clear();
-                        let n = substitute_into(&re, &self.fields[0], repl, global, ic, &mut buf);
-                        if n > 0 {
-                            if self.fields.is_empty() {
-                                self.fields.push(std::mem::take(&mut buf));
-                            } else {
-                                std::mem::swap(&mut self.fields[0], &mut buf);
-                            }
-                            self.invalidate_fields();
-                            self.record_valid = true;
-                        }
-                        buf.clear();
-                        self.fmt_buf = buf;
-                        return Ok(Val::Num(n as f64));
-                    }
-                    let target = args.get(2).unwrap();
-                    if let Some(n) = self.try_sub_inplace(target, None, Some(&re), repl, global, ic)? {
-                        return Ok(Val::Num(n as f64));
-                    }
-                    let tv = self.eval(target)?;
-                    let src = str_of(&tv, &cf);
-                    let mut res = String::new();
-                    let n = substitute_into(&re, &src, repl, global, ic, &mut res);
-                    if n > 0 && is_lvalue(target) {
-                        self.assign(target, val_str(res))?;
-                    }
-                    return Ok(Val::Num(n as f64));
-                }
-                let pv = self.eval(pat_expr)?;
+                let pv;
                 let mut ptmp = String::new();
-                let pat_s = val_as_str(&pv, &cf, &mut ptmp);
-                let repl_owned: String;
-                let repl: &str = match args.get(1) {
+                let pat_s = if let Expr::Ere(i) = pat_expr {
+                    self.prog.regexes[*i].as_str()
+                } else {
+                    pv = self.eval(pat_expr)?;
+                    val_as_str(&pv, &cf, &mut ptmp)
+                };
+                let repl_owned;
+                let repl = match args.get(1) {
                     Some(Expr::Str(lit)) => lit.as_str(),
                     None => "",
                     _ => {
@@ -8260,74 +8268,33 @@ impl<'a> Interp<'a> {
                         &repl_owned
                     }
                 };
+                let target = match args.get(2) {
+                    Some(e) => self.location(e)?,
+                    None => Location::Field(0),
+                };
                 let ic = self.icase();
-                if let Some(sr) = crate::applets::grep::parse_simple_re(pat_s) {
-                    if is_field0 {
-                        self.ensure_record();
-                        let mut buf = std::mem::take(&mut self.fmt_buf);
-                        buf.clear();
-                        let res = substitute_simple_into(sr, &self.fields[0], repl, global, ic, &mut buf);
-                        if let Some(n) = res {
-                            if n > 0 {
-                                if self.fields.is_empty() {
-                                    self.fields.push(std::mem::take(&mut buf));
-                                } else {
-                                    std::mem::swap(&mut self.fields[0], &mut buf);
-                                }
-                                self.invalidate_fields();
-                                self.record_valid = true;
-                            }
-                            buf.clear();
-                            self.fmt_buf = buf;
-                            return Ok(Val::Num(n as f64));
-                        }
-                        buf.clear();
-                        self.fmt_buf = buf;
-                    } else {
-                        let target = args.get(2).unwrap();
-                        if let Some(n) = self.try_sub_inplace(target, Some(sr), None, repl, global, ic)? {
-                            return Ok(Val::Num(n as f64));
-                        }
-                        let tv = self.eval(target)?;
-                        let mut ttmp = String::new();
-                        let src = val_as_str(&tv, &cf, &mut ttmp);
-                        if let Some((res, n)) = substitute_simple(sr, src, repl, global, ic) {
-                            if n > 0 && is_lvalue(target) {
-                                self.assign(target, val_str(res))?;
-                            }
-                            return Ok(Val::Num(n as f64));
-                        }
-                    }
-                }
-                let re = self.regex(pat_s)?;
-                if is_field0 {
-                    self.ensure_record();
-                    let mut buf = std::mem::take(&mut self.fmt_buf);
-                    buf.clear();
-                    let n = substitute_into(&re, &self.fields[0], repl, global, ic, &mut buf);
-                    if n > 0 {
-                        if self.fields.is_empty() {
-                            self.fields.push(std::mem::take(&mut buf));
-                        } else {
-                            std::mem::swap(&mut self.fields[0], &mut buf);
-                        }
-                        self.invalidate_fields();
-                        self.record_valid = true;
-                    }
-                    buf.clear();
-                    self.fmt_buf = buf;
+                let simple = crate::applets::grep::parse_simple_re(pat_s);
+                let compile = |this: &mut Self| match pat_expr {
+                    Expr::Ere(i) => this.reg_at(*i),
+                    _ => this.regex(pat_s),
+                };
+                let re = if simple.is_none() { Some(compile(self)?) } else { None };
+                if let Some(n) = self.try_sub_inplace(&target, simple, re.as_deref(), repl, global, ic)? {
                     return Ok(Val::Num(n as f64));
                 }
-                let target = args.get(2).unwrap();
-                if let Some(n) = self.try_sub_inplace(target, None, Some(&re), repl, global, ic)? {
-                    return Ok(Val::Num(n as f64));
-                }
-                let tv = self.eval(target)?;
-                let src = str_of(&tv, &cf);
-                let mut res = String::new();
-                let n = substitute_into(&re, &src, repl, global, ic, &mut res);
-                if n > 0 && is_lvalue(target) {
-                    self.assign(target, val_str(res))?;
+                let tv = self.read_location(&target)?;
+                let mut tmp = String::new();
+                let src = val_as_str(&tv, &cf, &mut tmp);
+                let mut result = String::new();
+                let n = match simple.and_then(|sr| substitute_simple_into(sr, src, repl, global, ic, &mut result)) {
+                    Some(n) => n,
+                    None => {
+                        let re = match re { Some(re) => re, None => compile(self)? };
+                        substitute_into(&re, src, repl, global, ic, &mut result)
+                    }
+                };
+                if n > 0 && !matches!(target, Location::Direct(e) if !is_lvalue(e)) {
+                    self.write_location(&target, val_str(result))?;
                 }
                 Val::Num(n as f64)
             }
@@ -8936,7 +8903,17 @@ impl<'a> Interp<'a> {
         let mut c = crate::proc::inherited_command(exe);
         c.arg("-c").arg(cmd).current_dir(&self.cwd);
         crate::umask::apply_to_command(&mut c);
-        if let Some(ref ev) = self.env_override {
+        if self.environ_loaded {
+            c.env_clear();
+            if let Some(Cell::Array(env)) = self.globals.get("ENVIRON") {
+                let cf = self.convfmt();
+                for (key, value) in env.borrow().to_entries_vec() {
+                    if !key.is_empty() && !key.contains(['=', '\0']) && !matches!(value, Val::Uninit | Val::Array(_)) {
+                        c.env(key.as_ref(), str_of(&value, &cf));
+                    }
+                }
+            }
+        } else if let Some(ref ev) = self.env_override {
             c.env_clear();
             for (k, v) in ev {
                 c.env(k, v);
@@ -8958,13 +8935,21 @@ impl<'a> Interp<'a> {
     }
 
     fn getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, is_cmd: bool) -> EResult<Val> {
-        // A scalar destination is required even when the first read reaches EOF.
-        if let Some(Expr::Var(name, slot)) = var {
-            let raw = self.resolve_slot(name, slot);
-            if matches!(self.cell_at(raw), Cell::Array(_) | Cell::Scalar(Val::Array(_))) {
-                return Err(Ctl::Err(format!("fatal: attempt to use array {} in a scalar context", name)));
+        // The redirect expression precedes target evaluation. Resolve the
+        // destination before opening/reading, even on EOF or a failed open.
+        let key_owned;
+        let src = match src {
+            None => None,
+            Some(Expr::Str(lit)) => Some(lit.as_str()),
+            Some(e) => {
+                let cf = self.convfmt();
+                let v = self.eval(e)?;
+                key_owned = str_of(&v, &cf);
+                Some(key_owned.as_str())
             }
-        }
+        };
+        let location = var.map(|e| self.location(e)).transpose()?;
+        let var = location.as_ref();
         match src {
             None => {
                 // from the main input
@@ -8973,7 +8958,7 @@ impl<'a> Interp<'a> {
                         self.bump_nr();
                         match var {
                             Some(v) => {
-                                self.assign(v, strnum(&rec))?;
+                                self.write_location(v, strnum(&rec))?;
                             }
                             None => self.set_record(rec),
                         }
@@ -8983,17 +8968,7 @@ impl<'a> Interp<'a> {
                     MainRecord::ReadError(e) => self.getline_error(e),
                 }
             }
-            Some(e) => {
-                let key_owned: String;
-                let key: &str = match e {
-                    Expr::Str(lit) => lit.as_str(),
-                    _ => {
-                        let cf = self.convfmt();
-                        let v = self.eval(e)?;
-                        key_owned = str_of(&v, &cf);
-                        &key_owned
-                    }
-                };
+            Some(key) => {
                 if key.is_empty() {
                     let op_s = if is_cmd { "|" } else { "<" };
                     return Err(Ctl::Err(format!("fatal: expression for `{}' redirection has null string value", op_s)));
@@ -9137,12 +9112,12 @@ impl<'a> Interp<'a> {
                             let text_cow = crate::shell::encode_raw_cow(&rec_buf);
                             let text: &str = &text_cow;
                             match var {
-                                Some(Expr::Var(vn, vslot)) if !special_scalar(vn) => {
+                                Some(Location::Direct(Expr::Var(vn, vslot))) if !special_scalar(vn) => {
                                     let raw = self.resolve_slot(vn, vslot);
                                     update_val_strnum(self.scalar_slot(raw, vn)?, text);
                                 }
                                 Some(v) => {
-                                    self.assign(v, strnum(text))?;
+                                    self.write_location(v, strnum(text))?;
                                 }
                                 None => {
                                     if self.fields.is_empty() {
@@ -9177,7 +9152,7 @@ impl<'a> Interp<'a> {
                         self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
                         match var {
                             Some(v) => {
-                                self.assign(v, strnum(&rec))?;
+                                self.write_location(v, strnum(&rec))?;
                             }
                             None => {
                                 self.set_record(rec);
@@ -10428,10 +10403,10 @@ impl<'a> Interp<'a> {
 
     fn resolve_out_target(&mut self, op: &'static str, key: &str) -> EResult<OutTarget> {
         if op != "|" {
-            if key == "/dev/stdout" || key == "/dev/fd/1" || key == "-" {
+            if matches!(key, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "-") {
                 return Ok(OutTarget::Stdout);
             }
-            if key == "/dev/stderr" || key == "/dev/fd/2" {
+            if matches!(key, "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2") {
                 return Ok(OutTarget::Stderr);
             }
         }
@@ -10854,10 +10829,8 @@ impl<'a> Interp<'a> {
                         ("-".to_string(), None, Some(mb), None, None)
                     } else {
                         let opened = self.io.fds[0].as_ref().and_then(|f| f.try_clone().ok());
-                        if opened.is_none() {
-                            return Ok(false);
-                        }
-                        ("-".to_string(), opened, None, None, None)
+                        let err = opened.is_none().then(|| "Bad file descriptor".to_string());
+                        ("-".to_string(), opened, None, err, None)
                     }
                 } else {
                     return Ok(false);
@@ -10877,7 +10850,7 @@ impl<'a> Interp<'a> {
                 }
                 if is_assign_operand(&f) {
                     let (k, v) = f.split_once('=').unwrap();
-                    let v = unescape(v);
+                    let v = unescape(v, Some(self.io));
                     let val = strnum(&v);
                     self.validate_rule(k, &val)?;
                     self.set_var(k, val);
@@ -10889,10 +10862,8 @@ impl<'a> Interp<'a> {
                         (f, None, Some(mb), None, Some(idx))
                     } else {
                         let opened = self.io.fds[0].as_ref().and_then(|fd| fd.try_clone().ok());
-                        if opened.is_none() {
-                            continue;
-                        }
-                        (f, opened, None, None, Some(idx))
+                        let err = opened.is_none().then(|| "Bad file descriptor".to_string());
+                        (f, opened, None, err, Some(idx))
                     }
                 } else if let Some(fd_num) = awk_dev_fd(&f) {
                     if let Some(fd) = self.io.get_fd(fd_num) {
@@ -10915,7 +10886,11 @@ impl<'a> Interp<'a> {
                     }
                 }
             };
-            self.globals.insert("FNR".into(), Cell::Scalar(Val::Num(0.0)));
+            // Implicit stdin inherits FNR from BEGIN / -v. An explicit
+            // file operand (including "-") starts a fresh file counter.
+            if cur_argind.is_some() {
+                self.globals.insert("FNR".into(), Cell::Scalar(Val::Num(0.0)));
+            }
             self.globals.insert("FILENAME".into(), Cell::Scalar(val_str_ref(&fname)));
             if let Some(ai) = cur_argind {
                 self.globals.insert("ARGIND".into(), Cell::Scalar(Val::Num(ai as f64)));
@@ -13742,20 +13717,6 @@ impl<'a> Interp<'a> {
             ops.push(op);
         }
 
-        if matches!(cond, FastRuleCond::NrCmp(..)) || has_init_on_nr1 {
-            let init_nr = match &self.globals.vals[self.sp.nr] {
-                Cell::Scalar(v) => num_of(v),
-                _ => return Ok(false),
-            };
-            let init_fnr = match &self.globals.vals[self.sp.fnr] {
-                Cell::Scalar(v) => num_of(v),
-                _ => return Ok(false),
-            };
-            if init_nr != 0.0 || init_fnr != 0.0 {
-                return Ok(false);
-            }
-        }
-
         #[inline(always)]
         fn parse_fast_int(fb: &[u8]) -> Option<f64> {
             if !fb.is_empty() && fb.len() <= 15 {
@@ -14110,19 +14071,6 @@ impl<'a> Interp<'a> {
         let Some(cond) = parse_fast_rule_cond(&prog.rules[0].0, &prog.regexes, &convfmt) else {
             return Ok(false);
         };
-        if matches!(cond, FastRuleCond::NrCmp(..)) {
-            let init_nr = match &self.globals.vals[self.sp.nr] {
-                Cell::Scalar(v) => num_of(v),
-                _ => return Ok(false),
-            };
-            let init_fnr = match &self.globals.vals[self.sp.fnr] {
-                Cell::Scalar(v) => num_of(v),
-                _ => return Ok(false),
-            };
-            if init_nr != 0.0 || init_fnr != 0.0 {
-                return Ok(false);
-            }
-        }
         let cond_k = cond.cond_k();
         let stmts: &[Stmt] = match &prog.rules[0].1 {
             Some(Stmt::Block(v)) if (1..=3).contains(&v.len()) => v.as_slice(),
@@ -14595,14 +14543,17 @@ impl<'a> Interp<'a> {
             }
         }
         let mut fast_agg_done = false;
-        if !exited {
+        // Both aggregate loops count from zero and publish both counters to END.
+        let can_aggregate = !exited && cell_num(&self.globals.vals[self.sp.nr]) == 0.0
+            && cell_num(&self.globals.vals[self.sp.fnr]) == 0.0;
+        if can_aggregate {
             match self.try_fast_scalar_agg() {
                 Ok(true) => fast_agg_done = true,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
         }
-        if !exited && !fast_agg_done {
+        if can_aggregate && !fast_agg_done {
             match self.try_fast_group_agg() {
                 Ok(true) => fast_agg_done = true,
                 Ok(false) => {}
@@ -14905,7 +14856,7 @@ impl<'a> FastFieldRe<'a> {
                 });
             }
         }
-        let conv = awk_ere_to_rust(pat_str);
+        let conv = awk_ere_to_rust(pat_str).ok()?;
         if crate::shell::has_raw_tunnel(&conv) || conv.contains("(?") {
             return None;
         }
@@ -15431,7 +15382,11 @@ fn awk_dev_fd(path: &str) -> Option<usize> {
         "/dev/stdin" => Some(0),
         "/dev/stdout" => Some(1),
         "/dev/stderr" => Some(2),
-        _ => path.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
+        _ => path
+            .strip_prefix("/dev/fd/")
+            .or_else(|| path.strip_prefix("/proc/self/fd/"))?
+            .parse::<usize>()
+            .ok(),
     }
 }
 
@@ -15824,18 +15779,6 @@ fn substitute_simple_into(
     }
     out.push_str(&src[last..]);
     Some(n)
-}
-
-fn substitute_simple(
-    sr: crate::applets::grep::SimpleRe<'_>,
-    src: &str,
-    repl: &str,
-    global: bool,
-    icase: bool,
-) -> Option<(String, usize)> {
-    let mut out = String::new();
-    let n = substitute_simple_into(sr, src, repl, global, icase, &mut out)?;
-    Some((out, n))
 }
 
 fn substitute_into(re: &AwkRegex, src: &str, repl: &str, global: bool, icase: bool, out: &mut String) -> usize {
@@ -16417,7 +16360,7 @@ fn sort_awk_entries_with_idx(items: &mut [(Rc<str>, Val, usize)], how: &str, cf:
             "@ind_num_asc" | "@ind_num_desc" => cmp_f64(str_to_num(ka), str_to_num(kb)).then_with(|| sort_str(ka, kb, ic)),
             "@ind_str_asc" | "@ind_str_desc" => sort_str(ka, kb, ic),
             _ => cmp_awk_type_val(va, vb, cf, ic),
-        };
+        }.then_with(|| sort_str(ka, kb, ic));
         if desc { ord.reverse() } else { ord }
     });
 }
@@ -16437,7 +16380,7 @@ fn sort_awk_entries(items: &mut [(Rc<str>, Val)], how: &str, cf: &str, ic: bool)
             "@ind_num_asc" | "@ind_num_desc" => cmp_f64(str_to_num(ka), str_to_num(kb)).then_with(|| sort_str(ka, kb, ic)),
             "@ind_str_asc" | "@ind_str_desc" => sort_str(ka, kb, ic),
             _ => cmp_awk_type_val(va, vb, cf, ic),
-        };
+        }.then_with(|| sort_str(ka, kb, ic));
         if desc { ord.reverse() } else { ord }
     });
 }
@@ -16459,7 +16402,7 @@ fn is_builtin_sort_order(s: &str) -> bool {
     )
 }
 
-fn unescape(s: &str) -> String {
+fn unescape(s: &str, warn: Option<&Io>) -> String {
     let mut out = String::new();
     let mut raw_bytes: Vec<u8> = Vec::new();
     let cs: Vec<char> = s.chars().collect();
@@ -16531,7 +16474,11 @@ fn unescape(s: &str) -> String {
                     '"' => out.push('"'),
                     '/' => out.push('/'),
                     o => {
-                        out.push('\\');
+                        if let Some(io) = warn {
+                            io.errf(format_args!("awk: warning: escape sequence '\\{}' treated as plain '{}'\n", o, o));
+                        } else {
+                            out.push('\\');
+                        }
                         out.push(o);
                     }
                 }
@@ -16597,7 +16544,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
                 i += 1;
                 args.get(i)?.as_str()
             } else { rest };
-            assigns.push(("FS".into(), unescape(value)));
+            assigns.push(("FS".into(), unescape(value, None)));
         } else if let Some(rest) = a.strip_prefix("-v") {
             let kv = if rest.is_empty() {
                 i += 1;
@@ -16606,10 +16553,11 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
                 rest.to_string()
             };
             let (k, v) = kv.split_once('=')?;
-            if k == "ENVIRON" {
+            if k == "ENVIRON" || v.contains('\\') {
+                // Only issue escape warnings once the full invocation is accepted.
                 return None;
             }
-            assigns.push((k.to_string(), unescape(v)));
+            assigns.push((k.to_string(), v.to_string()));
         } else if a.starts_with('-') && a.len() > 1 {
             if a == "--posix" || a == "--traditional" {
                 // accepted
@@ -16636,6 +16584,9 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         return None;
     }
     let toks = lex(src).ok()?;
+    if toks.iter().any(|t| matches!(t, Tok::Kw("function" | "func"))) {
+        return None;
+    }
     let mut p = Parser { t: toks, ..Parser::default() };
     let prog = p.program().ok()?;
     let mut regs = Vec::with_capacity(prog.regexes.len());
@@ -16668,6 +16619,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         io,
         cwd,
         env_override: None,
+        environ_loaded: false,
         argv_idx: 1,
         any_file_opened: false,
         stdin_fallback_done: false,
@@ -16755,51 +16707,46 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             io.out("flash-sh awk (POSIX awk subset + common gawk extensions)\n");
             return 0;
         }
-        if let Some(rest) = a.strip_prefix("-F") {
-            let value = if rest.is_empty() {
-                i += 1;
-                let Some(value) = args.get(i) else {
-                    io.err("awk: -F requires an argument\n");
-                    return 2;
-                };
-                value.as_str()
-            } else { rest };
-            assigns.push(("FS".into(), unescape(value)));
-        } else if let Some(rest) = a.strip_prefix("-v") {
-            let kv = if rest.is_empty() {
-                i += 1;
-                args.get(i).cloned().unwrap_or_default()
-            } else {
-                rest.to_string()
-            };
-            match kv.split_once('=') {
-                Some((k, v)) => assigns.push((k.to_string(), unescape(v))),
-                None => {
-                    io.errf(format_args!("awk: `{}' argument to `-v' not in `var=value' form\n", kv));
-                    return 2;
-                }
-            }
-        } else if let Some(rest) = a.strip_prefix("-f") {
-            if rest.is_empty() {
-                i += 1;
-                progfiles.push(args.get(i).cloned().unwrap_or_default());
-            } else {
-                progfiles.push(rest.to_string());
-            }
-        } else if a.starts_with('-') && a.len() > 1 && a != "-" {
-            if a == "--posix" || a == "--traditional" || a == "-e" {
-                if a == "-e" {
-                    i += 1;
-                    if let Some(p) = args.get(i) {
-                        progfiles.push(format!("\u{0}{}", p));
-                    }
-                }
-            } else {
-                io.errf(format_args!("awk: unknown option {}\n", a));
-                return 2;
-            }
-        } else {
+        if a == "--posix" || a == "--traditional" {
+            i += 1;
+            continue;
+        }
+        if !a.starts_with('-') || a == "-" {
             break;
+        }
+        let options = [("-F", "--field-separator"), ("-v", "--assign"),
+            ("-f", "--file"), ("-e", "--source")];
+        let Some((opt, inline)) = options.iter().find_map(|&(short, long)| {
+            if let Some(rest) = a.strip_prefix(short) {
+                Some((short, (!rest.is_empty()).then_some(rest)))
+            } else if a == long {
+                Some((short, None))
+            } else {
+                a.strip_prefix(long)?.strip_prefix('=').map(|v| (short, Some(v)))
+            }
+        }) else {
+            io.errf(format_args!("awk: unknown option {}\n", a));
+            return 2;
+        };
+        let Some(value) = inline.or_else(|| {
+            i += 1;
+            args.get(i).map(String::as_str)
+        }) else {
+            io.errf(format_args!("awk: {} requires an argument\n", a));
+            return 2;
+        };
+        match opt {
+            "-F" => assigns.push(("FS".into(), unescape(value, None))),
+            "-v" => match value.split_once('=') {
+                Some((k, v)) => assigns.push((k.to_string(), unescape(v, Some(io)))),
+                None => {
+                    io.errf(format_args!("awk: '{}' argument to '-v' not in 'var=value' form\n", value));
+                    return 2;
+                }
+            },
+            "-f" => progfiles.push(value.to_string()),
+            "-e" => progfiles.push(format!("\u{0}{}", value)),
+            _ => unreachable!(),
         }
         i += 1;
     }
@@ -16861,6 +16808,31 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             return 1;
         }
     };
+    // User-defined functions recurse through the evaluator. Reserve a larger
+    // stack before constructing its thread-local Rc values, including when
+    // awk itself is invoked from a small pipeline worker stack.
+    let has_functions = toks.iter().any(|t| matches!(t, Tok::Kw("function" | "func")));
+    let execute = move || execute_program(toks, &src, files, assigns, io, cwd, env_override, c_locale);
+    if !has_functions {
+        return execute();
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
+        match worker.spawn_scoped(scope, execute) {
+            Ok(handle) => handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(e) => {
+                io.errf(format_args!("awk: cannot start evaluator: {}\n", e));
+                2
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_program(
+    toks: Vec<Tok>, src: &str, files: Vec<String>, assigns: Vec<(String, String)>,
+    io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool,
+) -> i32 {
     let mut p = Parser { t: toks, ..Parser::default() };
     let prog = match p.program() {
         Ok(pr) => pr,
@@ -16875,11 +16847,14 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             Ok(x) => regs.push(Rc::new(x)),
             Err(e) => {
                 io.errf(format_args!("awk: {}\n", e));
-                return 2;
+                return 1;
             }
         }
     }
-    let out = io.fds[1].as_deref().map(|f| AwkOut::File(std::io::BufWriter::with_capacity(64 * 1024, super::CheckedOutput::new(f))));
+    let out = Some(match io.fds[1].as_deref() {
+        Some(f) => AwkOut::File(std::io::BufWriter::with_capacity(64 * 1024, super::CheckedOutput::new(f))),
+        None => AwkOut::Closed { attempted: false },
+    });
     let mut it = Interp {
         prog: &prog,
         regs,
@@ -16906,6 +16881,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         io,
         cwd,
         env_override,
+        environ_loaded: false,
         argv_idx: 1,
         any_file_opened: false,
         stdin_fallback_done: false,
@@ -16940,6 +16916,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
     let need_env = src.contains("ENVIRON")
         || assigns.iter().any(|(k, _)| k == "ENVIRON")
         || (it.env_override.is_some() && (src.contains("strftime") || src.contains("mktime")));
+    it.environ_loaded = need_env;
     if need_env {
         if let Some(ref ev) = it.env_override {
             for (k, v) in ev {
@@ -16988,6 +16965,10 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         return 2;
     }
     let status = it.run();
+    if matches!(it.out, Some(AwkOut::Closed { attempted: true })) {
+        it.err("fatal: write to standard output failed: Bad file descriptor");
+        return 1;
+    }
     if let Some(AwkOut::File(out)) = &mut it.out {
         super::CheckedOutput::finish(out, io, "awk", status, 1)
     } else {

@@ -1,6 +1,6 @@
 //! Lean, zero-extra-dep, in-process text & utility applets:
 //! `cat`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `tee`, `tac`, `paste`, `comm`,
-//! `nl`, `fold`, `join`, `split`, `shuf`, `base64`, `od`, `seq`, `expr`, `basename`, `dirname`, `yes`, `expand`.
+//! `nl`, `fold`, `join`, `split`, `shuf`, `base64`, `od`, `seq`, `expr`, `basename`, `dirname`, `yes`, `expand`, `unexpand`.
 use crate::applets::grep::{bre_to_ere, ere_to_rust_locale};
 use crate::path;
 use crate::shell::Io;
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const SIGPIPE: i32 = 141;
 
 fn is_dev_stdin(p: &str) -> bool {
-    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0")
+    matches!(p, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
 fn input_fd(name: &str) -> Option<usize> {
@@ -279,20 +279,21 @@ fn out_writer(io: &Io) -> Option<BufWriter<&File>> {
 }
 
 #[inline(never)]
-fn parse_size_u64_ex(s: &str, clamp: bool) -> Option<u64> {
+fn parse_size_u64_ex(s: &str, saturate: bool) -> Option<u64> {
     let s = s.trim_ascii_start();
     if s.is_empty() { return None; }
     let (num, unit) = s.split_at(s.bytes().take_while(u8::is_ascii_digit).count());
     let mult = size_multiplier(unit)?;
     if num.is_empty() { return Some(mult); }
-    match num.parse::<u64>() {
-        Ok(n) => if clamp { Some(n.saturating_mul(mult)) } else { n.checked_mul(mult) },
-        Err(_) if clamp => Some(u64::MAX),
-        Err(_) => None,
+    if saturate {
+        // The nonempty digit prefix can only fail to parse on overflow.
+        Some(num.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(mult))
+    } else {
+        num.parse::<u64>().ok()?.checked_mul(mult)
     }
 }
 
-fn size_multiplier(unit: &str) -> Option<u64> {
+pub(super) fn size_multiplier(unit: &str) -> Option<u64> {
     Some(match unit.as_bytes() {
         b"" => 1,
         b"b" => 512,
@@ -1852,7 +1853,7 @@ fn match_long_opt<'a>(arg: &'a str, opts: &[&'static str]) -> Option<(&'static s
 }
 
 /// Display column width for `wc -L` (0 for control/combining, 2 for East Asian Wide/Fullwidth/Emoji, 1 otherwise).
-fn char_display_width(ch: char) -> u64 {
+pub(super) fn char_display_width(ch: char) -> u64 {
     let u = ch as u32;
     if u < 0x20 || (0x7f..=0x9f).contains(&u) {
         return 0;
@@ -2116,7 +2117,7 @@ fn wc_utf8_chunk(
                 if fw {
                     if is_wc_utf8_ws(ch, posix) {
                         *in_word = false;
-                    } else if !*in_word {
+                    } else if !*in_word && (!ch.is_ascii_control() || ch == '\0') {
                         *in_word = true;
                         *w += 1;
                     }
@@ -2214,7 +2215,10 @@ fn wc_count_words_lut(chunk: &[u8], lut: &[u8; 256], in_word: &mut bool) -> u64 
     let mut prev_ws = (!*in_word) as u8;
     let mut w_add = 0usize;
     for &b in chunk {
+        // Nonprinting bytes neither start a word nor separate adjacent text.
+        // Keep the established NUL and non-POSIX NBSP handling.
         let cur_ws = lut[b as usize];
+        if cur_ws == 0 && b != 0 && !b.is_ascii_graphic() { continue; }
         w_add += (prev_ws & (cur_ws ^ 1)) as usize;
         prev_ws = cur_ws;
     }
@@ -2526,7 +2530,8 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     }
 
     let mut st = 0;
-    let mut from_files0 = false;
+    let from_files0 = files0_from.is_some();
+    let mut streamed_names = false;
     let mut files0_entries = 0usize;
     let files: Vec<String> = if let Some(ref src) = files0_from {
         if !pos_files.is_empty() {
@@ -2536,11 +2541,11 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             ));
             return 1;
         }
-        from_files0 = true;
         let mut rd = match open_reader(src, io, cwd, "wc") {
             Ok(r) => r,
             Err(_) => return 1,
         };
+        streamed_names = is_dev_stdin(src) || !rd.metadata().is_ok_and(|m| m.is_file());
         let mut raw = Vec::new();
         if let Err(e) = rd.read_to_end(&mut raw) {
             crate::applets::err_io(io, "wc", src, &e);
@@ -2665,9 +2670,9 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                 Err(e) => {
                     st = 1;
                     // GNU wc prints zero counts for a read error, not for an open failure.
-                    if e == ErrorKind::IsADirectory {
+                    if e == ErrorKind::IsADirectory || f == "-" {
                         nonregular = true;
-                        rows.push(Counts { name: Some(f), ..Counts::default() });
+                        rows.push(Counts { name: (!no_args).then_some(f), ..Counts::default() });
                     }
                     continue;
                 }
@@ -2717,11 +2722,9 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
         }
         WcTotal::Never => {}
     }
-    // A stream or directory sets a minimum width of seven, except for a
-    // single count on one input, --total=only, or --files0-from with only regular files.
-    let width = if single || total_mode == WcTotal::Only {
-        1usize
-    } else if from_files0 && !nonregular {
+    // GNU wc can precompute the width for a regular list of names.
+    // When names arrive on a stream it prints each count as it goes.
+    let width = if single || total_mode == WcTotal::Only || streamed_names {
         1usize
     } else {
         let mut max_v = tot_c;
@@ -2749,7 +2752,18 @@ pub fn wc_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
         }
         if let Some(ref n) = r.name {
             out.push(' ');
-            out.push_str(n);
+            if n.contains('\n') {
+                for (i, part) in n.split('\n').enumerate() {
+                    if i != 0 { out.push_str("$'\\n'"); }
+                    if !part.is_empty() {
+                        out.push('\'');
+                        out.push_str(&part.replace('\'', "'\\''"));
+                        out.push('\'');
+                    }
+                }
+            } else {
+                out.push_str(n);
+            }
         }
         out.push('\n');
     }
@@ -3314,181 +3328,168 @@ fn par_sort_num(
     src.copy_from_slice(tmp);
 }
 
-/// GNU `sort -g` general numeric key: returns `(class, value)` where
-/// `0` = non-numeric (sorts before NaN), `1` = NaN (sorts before -inf), `2` = finite/±inf.
-#[inline]
-fn parse_general_num(b: &[u8]) -> (u8, f64) {
-    let b = b.trim_ascii_start();
-    let end = b.iter().position(|c| !c.is_ascii() || c.is_ascii_whitespace()).unwrap_or(b.len());
-    let tok = std::str::from_utf8(&b[..end]).unwrap_or("");
-    if tok.is_empty() {
-        return (0, 0.0);
-    }
-    let (neg, rest) = if let Some(r) = tok.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = tok.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, tok)
-    };
-    if rest.starts_with("0x") || rest.starts_with("0X") {
-        if let Some((v, _)) = crate::builtins::parse_hex_float_prefix(tok) {
-            return if v.is_nan() { (1, 0.0) } else { (2, v) };
-        }
-    }
-    if rest.len() >= 3 {
-        let lo3 = [rest.as_bytes()[0].to_ascii_lowercase(), rest.as_bytes()[1].to_ascii_lowercase(), rest.as_bytes()[2].to_ascii_lowercase()];
-        if &lo3 == b"nan" {
-            return (1, 0.0);
-        }
-        if &lo3 == b"inf" {
-            return (2, if neg { f64::NEG_INFINITY } else { f64::INFINITY });
-        }
-    }
-    if let Ok(v) = tok.parse::<f64>() {
-        return if v.is_nan() { (1, 0.0) } else { (2, v) };
-    }
-    let bytes = tok.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let mut has_dig = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_dig = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_dig = true;
-            i += 1;
-        }
-    }
-    if has_dig && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let save = i;
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        }
-    }
-    if has_dig {
-        match tok[..i].parse::<f64>() {
-            Ok(v) if v.is_nan() => (1, 0.0),
-            Ok(v) => (2, v),
-            Err(_) => (0, 0.0),
-        }
-    } else {
-        (0, 0.0)
-    }
+// Numeric keys use the x87 ordering of GNU sort -g. Store the exponent
+// of the least significant bit and an explicit 64-bit significand.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum GeneralNum {
+    NonNumeric,
+    Nan(bool),
+    Negative(std::cmp::Reverse<(i32, u64)>),
+    Zero,
+    Positive((i32, u64)),
 }
 
-// f64 is a useful primary key, but -gu must not merge distinct long
-// integers or fractional values rounded to the same float. Compare decimal
-// digits only on ties, keeping the decimal point and exponent out of the key.
+const X87_INF: (i32, u64) = (16384 - 63, 0);
+
+// q * 2^exp has at least one guard bit. All lower discarded bits are
+// summarized by sticky. Round only once, including for subnormals.
+fn round_x87(q: u128, exp: i32, sticky: bool) -> (i32, u64) {
+    let shift = (q.ilog2() as i32 - 63).max(-16445 - exp);
+    if shift > 128 { return (0, 0); }
+    let half = 1u128 << (shift - 1);
+    let mut mant = q.checked_shr(shift as u32).unwrap_or(0);
+    if q & half != 0 && (sticky || q & (half - 1) != 0 || mant & 1 != 0) {
+        mant += 1;
+    }
+    let mut exponent = exp + shift;
+    if mant > u64::MAX as u128 {
+        mant >>= 1;
+        exponent += 1;
+    }
+    if exponent >= X87_INF.0 { X87_INF } else { (exponent, mant as u64) }
+}
+
+// For long decimals form the exact ratio N/D * 2^exp in little-endian
+// limbs. Only 66 quotient bits are needed, even for 1e-4900.
 #[inline(never)]
-fn general_tie(a: &[u8], b: &[u8], value: f64) -> Ordering {
-    if a == b { return Ordering::Equal; }
-    fn parts(s: &[u8], hex: bool) -> (i8, i64, &[u8]) {
-        let s = s.trim_ascii_start();
-        let neg = s.first() == Some(&b'-');
-        let s = if matches!(s.first(), Some(b'+' | b'-')) { &s[1..] } else { s };
-        // A literal infinity sorts beyond all finite decimal exponents,
-        // including those that overflowed the f64 primary key.
-        if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"inf")) {
-            return (if neg { -2 } else { 2 }, 0, b"");
+fn decimal_ratio(digits: &[u8], exp: i32, sticky: bool) -> (i32, u64) {
+    fn mul_add(words: &mut Vec<u64>, multiplier: u64, add: u64) {
+        let mut carry = u128::from(add);
+        for w in words.iter_mut() {
+            let v = u128::from(*w) * u128::from(multiplier) + carry;
+            *w = v as u64;
+            carry = v >> 64;
         }
-        let s = if hex { &s[2..] } else { s };
-        let mut first = None;
-        let mut last = 0;
-        let mut dot = None;
-        let mut i = 0;
-        while i < s.len() {
-            match s[i] {
-                b'0' => {}
-                c if c.is_ascii_digit() || (hex && c.is_ascii_hexdigit()) => { first.get_or_insert(i); last = i + 1; }
-                b'.' if dot.is_none() => dot = Some(i),
-                _ => break,
-            }
-            i += 1;
-        }
-        let Some(start) = first else { return (0, 0, b""); };
-        let point = dot.unwrap_or(i);
-        let mut scale = point as i64 - start as i64 + i64::from(start > point);
-        if hex { scale = 4 * (scale - 1); }
-        let marker = if hex { b'p' } else { b'e' };
-        if s.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&marker)) {
-            i += 1;
-            let minus = s.get(i) == Some(&b'-');
-            if matches!(s.get(i), Some(b'+' | b'-')) { i += 1; }
-            let mut exp = 0i64;
-            for &b in &s[i..] {
-                if !b.is_ascii_digit() { break; }
-                exp = exp.saturating_mul(10).saturating_add(i64::from(b - b'0'));
-            }
-            scale = scale.saturating_add(if minus { -exp } else { exp });
-        }
-        (if neg { -1 } else { 1 }, scale, &s[start..last])
+        if carry != 0 { words.push(carry as u64); }
     }
-    let hex = |s: &[u8]| {
-        let s = s.trim_ascii_start();
-        let s = s.strip_prefix(b"-").or_else(|| s.strip_prefix(b"+")).unwrap_or(s);
-        s.starts_with(b"0x") || s.starts_with(b"0X")
+    let mut num = vec![0];
+    let mut den = vec![1];
+    for chunk in digits.chunks(19) {
+        let value = chunk.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'));
+        mul_add(&mut num, 10u64.pow(chunk.len() as u32), value);
+    }
+    let target = if exp < 0 { &mut den } else { &mut num };
+    let mut power = exp.unsigned_abs();
+    while power != 0 {
+        let step = power.min(27);
+        mul_add(target, 5u64.pow(step), 0);
+        power -= step;
+    }
+    // Align leading bits, leaving one high word for doubling the remainder.
+    let len = num.len().max(den.len());
+    let normalize = |v: &mut Vec<u64>| {
+        let shift = v.last().unwrap().leading_zeros();
+        let bits = v.len() as i32 * 64 - shift as i32;
+        mul_add(v, 1 << shift, 0);
+        let pad = len - v.len();
+        v.resize(len + 1, 0);
+        v.rotate_right(pad);
+        bits
     };
-    // Hex overflow remains finite. Compare binary scales directly for two
-    // hex keys, or convert the scale to decimal without exponentiating it.
-    let (ha, hb) = (hex(a), hex(b));
-    if value.is_infinite() && (ha || hb) {
-        let binary = |digits: &[u8]| {
-            let mut n = 0u64;
-            for &c in digits.iter().filter(|&&c| c != b'.').take(16) {
-                n = (n << 4) | u64::from((c as char).to_digit(16).unwrap());
+    let scale = exp + normalize(&mut num) - normalize(&mut den);
+    let mut q = 0u128;
+    for _ in 0..66 {
+        q <<= 1;
+        if num.iter().rev().cmp(den.iter().rev()) != Ordering::Less {
+            q |= 1;
+            let mut borrow = false;
+            for (a, &b) in num.iter_mut().zip(&den) {
+                let (v, b1) = a.overflowing_sub(b);
+                let (v, b2) = v.overflowing_sub(u64::from(borrow));
+                *a = v;
+                borrow = b1 || b2;
             }
-            n << n.leading_zeros()
-        };
-        let magnitude = |s: &[u8], hex| {
-            let (sign, scale, digits) = parts(s, hex);
-            if sign.unsigned_abs() == 2 { return (i128::MAX, 0u64); }
-            if !hex {
-                let mut n = 0.0;
-                let mut place = 1.0;
-                for &c in digits.iter().filter(|&&c| c != b'.').take(17) {
-                    n += f64::from(c - b'0') * place;
-                    place *= 0.1;
-                }
-                return (i128::from(scale) - 1, n.to_bits());
-            }
-            let top = (digits[0] as char).to_digit(16).unwrap().ilog2();
-            let power = i128::from(scale) + i128::from(top);
-            let n = binary(digits);
-            if ha && hb { return (power, n); }
-            const SCALE: i128 = 1_000_000_000_000_000_000;
-            let log = power * 301_029_995_663_981_195; // log10(2) * SCALE
-            let f = log.rem_euclid(SCALE) as f64 / SCALE as f64 + (n as f64 / (1u64 << 63) as f64).log10();
-            (log.div_euclid(SCALE) + f.floor() as i128, 10f64.powf(f.fract()).to_bits())
-        };
-        let ord = magnitude(a, ha).cmp(&magnitude(b, hb));
-        return if value.is_sign_negative() { ord.reverse() } else { ord };
+        }
+        mul_add(&mut num, 2, 0);
     }
-    let rendered;
-    let (a, b) = if ha || hb {
-        rendered = value.to_string();
-        (if ha { rendered.as_bytes() } else { a }, if hb { rendered.as_bytes() } else { b })
-    } else { (a, b) };
-    let (sa, ea, da) = parts(a, false);
-    let (sb, eb, db) = parts(b, false);
-    if sa != sb { return sa.cmp(&sb); }
-    let ord = ea.cmp(&eb).then_with(|| {
-        da.iter().filter(|&&c| c != b'.').cmp(db.iter().filter(|&&c| c != b'.'))
-    });
-    if sa < 0 { ord.reverse() } else { ord }
+    round_x87(q, scale - 65, sticky || num.iter().any(|&w| w != 0))
+}
+
+fn parse_general_num(input: &[u8]) -> GeneralNum {
+    use GeneralNum::*;
+    let input = input.trim_ascii_start();
+    let neg = input.first() == Some(&b'-');
+    let s = input.strip_prefix(b"-").or_else(|| input.strip_prefix(b"+")).unwrap_or(input);
+    let signed = |value: (i32, u64)| {
+        if value.1 == 0 && value != X87_INF { Zero }
+        else if neg { Negative(std::cmp::Reverse(value)) } else { Positive(value) }
+    };
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"nan")) { return Nan(neg); }
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"inf")) { return signed(X87_INF); }
+    let hex = s.starts_with(b"0x") || s.starts_with(b"0X");
+    let s = if hex { &s[2..] } else { s };
+    let mut point = None;
+    let mut count = 0usize;
+    let mut first = None;
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if c == b'.' && point.is_none() {
+            point = Some(count);
+        } else if c.is_ascii_digit() || (hex && c.is_ascii_hexdigit()) {
+            if c != b'0' {
+                first.get_or_insert(count);
+                last = count + 1;
+            }
+            count += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let Some(first) = first else {
+        return if count == 0 && !hex { NonNumeric } else { Zero };
+    };
+    let marker = if hex { b'p' } else { b'e' };
+    let mut exp = 0i64;
+    if s.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&marker)) {
+        let mut rest = &s[i + 1..];
+        let minus = rest.first() == Some(&b'-');
+        if matches!(rest.first(), Some(b'+' | b'-')) { rest = &rest[1..]; }
+        for &c in rest {
+            if !c.is_ascii_digit() { break; }
+            exp = exp.saturating_mul(10).saturating_add(i64::from(c - b'0'));
+        }
+        if minus { exp = -exp; }
+    }
+    let places = point.unwrap_or(count) as i64 - first as i64;
+    let scale = exp.saturating_add(if hex { 4 * places } else { places });
+    if scale > (if hex { 16387 } else { 4933 }) { return signed(X87_INF); }
+    if scale < (if hex { -16445 } else { -4950 }) { return Zero; }
+
+    // Every decimal rounding midpoint is an integer times 2^-16446 or
+    // coarser, with at most 65 significant binary bits before scaling.
+    // 65 log10(2) + 16446 log10(5) < 11600, so a sticky bit suffices beyond it.
+    let len = (last - first).min(if hex { 18 } else { 11600 });
+    let sticky = last - first > len;
+    let digits = s[..i].iter().copied().filter(|&c| c != b'.').skip(first).take(len);
+    let power = scale as i32 - len as i32 * if hex { 4 } else { 1 };
+    // Short inputs fit a single division. The denominator is < 2^63,
+    // so the quotient of the normalized numerator has at least 65 bits.
+    if hex || (len <= 38 && (-27..=55).contains(&power)) {
+        let radix = if hex { 16 } else { 10 };
+        let n = digits.clone().fold(0u128, |n, c| {
+            n * u128::from(radix) + u128::from((c as char).to_digit(radix).unwrap())
+        });
+        let factor = if hex || power <= 0 { 1 } else { 5u128.pow(power as u32) };
+        if let Some(n) = n.checked_mul(factor) {
+            let den = if hex || power >= 0 { 1 } else { 5u128.pow((-power) as u32) };
+            let shift = n.leading_zeros();
+            let n = n << shift;
+            return signed(round_x87(n / den, power - shift as i32, sticky || n % den != 0));
+        }
+    }
+    signed(decimal_ratio(&digits.collect::<Vec<_>>(), power, sticky))
 }
 
 /// GNU `sort -h` (`human_numcompare`): compares `(sign_rank, signed_unit_rank, magnitude)`.
@@ -3714,7 +3715,7 @@ pub fn cmp_file_version(a: &[u8], b: &[u8]) -> Ordering {
 enum PreKey<'a> {
     Raw(&'a [u8]),
     Num(f64, &'a [u8], bool),
-    GenNum(u8, f64, &'a [u8]),
+    GenNum(GeneralNum),
     Human(i8, i8, f64, &'a [u8], bool),
     Month(u8),
     Rand(u64, &'a [u8]),
@@ -3733,8 +3734,7 @@ impl<'a> PreKey<'a> {
             let (v, exact) = leading_num_exact(slice, num_loc);
             PreKey::Num(v, slice, exact)
         } else if fl.general_num {
-            let (cls, v) = parse_general_num(slice);
-            PreKey::GenNum(cls, v, slice)
+            PreKey::GenNum(parse_general_num(slice))
         } else if fl.human_num {
             let (sr, ur, v, sb, ex) = parse_human_key(slice, num_loc);
             PreKey::Human(sr, ur, v, sb, ex)
@@ -3767,11 +3767,7 @@ impl<'a> PreKey<'a> {
                     if *ea && *eb { Ordering::Equal } else { cmp_num_str(sa, sb, num_loc) }
                 })
             }
-            (PreKey::GenNum(ca, a, sa), PreKey::GenNum(cb, b, sb)) => {
-                ca.cmp(cb).then_with(|| if *ca == 2 {
-                    a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| general_tie(sa, sb, *a))
-                } else { Ordering::Equal })
-            }
+            (PreKey::GenNum(a), PreKey::GenNum(b)) => a.cmp(b),
             (PreKey::Human(sra, ura, a, sa, ea), PreKey::Human(srb, urb, b, sb, eb)) => {
                 sra.cmp(srb).then_with(|| ura.cmp(urb)).then_with(|| {
                     a.partial_cmp(b).unwrap_or(Ordering::Equal).then_with(|| {
@@ -4813,6 +4809,23 @@ pub fn sort_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) ->
 }
 
 pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: &Path, ctx: Option<&str>) -> i32 {
+    const LONG: &[&str] = &[
+        "--reverse", "--numeric-sort", "--general-numeric-sort", "--human-numeric-sort",
+        "--month-sort", "--random-sort", "--version-sort", "--ignore-case",
+        "--ignore-leading-blanks", "--dictionary-order", "--ignore-nonprinting",
+        "--unique", "--stable", "--zero-terminated", "--merge", "--check", "--output",
+        "--key", "--field-separator", "--buffer-size", "--temporary-directory",
+        "--files0-from", "--parallel", "--sort", "--random-source", "--batch-size",
+        "--debug", "--compress-program", "--help", "--version",
+    ];
+    fn choice<'a>(s: &str, options: &[&'a str]) -> &'a str {
+        let mut matches = options.iter().copied().filter(|v| !s.is_empty() && v.starts_with(s));
+        match (matches.next(), matches.next()) {
+            (Some(v), None) => v,
+            _ => "",
+        }
+    }
+    let mut random_source = None;
     let num_loc = parse_sort_num_loc(ctx);
     let mut gflags = SortFlags::default();
     let mut keys: Vec<KeySpec> = Vec::new();
@@ -4838,8 +4851,14 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
         if a == "--" { done = true; continue; }
         // Short and long forms share the same operand and conflict checks.
         let (opt, inline) = if a.starts_with("--") {
-            let (name, val) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
+            let Some((name, val)) = match_long_opt(a, LONG) else {
+                crate::applets::err_unrec_opt(io, "sort", a);
+                return 2;
+            };
             match (name, val) {
+                ("--debug", None) => continue,
+                ("--batch-size", _) => (b'B', val),
+                ("--random-source", _) => (b'R', val),
                 ("--reverse", None) => { gflags.reverse = true; continue; }
                 ("--numeric-sort", None) => { gflags.numeric = true; continue; }
                 ("--general-numeric-sort", None) => { gflags.general_num = true; continue; }
@@ -4855,9 +4874,15 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                 ("--stable", None) => { stable = true; continue; }
                 ("--zero-terminated", None) => { zero = true; continue; }
                 ("--merge", None) => { merge = true; continue; }
-                ("--check", None | Some("diagnose-first")) => { check = true; continue; }
-                ("--check", Some("quiet" | "silent")) => { check_quiet = true; continue; }
-                ("--check", Some(v)) => { crate::applets::err_arg_for(io, "sort", v, "--check"); return 2; }
+                ("--check", mode) => {
+                    let v = mode.unwrap_or("diagnose-first");
+                    match choice(v, &["diagnose-first", "quiet", "silent"]) {
+                        "diagnose-first" => check = true,
+                        "quiet" | "silent" => check_quiet = true,
+                        _ => { crate::applets::err_arg_for(io, "sort", v, "--check"); return 2; }
+                    }
+                    continue;
+                }
                 ("--output", _) => (b'o', val),
                 ("--key", _) => (b'k', val),
                 ("--field-separator", _) => (b't', val),
@@ -4917,7 +4942,15 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
                 out_file = Some(v.to_owned());
             }
             b'F' => files0_from = Some(v.to_owned()),
-            b'O' => match v {
+            b'B' if v.trim_start().parse::<usize>().is_ok_and(|n| n >= 2) => {}
+            b'R' => {
+                if random_source.is_some_and(|old| old != v) {
+                    io.err("sort: multiple random sources specified\n");
+                    return 2;
+                }
+                random_source = Some(v);
+            }
+            b'O' => match choice(v, &["numeric", "general-numeric", "human-numeric", "month", "random", "version"]) {
                 "numeric" => gflags.numeric = true,
                 "general-numeric" => gflags.general_num = true,
                 "human-numeric" => gflags.human_num = true,
@@ -5129,9 +5162,19 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
     }
     stable |= unique;
 
-    let rand_seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-        ^ ((std::process::id() as u64) << 32)
-        ^ (&lines as *const Vec<&[u8]> as u64);
+    let rand_seed = if let Some(source) = random_source.filter(|_| gflags.random || keys.iter().any(|k| k.flags.random)) {
+        let Ok(mut reader) = open_reader(source, io, cwd, "sort") else { return 2 };
+        let mut bytes = [0; 8];
+        if let Err(e) = reader.read_exact(&mut bytes) {
+            crate::applets::err_io(io, "sort", source, &e);
+            return 2;
+        }
+        u64::from_le_bytes(bytes)
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
+            ^ ((std::process::id() as u64) << 32)
+            ^ (&lines as *const Vec<&[u8]> as u64)
+    };
 
     let last_rev = gflags.reverse;
     let cmp_keys = |a: &[u8], b: &[u8]| -> Ordering {
@@ -5159,26 +5202,16 @@ pub fn sort_limit_with_ctx(args: &[String], limit: Option<usize>, io: &Io, cwd: 
     };
     // Check mode (-c / -C) uses the same tie-break as sorting and merging.
     if check {
-        if plain_bytes {
-            let rev = gflags.reverse;
-            for idx in 1..lines.len() {
-                let ord = if rev { lines[idx].cmp(lines[idx - 1]) } else { lines[idx - 1].cmp(lines[idx]) };
-                let bad = if unique { ord != Ordering::Less } else { ord == Ordering::Greater };
-                if bad {
-                    if !check_quiet {
-                        io.errf(format_args!("sort: disorder at line {}\n", idx + 1));
-                    }
-                    return 1;
-                }
-            }
-            return 0;
-        }
         for idx in 1..lines.len() {
-            let ord = cmp_full(lines[idx - 1], lines[idx]);
-            let bad = if unique { ord != Ordering::Less } else { ord == Ordering::Greater };
-            if bad {
+            let ord = if plain_bytes {
+                if last_rev { lines[idx].cmp(lines[idx - 1]) } else { lines[idx - 1].cmp(lines[idx]) }
+            } else {
+                cmp_full(lines[idx - 1], lines[idx])
+            };
+            if ord == Ordering::Greater || (unique && ord == Ordering::Equal) {
                 if !check_quiet {
-                    io.errf(format_args!("sort: disorder at line {}\n", idx + 1));
+                    io.errf(format_args!("sort: {}:{}: disorder: {}\n", files[0], idx + 1,
+                        crate::shell::encode_raw_cow(lines[idx])));
                 }
                 return 1;
             }
@@ -7515,8 +7548,10 @@ fn expand_tr_set(s: &str, target_len: Option<usize>, is_set2: bool, translating:
                         };
                         match parsed {
                             Ok(n) => {
-                                out.try_reserve(n).map_err(|_| "repeat count too large")?;
-                                out.resize(out.len() + n, ch);
+                                // Beyond the translation domain one copy still matters
+                                // for membership in a squeeze or deletion set.
+                                let remaining = target_len.unwrap_or(65536).saturating_sub(out.len());
+                                out.resize(out.len() + n.min(remaining.max(1)), ch);
                             }
                             Err(_) => return Err(format!("invalid repeat count '{}' in [c*n] construct", raw_num)),
                         }
@@ -10700,6 +10735,14 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         2 => (16, b"0123456789abcdef", 'f'),
         _ => (26, b"abcdefghijklmnopqrstuvwxyz", 'z'),
     };
+    // Without -e every chunk creates an output, even for an empty input.
+    // Check before creating any files. K/N only extracts one chunk.
+    if !elide_empty && matches!(chunks_mode, Some(ChunkMode::Bytes(n, None)
+        | ChunkMode::Lines(n, None) | ChunkMode::RoundRobin(n, None)) if n > 65536)
+    {
+        io.err("split: too many output files requested\n");
+        return 1;
+    }
     let start_val = suffix_start.map_or(0, |(v, _)| v);
     if !explicit_suf_len {
         if let Some((_, raw_len)) = suffix_start {
@@ -10868,7 +10911,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 for k in 1..=n_chunks {
                     let (s, e) = range_for(k);
                     if elide_empty && s == e {
-                        continue;
+                        break;
                     }
                     let mut f = match open_part(&mut cur_name) { Ok(f) => f, Err(c) => return c };
                     if let Err(err) = f.write_all(&data[s..e]) { crate::applets::err_io(io, "split", &cur_name, &err); return 1; }
@@ -10884,6 +10927,7 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                 let mut out_stdout = if pick.is_some() { out_writer(io) } else { None };
                 if pick.is_some() && out_stdout.is_none() { return 1; }
                 for k in 1..=n_chunks {
+                    if pos == total && (elide_empty || pick.is_some()) { break; }
                     let target_end = if k == n_chunks { total } else { (k.saturating_mul(base_sz)).min(total) };
                     let start = pos;
                     while pos < target_end && pos < total {
@@ -14984,7 +15028,12 @@ impl ExpandTabs {
     }
 }
 
-fn parse_expand_tabs(
+fn parse_expand_tabs(spec: &str, stops: &mut Vec<u64>, extend: &mut Option<u64>, increment: &mut Option<u64>, io: &Io) -> bool {
+    parse_tab_stops("expand", spec, stops, extend, increment, io)
+}
+
+fn parse_tab_stops(
+    cmd: &str,
     spec: &str,
     stops: &mut Vec<u64>,
     extend: &mut Option<u64>,
@@ -14997,7 +15046,7 @@ fn parse_expand_tabs(
             continue;
         }
         if extend.is_some() || increment.is_some() {
-            io.err("expand: '/' or '+' specifier only allowed with the last value\n");
+            io.errf(format_args!("{cmd}: '/' or '+' specifier only allowed with the last value\n"));
             return false;
         }
         let (kind, num_s) = if let Some(rest) = tok.strip_prefix('/') {
@@ -15008,15 +15057,15 @@ fn parse_expand_tabs(
             (0u8, tok)
         };
         if num_s.is_empty() || !num_s.bytes().all(|b| b.is_ascii_digit()) {
-            io.errf(format_args!("expand: tab size contains invalid character(s): '{}'\n", tok));
+            io.errf(format_args!("{cmd}: tab size contains invalid character(s): '{}'\n", tok));
             return false;
         }
         let Ok(val) = num_s.parse::<u64>() else {
-            io.errf(format_args!("expand: tab stop is too large '{}'\n", num_s));
+            io.errf(format_args!("{cmd}: tab stop is too large '{}'\n", num_s));
             return false;
         };
         if val == 0 {
-            io.err("expand: tab size cannot be 0\n");
+            io.errf(format_args!("{cmd}: tab size cannot be 0\n"));
             return false;
         }
         match kind {
@@ -15024,7 +15073,7 @@ fn parse_expand_tabs(
             2 => *increment = Some(val),
             _ => {
                 if stops.last().is_some_and(|&prev| val <= prev) {
-                    io.err("expand: tab sizes must be ascending\n");
+                    io.errf(format_args!("{cmd}: tab sizes must be ascending\n"));
                     return false;
                 }
                 stops.push(val);
@@ -15033,10 +15082,123 @@ fn parse_expand_tabs(
         added = true;
     }
     if !added {
-        io.err("expand: tab size cannot be 0\n");
+        io.errf(format_args!("{cmd}: tab size cannot be 0\n"));
         return false;
     }
     true
+}
+
+#[inline(never)]
+pub fn unexpand(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> i32 {
+    let mut tabs = ExpandTabs { stops: Vec::new(), extend: None, increment: None };
+    let (mut all, mut first_only, mut done) = (false, false, false);
+    let mut files = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if done || arg == "-" || !arg.starts_with('-') {
+            files.push(arg);
+            continue;
+        }
+        let mut spec = None;
+        match arg {
+            "--" => done = true,
+            "--all" => all = true,
+            "--first-only" => first_only = true,
+            "--tabs" => spec = Some(iter.next()),
+            _ if arg.starts_with("--tabs=") => spec = Some(Some(&arg[7..])),
+            _ if arg.starts_with("--") => {
+                crate::applets::err_unrec_opt(io, "unexpand", arg);
+                return 1;
+            }
+            _ => {
+                let mut opts = arg[1..].chars();
+                while let Some(c) = opts.next() {
+                    match c {
+                        'a' => all = true,
+                        't' => {
+                            spec = Some(if opts.as_str().is_empty() { iter.next() } else { Some(opts.as_str()) });
+                            break;
+                        }
+                        _ => { crate::applets::err_invalid_opt(io, "unexpand", c); return 1; }
+                    }
+                }
+            }
+        }
+        if let Some(value) = spec {
+            let Some(v) = value else { crate::applets::err_opt_arg(io, "unexpand", arg); return 1 };
+            if !parse_tab_stops("unexpand", v, &mut tabs.stops, &mut tabs.extend, &mut tabs.increment, io) {
+                return 1;
+            }
+            all = true;
+        }
+    }
+    if files.is_empty() { files.push("-"); }
+    let Some(mut out) = out_writer(io) else { return 1 };
+    let mut status = 0;
+    let (mut col, mut pending) = (0u64, 0u64);
+    let (mut leading, mut blank) = (true, false);
+    let finite = tabs.stops.len() > 1 && tabs.extend.is_none() && tabs.increment.is_none();
+    // An isolated space just before a stop stays a space. If another
+    // blank follows, the run crosses that stop and needs its own tab.
+    let mut at_stop = false;
+    let flush_spaces = |out: &mut BufWriter<&File>, n: &mut u64| -> std::io::Result<()> {
+        while *n > 0 {
+            let count = (*n).min(256);
+            out.write_all(&[b' '; 256][..count as usize])?;
+            *n -= count;
+        }
+        Ok(())
+    };
+    for file in files {
+        let Ok(mut input) = open_reader(file, io, cwd, "unexpand") else { status = 1; continue };
+        let mut buf = [0; 8192];
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => { crate::applets::err_io(io, "unexpand", file, &e); status = 1; break; }
+                Ok(n) => n,
+            };
+            let result = (|| -> std::io::Result<()> {
+                for &b in &buf[..n] {
+                    if at_stop && matches!(b, b' ' | b'\t') {
+                        out.write_all(b"\t")?;
+                        pending = 0;
+                    }
+                    at_stop = false;
+                    let convert = (leading || (all && !first_only))
+                        && (!finite || col < *tabs.stops.last().unwrap());
+                    if convert && matches!(b, b' ' | b'\t') {
+                        let gap = tabs.spaces_at(col);
+                        if b == b'\t' || (gap == 1 && blank) {
+                            pending = 0;
+                            out.write_all(b"\t")?;
+                            col = col.saturating_add(gap);
+                        } else {
+                            pending += 1;
+                            at_stop = gap == 1;
+                            col += 1;
+                        }
+                        blank = true;
+                    } else {
+                        flush_spaces(&mut out, &mut pending)?;
+                        out.write_all(&[b])?;
+                        blank = false;
+                        leading = b == b'\n';
+                        match b {
+                            b'\n' => col = 0,
+                            8 => col = col.saturating_sub(1),
+                            _ if c_locale || b & 0xc0 != 0x80 => col += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result { return finish_w(io, "unexpand", Err(e), status); }
+        }
+    }
+    finish_w(io, "unexpand", flush_spaces(&mut out, &mut pending).and_then(|_| out.flush()), status)
 }
 
 fn push_spaces(out: &mut &std::fs::File, obuf: &mut Vec<u8>, mut n: u64) -> std::io::Result<()> {

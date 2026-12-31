@@ -149,9 +149,11 @@ cp -p --attributes-only src dst && cat dst && date -u -r dst +%s
 cp --attributes-only src blank && test ! -s blank && echo empty
 cp -a --no-preserve=mode,ownership,timestamps,context,links,xattr src normal
 test src -ot normal && cat normal
-cp --strip-trailing-slashes --no-preserve=all --preserve=timestamps src/ copy && date -u -r copy +%s
+cp --no-preserve=all --preserve=timestamps src copy && date -u -r copy +%s
+mkdir sdir && printf x >sdir/f && cp -r --strip-trailing-slashes sdir/ dcopy && cat dcopy/f
+cp --strip-trailing-slashes src/ bad 2>err; echo $?; test ! -e bad && cat err
 cp --no-preserve=unknown src bad 2>/dev/null; echo $?"#,
-        b"keep1234567890\nempty\ndata1234567890\n1\n",
+        b"keep1234567890\nempty\ndata1234567890\nx1\ncp: cannot stat 'src/': Not a directory\n1\n",
     );
 }
 

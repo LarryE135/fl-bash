@@ -278,6 +278,20 @@ impl Pattern {
             .collect()
     }
 
+    /// Nullable extglobs may consume nothing before a literal leading dot.
+    /// Ordinary glob stars still cannot expose a dot in this position.
+    pub fn explicit_dot(&self) -> bool {
+        for tok in &self.toks {
+            match tok {
+                P::Lit('.') => return true,
+                P::Ext('?' | '*', _) => continue,
+                P::Ext(..) if Matcher::run(self, std::slice::from_ref(tok), &[]) => continue,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn matches(&self, s: &str) -> bool {
         if !self.has_ext() && s.is_ascii() {
             return self.match_ascii_bytes(s.as_bytes());
@@ -400,7 +414,7 @@ impl Pattern {
 
     pub fn match_chars(&self, s: &[char]) -> bool {
         if self.has_ext() {
-            return rmatch(&self.toks, s, self.nocase, self.c_locale, self.pathname, 0);
+            return Matcher::run(self, &self.toks, s);
         }
         let p = &self.toks;
         let (mut pi, mut si) = (0usize, 0usize);
@@ -543,87 +557,141 @@ fn one(t: &P, c: char, nocase: bool, c_locale: bool) -> bool {
     }
 }
 
-fn any_alt(alts: &[Vec<P>], s: &[char], nocase: bool, c_locale: bool, pathname: bool, depth: usize) -> bool {
-    alts.iter().any(|a| rmatch(a, s, nocase, c_locale, pathname, depth))
+// Linear pattern progress uses a heap stack. Only entering an alternative
+// recurses, so the depth limit is the same syntactic limit as compile_toks.
+enum Step {
+    Visit(usize, usize),
+    Split(usize, usize, usize),
+    Failed(usize, usize),
 }
 
-/// Backtracking matcher used when the pattern has extglob groups.
-fn rmatch(p: &[P], s: &[char], nocase: bool, c_locale: bool, pathname: bool, depth: usize) -> bool {
-    if depth > MAX_EXTGLOB_DEPTH { return false; }
-    let (mut p, mut s) = (p, s);
-    while let Some(t @ (P::Lit(_) | P::Any | P::Class(..))) = p.first() {
-        if s.is_empty() || (pathname && !matches!(t, P::Lit('/')) && s[0] == '/') || !one(t, s[0], nocase, c_locale) {
-            return false;
-        }
-        p = &p[1..];
-        s = &s[1..];
+struct Matcher<'a> {
+    pat: &'a Pattern,
+    // Alternatives can see prefixes with the same start but different ends.
+    failed: rustc_hash::FxHashSet<(usize, usize, usize, usize)>,
+    steps: usize,
+}
+
+impl Matcher<'_> {
+    fn run(pat: &Pattern, p: &[P], s: &[char]) -> bool {
+        let mut m = Matcher { pat, failed: Default::default(), steps: 16_000_000 };
+        m.rmatch(p, s, 0).unwrap_or(false)
     }
-    match p.first() {
-        None => s.is_empty(),
-        Some(P::Star) => {
-            let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
-            (0..=lim).any(|k| rmatch(&p[1..], &s[k..], nocase, c_locale, pathname, depth + 1))
+
+    // Exhaustion propagates past negation. Treating it as a failed alternative
+    // could incorrectly make !(...) succeed.
+    fn any_alt(&mut self, alts: &[Vec<P>], s: &[char], depth: usize) -> Option<bool> {
+        for alt in alts {
+            if self.rmatch(alt, s, depth + 1)? { return Some(true); }
         }
-        Some(P::Ext(kind, alts)) => {
-            let rest = &p[1..];
-            match kind {
-                '@' if rest.is_empty() => any_alt(alts, s, nocase, c_locale, pathname, depth + 1),
-                '@' => (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1)),
-                '?' => {
-                    rmatch(rest, s, nocase, c_locale, pathname, depth + 1)
-                        || (0..=s.len()).any(|k| any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1))
+        Some(false)
+    }
+
+    fn rmatch(&mut self, p: &[P], s: &[char], depth: usize) -> Option<bool> {
+        const MAX_STATES: usize = 512 * 1024;
+        if depth > MAX_EXTGLOB_DEPTH { return None; }
+        let key = |i: usize, j: usize| {
+            (p[i..].as_ptr() as usize, p.len() - i, s[j..].as_ptr() as usize, s.len() - j)
+        };
+        let mut stack = Vec::new();
+        let mut next = Some(Step::Visit(0, 0));
+        while let Some(step) = next.take().or_else(|| stack.pop()) {
+            self.steps = self.steps.checked_sub(1)?;
+            if stack.len() > MAX_STATES || self.failed.len() >= MAX_STATES { return None; }
+            let (mut i, mut j) = match step {
+                Step::Failed(i, j) => {
+                    self.failed.insert(key(i, j));
+                    continue;
                 }
-                '!' => {
-                    let lim = if pathname { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { s.len() };
-                    (0..=lim).any(|k| !any_alt(alts, &s[..k], nocase, c_locale, pathname, depth + 1) && rmatch(rest, &s[k..], nocase, c_locale, pathname, depth + 1))
+                Step::Split(i, j, end) => {
+                    let P::Ext(kind, alts) = &p[i] else { unreachable!() };
+                    if end < s.len() && !(*kind == '!' && self.pat.pathname && s[end] == '/') {
+                        stack.push(Step::Split(i, j, end + 1));
+                    }
+                    if self.any_alt(alts, &s[j..end], depth)? != (*kind == '!') {
+                        if end > j && matches!(kind, '*' | '+') {
+                            stack.push(Step::Visit(i, end));
+                        }
+                        next = Some(Step::Visit(i + 1, end));
+                    }
+                    continue;
                 }
-                _ => {
-                    // Repetition count is independent of pattern nesting. Consume
-                    // fixed-width alternatives iteratively, even for long subjects.
-                    if let Some(width) = alts.first().map(Vec::len).filter(|&n| n > 0) {
-                        if alts.iter().all(|a| a.len() == width && !a.iter().any(|t| matches!(t, P::Star | P::Ext(..)))) {
-                            let mut pos = 0;
-                            loop {
-                                if (pos > 0 || *kind == '*') && rmatch(rest, &s[pos..], nocase, c_locale, pathname, depth + 1) {
-                                    return true;
+                Step::Visit(i, j) => (i, j),
+            };
+            while let Some(t @ (P::Lit(_) | P::Any | P::Class(..))) = p.get(i) {
+                self.steps = self.steps.checked_sub(1)?;
+                if j == s.len() || (self.pat.pathname && !matches!(t, P::Lit('/')) && s[j] == '/')
+                    || !one(t, s[j], self.pat.nocase, self.pat.c_locale)
+                {
+                    break;
+                }
+                i += 1;
+                j += 1;
+            }
+            match p.get(i) {
+                None if j == s.len() => return Some(true),
+                Some(P::Star | P::Ext(..)) => {}
+                _ => continue,
+            }
+            if self.failed.contains(&key(i, j)) { continue; }
+            // Record a failure only after all continuations have failed.
+            stack.push(Step::Failed(i, j));
+            match &p[i] {
+                P::Star => {
+                    if i + 1 == p.len() {
+                        if !self.pat.pathname || !s[j..].contains(&'/') { return Some(true); }
+                        continue;
+                    }
+                    if j < s.len() && !(self.pat.pathname && s[j] == '/') {
+                        stack.push(Step::Visit(i, j + 1));
+                    }
+                    next = Some(Step::Visit(i + 1, j));
+                }
+                P::Ext(kind, alts) => {
+                    if i + 1 == p.len() && matches!(kind, '@' | '!' | '?') {
+                        if *kind == '?' && j == s.len() { return Some(true); }
+                        if *kind == '!' && self.pat.pathname && s[j..].contains(&'/') { continue; }
+                        if self.any_alt(alts, &s[j..], depth)? != (*kind == '!') { return Some(true); }
+                        continue;
+                    }
+                    if matches!(kind, '?' | '*') {
+                        next = Some(Step::Visit(i + 1, j));
+                    }
+                    if *kind == '!' || alts.iter().flatten().any(|t| matches!(t, P::Star | P::Ext(..))) {
+                        stack.push(Step::Split(i, j, j));
+                        continue;
+                    }
+                    // Literal, class and ? alternatives each have a known width.
+                    // Try just those ends, even when the widths differ (a|bc).
+                    if i + 1 == p.len() && matches!(kind, '*' | '+') {
+                        let width = alts[0].len();
+                        if width > 0 && alts.iter().all(|a| a.len() == width) {
+                            let mut matched = *kind == '*' || j < s.len();
+                            for chunk in s[j..].chunks(width) {
+                                if !self.any_alt(alts, chunk, depth)? {
+                                    matched = false;
+                                    break;
                                 }
-                                if pos + width > s.len() || !any_alt(alts, &s[pos..pos + width], nocase, c_locale, pathname, depth + 1) {
-                                    return false;
-                                }
-                                pos += width;
                             }
+                            if matched { return Some(true); }
+                            continue;
                         }
                     }
-                    // All edges consume at least one character. Visit reachable
-                    // offsets in order so overlapping alternatives need no recursion.
-                    let zero = *kind == '*' || any_alt(alts, &[], nocase, c_locale, pathname, depth + 1);
-                    let mut reachable = vec![false; s.len() + 1];
-                    reachable[0] = true;
-                    for pos in 0..=s.len() {
-                        if !reachable[pos] { continue; }
-                        if (pos != 0 || zero) && rmatch(rest, &s[pos..], nocase, c_locale, pathname, depth + 1) {
-                            return true;
-                        }
-                        for alt in alts {
-                            let ends = if alt.iter().any(|t| matches!(t, P::Star | P::Ext(..))) {
-                                pos + 1..=s.len()
-                            } else if !alt.is_empty() && alt.len() <= s.len() - pos {
-                                pos + alt.len()..=pos + alt.len()
-                            } else {
-                                continue;
-                            };
-                            for end in ends {
-                                if !reachable[end] && rmatch(alt, &s[pos..end], nocase, c_locale, pathname, depth + 1) {
-                                    reachable[end] = true;
-                                }
+                    for alt in alts {
+                        if stack.len() > MAX_STATES { return None; }
+                        let end = j + alt.len();
+                        if end <= s.len() && self.rmatch(alt, &s[j..end], depth + 1)? {
+                            if end > j && matches!(kind, '*' | '+') {
+                                stack.push(Step::Visit(i, end));
                             }
+                            stack.push(Step::Visit(i + 1, end));
                         }
                     }
-                    false
                 }
+                _ => unreachable!(),
             }
         }
-        _ => unreachable!(),
+        Some(false)
     }
 }
 

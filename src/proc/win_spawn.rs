@@ -296,13 +296,18 @@ fn create(
     mut suspended: bool,
 ) -> io::Result<Child> {
     let handles: Vec<_> = streams.copies.iter().map(AsRawHandle::as_raw_handle).collect();
-    let job = tree.as_ref().map(|t| t.job.as_raw_handle());
+    // The parent job must precede the per-command job in both admission paths.
+    let outer = super::JOB.load(std::sync::atomic::Ordering::Acquire) as HANDLE;
+    let mut jobs = Vec::with_capacity(2);
+    if !outer.is_null() { jobs.push(outer); }
+    if let Some(t) = &tree { jobs.push(t.job.as_raw_handle()); }
+    let mut short_cwd = None;
     loop {
-        let atomic = job.is_some() && !suspended;
+        let atomic = !jobs.is_empty() && !suspended;
         let mut attrs = Attributes::new(1 + u32::from(atomic))?;
         attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
         if atomic {
-            if let Err(e) = attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, job.as_slice()) {
+            if let Err(e) = attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs) {
                 if !unsupported(&e) {
                     return Err(e);
                 }
@@ -336,12 +341,20 @@ fn create(
                 1,
                 flags,
                 launch.env.as_ptr().cast(),
-                launch.cwd.as_ref().map_or(null(), |d| d.as_ptr()),
+                short_cwd.as_ref().or(launch.cwd.as_ref()).map_or(null(), |d| d.as_ptr()),
                 std::ptr::addr_of!(si).cast(),
                 &mut pi,
             )
         });
         if let Err(e) = result {
+            // Older Windows configurations may reject an extended cwd.
+            if short_cwd.is_none() {
+                short_cwd = launch.cwd.as_deref().filter(|d| d.len() > 248)
+                    .and_then(command::short_cwd);
+                if short_cwd.is_some() {
+                    continue;
+                }
+            }
             if atomic && unsupported(&e) {
                 suspended = true;
                 continue;
@@ -353,8 +366,9 @@ fn create(
         let _thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread) };
         if suspended {
             // Older Windows: no user code may run until assignment succeeds.
-            let job = job.expect("suspended launch requires a job");
-            let admission = check(unsafe { AssignProcessToJobObject(job, pi.hProcess) }).and_then(
+            let admission = jobs.iter().try_for_each(|&job| {
+                check(unsafe { AssignProcessToJobObject(job, pi.hProcess) })
+            }).and_then(
                 |()| match unsafe { ResumeThread(pi.hThread) } {
                     1 => Ok(()),
                     u32::MAX => Err(io::Error::last_os_error()),

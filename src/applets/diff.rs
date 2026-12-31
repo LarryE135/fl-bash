@@ -14,7 +14,21 @@ fn input_fd(p: &str) -> Option<usize> {
     if p == "-" { Some(0) } else { crate::shell::dev_std_fd(p) }
 }
 
-fn diff_bre(pat: &str, c_locale: bool) -> String {
+enum DiffRegex {
+    Regular(regex::bytes::Regex),
+    Backref(Box<super::sed::BackrefRegex>),
+}
+
+impl DiffRegex {
+    fn is_match(&self, text: &[u8]) -> bool {
+        match self {
+            Self::Regular(re) => re.is_match(text),
+            Self::Backref(re) => re.find_span_at(text, 0, false, false).ok().flatten().is_some(),
+        }
+    }
+}
+
+fn diff_bre(pat: &str, c_locale: bool) -> Result<DiffRegex, String> {
     let mut chars = pat.chars();
     let mut out = String::with_capacity(pat.len());
     while let Some(c) = chars.next() {
@@ -27,7 +41,13 @@ fn diff_bre(pat: &str, c_locale: bool) -> String {
         }
         out.push(c);
     }
-    super::grep::ere_to_rust_locale(&super::grep::bre_to_ere(&out), c_locale)
+    let ere = super::grep::checked_bre_to_ere(&out)?;
+    if super::sed::has_backref(&ere) {
+        return super::sed::BackrefRegex::compile_ere(&ere, false, c_locale, false)
+            .map(|re| DiffRegex::Backref(Box::new(re)));
+    }
+    regex::bytes::RegexBuilder::new(&super::grep::ere_to_rust_locale(&ere, c_locale))
+        .unicode(!c_locale).build().map(DiffRegex::Regular).map_err(|e| e.to_string())
 }
 
 #[inline(never)]
@@ -46,13 +66,32 @@ enum DiffStyle {
     Unified(usize),
     Context(usize),
     Ed,
+    Rcs,
     SideBySide,
+    Formatted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Spaces { Exact, ExpandTabs, TrimTrailing }
 
+#[derive(Default)]
+struct Formats {
+    ifdef: Option<String>,
+    old: Option<String>,
+    new: Option<String>,
+    unchanged: Option<String>,
+    changed: Option<String>,
+}
+
 struct Opts {
+    formats: Formats,
+    minimal: bool,
+    horizon: usize,
+    tabsize: usize,
+    expand_tabs: bool,
+    initial_tab: bool,
+    color: bool,
+    tz: Option<String>,
     c_locale: bool,
     style: DiffStyle,
     brief: bool,
@@ -64,7 +103,7 @@ struct Opts {
     text: bool,
     strip_trailing_cr: bool,
     show_c_func: bool,
-    show_func_re: Option<regex::bytes::Regex>,
+    show_func_re: Option<DiffRegex>,
     suppress_common: bool,
     left_column: bool,
     width: usize,
@@ -77,12 +116,21 @@ struct Opts {
     ignore_all_ws: bool,
     ignore_case: bool,
     ignore_blank: bool,
-    ignore_re: Vec<regex::bytes::Regex>,
+    ignore_re: Vec<DiffRegex>,
 }
 
 #[inline(never)]
 pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
+    let mut relative_to = None;
     let mut o = Opts {
+        formats: Formats::default(),
+        minimal: false,
+        horizon: 0,
+        tabsize: 8,
+        expand_tabs: false,
+        initial_tab: false,
+        color: false,
+        tz: std::env::var("TZ").ok(),
         c_locale,
         style: DiffStyle::Normal,
         brief: false,
@@ -118,7 +166,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         max_ctx = Some(m);
         m
     };
-    let mut style_kind: Option<u8> = None; // 0=normal, 1=unified, 2=context, 3=ed, 4=side-by-side
+    let mut style_kind: Option<u8> = None; // 0=normal, 1=unified, 2=context, 3=ed, 4=side-by-side, 5=formatted, 6=RCS
     let mut set_style = |kind: u8| -> bool {
         if let Some(prev) = style_kind {
             if prev != kind {
@@ -136,7 +184,68 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
             files.extend(args[i + 1..].iter().cloned());
             break;
         }
-        if let Some(l) = a.strip_prefix("--label=") {
+        let (key, attached) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(key, "--from-file" | "--to-file" | "--tabsize" | "--horizon-lines" | "--ifdef"
+            | "--new-line-format" | "--old-line-format" | "--unchanged-line-format" | "--changed-group-format") {
+            o.raw_opts.push(a.clone());
+            let value = if let Some(v) = attached { v } else {
+                i += 1;
+                let Some(v) = args.get(i) else { super::err_opt_arg(io, "diff", key); return 2 };
+                o.raw_opts.push(v.clone());
+                v.as_str()
+            };
+            match key {
+                "--from-file" | "--to-file" => {
+                    if relative_to.is_some() {
+                        io.err("diff: conflicting --from-file and --to-file options\n");
+                        return 2;
+                    }
+                    relative_to = Some((key == "--from-file", value));
+                }
+                "--tabsize" | "--horizon-lines" => {
+                    let tab = key == "--tabsize";
+                    let Ok(n) = value.parse::<usize>() else {
+                        io.errf(format_args!("diff: invalid {} '{}'\n", key, value));
+                        return 2;
+                    };
+                    if tab && !VALID_WIDTH.contains(&n) {
+                        io.errf(format_args!("diff: invalid tab size '{}'\n", value));
+                        return 2;
+                    }
+                    if tab { o.tabsize = n; } else { o.horizon = n; }
+                }
+                _ => {
+                    if !set_style(5) { io.err("diff: conflicting output style options\n"); return 2; }
+                    o.style = DiffStyle::Formatted;
+                    let slot = match key {
+                        "--ifdef" => &mut o.formats.ifdef,
+                        "--new-line-format" => &mut o.formats.new,
+                        "--old-line-format" => &mut o.formats.old,
+                        "--unchanged-line-format" => &mut o.formats.unchanged,
+                        _ => &mut o.formats.changed,
+                    };
+                    *slot = Some(value.to_string());
+                }
+            }
+        } else if key == "--color" {
+            o.color = match attached.unwrap_or("always") {
+                "always" => true,
+                "never" => false,
+                "auto" => {
+                    use std::io::IsTerminal;
+                    io.fds[1].as_deref().is_some_and(|f| f.is_terminal())
+                }
+                _ => { io.err("diff: invalid argument for '--color'\n"); return 2; }
+            };
+            o.raw_opts.push(a.clone());
+        } else if matches!(a.as_str(), "--minimal" | "--expand-tabs" | "--initial-tab") {
+            match a.as_str() {
+                "--minimal" => o.minimal = true,
+                "--expand-tabs" => o.expand_tabs = true,
+                _ => o.initial_tab = true,
+            }
+            o.raw_opts.push(a.clone());
+        } else if let Some(l) = a.strip_prefix("--label=") {
             o.labels.push(l.to_string());
             o.raw_opts.push(a.clone());
         } else if a == "--label" || a == "-L" {
@@ -148,6 +257,13 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
             o.labels.push(v.clone());
             o.raw_opts.push(a.clone());
             o.raw_opts.push(v.clone());
+        } else if a == "--speed-large-files" {
+            // The linear-space matcher already uses a large-input heuristic.
+            o.raw_opts.push(a.clone());
+        } else if a == "--rcs" {
+            if !set_style(6) { io.err("diff: conflicting output style options\n"); return 2; }
+            o.style = DiffStyle::Rcs;
+            o.raw_opts.push(a.clone());
         } else if a == "--normal" {
             if !set_style(0) {
                 io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
@@ -493,12 +609,19 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                     'a' => o.text = true,
                     'w' => o.ignore_all_ws = true,
                     'b' => o.ignore_ws_amount = true,
+                    'n' => {
+                        if !set_style(6) { io.err("diff: conflicting output style options\n"); return 2; }
+                        o.style = DiffStyle::Rcs;
+                    }
+                    'd' => o.minimal = true,
+                    't' => o.expand_tabs = true,
+                    'T' => o.initial_tab = true,
                     'i' => o.ignore_case = true,
                     'B' => o.ignore_blank = true,
                     'E' => o.spaces = o.spaces.max(Spaces::ExpandTabs),
                     'Z' => o.spaces = o.spaces.max(Spaces::TrimTrailing),
                     'p' => { implied_context = true; o.show_c_func = true; show_func_pat = None; }
-                    'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'X' | 'S' => {
+                    'D' | 'U' | 'C' | 'L' | 'I' | 'F' | 'W' | 'x' | 'X' | 'S' => {
                         o.raw_opts.push(a.clone());
                         pushed_raw = true;
                         let val: String = if k + 1 < bs.len() {
@@ -537,6 +660,11 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                                 Ok(v) if VALID_WIDTH.contains(&v) => o.width = v,
                                 _ => { io.errf(format_args!("diff: invalid width '{}'\n", val)); return 2; }
                             },
+                            'D' => {
+                                if !set_style(5) { io.err("diff: conflicting output style options\n"); return 2; }
+                                o.style = DiffStyle::Formatted;
+                                o.formats.ifdef = Some(val);
+                            }
                             'L' => o.labels.push(val),
                             'I' => ignore_re_pats.push(val),
                             'F' => { o.show_c_func = false; show_func_pat = Some(val); }
@@ -567,8 +695,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     }
     if implied_context && style_kind.is_none() { o.style = DiffStyle::Context(3); }
     for pat in &ignore_re_pats {
-        let rust_pat = diff_bre(pat, c_locale);
-        match regex::bytes::RegexBuilder::new(&rust_pat).build() {
+        match diff_bre(pat, c_locale) {
             Ok(re) => o.ignore_re.push(re),
             Err(e) => {
                 io.errf(format_args!("diff: invalid regular expression '{}': {}\n", pat, e));
@@ -577,8 +704,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         }
     }
     if let Some(ref pat) = show_func_pat {
-        let rust_pat = diff_bre(pat, c_locale);
-        match regex::bytes::RegexBuilder::new(&rust_pat).build() {
+        match diff_bre(pat, c_locale) {
             Ok(re) => o.show_func_re = Some(re),
             Err(e) => {
                 io.errf(format_args!("diff: invalid regular expression '{}': {}\n", pat, e));
@@ -590,12 +716,19 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         io.err("diff: too many file label options\n");
         return 2;
     }
-    if files.len() != 2 {
+    if files.is_empty() || (relative_to.is_none() && files.len() != 2) {
         io.err(if files.len() < 2 { "diff: missing operand\n" } else { "diff: extra operand\n" });
         return 2;
     }
     let mut out: Vec<u8> = Vec::new();
-    let st = diff_paths(&files[0], &files[1], &o, io, &cwd, &mut out, true);
+    let st = if let Some((from, base)) = relative_to {
+        files.iter().map(|path| {
+            let (a, b) = if from { (base, path.as_str()) } else { (path.as_str(), base) };
+            diff_paths(a, b, &o, io, &cwd, &mut out, true)
+        }).max().unwrap_or(0)
+    } else {
+        diff_paths(&files[0], &files[1], &o, io, &cwd, &mut out, true)
+    };
     if !out.is_empty() {
         let result = io.fds[1].as_deref().ok_or(std::io::ErrorKind::NotConnected.into())
             .and_then(|mut f| f.write_all(&out).and_then(|_| f.flush()));
@@ -696,7 +829,7 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
         }
     }
     let same_fd = input_fd(&a).is_some() && input_fd(&a) == input_fd(&b);
-    if same_fd && (o.brief || !matches!(o.style, DiffStyle::SideBySide)) {
+    if same_fd && (o.brief || !matches!(o.style, DiffStyle::SideBySide | DiffStyle::Formatted)) {
         if o.report_identical {
             report(out, o, &a, &b, true, false);
         }
@@ -1105,7 +1238,7 @@ fn diff_data(
             }
         }
     }
-    if ta == tb && (is_bin || !matches!(o.style, DiffStyle::SideBySide)) {
+    if ta == tb && (is_bin || !matches!(o.style, DiffStyle::SideBySide | DiffStyle::Formatted)) {
         if o.report_identical {
             report(out, o, a, b, true, false);
         }
@@ -1140,16 +1273,19 @@ fn diff_data(
         report(out, o, a, b, false, false);
         return 1;
     }
-    let script = myers_linear(&ids_a, &ids_b, unique_cnt);
+    let script = myers_linear(&ids_a, &ids_b, unique_cnt, o.minimal, o.horizon);
     let ignored = compute_ignored_hunks(&script, &la, &lb, o);
     let has_diff = script.iter().enumerate().any(|(idx, e)| !matches!(e, Edit::Eq(..)) && !ignored[idx]);
     if !top && !o.brief && (has_diff || (matches!(o.style, DiffStyle::SideBySide) && !o.suppress_common)) {
         out.extend_from_slice(b"diff");
         for opt in &o.raw_opts {
             out.push(b' ');
-            out.extend_from_slice(opt.as_bytes());
+            out.extend_from_slice(&crate::shell::decode_raw_bytes(&quote_option(opt)));
         }
-        path_line(out, &format!(" {} {}", label_a, label_b));
+        path_line(out, &format!(" {} {}", quote_filename(label_a), quote_filename(label_b)));
+    }
+    if matches!(o.style, DiffStyle::Formatted) && !o.brief {
+        formatted(&script, &ignored, &la, &lb, o, out);
     }
     if !has_diff {
         if matches!(o.style, DiffStyle::SideBySide) && !o.brief && !o.suppress_common {
@@ -1166,21 +1302,23 @@ fn diff_data(
     }
     match o.style {
         DiffStyle::Unified(ctx) => {
-            write_u_header(out, b"--- ", o.labels.first().map(|s| s.as_str()), a, a_missing, cwd);
-            write_u_header(out, b"+++ ", o.labels.get(1).map(|s| s.as_str()), b, b_missing, cwd);
-            unified(&script, &ignored, &la, &lb, ctx, o.show_c_func, o.show_func_re.as_ref(), out);
+            write_u_header(out, b"--- ", o.labels.first().map(|s| s.as_str()), a, a_missing, cwd, o);
+            write_u_header(out, b"+++ ", o.labels.get(1).map(|s| s.as_str()), b, b_missing, cwd, o);
+            unified(&script, &ignored, &la, &lb, ctx, o, out);
         }
         DiffStyle::Context(ctx) => {
-            write_u_header(out, b"*** ", o.labels.first().map(|s| s.as_str()), a, a_missing, cwd);
-            write_u_header(out, b"--- ", o.labels.get(1).map(|s| s.as_str()), b, b_missing, cwd);
-            context_diff(&script, &ignored, &la, &lb, ctx, o.show_c_func, o.show_func_re.as_ref(), out);
+            write_u_header(out, b"*** ", o.labels.first().map(|s| s.as_str()), a, a_missing, cwd, o);
+            write_u_header(out, b"--- ", o.labels.get(1).map(|s| s.as_str()), b, b_missing, cwd, o);
+            context_diff(&script, &ignored, &la, &lb, ctx, o, out);
         }
+        DiffStyle::Formatted => {}
+        DiffStyle::Rcs => formatted(&script, &ignored, &la, &lb, o, out),
         DiffStyle::Ed => ed_diff(&script, &ignored, &lb, out),
         DiffStyle::SideBySide => {
             status = status.max(side_by_side(&script, &ignored, &la, &lb, o, out, err));
         }
         DiffStyle::Normal => {
-            normal(&script, &ignored, &la, &lb, out);
+            normal(&script, &ignored, &la, &lb, o, out);
         }
     }
     status.max(1)
@@ -1288,28 +1426,62 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
 }
 
 #[inline(never)]
-fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, missing: bool, cwd: &Path) {
+fn quote_option(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+,-./:=@%".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn quote_filename(s: &str) -> String {
+    if !s.bytes().any(|b| b <= b' ' || matches!(b, b'"' | b'\\' | 127)) && !crate::shell::has_raw_tunnel(s) {
+        return s.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for chunk in crate::shell::decode_raw_bytes(s).utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\t' => quoted.push_str("\\t"),
+                '\\' | '"' => { quoted.push('\\'); quoted.push(ch); }
+                c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u8)),
+                _ => quoted.push(ch),
+            }
+        }
+        for byte in chunk.invalid() { quoted.push_str(&format!("\\{:03o}", byte)); }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, missing: bool, cwd: &Path, o: &Opts) {
+    if o.color { out.extend_from_slice(b"\x1b[1m"); }
     out.extend_from_slice(pfx);
     if let Some(lbl) = label {
         out.extend_from_slice(&crate::shell::decode_raw_bytes(lbl));
-        out.push(b'\n');
-        return;
-    }
-    out.extend_from_slice(&crate::shell::decode_raw_bytes(p));
-    if missing {
-        out.extend_from_slice(b"\t1970-01-01 00:00:00.000000000 +0000\n");
-        return;
-    }
-    let t = if input_fd(p).is_some() {
-        std::time::SystemTime::now()
     } else {
-        std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now())
-    };
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs() as i64;
-    let (y, mo, da) = crate::applets::sys_ops::civil_from_days(secs.div_euclid(86400));
-    let r = secs.rem_euclid(86400);
-    let _ = writeln!(out, "\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000", y, mo, da, r / 3600, r % 3600 / 60, r % 60, d.subsec_nanos());
+        out.extend_from_slice(quote_filename(p).as_bytes());
+        let t = if missing {
+            std::time::UNIX_EPOCH
+        } else if input_fd(p).is_some() {
+            std::time::SystemTime::now()
+        } else {
+            std::fs::metadata(crate::path::resolve(cwd, p)).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now())
+        };
+        let (secs, ns) = match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64) - i64::from(d.subsec_nanos() != 0), (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000)
+            }
+        };
+        let (off, zone, _) = super::sys_ops::resolve_tz_at(o.tz.as_deref(), false, secs);
+        let fmt = if matches!(o.style, DiffStyle::Context(_)) { "%a %b %e %T %Y" } else { "%F %T.%N %z" };
+        let _ = write!(out, "\t{}", super::sys_ops::format_date(fmt, secs, ns, off, &zone));
+    }
+    end_line(out, o.color);
 }
 
 #[inline(never)]
@@ -1681,19 +1853,7 @@ fn normalize_into(text: &[u8], o: &Opts, dst: &mut Vec<u8>) {
             }
         }
         if o.spaces == Spaces::ExpandTabs {
-            let mut col = 0usize;
-            for &b in &text[..end] {
-                if b == b'\t' {
-                    let sp = 8 - (col % 8);
-                    for _ in 0..sp {
-                        dst.push(b' ');
-                    }
-                    col += sp;
-                } else {
-                    dst.push(b);
-                    col += 1;
-                }
-            }
+            expand_tabs(dst, &text[..end], o.tabsize);
         } else {
             dst.extend_from_slice(&text[..end]);
         }
@@ -1899,6 +2059,7 @@ fn find_middle_snake(
     b: &[u32],
     vf: &mut [isize],
     vb: &mut [isize],
+    minimal: bool,
 ) -> (usize, usize, usize, usize, usize, usize, usize) {
     let n = a.len() as isize;
     let m = b.len() as isize;
@@ -2003,7 +2164,7 @@ fn find_middle_snake(
             kb += 2;
         }
 
-        if d >= too_expensive && d < max_d {
+        if !minimal && d >= too_expensive && d < max_d {
             // Heuristic cutoff: split at the furthest-progress frontier point (maximizing x + y).
             let mut best_f_sum = -1isize;
             let mut best_fx = 0isize;
@@ -2058,6 +2219,7 @@ fn lcs_rec(
     mut b_off: usize,
     vf: &mut [isize],
     vb: &mut [isize],
+    minimal: bool,
     matches: &mut Vec<(usize, usize)>,
 ) {
     // Iterative tail loop on the right subproblem keeps recursion depth bounded even on huge cuts.
@@ -2091,9 +2253,9 @@ fn lcs_rec(
         }
         let a_mid = &a[..an];
         let b_mid = &b[..bn];
-        let (la, lb, sx, sy, slen, ra, rb) = find_middle_snake(a_mid, b_mid, vf, vb);
+        let (la, lb, sx, sy, slen, ra, rb) = find_middle_snake(a_mid, b_mid, vf, vb, minimal);
         if la > 0 && lb > 0 {
-            lcs_rec(&a_mid[..la], &b_mid[..lb], a_off, b_off, vf, vb, matches);
+            lcs_rec(&a_mid[..la], &b_mid[..lb], a_off, b_off, vf, vb, minimal, matches);
         }
         for t in 0..slen {
             matches.push((a_off + sx + t, b_off + sy + t));
@@ -2116,7 +2278,7 @@ fn lcs_rec(
 
 /// Exact linear-space diff using prefix/suffix trim, missing-line elimination, and Myers §4b.
 #[inline(never)]
-fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize) -> Vec<Edit> {
+fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize, minimal: bool, horizon: usize) -> Vec<Edit> {
     let mut pre = 0usize;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
         pre += 1;
@@ -2125,6 +2287,8 @@ fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize) -> Vec<Edit> {
     while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
         suf += 1;
     }
+    pre = pre.saturating_sub(horizon);
+    suf = suf.saturating_sub(horizon);
     let a2 = &a[pre..a.len() - suf];
     let b2 = &b[pre..b.len() - suf];
 
@@ -2176,7 +2340,7 @@ fn myers_linear(a: &[u32], b: &[u32], unique_cnt: usize) -> Vec<Edit> {
             let vlen = 2 * max_d + 3;
             let mut vf = vec![0isize; vlen];
             let mut vb = vec![0isize; vlen];
-            lcs_rec(fa_mid, fb_mid, fpre, fpre, &mut vf, &mut vb, &mut matches);
+            lcs_rec(fa_mid, fb_mid, fpre, fpre, &mut vf, &mut vb, minimal, &mut matches);
         }
         let a_s0 = fa_ids.len() - fsuf;
         let b_s0 = fb_ids.len() - fsuf;
@@ -2307,12 +2471,179 @@ fn shift_boundaries(changed: &mut [bool], seq: &[u32], other: &[bool]) {
     }
 }
 
-fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(l.text);
+fn expand_tabs(out: &mut Vec<u8>, text: &[u8], size: usize) {
+    let mut col = 0usize;
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\t' => {
+                    let spaces = size - col % size;
+                    out.resize(out.len() + spaces, b' ');
+                    col += spaces;
+                }
+                _ => {
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    col = match c {
+                        '\r' => 0,
+                        '\x08' => col.saturating_sub(1),
+                        _ => col + super::text::char_display_width(c) as usize,
+                    };
+                }
+            }
+        }
+        out.extend_from_slice(chunk.invalid());
+        col += chunk.invalid().len();
+    }
+}
+
+fn emit_text(out: &mut Vec<u8>, text: &[u8], o: &Opts) {
+    if o.expand_tabs && text.contains(&b'\t') { expand_tabs(out, text, o.tabsize); }
+    else { out.extend_from_slice(text); }
+}
+
+fn end_line(out: &mut Vec<u8>, color: bool) {
+    if color { out.extend_from_slice(b"\x1b[0m"); }
     out.push(b'\n');
-    if l.no_nl {
-        out.extend_from_slice(b"\\ No newline at end of file\n");
+}
+
+fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>, o: &Opts, color: u8) {
+    if o.color && color != 0 { let _ = write!(out, "\x1b[{color}m"); }
+    if o.initial_tab {
+        if prefix != b" " { out.push(prefix[0]); }
+        out.push(b'\t');
+    } else {
+        out.extend_from_slice(prefix);
+    }
+    emit_text(out, l.text, o);
+    end_line(out, o.color && color != 0);
+    if l.no_nl { out.extend_from_slice(b"\\ No newline at end of file\n"); }
+}
+
+// GNU line and group formats share literal bytes, character escapes and numeric
+// fields. The caller supplies the line- or group-specific substitutions.
+fn render_format(out: &mut Vec<u8>, fmt: &str, mut field: impl FnMut(&mut Vec<u8>, u8, bool) -> Option<usize>) {
+    let raw = crate::shell::decode_raw_bytes(fmt);
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'%' || i + 1 == raw.len() {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        if raw[i] == b'%' { out.push(b'%'); i += 1; continue; }
+        if raw[i..].starts_with(b"c'") {
+            if let Some(len) = raw[i+2..].iter().position(|&b| b == b'\'') {
+                let data = &raw[i+2..i+2+len];
+                let value = match data {
+                    [b'\\', oct @ ..] => std::str::from_utf8(oct).ok().and_then(|s| u8::from_str_radix(s, 8).ok()),
+                    [b] => Some(*b),
+                    _ => None,
+                };
+                if let Some(b) = value { out.push(b); i += len + 3; continue; }
+            }
+        }
+        let zero = raw[i] == b'0';
+        let mut width = 0;
+        while i < raw.len() && raw[i].is_ascii_digit() {
+            width = (width * 10 + (raw[i] - b'0') as usize).min(1_048_576);
+            i += 1;
+        }
+        let numeric = raw.get(i).is_some_and(|b| b"doxX".contains(b));
+        let kind = raw.get(i).copied();
+        if numeric { i += 1; }
+        if let Some(&key) = raw.get(i) {
+            if let Some(value) = field(out, key, numeric) {
+                if numeric {
+                    let digits = match kind {
+                        Some(b'o') => format!("{value:o}"),
+                        Some(b'x') => format!("{value:x}"),
+                        Some(b'X') => format!("{value:X}"),
+                        _ => value.to_string(),
+                    };
+                    out.resize(out.len() + width.saturating_sub(digits.len()), if zero { b'0' } else { b' ' });
+                    out.extend_from_slice(digits.as_bytes());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        out.extend_from_slice(&raw[start..i]);
+    }
+}
+
+fn format_lines(out: &mut Vec<u8>, lines: &[Line<'_>], first: usize, fmt: Option<&str>, o: &Opts) {
+    for (index, line) in lines.iter().enumerate() {
+        let emit = |out: &mut Vec<u8>, newline: bool| {
+            emit_text(out, line.text, o);
+            if newline && !line.no_nl { out.push(b'\n'); }
+        };
+        if let Some(fmt) = fmt {
+            render_format(out, fmt, |out, key, numeric| match (numeric, key) {
+                (true, b'n') => Some(first + index + 1),
+                (false, b'L' | b'l') => { emit(out, key == b'L'); Some(0) }
+                _ => None,
+            });
+        } else { emit(out, true); }
+    }
+}
+
+fn formatted(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], o: &Opts, out: &mut Vec<u8>) {
+    let f = &o.formats;
+    let common = |i: usize| ignored[i] || matches!(script[i], Edit::Eq(..));
+    let (mut i, mut x, mut y) = (0, 0, 0);
+    while i < script.len() {
+        let unchanged = common(i);
+        let (left, right) = (x, y);
+        while i < script.len() && common(i) == unchanged {
+            match script[i] {
+                Edit::Eq(..) => { x += 1; y += 1; }
+                Edit::Del(_) => x += 1,
+                Edit::Ins(_) => y += 1,
+            }
+            i += 1;
+        }
+        let old = |out: &mut Vec<u8>| format_lines(out, &a[left..x], left, f.old.as_deref(), o);
+        let new = |out: &mut Vec<u8>| format_lines(out, &b[right..y], right, f.new.as_deref(), o);
+        if matches!(o.style, DiffStyle::Rcs) {
+            // Both commands use original-file line numbers, including
+            // the insertion following the last deleted line of a change.
+            if unchanged { continue; }
+            if x > left { let _ = writeln!(out, "d{} {}", left + 1, x - left); }
+            if y > right {
+                let _ = writeln!(out, "a{x} {}", y - right);
+                new(out);
+            }
+        } else if unchanged {
+            format_lines(out, &a[left..x], left, f.unchanged.as_deref(), o);
+        } else if let Some(name) = &f.ifdef {
+            if x > left {
+                let _ = writeln!(out, "#ifndef {name}");
+                old(out);
+                if y > right { let _ = writeln!(out, "#else /* {name} */"); }
+            } else { let _ = writeln!(out, "#ifdef {name}"); }
+            new(out);
+            let neg = if y == right { "! " } else { "" };
+            let _ = writeln!(out, "#endif /* {neg}{name} */");
+        } else if let Some(fmt) = &f.changed {
+            render_format(out, fmt, |out, key, numeric| {
+                if numeric {
+                    let (start, end) = if key.is_ascii_uppercase() { (right, y) } else { (left, x) };
+                    return match key.to_ascii_lowercase() {
+                        b'e' => Some(start), b'f' => Some(start + 1), b'l' => Some(end),
+                        b'm' => Some(end + 1), b'n' => Some(end - start), _ => None,
+                    };
+                }
+                match key {
+                    b'<' => old(out), b'>' => new(out), b'=' => {}, _ => return None,
+                }
+                Some(0)
+            });
+        } else {
+            old(out);
+            new(out);
+        }
     }
 }
 
@@ -2331,7 +2662,7 @@ fn find_c_func<'a>(a: &'a [Line<'a>], before: usize) -> Option<&'a [u8]> {
     None
 }
 
-fn find_func_line<'a>(a: &'a [Line<'a>], before: usize, show_c_func: bool, re: Option<&regex::bytes::Regex>) -> Option<&'a [u8]> {
+fn find_func_line<'a>(a: &'a [Line<'a>], before: usize, show_c_func: bool, re: Option<&DiffRegex>) -> Option<&'a [u8]> {
     if let Some(rx) = re {
         let mut k = before;
         while k > 0 {
@@ -2379,7 +2710,8 @@ fn context_hunks(script: &[Edit], ignored: &[bool], ctx: usize) -> Vec<(usize, u
 }
 
 #[inline(never)]
-fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, show_c_func: bool, func_re: Option<&regex::bytes::Regex>, out: &mut Vec<u8>) {
+fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, o: &Opts, out: &mut Vec<u8>) {
+    let (show_c_func, func_re) = (o.show_c_func, o.show_func_re.as_ref());
     let (mut scan_idx, mut scan_a, mut scan_b) = (0usize, 0usize, 0usize);
     for (start, end) in context_hunks(script, ignored, ctx) {
         while scan_idx < start {
@@ -2421,6 +2753,7 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ct
             Some(y) => y + 1,
             None => scan_b,
         };
+        if o.color { out.extend_from_slice(b"\x1b[36m"); }
         out.extend_from_slice(b"@@ -");
         if ac == 1 { let _ = write!(out, "{}", a_start); } else { let _ = write!(out, "{},{}", a_start, ac); }
         out.extend_from_slice(b" +");
@@ -2433,19 +2766,20 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ct
                 out.extend_from_slice(hdr);
             }
         }
-        out.push(b'\n');
+        end_line(out, o.color);
         for e in hunk {
             match *e {
-                Edit::Eq(x, _) => push_line(out, b" ", &a[x]),
-                Edit::Del(x) => push_line(out, b"-", &a[x]),
-                Edit::Ins(y) => push_line(out, b"+", &b[y]),
+                Edit::Eq(x, _) => push_line(out, b" ", &a[x], o, 0),
+                Edit::Del(x) => push_line(out, b"-", &a[x], o, 31),
+                Edit::Ins(y) => push_line(out, b"+", &b[y], o, 32),
             }
         }
     }
 }
 
 #[inline(never)]
-fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, show_c_func: bool, func_re: Option<&regex::bytes::Regex>, out: &mut Vec<u8>) {
+fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ctx: usize, o: &Opts, out: &mut Vec<u8>) {
+    let (show_c_func, func_re) = (o.show_c_func, o.show_func_re.as_ref());
     let (mut scan_idx, mut scan_a, mut scan_b) = (0usize, 0usize, 0usize);
     for (start, end) in context_hunks(script, ignored, ctx) {
         while scan_idx < start {
@@ -2517,35 +2851,40 @@ fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
                 out.extend_from_slice(hdr);
             }
         }
-        out.extend_from_slice(b"\n*** ");
+        out.push(b'\n');
+        if o.color { out.extend_from_slice(b"\x1b[36m"); }
+        out.extend_from_slice(b"*** ");
         if ac <= 1 {
             let _ = write!(out, "{}", a_start);
         } else {
             let _ = write!(out, "{},{}", a_start, a_start + ac - 1);
         }
-        out.extend_from_slice(b" ****\n");
+        out.extend_from_slice(b" ****");
+        end_line(out, o.color);
         if has_del {
             for (pfx, x) in &a_lines {
-                push_line(out, pfx, &a[*x]);
+                push_line(out, pfx, &a[*x], o, 31);
             }
         }
+        if o.color { out.extend_from_slice(b"\x1b[36m"); }
         out.extend_from_slice(b"--- ");
         if bc <= 1 {
             let _ = write!(out, "{}", b_start);
         } else {
             let _ = write!(out, "{},{}", b_start, b_start + bc - 1);
         }
-        out.extend_from_slice(b" ----\n");
+        out.extend_from_slice(b" ----");
+        end_line(out, o.color);
         if has_ins {
             for (pfx, y) in &b_lines {
-                push_line(out, pfx, &b[*y]);
+                push_line(out, pfx, &b[*y], o, 32);
             }
         }
     }
 }
 
 #[inline(never)]
-fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out: &mut Vec<u8>) {
+fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], o: &Opts, out: &mut Vec<u8>) {
     let mut i = 0;
     let (mut na, mut nb) = (0usize, 0usize); // lines consumed so far
     while i < script.len() {
@@ -2575,6 +2914,7 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out
                     nb += ins.len();
                     continue;
                 }
+                if o.color { out.extend_from_slice(b"\x1b[36m"); }
                 let wr = |out: &mut Vec<u8>, s: usize, c: usize| {
                     if c <= 1 { let _ = write!(out, "{}", s); } else { let _ = write!(out, "{},{}", s, s + c - 1); }
                 };
@@ -2589,15 +2929,15 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], out
                     let _ = write!(out, "{}a", na);
                     wr(out, nb + 1, ins.len());
                 }
-                out.push(b'\n');
+                end_line(out, o.color);
                 for &x in &dels {
-                    push_line(out, b"< ", &a[x]);
+                    push_line(out, b"< ", &a[x], o, 31);
                 }
                 if !dels.is_empty() && !ins.is_empty() {
                     out.extend_from_slice(b"---\n");
                 }
                 for &y in &ins {
-                    push_line(out, b"> ", &b[y]);
+                    push_line(out, b"> ", &b[y], o, 32);
                 }
                 na += dels.len();
                 nb += ins.len();
@@ -2686,11 +3026,9 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         let _ = writeln!(err, "diff: invalid width '{}'", width);
         return 2;
     }
-    // Exact GNU diffutils column layout (tabsize = 8, expand_tabs = false).
-    const T: usize = 8;
-    const TABS32: [u8; 32] = [b'\t'; 32];
-    const SPACES8: [u8; 8] = [b' '; 8];
-    let col2 = ((width.saturating_add(T + 3) / 2) / T * T).min(width);
+    let tab = o.tabsize;
+    let step = if o.expand_tabs { 1 } else { tab };
+    let col2 = ((width.saturating_add(step + 3) / 2) / step * step).min(width);
     let col2 = if col2 == 0 { width } else { col2 };
     let half = (width - col2).min(col2.saturating_sub(3));
     let gutter = (half + col2).saturating_sub(1) / 2;
@@ -2701,39 +3039,27 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         if from >= to {
             return;
         }
-        let target_tab = to / T;
-        let cur_tab = from / T;
-        if target_tab > cur_tab {
-            let mut ntabs = target_tab - cur_tab;
-            while ntabs > 0 {
-                let k = ntabs.min(TABS32.len());
-                out.extend_from_slice(&TABS32[..k]);
-                ntabs -= k;
-            }
-            let rem = to & (T - 1);
-            if rem > 0 {
-                out.extend_from_slice(&SPACES8[..rem]);
-            }
-        } else {
-            out.extend_from_slice(&SPACES8[..to - from]);
-        }
+        if !o.expand_tabs && to / tab > from / tab {
+            out.resize(out.len() + to / tab - from / tab, b'\t');
+            out.resize(out.len() + to % tab, b' ');
+        } else { out.resize(out.len() + to - from, b' '); }
     };
     let write_col = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
         let tabbed = memchr::memchr(b'\t', text).is_some();
         if !tabbed && text.is_ascii() {
             let take = text.len().min(limit);
-            out.extend_from_slice(&text[..take]);
+            emit_text(out, &text[..take], o);
             return take;
         }
         // Preserve the existing tabbed output at the first tab stop.
-        let limit = if tabbed && half == T { (width - 3) / 2 } else { limit };
+        let limit = if tabbed && half == tab { (width - 3) / 2 } else { limit };
         let mut col = 0usize;
         let mut take = 0usize;
         // Preserve malformed input byte-for-byte, but never split a valid scalar.
         for chunk in text.utf8_chunks() {
             for ch in chunk.valid().chars() {
                 let next = match ch as u32 {
-                    9 => (col / T + 1) * T,
+                    9 => (col / tab + 1) * tab,
                     // Match the column widths used by wc -L for combining and wide characters.
                     0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
                     | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f => col,
@@ -2743,7 +3069,7 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
                     _ => col + 1,
                 };
                 if next > limit {
-                    out.extend_from_slice(&text[..take]);
+                    emit_text(out, &text[..take], o);
                     return col;
                 }
                 col = next;
@@ -2754,7 +3080,7 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
             take += n;
             if n < chunk.invalid().len() { break; }
         }
-        out.extend_from_slice(&text[..take]);
+        emit_text(out, &text[..take], o);
         col
     };
     // Ignored edits belong to the surrounding common block. Pair lines
@@ -2858,7 +3184,7 @@ mod tests {
         ];
         for &(a, b) in fixed {
             let max_id = a.iter().chain(b.iter()).copied().max().map_or(0, |v| v as usize + 1);
-            let script = myers_linear(a, b, max_id);
+            let script = myers_linear(a, b, max_id, false, 0);
             let eqs = script.iter().filter(|e| matches!(e, Edit::Eq(..))).count();
             assert_eq!(eqs, dp_lcs_len(a, b), "fixed mismatch a={a:?} b={b:?}");
             let (mut ia, mut ib) = (0, 0);
@@ -2877,7 +3203,7 @@ mod tests {
             let m = (next() % 45) as usize;
             let a: Vec<u32> = (0..n).map(|_| (next() as u32) % alpha).collect();
             let b: Vec<u32> = (0..m).map(|_| (next() as u32) % alpha).collect();
-            let script = myers_linear(&a, &b, alpha as usize);
+            let script = myers_linear(&a, &b, alpha as usize, false, 0);
             let eqs = script.iter().filter(|e| matches!(e, Edit::Eq(..))).count();
             assert_eq!(eqs, dp_lcs_len(&a, &b), "case={case} a={a:?} b={b:?}");
             let (mut ia, mut ib) = (0, 0);

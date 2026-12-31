@@ -1076,7 +1076,7 @@ fn upstream_and_downstream_compat_regressions() {
     std::fs::write(td.join("fdir/sub/inner.txt"), "yo").unwrap();
     for pred in [
         "-user root", "-group root", "-uid 0", "-gid 0",
-        "-links invalid", "-inum 1", "-fstype ext4", "-ls", "-fprint out.txt",
+        "-links invalid", "-fstype ext4",
     ] {
         let (_, _, rc) = run_with_err(&format!("find fdir {} -delete", pred), &td);
         assert_ne!(rc, 0, "find {} must fail instead of acting as True", pred);

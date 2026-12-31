@@ -181,7 +181,8 @@ impl SedRegex {
     }
 }
 
-/// Detect `\1`..`\9` outside bracket expressions `[...]`.
+/// Detect numeric and PCRE named references outside bracket expressions.
+/// The parser only interprets named references when PCRE mode is active.
 pub(crate) fn has_backref(ere: &str) -> bool {
     let cs: Vec<char> = ere.chars().collect();
     let mut i = 0;
@@ -189,8 +190,13 @@ pub(crate) fn has_backref(ere: &str) -> bool {
     while i < cs.len() {
         let c = cs[i];
         if !in_br {
+            if cs[i..].starts_with(&['(', '?', 'P', '=']) {
+                return true;
+            }
             if c == '\\' && i + 1 < cs.len() {
-                if matches!(cs[i + 1], '1'..='9') {
+                if matches!(cs[i + 1], '1'..='9')
+                    || (cs[i + 1..].starts_with(&['k', '<']) && (ere.contains("(?<") || ere.contains("(?P<")))
+                {
                     return true;
                 }
                 i += 2;
@@ -274,7 +280,7 @@ impl PosixCls {
 /// Expand PCRE `\Q...\E` literal quoting (and stray `\E`) before handing a `-P` pattern
 /// to Rust `regex` or `BackrefRegex`.
 pub(crate) fn pcre_preprocess(pat: &str) -> String {
-    if !pat.contains("\\Q") && !pat.contains("\\E") {
+    if !pat.contains("\\Q") && !pat.contains("\\E") && !pat.contains("(?#") {
         return pat.to_string();
     }
     let cs: Vec<char> = pat.chars().collect();
@@ -316,6 +322,12 @@ pub(crate) fn pcre_preprocess(pat: &str) -> String {
                     i += 2;
                     continue;
                 }
+            }
+        }
+        if !in_br && cs[i..].starts_with(&['(', '?', '#']) {
+            if let Some(end) = cs[i..].iter().position(|&c| c == ')') {
+                i += end + 1;
+                continue;
             }
         }
         if !in_br && c == '[' {
@@ -397,6 +409,7 @@ pub(crate) fn pcre_reset_k(pat: &str) -> Result<bool, &'static str> {
 
 #[derive(Clone)]
 enum BrNode {
+    Case(bool, Box<BrNode>),
     Seq(Vec<BrNode>),
     Alt(Vec<BrNode>),
     Lit(char),
@@ -421,6 +434,7 @@ enum BrNode {
 
 #[derive(Clone)]
 struct BrClass {
+    icase: bool,
     neg: bool,
     ranges: Vec<(char, char)>,
     classes: Vec<PosixCls>,
@@ -470,7 +484,7 @@ impl BrClass {
                 }
             }
         }
-        Self { neg, ranges, classes, ascii_lo, ascii_hi, raw_lo, raw_hi }
+        Self { icase, neg, ranges, classes, ascii_lo, ascii_hi, raw_lo, raw_hi }
     }
 
     #[inline]
@@ -499,7 +513,7 @@ impl BrClass {
 
 #[derive(Clone)]
 enum BrInst {
-    Lit(char),
+    Lit(char, bool),
     RawByte(u8),
     Any,
     Class(usize),
@@ -515,7 +529,7 @@ enum BrInst {
     GroupEnd(usize),
     Lookahead { want: bool, body: usize, after: usize },
     Lookbehind { want: bool, body: usize, after: usize, fixed_len: Option<usize> },
-    Backref(usize),
+    Backref(usize, bool),
     Jump(usize),
     Split(usize, usize),
     AtomicStart(usize),
@@ -767,7 +781,12 @@ impl BrCompiler {
 
     fn emit(&mut self, node: BrNode) {
         match node {
-            BrNode::Lit(ch) => self.prog.push(BrInst::Lit(ch)),
+            BrNode::Case(icase, inner) => {
+                let saved = std::mem::replace(&mut self.icase, icase);
+                self.emit(*inner);
+                self.icase = saved;
+            }
+            BrNode::Lit(ch) => self.prog.push(BrInst::Lit(ch, self.icase)),
             BrNode::RawByte(b) => self.prog.push(BrInst::RawByte(b)),
             BrNode::Any => self.prog.push(BrInst::Any),
             BrNode::Class { neg, ranges, classes, raw_bytes } => {
@@ -783,7 +802,7 @@ impl BrCompiler {
             BrNode::WordEnd => self.prog.push(BrInst::WordEnd),
             BrNode::WordBound(w) => self.prog.push(BrInst::WordBound(w)),
             BrNode::ResetStart => self.prog.push(BrInst::ResetStart),
-            BrNode::Backref(idx) => self.prog.push(BrInst::Backref(idx)),
+            BrNode::Backref(idx) => self.prog.push(BrInst::Backref(idx, self.icase)),
             BrNode::Group(idx, inner) => {
                 self.prog.push(BrInst::GroupStart(idx));
                 self.emit(*inner);
@@ -868,6 +887,10 @@ struct BrParser {
     groups: usize,
     depth: usize,
     pcre: bool,
+    default_icase: bool,
+    icase: bool,
+    extended: bool,
+    names: std::collections::HashMap<String, usize>,
 }
 
 impl BrParser {
@@ -883,7 +906,10 @@ impl BrParser {
                 src = rest;
             }
         }
-        let mut p = Self { cs: src.chars().collect(), pos: 0, groups: 0, depth: 0, pcre };
+        let mut p = Self {
+            cs: src.chars().collect(), pos: 0, groups: 0, depth: 0, pcre,
+            default_icase: icase, icase, extended: false, names: Default::default(),
+        };
         let root = p.parse_alt()?;
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
@@ -891,6 +917,44 @@ impl BrParser {
         let mut re = BrCompiler::compile(root, p.groups, icase, multiline, pcre);
         re.dotall |= dotall;
         Ok(re)
+    }
+
+    fn group_name(&mut self, end: char) -> Result<String, String> {
+        let start = self.pos;
+        while self.cs.get(self.pos).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+            self.pos += 1;
+        }
+        if self.pos == start || self.cs[start].is_ascii_digit() || self.cs.get(self.pos) != Some(&end) {
+            return Err("invalid capture name".into());
+        }
+        let name = self.cs[start..self.pos].iter().collect();
+        self.pos += 1;
+        Ok(name)
+    }
+
+    fn named_ref(&mut self, end: char) -> Result<BrNode, String> {
+        let name = self.group_name(end)?;
+        self.names.get(&name).copied().map(BrNode::Backref)
+            .ok_or_else(|| format!("unknown capture name '{}'", name))
+    }
+
+    // Run between tokens, never in bracket expressions or escaped literals.
+    fn skip_layout(&mut self) -> Result<(), String> {
+        if !self.pcre { return Ok(()); }
+        while let Some(&c) = self.cs.get(self.pos) {
+            if self.extended && c.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if self.extended && c == '#' {
+                while self.pos < self.cs.len() && self.cs[self.pos] != '\n' { self.pos += 1; }
+            } else if self.cs[self.pos..].starts_with(&['(', '?', '#']) {
+                let end = self.cs[self.pos..].iter().position(|&c| c == ')')
+                    .ok_or("unterminated PCRE comment")?;
+                self.pos += end + 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn parse_hex_escape(&mut self) -> Result<char, String> {
@@ -924,6 +988,7 @@ impl BrParser {
         if self.depth >= 128 {
             return Err("regular expression nested too deeply".into());
         }
+        let saved = (self.icase, self.extended);
         self.depth += 1;
         let res = (|| {
             let mut branches = vec![self.parse_seq()?];
@@ -934,13 +999,22 @@ impl BrParser {
             Ok(if branches.len() == 1 { branches.pop().unwrap() } else { BrNode::Alt(branches) })
         })();
         self.depth -= 1;
+        (self.icase, self.extended) = saved;
         res
     }
 
     fn parse_seq(&mut self) -> Result<BrNode, String> {
         let mut items = Vec::new();
-        while self.pos < self.cs.len() && !matches!(self.cs[self.pos], '|' | ')') {
+        loop {
+            self.skip_layout()?;
+            if self.pos == self.cs.len() || matches!(self.cs[self.pos], '|' | ')') { break; }
+            let group = self.cs[self.pos] == '(' && !self.cs[self.pos..].starts_with(&['(', '?', 'P', '=']);
             let mut atom = self.parse_atom()?;
+            // Exact-literal accelerators must skip atoms with a local case override.
+            if !group && self.icase != self.default_icase && matches!(atom, BrNode::Lit(_) | BrNode::Class { .. } | BrNode::Backref(_)) {
+                atom = BrNode::Case(self.icase, Box::new(atom));
+            }
+            self.skip_layout()?;
             while self.pos < self.cs.len() {
                 let (min, max) = match self.cs[self.pos] {
                     '*' => {
@@ -968,6 +1042,7 @@ impl BrParser {
                     }
                     _ => break,
                 };
+                self.skip_layout()?;
                 let mut lazy = false;
                 let mut possessive = false;
                 if self.pcre && self.pos < self.cs.len() {
@@ -1035,6 +1110,37 @@ impl BrParser {
                 if self.pcre && self.pos < self.cs.len() && self.cs[self.pos] == '?' {
                     let kind = self.cs.get(self.pos + 1).copied();
                     match kind {
+                        Some('i' | 'x' | '-') => {
+                            let saved = (self.icase, self.extended);
+                            self.pos += 1;
+                            let mut enable = true;
+                            while let Some(&flag) = self.cs.get(self.pos) {
+                                match flag {
+                                    'i' => self.icase = enable,
+                                    'x' => self.extended = enable,
+                                    '-' if enable => enable = false,
+                                    _ => break,
+                                }
+                                self.pos += 1;
+                            }
+                            match self.cs.get(self.pos) {
+                                Some(')') => {
+                                    self.pos += 1;
+                                    return Ok(BrNode::Seq(Vec::new()));
+                                }
+                                Some(':') => self.pos += 1,
+                                _ => return Err("unsupported PCRE flags".into()),
+                            }
+                            let inner = self.parse_alt()?;
+                            (self.icase, self.extended) = saved;
+                            if self.cs.get(self.pos) != Some(&')') { return Err("unmatched '('".into()); }
+                            self.pos += 1;
+                            return Ok(inner);
+                        }
+                        Some('P') if self.cs.get(self.pos + 2) == Some(&'=') => {
+                            self.pos += 3;
+                            return self.named_ref(')');
+                        }
                         Some(':' | '>') => {
                             self.pos += 2;
                             let inner = self.parse_alt()?;
@@ -1054,19 +1160,26 @@ impl BrParser {
                             self.pos += 1;
                             return Ok(BrNode::Lookahead(want, Box::new(inner)));
                         }
-                        Some('<') => {
-                            let lb_kind = self.cs.get(self.pos + 2).copied();
-                            if matches!(lb_kind, Some('=') | Some('!')) {
-                                let want = lb_kind == Some('=');
-                                self.pos += 3;
-                                let inner = self.parse_alt()?;
-                                if self.pos >= self.cs.len() || self.cs[self.pos] != ')' {
-                                    return Err("unmatched '('".into());
-                                }
+                        Some('<') if matches!(self.cs.get(self.pos + 2), Some('=' | '!')) => {
+                            let want = self.cs[self.pos + 2] == '=';
+                            self.pos += 3;
+                            let inner = self.parse_alt()?;
+                            if self.cs.get(self.pos) != Some(&')') { return Err("unmatched '('".into()); }
+                            self.pos += 1;
+                            return Ok(BrNode::Lookbehind(want, Box::new(inner)));
+                        }
+                        Some('<' | 'P') => {
+                            if kind == Some('P') {
                                 self.pos += 1;
-                                return Ok(BrNode::Lookbehind(want, Box::new(inner)));
+                                if self.cs.get(self.pos + 1) != Some(&'<') {
+                                    return Err("unsupported PCRE group syntax".into());
+                                }
                             }
-                            return Err("unsupported PCRE group syntax".into());
+                            self.pos += 2;
+                            let name = self.group_name('>')?;
+                            if self.names.insert(name, self.groups + 1).is_some() {
+                                return Err("duplicate capture name".into());
+                            }
                         }
                         _ => return Err("unsupported PCRE group syntax".into()),
                     }
@@ -1088,6 +1201,10 @@ impl BrParser {
                 let n = self.cs[self.pos];
                 self.pos += 1;
                 match n {
+                    'k' if self.pcre && self.cs.get(self.pos) == Some(&'<') => {
+                        self.pos += 1;
+                        self.named_ref('>')
+                    }
                     '1'..='9' => {
                         let idx = (n as u8 - b'0') as usize;
                         if idx > self.groups {
@@ -1101,16 +1218,9 @@ impl BrParser {
                     '>' if !self.pcre => Ok(BrNode::WordEnd),
                     'b' => Ok(BrNode::WordBound(true)),
                     'B' => Ok(BrNode::WordBound(false)),
-                    'd' => if self.pcre {
-                        Ok(BrNode::Class { neg: false, ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![] })
-                    } else {
-                        Ok(BrNode::Class { neg: false, ranges: vec![], classes: vec![PosixCls::Digit], raw_bytes: vec![] })
-                    },
-                    'D' => if self.pcre {
-                        Ok(BrNode::Class { neg: true, ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![] })
-                    } else {
-                        Ok(BrNode::Class { neg: true, ranges: vec![], classes: vec![PosixCls::Digit], raw_bytes: vec![] })
-                    },
+                    'd' | 'D' if self.pcre => Ok(BrNode::Class {
+                        neg: n == 'D', ranges: vec![('0', '9')], classes: vec![], raw_bytes: vec![],
+                    }),
                     'w' => if self.pcre {
                         Ok(BrNode::Class { neg: false, ranges: vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], classes: vec![], raw_bytes: vec![] })
                     } else {
@@ -1344,10 +1454,11 @@ fn chars_eq(a: char, b: char, icase: bool) -> bool {
 }
 
 #[inline]
-fn bytes_eq_icase(a: &[u8], b: &[u8], icase: bool) -> bool {
+fn bytes_eq_icase(a: &[u8], b: &[u8], icase: bool, c_locale: bool) -> bool {
     if !icase {
         return a == b;
     }
+    if c_locale { return a.eq_ignore_ascii_case(b); }
     if let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b)) {
         sa.chars().count() == sb.chars().count()
             && sa.chars().zip(sb.chars()).all(|(x, y)| chars_eq(x, y, true))
@@ -1559,7 +1670,7 @@ impl BackrefRegex {
     /// Iterative heap-backed backtracking VM for patterns with `\1..\9` or PCRE lookaround.
     /// Uses O(1) native call stack regardless of input line length and reports an explicit
     /// error when the backtracking step budget (2,000,000 steps) is exceeded.
-    fn find_at(&self, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
+    pub(crate) fn find_at(&self, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
         if start > hay.len() {
             return Ok(None);
         }
@@ -1789,7 +1900,7 @@ impl BackrefRegex {
                             };
                             if let Some(ss) = search_start {
                                 match self.prog.get(exit) {
-                                    Some(&BrInst::Backref(idx)) => {
+                                    Some(&BrInst::Backref(idx, false)) => {
                                         if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
                                             let cap = &hay[gs..ge];
                                             if !cap.is_empty() {
@@ -1867,7 +1978,7 @@ impl BackrefRegex {
                                             }
                                         }
                                     }
-                                    Some(&BrInst::Lit(ch)) if ch.is_ascii() => {
+                                    Some(&BrInst::Lit(ch, false)) if ch.is_ascii() => {
                                         if memchr::memchr(ch as u8, &hay[ss..]).is_none() {
                                             if let Some(ch) = f.choices.pop() {
                                                 while f.trail.len() > ch.trail_len {
@@ -2062,9 +2173,9 @@ impl BackrefRegex {
                             continue;
                         }
                     }
-                    BrInst::Lit(target) => {
+                    BrInst::Lit(target, icase) => {
                         if let Some((ch, adv)) = next_unit(hay, pos) {
-                            if chars_eq(ch, target, self.icase) {
+                            if chars_eq(ch, target, icase && (!self.c_locale || (ch.is_ascii() && target.is_ascii()))) {
                                 pos += adv;
                                 pc += 1;
                                 continue;
@@ -2098,7 +2209,7 @@ impl BackrefRegex {
                                 if !(raw_hit && cls.neg) {
                                     if let Some((ch, adv)) = next_unit(hay, pos) {
                                         let mut hit = cls.ranges.iter().any(|&(lo, hi)| {
-                                            if self.icase {
+                                            if cls.icase {
                                                 let cl = ch.to_ascii_lowercase();
                                                 let lol = lo.to_ascii_lowercase();
                                                 let hil = hi.to_ascii_lowercase();
@@ -2120,11 +2231,11 @@ impl BackrefRegex {
                             }
                         }
                     }
-                    BrInst::Backref(idx) => {
+                    BrInst::Backref(idx, icase) => {
                         if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
                             let slice = &hay[gs..ge];
                             if pos + slice.len() <= hay.len()
-                                && bytes_eq_icase(&hay[pos..pos + slice.len()], slice, self.icase)
+                                && bytes_eq_icase(&hay[pos..pos + slice.len()], slice, icase, self.c_locale)
                             {
                                 pos += slice.len();
                                 pc += 1;
@@ -2282,11 +2393,11 @@ fn has_unicode_posix_class(ere: &str) -> bool {
     ere.contains("[:") && CLS.iter().any(|c| ere.contains(c))
 }
 
-fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_locale: bool) -> Result<SedRegex, String> {
+fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_locale: bool, posix: bool) -> Result<SedRegex, String> {
     if pat.is_empty() {
         return Err("empty".into());
     }
-    let expanded = unescape_sed_regex(pat);
+    let expanded = unescape_sed_regex(pat, posix && !ere);
     let e = if ere { expanded } else { checked_bre_to_ere(&expanded)? };
     if has_backref(&e) {
         let mut br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
@@ -2389,15 +2500,25 @@ fn decode_sed_char_escape(chars: &[char], i: &mut usize) -> Option<u8> {
     }
 }
 
-fn unescape_sed_regex(s: &str) -> String {
+fn unescape_sed_regex(s: &str, posix_bre: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
+    let mut bracket = false;
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() {
             if chars[i + 1] == '\\' {
                 out.push('\\');
                 out.push('\\');
+                i += 2;
+                continue;
+            }
+            // The BRE translator already escapes unadorned +, ? and |.
+            // Decode GNU sed character escapes before the ERE is compiled.
+            if !bracket && (matches!(chars[i + 1], 'D' | 'A' | 'z')
+                || (posix_bre && matches!(chars[i + 1], '+' | '?' | '|')))
+            {
+                out.push(chars[i + 1]);
                 i += 2;
                 continue;
             }
@@ -2420,6 +2541,11 @@ fn unescape_sed_regex(s: &str) -> String {
             out.push(chars[i + 1]);
             i += 2;
             continue;
+        }
+        match chars[i] {
+            '[' => bracket = true,
+            ']' => bracket = false,
+            _ => {}
         }
         out.push(chars[i]);
         i += 1;
@@ -2527,14 +2653,46 @@ fn parse_delimited(chars: &[char], pos: &mut usize, delim: char) -> Result<Strin
     Err(format!("unterminated delimiter '{}'", delim))
 }
 
-fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<SubstRepl>, Option<Vec<u8>>), String> {
+// Locate the boundary before decoding numeric and control escapes. Only
+// a backslash immediately preceding a delimiter can quote it.
+fn sed_arg_end(chars: &[char], mut i: usize, delim: char) -> usize {
+    while i < chars.len() && chars[i] != delim {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+            if delim == '\n' && chars[i..].starts_with(&['\r', '\n']) {
+                i += 1;
+            }
+        } else if delim == '\n' && chars[i..].starts_with(&['\r', '\n']) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Within a bounded argument, \c may take a quoted delimiter or a
+// quoted backslash as its operand, but cannot recursively decode an escape.
+fn decode_arg_escape(chars: &[char], i: &mut usize, delim: Option<char>) -> Result<Option<u8>, String> {
+    if chars[*i..].starts_with(&['c', '\\']) {
+        let next = chars.get(*i + 2).copied();
+        if next != Some('\\') && (delim.is_none() || next != delim) {
+            return Err(r"recursive escaping after \c not allowed".into());
+        }
+        *i += 3;
+        return Ok(Some((next.unwrap() as u8).to_ascii_uppercase() ^ 0x40));
+    }
+    Ok(decode_sed_char_escape(chars, i))
+}
+
+fn parse_repl(chars: &[char], pos: &mut usize, delim: char, posix: bool) -> Result<(Vec<SubstRepl>, Option<Vec<u8>>), String> {
+    let end = sed_arg_end(chars, *pos, delim);
     let mut parts: Vec<SubstRepl> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut simple = true;
     let mut cbuf = [0u8; 4];
     while *pos < chars.len() {
         let c = chars[*pos];
-        if c == delim {
+        if *pos == end {
             *pos += 1;
             if !cur.is_empty() {
                 parts.push(SubstRepl::Lit(cur));
@@ -2572,7 +2730,7 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
                     parts.push(SubstRepl::Group((n as u8 - b'0') as usize));
                     simple = false;
                 }
-                'u' | 'U' | 'l' | 'L' | 'E' => {
+                'u' | 'U' | 'l' | 'L' | 'E' if !posix => {
                     *pos += 2;
                     if !cur.is_empty() {
                         parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
@@ -2582,7 +2740,10 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
                 }
                 _ => {
                     let mut j = *pos + 1;
-                    if let Some(b) = decode_sed_char_escape(chars, &mut j) {
+                    if n == 'c' && j + 1 == end {
+                        cur.push(b'\\');
+                        *pos = end;
+                    } else if let Some(b) = decode_arg_escape(&chars[..end], &mut j, Some(delim))? {
                         cur.push(b);
                         *pos = j;
                     } else if n == crate::shell::RAW_BYTE_ESC
@@ -2619,7 +2780,7 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char) -> Result<(Vec<Subst
     Err("unterminated `s' command".into())
 }
 
-fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Result<Option<Addr>, String> {
+fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix: bool) -> Result<Option<Addr>, String> {
     skip_spaces(chars, pos);
     if *pos >= chars.len() {
         return Ok(None);
@@ -2635,7 +2796,10 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
             *pos += 1;
         }
         let n: usize = chars[start..*pos].iter().collect::<String>().parse().unwrap_or(0);
-        if *pos < chars.len() && chars[*pos] == '~' {
+        if posix && n == 0 {
+            return Err("invalid usage of line address 0".into());
+        }
+        if !posix && *pos < chars.len() && chars[*pos] == '~' {
             *pos += 1;
             let s2 = *pos;
             while *pos < chars.len() && chars[*pos].is_ascii_digit() {
@@ -2665,8 +2829,8 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
         // GNU sed regex address flags are uppercase I and M only (lowercase i is the insert command).
         while *pos < chars.len() {
             match chars[*pos] {
-                'I' => { icase = true; *pos += 1; }
-                'M' => { multiline = true; *pos += 1; }
+                'I' if !posix => { icase = true; *pos += 1; }
+                'M' if !posix => { multiline = true; *pos += 1; }
                 _ => break,
             }
         }
@@ -2676,7 +2840,7 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool) -> Res
             }
             None
         } else {
-            Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale)?)
+            Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale, posix)?)
         };
         return Ok(Some(Addr::Regex(re)));
     }
@@ -2695,7 +2859,7 @@ fn skip_sep(chars: &[char], pos: &mut usize) {
     }
 }
 
-fn read_text_arg(chars: &[char], pos: &mut usize) -> Option<Vec<u8>> {
+fn read_text_arg(chars: &[char], pos: &mut usize) -> Result<Option<Vec<u8>>, String> {
     skip_spaces(chars, pos);
     let mut had_bs = false;
     let mut had_nl_after_bs = false;
@@ -2711,20 +2875,13 @@ fn read_text_arg(chars: &[char], pos: &mut usize) -> Option<Vec<u8>> {
         }
     }
     if *pos >= chars.len() && had_bs && !had_nl_after_bs {
-        return None;
+        return Ok(None);
     }
+    let end = sed_arg_end(chars, *pos, '\n');
     let mut out: Vec<u8> = Vec::new();
     let mut cbuf = [0u8; 4];
-    while *pos < chars.len() {
+    while *pos < end {
         let c = chars[*pos];
-        if c == '\n' {
-            *pos += 1;
-            break;
-        }
-        if c == '\r' && *pos + 1 < chars.len() && chars[*pos + 1] == '\n' {
-            *pos += 2;
-            break;
-        }
         if c == '\\' {
             if *pos + 1 >= chars.len() {
                 *pos += 1;
@@ -2742,7 +2899,11 @@ fn read_text_arg(chars: &[char], pos: &mut usize) -> Option<Vec<u8>> {
                 continue;
             }
             let mut j = *pos + 1;
-            if let Some(b) = decode_sed_char_escape(chars, &mut j) {
+            if n == 'c' && j + 1 == end {
+                *pos = end;
+                break;
+            }
+            if let Some(b) = decode_arg_escape(&chars[..end], &mut j, None)? {
                 out.push(b);
                 *pos = j;
                 continue;
@@ -2778,7 +2939,10 @@ fn read_text_arg(chars: &[char], pos: &mut usize) -> Option<Vec<u8>> {
             *pos += 1;
         }
     }
-    Some(out)
+    if end < chars.len() {
+        *pos = end + if chars[end] == '\r' { 2 } else { 1 };
+    }
+    Ok(Some(out))
 }
 
 fn read_word_arg(chars: &[char], pos: &mut usize) -> String {
@@ -2836,7 +3000,7 @@ fn read_exec_arg(chars: &[char], pos: &mut usize) -> Option<String> {
     if t.is_empty() { None } else { Some(t) }
 }
 
-fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
+fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
     if depth >= 128 {
         return Err("too many nested `{' blocks".into());
     }
@@ -2863,11 +3027,14 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 return Err("unexpected `}'".into());
             }
         }
-        let mut start = parse_addr(chars, pos, ere, c_locale)?;
+        let mut start = parse_addr(chars, pos, ere, c_locale, posix)?;
         skip_spaces(chars, pos);
         let end = if start.is_some() && *pos < chars.len() && chars[*pos] == ',' {
             *pos += 1;
             skip_spaces(chars, pos);
+            if posix && matches!(chars.get(*pos), Some('+' | '~')) {
+                return Err("unexpected ','".into());
+            }
             if *pos < chars.len() && chars[*pos] == '+' {
                 *pos += 1;
                 let s = *pos;
@@ -2885,7 +3052,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 let n: usize = chars[s..*pos].iter().collect::<String>().parse().unwrap_or(0);
                 Some(AddrEnd::MultStep(n))
             } else {
-                Some(AddrEnd::Addr(parse_addr(chars, pos, ere, c_locale)?.ok_or("missing second address")?))
+                Some(AddrEnd::Addr(parse_addr(chars, pos, ere, c_locale, posix)?.ok_or("missing second address")?))
             }
         } else {
             None
@@ -2915,8 +3082,11 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
         }
         let cmd_ch = chars[*pos];
         *pos += 1;
+        if posix && matches!(cmd_ch, 'T' | 'Q' | 'F' | 'R' | 'W' | 'e' | 'z' | 'v') {
+            return Err(format!("unknown command: '{}'", cmd_ch));
+        }
         let action = match cmd_ch {
-            '{' => Action::Block(parse_cmds(chars, pos, ere, c_locale, true, depth + 1)?),
+            '{' => Action::Block(parse_cmds(chars, pos, ere, c_locale, posix, true, depth + 1)?),
             'd' => Action::Delete,
             'D' => Action::DeleteFirst,
             'p' => Action::Print,
@@ -2977,9 +3147,9 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 };
                 Action::Quit(code, cmd_ch == 'q')
             }
-            'a' => Action::Append(read_text_arg(chars, pos)),
-            'i' => Action::Insert(read_text_arg(chars, pos)),
-            'c' => Action::Change(read_text_arg(chars, pos)),
+            'a' => Action::Append(read_text_arg(chars, pos)?),
+            'i' => Action::Insert(read_text_arg(chars, pos)?),
+            'c' => Action::Change(read_text_arg(chars, pos)?),
             ':' => {
                 let label = read_word_arg(chars, pos);
                 if label.is_empty() || start.is_some() {
@@ -3028,7 +3198,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                 }
                 *pos += 1;
                 let pat = parse_delimited(chars, pos, delim)?;
-                let (repl, simple_repl) = parse_repl(chars, pos, delim)?;
+                let (repl, simple_repl) = parse_repl(chars, pos, delim, posix)?;
                 let (mut global, mut print, mut exec, mut icase, mut multiline, mut nth) = (false, false, false, false, false, 0usize);
                 let mut print_before_exec = false;
                 let mut saw_num = false;
@@ -3052,11 +3222,11 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             print = true;
                             in_num = false;
                         }
-                        'i' | 'I' => {
+                        'i' | 'I' if !posix => {
                             icase = true;
                             in_num = false;
                         }
-                        'm' | 'M' => {
+                        'm' | 'M' if !posix => {
                             multiline = true;
                             in_num = false;
                         }
@@ -3068,7 +3238,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                             in_num = true;
                             nth = nth.saturating_mul(10).saturating_add((fc as u8 - b'0') as usize);
                         }
-                        'e' => {
+                        'e' if !posix => {
                             if !exec {
                                 print_before_exec = print;
                                 print = false;
@@ -3095,7 +3265,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, in_blo
                     }
                     None
                 } else {
-                    let compiled = compile_sed_regex(&pat, ere, icase, multiline, c_locale)?;
+                    let compiled = compile_sed_regex(&pat, ere, icase, multiline, c_locale, posix)?;
                     validate_subst_backrefs(&repl, &compiled)?;
                     Some(compiled)
                 };
@@ -9125,7 +9295,7 @@ fn try_fast_regex_filter(
 }
 
 thread_local! {
-    static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, bool, bool), Vec<Cmd>)>> =
+    static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, bool, bool, bool), Vec<Cmd>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -9161,10 +9331,10 @@ fn check_sed_branch_labels(cmds: &[Cmd], labels: &std::collections::HashSet<&str
     Ok(())
 }
 
-fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool) -> Result<Vec<Cmd>, SedParseErr> {
+fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool, posix: bool) -> Result<Vec<Cmd>, SedParseErr> {
     let hit = SED_CMD_CACHE.with(|c| {
         let mut v = c.borrow_mut();
-        if let Some(pos) = v.iter().position(|((s, e, cl), _)| *e == ere && *cl == c_locale && s == full_script) {
+        if let Some(pos) = v.iter().position(|((s, e, cl, px), _)| *px == posix && *e == ere && *cl == c_locale && s == full_script) {
             Some(v.swap_remove(pos).1)
         } else {
             None
@@ -9176,7 +9346,7 @@ fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool) -> Result<
     }
     let chars: Vec<char> = full_script.chars().collect();
     let mut pos = 0;
-    let cmds = parse_cmds(&chars, &mut pos, ere, c_locale, false, 0).map_err(SedParseErr::Syntax)?;
+    let cmds = parse_cmds(&chars, &mut pos, ere, c_locale, posix, false, 0).map_err(SedParseErr::Syntax)?;
     let mut labels = std::collections::HashSet::new();
     collect_sed_labels(&cmds, &mut labels);
     if let Err(missing) = check_sed_branch_labels(&cmds, &labels) {
@@ -9185,7 +9355,7 @@ fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool) -> Result<
     Ok(cmds)
 }
 
-fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, mut cmds: Vec<Cmd>) {
+fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, posix: bool, mut cmds: Vec<Cmd>) {
     if full_script.len() > 4096 {
         return;
     }
@@ -9195,7 +9365,7 @@ fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, mut cm
         if v.len() >= 16 {
             v.remove(0);
         }
-        v.push(((full_script, ere, c_locale), cmds));
+        v.push(((full_script, ere, c_locale, posix), cmds));
     });
 }
 
@@ -9298,9 +9468,9 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
     } else {
         scripts.join("\n")
     };
-    let mut cmds = take_cached_sed_cmds(&full_script, ere, c_locale).ok()?;
+    let mut cmds = take_cached_sed_cmds(&full_script, ere, c_locale, run.posix).ok()?;
     if cmds_has_side_io(&cmds) {
-        return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+        return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
         return None;
     }
     let mut out_buf = Vec::with_capacity(input.len() + 16);
@@ -9308,12 +9478,12 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
     let mut src = match LineSource::from_bytes(input.to_vec(), sep, io) {
         Ok(s) => s,
         Err(_) => {
-            return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+            return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
             return None;
         }
     };
     let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None, &mut run);
-    return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+    return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
     match res {
         Ok(code) => Some((out_buf, code)),
         Err(e) => {
@@ -9342,6 +9512,7 @@ pub fn run_with_env(
     let mut run = SedRun::default();
     let mut sep = b'\n';
     let mut in_place: Option<String> = None;
+    let mut sandbox = false;
     let mut follow_symlinks = false;
     let mut scripts: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
@@ -9381,6 +9552,8 @@ pub fn run_with_env(
                 return 1;
             };
             run.line_length = Some(val.parse().unwrap_or(0));
+        } else if a == "--sandbox" {
+            sandbox = true;
         } else if a == "--follow-symlinks" {
             follow_symlinks = true;
         } else if a == "--in-place" {
@@ -9518,7 +9691,7 @@ pub fn run_with_env(
         quiet = true;
     }
     let full_script = if scripts.len() == 1 { scripts.pop().unwrap() } else { scripts.join("\n") };
-    let mut cmds = match take_cached_sed_cmds(&full_script, ere, c_locale) {
+    let mut cmds = match take_cached_sed_cmds(&full_script, ere, c_locale, run.posix) {
         Ok(c) => c,
         Err(SedParseErr::MissingLabel(lbl)) => {
             io.errf(format_args!("sed: can't find label for jump to `{}'\n", lbl));
@@ -9530,10 +9703,15 @@ pub fn run_with_env(
         }
     };
 
+    if sandbox && cmds_has_side_io(&cmds) {
+        io.err("sed: e/r/w commands disabled in sandbox mode\n");
+        return 1;
+    }
+
     if let Some(ref suf) = in_place {
         if files.is_empty() {
-            io.err("sed: -i requires at least one file\n");
-            return 1;
+            io.err("sed: no input files\n");
+            return 4;
         }
         let mut exit_code = 0;
         let mut paths = Vec::with_capacity(files.len());
@@ -9632,15 +9810,31 @@ pub fn run_with_env(
     };
     let fast_inputs: Vec<Option<PathBuf>> = inputs.iter().map(|(_, p)| p.clone()).collect();
     let stdin_f = if inputs.iter().any(|(_, x)| x.is_none()) {
-        io.fds[0].as_deref().and_then(|f| f.try_clone().ok())
+        let Some(f) = io.fds[0].as_deref() else {
+            return report_sed_error(io, "read error on stdin: Bad file descriptor");
+        };
+        match f.try_clone() {
+            Ok(f) => Some(f),
+            Err(e) => return report_sed_error(io, &format!("read error on stdin: {}", e)),
+        }
     } else {
         None
     };
-    let out_fd = match io.fds[1].as_deref() {
-        Some(f) => f,
-        None => return 1,
+    // A quiet script can run successfully with stdout closed.
+    struct ClosedOutput;
+    impl Write for ClosedOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("Bad file descriptor"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut fd;
+    let mut closed = ClosedOutput;
+    let dest: &mut dyn Write = match io.fds[1].as_deref() {
+        Some(f) => { fd = f; &mut fd }
+        None => &mut closed,
     };
-    let mut out = BufWriter::with_capacity(if run.unbuffered { 0 } else { 64 * 1024 }, out_fd);
+    let mut out = BufWriter::with_capacity(if run.unbuffered || io.fds[1].is_none() { 0 } else { 64 * 1024 }, dest);
 
     // -s / --separate: treat each input file independently (reset line_no, ranges, $ EOF)
     if separate && inputs.len() > 1 {
@@ -9678,7 +9872,7 @@ pub fn run_with_env(
         Ok(code) => code,
         Err(e) => report_sed_error(io, &e),
     };
-    return_cached_sed_cmds(full_script, ere, c_locale, cmds);
+    return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
     rc
 }
 
@@ -9771,7 +9965,11 @@ fn sed_dev_fd(path: &str) -> Option<usize> {
         "/dev/stdin" => Some(0),
         "/dev/stdout" => Some(1),
         "/dev/stderr" => Some(2),
-        _ => path.strip_prefix("/dev/fd/")?.parse::<usize>().ok(),
+        _ => path
+            .strip_prefix("/dev/fd/")
+            .or_else(|| path.strip_prefix("/proc/self/fd/"))?
+            .parse::<usize>()
+            .ok(),
     }
 }
 

@@ -133,7 +133,7 @@ fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool, is_cmd: bool) -> io::
             slashes += 1;
             continue;
         }
-        if unit == QUOTE {
+        if unit == QUOTE && !batch {
             slashes *= 2;
         }
         line.extend(std::iter::repeat_n(SLASH, slashes));
@@ -148,12 +148,34 @@ fn argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool, is_cmd: bool) -> io::
     }
     line.extend(std::iter::repeat_n(
         SLASH,
-        if quote { 2 * slashes } else { slashes },
+        if quote && !batch { 2 * slashes } else { slashes },
     ));
     if quote {
         line.push(QUOTE);
     }
     Ok(())
+}
+
+// MAX_PATH is measured in UTF-16 units. Keep short names in the
+// ordinary namespace for programs which inspect their current directory.
+fn launch_path(path: &Path, cwd: bool) -> io::Result<Vec<u16>> {
+    let plain = if cwd { user_path(path) } else { path.to_owned() };
+    let wide = terminated(plain.as_os_str())?;
+    if wide.len() <= 248 {
+        return Ok(wide);
+    }
+    terminated(crate::path::win_verbatim(std::path::absolute(&plain)?).as_os_str())
+}
+
+pub(super) fn short_cwd(cwd: &[u16]) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let mut buf = [0; 264];
+    let n = unsafe { GetShortPathNameW(cwd.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let short = user_path(Path::new(&OsString::from_wide(&buf[..n])));
+    terminated(short.as_os_str()).ok().filter(|s| s.len() <= 260 && s != cwd)
 }
 
 impl Launch {
@@ -180,7 +202,7 @@ impl Launch {
         env.push(0);
         let cwd = cmd
             .get_current_dir()
-            .map(|d| terminated(user_path(d).as_os_str()))
+            .map(|d| launch_path(d, true))
             .transpose()?;
         let program = std::path::absolute(resolve(cmd.get_program(), path)?)?;
         let batch = program
@@ -220,7 +242,7 @@ impl Launch {
                         || user_path(&me).as_os_str().eq_ignore_ascii_case(user_path(&exe).as_os_str())
                 });
         Ok(Self {
-            exe: terminated(exe.as_os_str())?,
+            exe: launch_path(&exe, false)?,
             line,
             env,
             cwd,

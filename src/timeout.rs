@@ -38,6 +38,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
     let mut sig = 15;
     let mut kill_after: Option<f64> = None;
     let mut preserve = false;
+    let mut foreground = false;
     let mut verbose = false;
     let mut i = 1;
     while i < argv.len() {
@@ -55,6 +56,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             } else if a == "--verbose" {
                 verbose = true;
             } else if a == "--foreground" {
+                foreground = true;
             } else if a == "--signal" {
                 i += 1;
                 match argv.get(i).and_then(|v| parse_signal(v)) {
@@ -173,12 +175,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             return if code == 127 { 127 } else { 126 };
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match crate::shell::spawn_with_io(&mut cmd, io, crate::proc::CommandKind::Timeout) {
+    let mut child = match crate::proc::spawn_timeout(&mut cmd, io, foreground, sig) {
         Ok(c) => c,
         Err(e) => {
             err(&format!("failed to run command '{}': {}", cmd_argv[0], crate::shell::io_err_text(&e)));

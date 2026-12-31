@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const BUILTINS: &str = ": true false echo printf cd pwd export unset local declare typeset readonly set shift exit return break continue eval source . test [ read type command which hash wait trap getopts let shopt exec pushd popd dirs umask alias unalias mapfile readarray builtin kill jobs ulimit disown help times caller enable";
+pub const BUILTINS: &str = ": true false echo printf cd pwd export unset local declare typeset readonly set shift exit return break continue eval source . test [ read type command which hash wait trap getopts let shopt exec pushd popd dirs umask alias unalias mapfile readarray builtin kill jobs ulimit disown help times caller enable compgen";
 
 pub fn is_special_builtin(name: &str) -> bool {
     matches!(
@@ -24,7 +24,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "set" | "shift" | "exit" | "return" | "break" | "continue" | "eval" | "source" | "." | "test" | "[" | "read" | "type"
             | "command" | "which" | "hash" | "wait" | "trap" | "getopts" | "let" | "shopt" | "exec" | "pushd" | "popd" | "dirs"
             | "umask" | "alias" | "unalias" | "mapfile" | "readarray" | "builtin" | "kill" | "jobs" | "ulimit" | "disown" | "help"
-            | "times" | "caller" | "enable"
+            | "times" | "caller" | "enable" | "compgen"
     )
 }
 
@@ -57,7 +57,17 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         "printf" => return printf_builtin(sh, args, io),
         "cd" => cd(sh, args, io),
         "pwd" => {
-            let phys = args.iter().rev().find(|a| matches!(a.as_str(), "-P" | "-L")).map_or(sh.opts.physical, |a| a == "-P");
+            let mut phys = sh.opts.physical;
+            for a in args {
+                if a == "--" || a == "-" || !a.starts_with('-') { break; }
+                for c in a[1..].chars() {
+                    match c {
+                        'P' => phys = true,
+                        'L' => phys = false,
+                        _ => return Ok(usage_opt(sh, io, "pwd", c)),
+                    }
+                }
+            }
             let p = if phys { std::fs::canonicalize(&sh.cwd).unwrap_or(sh.cwd.clone()) } else { sh.cwd.clone() };
             let line = format!("{}\n", path::to_posix(&p));
             #[cfg(unix)]
@@ -73,7 +83,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         "unset" => return unset_builtin(sh, args, io),
         "set" => {
             let st = set_builtin(sh, args, io)?;
-            // The source is already parsed. Unwind even a loop or an && list immediately.
+            // Unwind loops and lists to the incremental parser, which still checks syntax.
             if sh.opts.noexec { return Err(Flow::Exit(st)); }
             st
         }
@@ -232,6 +242,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         }
         "jobs" => jobs_builtin(sh, args, io),
         "type" | "which" => type_builtin(sh, name, args, io),
+        "compgen" => return compgen(sh, args, io),
         "command" => return command_builtin(sh, args, io),
         "builtin" => {
             if let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1 && *a != "--") {
@@ -250,34 +261,76 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         }
         "hash" => hash_builtin(sh, args, io),
         "disown" => {
-            let j = &mut sh.jobs;
-            let specs: Vec<&String> = args.iter().filter(|a| !a.starts_with('-') || a.starts_with("%")).collect();
-            if specs.is_empty() || args.iter().any(|a| a == "-a") {
-                if args.iter().any(|a| a == "-a") || j.list.len() > 0 && specs.is_empty() {
-                    if specs.is_empty() && !args.iter().any(|a| a == "-a") {
-                        if let Some(e) = j.list.pop() {
-                            std::mem::forget(e);
-                        }
-                    } else {
-                        j.list.drain(..).for_each(std::mem::forget);
+            let (mut all, mut running, mut keep) = (false, false, false);
+            let mut specs = args;
+            while let Some(a) = specs.first().filter(|a| a.starts_with('-') && *a != "-") {
+                specs = &specs[1..];
+                if a == "--" { break; }
+                for c in a[1..].chars() {
+                    match c {
+                        'a' => all = true,
+                        'r' => running = true,
+                        'h' => keep = true,
+                        _ => return Ok(usage_opt(sh, io, "disown", c)),
                     }
                 }
             }
-            for sp in specs {
-                if let Some(i) = j.find(sp) {
-                    std::mem::forget(j.list.remove(i));
+            // -h keeps the job waitable. This shell does not send SIGHUP on exit.
+            let mut selected = Vec::new();
+            let mut st = 0;
+            if all || (running && specs.is_empty()) {
+                for (i, job) in sh.jobs.list.iter_mut().enumerate() {
+                    if !job.procsub && (!running || !job.poll()) { selected.push(i); }
+                }
+            } else if specs.is_empty() {
+                if let Some(i) = sh.jobs.list.iter().rposition(|job| !job.procsub) {
+                    selected.push(i);
+                } else {
+                    sh.err_kv(io, "disown", "no such job");
+                    return Ok(1);
+                }
+            } else {
+                for sp in specs {
+                    if let Some(i) = sh.jobs.find(sp).filter(|&i| !sh.jobs.list[i].procsub) {
+                        selected.push(i);
+                    } else {
+                        sh.err_kv2(io, "disown", sp, "no such job");
+                        st = 1;
+                    }
                 }
             }
-            0
+            if !keep {
+                selected.sort_unstable();
+                selected.dedup();
+                for i in selected.into_iter().rev() {
+                    let job = sh.jobs.list.remove(i);
+                    if matches!(job.kind, crate::jobs::Kind::Child(_)) {
+                        crate::proc::unregister(job.pid);
+                    }
+                }
+            }
+            st
         }
         "alias" => alias_builtin(sh, args, io),
         "unalias" => unalias_builtin(sh, args, io),
         "enable" => enable_builtin(sh, args, io),
         "caller" => caller_builtin(sh, args, io),
+        "times" if args.first().is_some_and(|a| a.starts_with('-') && a != "--" && a != "-") =>
+            usage(sh, io, "times: invalid option"),
         "times" => times_builtin(io),
         "ulimit" => ulimit_builtin(sh, args, io),
         "umask" => umask_builtin(sh, args, io),
         "help" => {
+            if args.iter().any(|a| a.starts_with('-') && a != "--" && a[1..].chars().any(|c| !"dms".contains(c))) {
+                return Ok(usage(sh, io, "help: invalid option"));
+            }
+            if args.iter().any(|a| !a.starts_with('-')) && !args.iter().any(|a| {
+                let p = crate::pattern::compile_fnmatch(a);
+                BUILTINS.split_whitespace().any(|n| n.starts_with(a) || p.matches(n))
+            }) {
+                sh.err_kv(io, "help", "no help topics match");
+                return Ok(1);
+            }
             io.out(concat!("flash-sh ", env!("CARGO_PKG_VERSION"), ": builtins: "));
             io.out(BUILTINS);
             io.out("\napplets: ");
@@ -552,6 +605,7 @@ fn dirs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 continue;
             }
             if a.starts_with('-') && a.len() > 1 {
+                if a.len() > 2 { return usage(sh, io, "dirs: invalid option"); }
                 for c in a[1..].chars() {
                     match c {
                         'c' => clear = true,
@@ -632,10 +686,19 @@ pub fn echo_direct(args: &[String], io: &Io) -> i32 {
 }
 
 pub fn echo_bytes(args: &[String], init_esc: bool) -> Vec<u8> {
+    echo_mode(args, init_esc, true)
+}
+
+pub fn shell_echo_bytes(sh: &Shell, args: &[String]) -> Vec<u8> {
+    let options = !sh.opts.xpg_echo || !(sh.opts.posix || sh.is_set("POSIXLY_CORRECT"));
+    echo_mode(args, sh.opts.xpg_echo, options)
+}
+
+fn echo_mode(args: &[String], init_esc: bool, options: bool) -> Vec<u8> {
     let mut newline = true;
     let mut esc = init_esc;
     let mut i = 0;
-    while i < args.len() {
+    while options && i < args.len() {
         let a = &args[i];
         if a.len() >= 2 && a.starts_with('-') && a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
             for c in a[1..].chars() {
@@ -675,7 +738,7 @@ pub fn echo_bytes(args: &[String], init_esc: bool) -> Vec<u8> {
 }
 
 fn echo_impl(sh: Option<&Shell>, args: &[String], init_esc: bool, io: &Io) -> i32 {
-    let out = echo_bytes(args, init_esc);
+    let out = if let Some(sh) = sh { shell_echo_bytes(sh, args) } else { echo_bytes(args, init_esc) };
     if let Some(s) = sh {
         write_stdout(s, "echo", io, &out)
     } else if out.is_empty() || io.write(1, &out) {
@@ -1085,6 +1148,15 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         }
     } else {
+        // Unlike chmod, bash's umask accepts only rwx after an operator.
+        for clause in spec.split(',') {
+            if let Some(i) = clause.find(['+', '-', '=']) {
+                if let Some(c) = clause[i..].chars().find(|c| !"rwx+-=".contains(*c)) {
+                    sh.errf(io, format_args!("umask: `{}': invalid symbolic mode character", c));
+                    return 1;
+                }
+            }
+        }
         let cur_perm = (!sh.umask) & 0o777;
         match apply_symbolic_mode(cur_perm, spec, 0, false) {
             Ok(p) => (!p) & 0o777,
@@ -1169,6 +1241,14 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 _ => None,
             }
         }
+        let get_limit = |res: libc::c_int, rl: &mut libc::rlimit| {
+            if let Some(saved) = sh.rare.as_deref().and_then(|r| r.limits.get(&res)) {
+                *rl = *saved;
+                0
+            } else {
+                unsafe { libc::getrlimit(res as _, rl) }
+            }
+        };
         fn fmt_rlim(val: libc::rlim_t, scale: u64) -> String {
             if val == libc::RLIM_INFINITY {
                 "unlimited".into()
@@ -1182,10 +1262,11 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 return 1;
             };
             let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            if unsafe { libc::getrlimit(res as _, &mut rl) } != 0 {
+            if get_limit(res, &mut rl) != 0 {
                 sh.errmsg(io, "ulimit: cannot get limit");
                 return 1;
             }
+            let old_max = rl.rlim_max;
             let target: libc::rlim_t = match v {
                 "unlimited" => libc::RLIM_INFINITY,
                 "soft" => rl.rlim_cur,
@@ -1205,7 +1286,13 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 if soft { rl.rlim_cur = target; }
                 if hard { rl.rlim_max = target; }
             }
-            if unsafe { libc::setrlimit(res as _, &rl) } != 0 {
+            if sh.subshell > 0 {
+                if rl.rlim_cur > rl.rlim_max || rl.rlim_max > old_max {
+                    sh.errf(io, format_args!("ulimit: -{}: cannot modify limit: Operation not permitted", flag));
+                    return 1;
+                }
+                sh.rare.get_or_insert_with(Default::default).limits.insert(res, rl);
+            } else if unsafe { libc::setrlimit(res as _, &rl) } != 0 {
                 sh.errf(io, format_args!("ulimit: -{}: cannot modify limit: Operation not permitted", flag));
                 return 1;
             }
@@ -1224,7 +1311,7 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             ] {
                 if let Some((res, scale)) = unix_res(f) {
                     let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-                    if unsafe { libc::getrlimit(res as _, &mut rl) } == 0 {
+                    if get_limit(res, &mut rl) == 0 {
                         let v = if use_hard { rl.rlim_max } else { rl.rlim_cur };
                         io.outf(format_args!("{} {}\n", label, fmt_rlim(v, scale)));
                     }
@@ -1234,7 +1321,7 @@ fn ulimit_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         if let Some((res, scale)) = unix_res(flag) {
             let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            if unsafe { libc::getrlimit(res as _, &mut rl) } == 0 {
+            if get_limit(res, &mut rl) == 0 {
                 let v = if use_hard { rl.rlim_max } else { rl.rlim_cur };
                 io.outf(format_args!("{}\n", fmt_rlim(v, scale)));
                 return 0;
@@ -1670,6 +1757,22 @@ fn parse_int_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut Ve
     (val, !out_of_range)
 }
 
+// Bash reads dynamic field sizes as signed int even on 64-bit hosts.
+fn printf_star(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut Vec<String>, st: &mut i32) -> Option<i32> {
+    let mark = errs.len();
+    let (v, ok) = parse_int_arg(a, sh, c_locale, errs);
+    if !ok { *st = 1; }
+    if let Ok(n) = i32::try_from(v) {
+        Some(n)
+    } else {
+        // Replace any strtoimax overflow warning with the field error.
+        errs.truncate(mark);
+        errs.push(format!("{}: Numerical result out of range", a));
+        *st = 1;
+        None
+    }
+}
+
 fn parse_uint_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, errs: &mut Vec<String>) -> (u64, bool) {
     if let Some(v) = char_const_val(a, sh, c_locale) {
         return (v, true);
@@ -1820,177 +1923,303 @@ fn parse_hex_float_prefix_dec(s: &str, dec_byte: u8) -> Option<(f64, usize)> {
     Some((val, i))
 }
 
-/// Scan longest valid C `strtod` floating-point prefix. Returns `(value, bytes_consumed)`.
-fn scan_c_float_prefix_dec(s: &str, dec_byte: u8) -> Option<(f64, usize)> {
-    if let Some(res) = parse_hex_float_prefix_dec(s, dec_byte) {
-        return Some(res);
+// Exact decimal scaling for printf's x87 long double. A little-endian
+// base-10^9 coefficient lets us shift either way using only small products:
+// division by 2^n is multiplication by 5^n followed by a decimal point shift.
+struct PrintfDecimal(Vec<u32>);
+
+impl PrintfDecimal {
+    fn new(digits: &str) -> Self {
+        Self(digits.as_bytes().rchunks(9).map(|chunk| {
+            chunk.iter().fold(0, |v, &b| v * 10 + u32::from(b - b'0'))
+        }).collect())
     }
-    let b = s.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    let rem = &s[i..];
-    let lower_head: String = rem.chars().take(8).map(|c| c.to_ascii_lowercase()).collect();
-    if lower_head.starts_with("infinity") {
-        let end = i + 8;
-        return s[..end].parse::<f64>().ok().map(|v| (v, end));
-    }
-    if lower_head.starts_with("inf") {
-        let end = i + 3;
-        return s[..end].parse::<f64>().ok().map(|v| (v, end));
-    }
-    if lower_head.starts_with("nan") {
-        let mut end = i + 3;
-        if end < b.len() && b[end] == b'(' {
-            let mut k = end + 1;
-            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
-                k += 1;
+
+    // Return the coefficient digits and the position of the decimal point.
+    fn scale(mut self, power: i32, shift: i32) -> (String, i32) {
+        use std::fmt::Write as _;
+        let (base, chunk) = if shift < 0 { (5u32, 12) } else { (2u32, 29) };
+        let mut left = shift.unsigned_abs();
+        while left > 0 {
+            let n = left.min(chunk);
+            left -= n;
+            let mul = u64::from(base.pow(n));
+            let mut carry = 0;
+            for part in &mut self.0 {
+                let value = u64::from(*part) * mul + carry;
+                *part = (value % 1_000_000_000) as u32;
+                carry = value / 1_000_000_000;
             }
-            if k < b.len() && b[k] == b')' {
-                end = k + 1;
-            }
+            if carry != 0 { self.0.push(carry as u32); }
         }
-        let v = if s.starts_with('-') { -f64::NAN } else { f64::NAN };
-        return Some((v, end));
-    }
-    let dstart = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let int_digits = i > dstart;
-    let mut frac_digits = false;
-    if i < b.len() && b[i] == dec_byte {
-        i += 1;
-        let fstart = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
+        let mut digits = self.0.pop().unwrap().to_string();
+        for part in self.0.iter().rev() {
+            let _ = write!(digits, "{part:09}");
         }
-        frac_digits = i > fstart;
+        let point = digits.len() as i32 + power + shift.min(0);
+        (digits, point)
     }
-    if !int_digits && !frac_digits {
-        return None;
-    }
-    if i < b.len() && matches!(b[i], b'e' | b'E') {
-        let save = i;
-        i += 1;
-        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-            i += 1;
-        }
-        let estart = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == estart {
-            i = save;
-        }
-    }
-    let val = if dec_byte == b'.' {
-        s[..i].parse::<f64>().ok()?
-    } else {
-        let norm = s[..i].replace(dec_byte as char, ".");
-        norm.parse::<f64>().ok()?
-    };
-    Some((val, i))
 }
 
-fn try_format_exact_dec_f(a: &str, prec: usize, alt: bool, comma_dec: bool) -> Option<(bool, String)> {
-    let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, t)
-    };
-    if rest.is_empty() {
-        return None;
+// Unbiased exponent, explicit integer bit. Subnormals share the minimum
+// normal exponent. The reserved exponent represents infinities and NaNs.
+struct F80 {
+    negative: bool,
+    exponent: i32,
+    sig: u64,
+}
+
+impl F80 {
+    const MIN_EXP: i32 = -16382;
+    const SPECIAL: i32 = 16384;
+    const INT: u64 = 1 << 63;
+
+    fn zero(negative: bool) -> Self {
+        Self { negative, exponent: 0, sig: 0 }
     }
-    let dec_ch = if comma_dec { ',' } else { '.' };
-    let (int_s, frac_s) = match rest.split_once(dec_ch) {
-        Some((i, f)) => (i, f),
-        None => (rest, ""),
-    };
-    if int_s.is_empty() && frac_s.is_empty() {
-        return None;
+
+    fn special(negative: bool, nan: bool) -> Self {
+        Self { negative, exponent: Self::SPECIAL, sig: Self::INT | u64::from(nan) }
     }
-    if !int_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let int_trimmed = int_s.trim_start_matches('0');
-    let int_val: u64 = if int_trimmed.is_empty() {
-        0
-    } else {
-        int_trimmed.parse::<u64>().ok()?
-    };
-    let frac_trimmed = frac_s.trim_end_matches('0');
-    // Only engage above f64 exact-integer precision (2^53) where x86_64 80-bit long double
-    // stays exact up to u64::MAX (~19-20 decimal digits).
-    if int_val < (1u64 << 53) || (int_val == (1u64 << 53) && frac_trimmed.is_empty()) {
-        return None;
-    }
-    if !frac_trimmed.is_empty() && int_trimmed.len() + frac_trimmed.len() > 19 {
-        return None;
-    }
-    let fb = frac_s.as_bytes();
-    let mut carry = false;
-    let mut kept: Vec<u8> = Vec::with_capacity(prec);
-    if prec < fb.len() {
-        kept.extend_from_slice(&fb[..prec]);
-        let next_d = fb[prec] - b'0';
-        let rest_nz = fb[prec + 1..].iter().any(|&b| b != b'0');
-        let last_odd = if prec > 0 {
-            ((kept[prec - 1] - b'0') & 1) == 1
+
+    fn is_finite(&self) -> bool { self.exponent != Self::SPECIAL }
+
+    // Round (integer + fractional tail) * 2^shift once, to nearest even.
+    // The decimal scanner retains at least one guard bit before this step.
+    fn binary(negative: bool, integer: u128, shift: i64, sticky: bool) -> (Self, bool) {
+        if integer == 0 { return (Self::zero(negative), sticky); }
+        let top = 127 - i64::from(integer.leading_zeros());
+        let exp = top + shift;
+        if exp >= i64::from(Self::SPECIAL) { return (Self::special(negative, false), true); }
+        if exp < i64::from(Self::MIN_EXP - 64) { return (Self::zero(negative), true); }
+        let mut exponent = (exp as i32).max(Self::MIN_EXP);
+        let drop = i64::from(exponent - 63) - shift;
+        let mut inexact = sticky;
+        let mut sig = if drop > 0 {
+            let half = 1u128 << (drop - 1);
+            let rem = integer & (half * 2 - 1);
+            let kept = integer >> drop;
+            inexact |= rem != 0;
+            kept + u128::from(rem > half || (rem == half && (sticky || kept & 1 != 0)))
         } else {
-            (int_val & 1) == 1
+            integer << -drop
         };
-        if next_d > 5 || (next_d == 5 && (rest_nz || last_odd)) {
-            carry = true;
-            for d in kept.iter_mut().rev() {
-                if *d < b'9' {
-                    *d += 1;
-                    carry = false;
-                    break;
-                } else {
-                    *d = b'0';
-                }
+        if sig == 1u128 << 64 {
+            sig >>= 1;
+            exponent += 1;
+        }
+        let range = exponent == Self::SPECIAL || (inexact && sig < u128::from(Self::INT));
+        (Self { negative, exponent, sig: sig as u64 }, range)
+    }
+
+    fn decimal(negative: bool, digits: &str, power: i64, sticky: bool) -> (Self, bool) {
+        let order = power + digits.len() as i64 - 1;
+        if order > 4932 { return (Self::special(negative, false), true); }
+        if order < -4951 { return (Self::zero(negative), true); }
+        // 3321928/10^6 approximates log2(10) within 0.001 bits over
+        // this range. Two spare bits make the estimate a strict lower bound.
+        let shift = ((order * 3_321_928).div_euclid(1_000_000) as i32 - 65).max(Self::MIN_EXP - 64);
+        let (scaled, point) = PrintfDecimal::new(digits).scale(power as i32, -shift);
+        if point <= 0 { return (Self::zero(negative), true); }
+        let (whole, tail) = scaled.split_at((point as usize).min(scaled.len()));
+        let integer = whole.parse::<u128>().unwrap() * 10u128.pow(point as u32 - whole.len() as u32);
+        Self::binary(negative, integer, i64::from(shift), sticky || tail.bytes().any(|b| b != b'0'))
+    }
+
+    fn hex(&self, precision: Option<usize>, alt: bool) -> String {
+        let glibc = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let (mut sig, mut exp, places) = if self.sig == 0 {
+            (0, 0, 0)
+        } else if glibc {
+            (u128::from(self.sig), self.exponent - 3, 15)
+        } else {
+            let zeros = self.sig.leading_zeros();
+            (u128::from(self.sig) << (zeros + 1), self.exponent - zeros as i32, 16)
+        };
+        let p = precision.unwrap_or(places);
+        if p < places {
+            let bits = (places - p) * 4;
+            let half = 1u128 << (bits - 1);
+            let rem = sig & (half * 2 - 1);
+            sig >>= bits;
+            sig += u128::from(rem > half || (rem == half && sig & 1 != 0));
+            if sig >> (p * 4) == 16 {
+                sig >>= 4;
+                exp += 4;
             }
         }
-    } else {
-        kept.extend_from_slice(fb);
-        kept.resize(prec, b'0');
+        let width = 1 + p.min(places);
+        let digits = format!("{sig:0width$x}");
+        let (lead, frac) = digits.split_at(1);
+        let frac = if precision.is_some() { frac } else { frac.trim_end_matches('0') };
+        let point = if !frac.is_empty() || p > places || alt { "." } else { "" };
+        let pad = "0".repeat(p.saturating_sub(places));
+        format!("0x{lead}{point}{frac}{pad}p{exp:+}")
     }
-    let iv = if carry { int_val.checked_add(1)? } else { int_val };
-    let mut s = iv.to_string();
-    if prec > 0 {
-        s.push('.');
-        s.push_str(std::str::from_utf8(&kept).ok()?);
-    } else if alt {
-        s.push('.');
+
+    fn format(&self, conv: char, precision: Option<usize>, alt: bool) -> String {
+        let kind = conv.to_ascii_lowercase();
+        let mut out = if !self.is_finite() {
+            if self.sig == Self::INT { "inf" } else { "nan" }.to_owned()
+        } else if kind == 'a' {
+            self.hex(precision, alt)
+        } else {
+            let (digits, point) = if self.sig == 0 {
+                ("0".to_owned(), 1)
+            } else {
+                let zeros = self.sig.trailing_zeros();
+                PrintfDecimal::new(&(self.sig >> zeros).to_string())
+                    .scale(0, self.exponent - 63 + zeros as i32)
+            };
+            format_decimal(digits, point, kind, precision.unwrap_or(6), alt)
+        };
+        if conv.is_ascii_uppercase() { out.make_ascii_uppercase(); }
+        out
     }
-    Some((neg, s))
 }
 
-fn parse_float_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, comma_dec: bool, errs: &mut Vec<String>) -> (f64, bool) {
+// Round the exact decimal expansion before choosing %g's fixed/exponent form.
+fn format_decimal(mut digits: String, mut point: i32, kind: char, precision: usize, alt: bool) -> String {
+    let keep = match kind {
+        'f' => point + precision as i32,
+        'e' => 1 + precision as i32,
+        _ => precision.max(1) as i32,
+    };
+    if keep < 0 {
+        digits = "0".into();
+        point = 1;
+    } else if keep < digits.len() as i32 {
+        let n = keep as usize;
+        let bytes = digits.as_bytes();
+        let up = bytes[n] > b'5' || (bytes[n] == b'5' &&
+            ((n > 0 && bytes[n - 1] & 1 != 0) || bytes[n + 1..].iter().any(|&b| b != b'0')));
+        digits.truncate(n);
+        if up {
+            while digits.ends_with('9') { digits.pop(); }
+            if let Some(last) = digits.pop() {
+                digits.push((last as u8 + 1) as char);
+            } else {
+                digits.push('1');
+                point += 1;
+            }
+        } else if n == 0 {
+            digits.push('0');
+            point = 1;
+        }
+    }
+    let exponent = point - 1;
+    let sci = kind == 'e' || (kind == 'g' && (exponent < -4 || exponent >= keep));
+    if sci { point = 1; }
+    let places = if kind == 'g' { (keep - point) as usize } else { precision };
+    let mut out = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat(-point as usize))
+    } else {
+        let pos = point as usize;
+        digits.extend(std::iter::repeat_n('0', pos.saturating_sub(digits.len())));
+        digits.insert(pos, '.');
+        digits
+    };
+    let end = out.find('.').unwrap() + 1 + places;
+    out.extend(std::iter::repeat_n('0', end.saturating_sub(out.len())));
+    if kind == 'g' && !alt {
+        out.truncate(out.trim_end_matches('0').len());
+    }
+    if !alt && out.ends_with('.') { out.pop(); }
+    if sci {
+        use std::fmt::Write as _;
+        let _ = write!(out, "e{exponent:+03}");
+    }
+    out
+}
+
+// Scan a strtold prefix, preserving the consumed length for partial numbers.
+fn scan_printf_float(t: &str, decimal: u8) -> Option<(F80, usize, bool)> {
+    let b = t.as_bytes();
+    let negative = t.starts_with('-');
+    let mut i = usize::from(t.starts_with(['-', '+']));
+    let rest = &t[i..];
+    for word in ["infinity", "inf", "nan"] {
+        if rest.get(..word.len()).is_some_and(|s| s.eq_ignore_ascii_case(word)) {
+            i += word.len();
+            let nan = word == "nan";
+            if nan && b.get(i) == Some(&b'(') {
+                let mut j = i + 1;
+                while b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { j += 1; }
+                if b.get(j) == Some(&b')') { i = j + 1; }
+            }
+            return Some((F80::special(negative, nan), i, false));
+        }
+    }
+    let hex = rest.starts_with("0x") || rest.starts_with("0X");
+    if hex { i += 2; }
+    // Even the smallest midpoint (2^-16446) terminates within 11520
+    // significant decimal digits. Further nonzero digits only break ties.
+    let limit = if hex { 24 } else { 11_520 };
+    let mut digits = String::new();
+    let mut sticky = false;
+    let mut power = 0i64;
+    let mut fraction = false;
+    let mut any = false;
+    while let Some(&c) = b.get(i) {
+        if !fraction && c == decimal {
+            fraction = true;
+        } else if c.is_ascii_digit() || (hex && c.is_ascii_hexdigit()) {
+            any = true;
+            if fraction { power -= 1; }
+            if digits.len() == limit {
+                sticky |= c != b'0';
+                power += 1;
+            } else if !digits.is_empty() || c != b'0' {
+                digits.push(c as char);
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if !any {
+        // A malformed 0x prefix still consumes the initial zero.
+        return hex.then(|| (F80::zero(negative), usize::from(t.starts_with(['-', '+'])) + 1, false));
+    }
+    if hex { power *= 4; }
+    let marker = if hex { b'p' } else { b'e' };
+    if b.get(i).is_some_and(|c| c.to_ascii_lowercase() == marker) {
+        let mut j = i + 1;
+        let minus = b.get(j) == Some(&b'-');
+        if matches!(b.get(j), Some(b'+' | b'-')) { j += 1; }
+        let mut exp = 0i64;
+        while let Some(&c) = b.get(j).filter(|c| c.is_ascii_digit()) {
+            exp = exp.saturating_mul(10).saturating_add(i64::from(c - b'0'));
+            j += 1;
+            i = j;
+        }
+        power = power.saturating_add(if minus { -exp } else { exp }).clamp(-100_000, 100_000);
+    }
+    let (v, range) = if digits.is_empty() {
+        (F80::zero(negative), false)
+    } else if hex {
+        F80::binary(negative, u128::from_str_radix(&digits, 16).unwrap(), power, sticky)
+    } else {
+        F80::decimal(negative, &digits, power, sticky)
+    };
+    Some((v, i, range))
+}
+
+fn parse_float_arg(a: &str, sh: &Shell, c_locale: &mut Option<bool>, comma_dec: bool, errs: &mut Vec<String>) -> (F80, bool) {
     if let Some(v) = char_const_val(a, sh, c_locale) {
-        return (v as f64, true);
+        return (F80::binary(false, u128::from(v), 0, false).0, true);
     }
     let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if t.is_empty() {
+    let (v, n, range) = scan_printf_float(t, if comma_dec { b',' } else { b'.' })
+        .unwrap_or_else(|| (F80::zero(false), 0, false));
+    if n == 0 || n != t.len() {
         errs.push(format!("{}: invalid number", a));
-        return (0.0, false);
+    } else if range {
+        errs.push(format!("{}: Numerical result out of range", a));
+    } else {
+        return (v, true);
     }
-    match scan_c_float_prefix_dec(t, if comma_dec { b',' } else { b'.' }) {
-        Some((v, n)) if n == t.len() => (v, true),
-        Some((v, _)) => {
-            errs.push(format!("{}: invalid number", a));
-            (v, false)
-        }
-        None => {
-            errs.push(format!("{}: invalid number", a));
-            (0.0, false)
-        }
-    }
+    (v, false)
 }
 
 pub fn c_exp(v: f64, prec: usize, upper: bool, alt: bool) -> String {
@@ -2207,7 +2436,7 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
     if s.chars().any(|c| c.is_control()) {
         return crate::expand::quote_q(s);
     }
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:,+@%^".contains(c) || (!c.is_ascii() && !c.is_control());
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:+@%".contains(c) || (!c.is_ascii() && !c.is_control());
     if s.chars().all(plain) {
         return s.to_string();
     }
@@ -2635,17 +2864,15 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             // %[flags][width][.prec]conv
             let mut j = i + 1;
             let mut flags = String::new();
-            while j < f.len() && "-+ #0".contains(f[j]) {
+            while j < f.len() && "-+ #0'".contains(f[j]) {
                 flags.push(f[j]);
                 j += 1;
             }
             const MAX_PRINTF_PAD: usize = 1024 * 1024;
             let mut width: Option<usize> = None;
             if j < f.len() && f[j] == '*' {
-                let (w, ok) = parse_int_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), sh, &mut c_locale, &mut errs);
-                if !ok {
-                    st = 1;
-                }
+                let raw = args.get(ai).map(String::as_str).unwrap_or("0");
+                let w = printf_star(raw, sh, &mut c_locale, &mut errs, &mut st).unwrap_or(0);
                 ai += 1;
                 used_arg = true;
                 if w < 0 {
@@ -2673,13 +2900,11 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             if j < f.len() && f[j] == '.' {
                 j += 1;
                 if j < f.len() && f[j] == '*' {
-                    let (p, ok) = parse_int_arg(args.get(ai).map(|s| s.as_str()).unwrap_or("0"), sh, &mut c_locale, &mut errs);
-                    if !ok {
-                        st = 1;
-                    }
+                    let raw = args.get(ai).map(String::as_str).unwrap_or("0");
+                    prec = printf_star(raw, sh, &mut c_locale, &mut errs, &mut st)
+                        .filter(|&p| p >= 0).map(|p| (p as usize).min(MAX_PRINTF_PAD));
                     ai += 1;
                     used_arg = true;
-                    prec = if p < 0 { None } else { Some((p as usize).min(MAX_PRINTF_PAD)) };
                     j += 1;
                 } else {
                     let ps = j;
@@ -2761,11 +2986,11 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 'n' => {
                     if let Some(name) = arg.filter(|n| !n.is_empty()) {
                         if !crate::parser::is_name(name) {
-                            errs.push(format!("printf: `{}': not a valid identifier", name));
+                            errs.push(format!("`{}': not a valid identifier", name));
                             return (out, 1, errs);
                         }
                         if let Err(e) = sh.set_var_int(name, (out.len() - start_len) as i64) {
-                            errs.push(format!("printf: {}", e));
+                            errs.push(e);
                             return (out, 1, errs);
                         }
                     }
@@ -2917,31 +3142,8 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     if !ok {
                         st = 1;
                     }
-                    let p = prec.unwrap_or(6).min(1024);
-                    let upper = matches!(conv, 'F' | 'E' | 'G' | 'A');
-                    let exact_f = if ok && matches!(conv, 'f' | 'F') && v.is_finite() {
-                        try_format_exact_dec_f(raw_a, p, flags.contains('#'), is_comma)
-                    } else {
-                        None
-                    };
-                    let (is_neg, mut s) = if let Some((neg, es)) = exact_f {
-                        (neg, es)
-                    } else {
-                        let s = if v.is_nan() {
-                            if upper { "NAN" } else { "nan" }.into()
-                        } else if v.is_infinite() {
-                            if upper { "INF" } else { "inf" }.into()
-                        } else {
-                            match conv {
-                                'f' | 'F' if p == 0 && flags.contains('#') => format!("{:.0}.", v.abs()),
-                                'f' | 'F' => format!("{:.*}", p, v.abs()),
-                                'e' | 'E' => c_exp(v.abs(), p, conv == 'E', flags.contains('#')),
-                                'a' | 'A' => c_hex_float(v.abs(), prec.map(|x| x.min(1024)), conv == 'A', flags.contains('#')),
-                                _ => c_general(v.abs(), p, conv == 'G', flags.contains('#')),
-                            }
-                        };
-                        (v.is_sign_negative() && !v.is_nan(), s)
-                    };
+                    let is_neg = v.negative;
+                    let mut s = v.format(conv, prec.map(|x| x.min(1024)), flags.contains('#'));
                     if is_comma && v.is_finite() && s.contains('.') {
                         s = s.replace('.', ",");
                     }
@@ -3199,6 +3401,11 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         sh.err_kv2(io, "cd", "", "No such file or directory");
         return 1;
     }
+    let target = if use_cdpath && sh.opts.shopt_enabled("cdable_vars")
+        && !path::resolve(&sh.cwd, &target).is_dir() && crate::parser::is_name(&target)
+    {
+        if let Some(dir) = sh.get_str(&target) { print = true; dir } else { target }
+    } else { target };
     let st = cd_impl(sh, &target, physical, use_cdpath, "cd", io);
     if st == 0 && print {
         io.outf(format_args!("{}\n", path::to_posix(&sh.cwd)));
@@ -3271,17 +3478,22 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         sh.errmsg(io, "local: can only be used in a function");
         return Ok(1);
     }
+    // With operands, export/readonly still set attributes even with -p.
+    if matches!(cmd, "export" | "readonly") && !items.is_empty() {
+        flags_on.retain(|c| c != 'p');
+    }
     let export = cmd == "export" || flags_on.contains('x');
     let unexport = flags_off.contains('x') || (cmd == "export" && flags_on.contains('n'));
     let readonly = cmd == "readonly" || flags_on.contains('r');
     if flags_on.contains('f') || flags_on.contains('F') {
         let mut_func_flags = (cmd == "export" || cmd == "readonly" || flags_on.contains('x') || flags_on.contains('r')
-            || flags_off.contains('x') || flags_off.contains('r'))
+            || flags_off.contains('x') || flags_off.contains('r') || flags_on.contains('t') || flags_off.contains('t'))
             && !flags_on.contains('F')
             && !flags_on.contains('p');
         let func_flag_str = |e: &crate::shell::FuncEntry| -> String {
             let mut fl = String::from("-f");
             if e.readonly { fl.push('r'); }
+            if e.traced { fl.push('t'); }
             if e.exported { fl.push('x'); }
             fl
         };
@@ -3297,6 +3509,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                         }
                         if readonly {
                             std::sync::Arc::make_mut(e).readonly = true;
+                        }
+                        if flags_on.contains('t') || flags_off.contains('t') {
+                            std::sync::Arc::make_mut(e).traced = flags_on.contains('t');
                         }
                         if export || unexport {
                             std::sync::Arc::make_mut(e).exported = !unexport;
@@ -3326,7 +3541,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                         let _ = writeln!(out, "declare {} {}", func_flag_str(e), n);
                     } else {
                         out.push_str(&format_func_entry(&n, e));
-                        if e.exported || e.readonly || cmd == "export" || cmd == "readonly" {
+                        if e.traced || e.exported || e.readonly || cmd == "export" || cmd == "readonly" {
                             let _ = writeln!(out, "declare {} {}", func_flag_str(e), n);
                         }
                     }
@@ -3340,7 +3555,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                             let _ = writeln!(out, "{}", w);
                         } else {
                             out.push_str(&format_func_entry(w, e));
-                            if flags_on.contains('p') && (e.exported || e.readonly) {
+                            if flags_on.contains('p') && (e.traced || e.exported || e.readonly) {
                                 let _ = writeln!(out, "declare {} {}", func_flag_str(e), w);
                             }
                         }
@@ -3361,6 +3576,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             (!export || v.exported) && (!readonly || v.readonly)
                 && (!flags_on.contains('a') || matches!(v.val, Value::Arr(_)))
                 && (!flags_on.contains('A') || matches!(v.val, Value::Assoc(_)))
+                && (!flags_on.contains('t') || v.traced)
                 && (!flags_on.contains('i') || v.integer)
                 && (!flags_on.contains('n') || cmd == "export" || v.nref)
                 && (!flags_on.contains('l') || v.case == b'l')
@@ -3383,7 +3599,14 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         // print variables
         for (k, v) in sorted_vars(sh) {
             if !selected(v) { continue; }
-            out.push_str(&describe_var(k, v));
+            let decl = describe_var(k, v);
+            if sh.opts.posix && matches!(cmd, "export" | "readonly") {
+                out.push_str(cmd);
+                out.push(' ');
+                out.push_str(decl.splitn(3, ' ').nth(2).unwrap_or(k));
+            } else {
+                out.push_str(&decl);
+            }
             out.push('\n');
         }
         return Ok(write_stdout(sh, cmd, io, out.as_bytes()));
@@ -3564,6 +3787,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         if assign.is_some() && sh.binding(&name, global).is_some_and(|v| v.readonly) {
             sh.errf(io, format_args!("{}: readonly variable", name));
+            if sh.opts.posix && is_special_builtin(cmd) { return Err(Flow::Exit(1)); }
             st = 1;
             continue;
         }
@@ -3575,7 +3799,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             st = 1;
             continue;
         }
-        if flags_on.contains(['a', 'A', 'i', 'l', 'u', 'c']) || flags_off.contains(['i', 'l', 'u', 'c']) {
+        if flags_on.contains(['a', 'A', 'i', 'l', 'u', 'c', 't']) || flags_off.contains(['i', 'l', 'u', 'c', 't']) {
             if let Some(existing) = sh.binding(&name, global) {
                 if flags_on.contains('A') && matches!(existing.val, Value::Arr(_)) {
                     sh.errf(io, format_args!("{}: {}: cannot convert indexed to associative array", cmd, name));
@@ -3607,6 +3831,8 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                         v.val = Value::Arr(m);
                     }
                 }
+                if flags_on.contains('t') { v.traced = true; }
+                if flags_off.contains('t') { v.traced = false; }
                 if flags_on.contains('i') { v.integer = true; }
                 if flags_off.contains('i') { v.integer = false; }
                 let (on_u, on_l, on_c) = (flags_on.contains('u'), flags_on.contains('l'), flags_on.contains('c'));
@@ -3706,6 +3932,19 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
     res
 }
 
+fn push_decl_value(out: &mut String, value: &str) {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        out.push_str(&crate::expand::quote_q(value));
+        return;
+    }
+    out.push('"');
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') { out.push('\\'); }
+        out.push(c);
+    }
+    out.push('"');
+}
+
 #[inline(never)]
 fn describe_var(name: &str, v: &Var) -> String {
     use std::fmt::Write as _;
@@ -3725,16 +3964,7 @@ fn describe_var(name: &str, v: &Var) -> String {
     }
     out.push('=');
     match &v.val {
-        Value::Str(s) => {
-            out.push('"');
-            for c in s.chars() {
-                if matches!(c, '\\' | '"' | '$' | '`') {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            out.push('"');
-        }
+        Value::Str(s) => push_decl_value(&mut out, s),
         Value::Int(n) => {
             let _ = write!(out, "\"{}\"", n);
         }
@@ -3742,12 +3972,8 @@ fn describe_var(name: &str, v: &Var) -> String {
             out.push('(');
             for (idx, (k, v)) in m.iter().enumerate() {
                 if idx > 0 { out.push(' '); }
-                let _ = write!(out, "[{}]=\"", k);
-                for c in v.chars() {
-                    if matches!(c, '\\' | '"' | '$' | '`') { out.push('\\'); }
-                    out.push(c);
-                }
-                out.push('"');
+                let _ = write!(out, "[{}]=", k);
+                push_decl_value(&mut out, v);
             }
             out.push(')');
         }
@@ -3757,12 +3983,8 @@ fn describe_var(name: &str, v: &Var) -> String {
                 if idx > 0 { out.push(' '); }
                 out.push('[');
                 out.push_str(&crate::expand::quote_key(k));
-                out.push_str("]=\"");
-                for c in v.chars() {
-                    if matches!(c, '\\' | '"' | '$' | '`') { out.push('\\'); }
-                    out.push(c);
-                }
-                out.push('"');
+                out.push_str("]=");
+                push_decl_value(&mut out, v);
             }
             if m.is_empty() {
                 out.push(')');
@@ -3809,11 +4031,11 @@ fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 26] {
         ("errexit", sh.opts.errexit),
         ("errtrace", sh.opts.errtrace),
         ("functrace", sh.opts.functrace),
-        ("hashall", true),
+        ("hashall", !sh.opts.nohash),
         ("histexpand", false),
         ("history", false),
         ("ignoreeof", false),
-        ("interactive-comments", true),
+        ("interactive-comments", !sh.opts.no_interactive_comments),
         ("keyword", false),
         ("monitor", sh.opts.monitor),
         ("noclobber", sh.opts.noclobber),
@@ -3827,7 +4049,7 @@ fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 26] {
         ("pipefail", sh.opts.pipefail),
         ("posix", sh.opts.posix),
         ("privileged", false),
-        ("verbose", false),
+        ("verbose", sh.opts.verbose),
         ("xtrace", sh.opts.xtrace),
     ]
 }
@@ -3873,8 +4095,11 @@ pub fn bashopts_string(sh: &Shell) -> String {
 }
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
-    const IGNORED: &str = "verbose v hashall h notify b vi emacs interactive-comments histexpand H history ignoreeof nolog keyword k onecmd t privileged p";
+    const IGNORED: &str = "notify b vi emacs histexpand H history ignoreeof nolog keyword k onecmd t privileged p";
     match name {
+        "verbose" | "v" => sh.opts.verbose = on,
+        "hashall" | "h" => sh.opts.nohash = !on,
+        "interactive-comments" => sh.opts.no_interactive_comments = !on,
         "errexit" | "e" => sh.opts.errexit = on,
         "errtrace" | "E" => sh.opts.errtrace = on,
         "functrace" | "T" => sh.opts.functrace = on,
@@ -3918,6 +4143,7 @@ pub(crate) fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
         }
         if a == "-" {
             sh.opts.xtrace = false;
+            sh.opts.verbose = false;
             if i + 1 < args.len() {
                 sh.pos = args[i + 1..].to_vec();
                 sh.pos_replaced = true;
@@ -3929,7 +4155,7 @@ pub(crate) fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             for c in a[1..].chars() {
                 if c == 'o' {
                     i += 1;
-                    match args.get(i) {
+                    match args.get(i).filter(|a| !a.starts_with(['-', '+'])) {
                         Some(name) => {
                             if !set_opt(sh, name, on) {
                                 sh.err_kv2(io, "set", &(name), "invalid option name");
@@ -3937,12 +4163,14 @@ pub(crate) fn set_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                             }
                         }
                         None => {
+                            i -= 1;
                             for (n, v) in set_opt_entries(sh) {
-                                if on {
-                                    io.outf(format_args!("{:<15}\t{}\n", n, if v { "on" } else { "off" }));
+                                let written = if on {
+                                    io.outf(format_args!("{:<15}\t{}\n", n, if v { "on" } else { "off" }))
                                 } else {
-                                    io.outf(format_args!("set {}o {}\n", if v { "-" } else { "+" }, n));
-                                }
+                                    io.outf(format_args!("set {}o {}\n", if v { "-" } else { "+" }, n))
+                                };
+                                if !written { return Ok(1); }
                             }
                         }
                     }
@@ -4145,11 +4373,7 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
             return if sh.opts.posix { Err(Flow::Exit(2)) } else { Ok(2) };
         }
     };
-    let dev_fd = if file == "/dev/stdin" {
-        Some(0usize)
-    } else {
-        file.strip_prefix("/dev/fd/").and_then(|n| n.parse::<usize>().ok())
-    };
+    let dev_fd = crate::shell::dev_std_fd(file);
     let src = if let Some(fd_num) = dev_fd {
         match io.get_fd(fd_num) {
             Some(f) => {
@@ -4208,7 +4432,13 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         source: std::sync::Arc::from(file.as_str()),
         call_line: sh.line,
     });
-    let mut r = sh.run_source_incremental(&src, io, true, false, Some(file));
+    let saved_debug = if !sh.opts.functrace { sh.traps.remove("DEBUG") } else { None };
+    let generation = sh.trap_debug_gen;
+    let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
+    let mut r = sh.run_source_incremental(src, io, true, false, Some(file));
+    if generation == sh.trap_debug_gen {
+        if let Some(cmd) = saved_debug { sh.traps.insert("DEBUG".into(), cmd); }
+    }
     if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_))) {
         if let Ok(s) = &r {
             sh.status = *s;
@@ -4250,7 +4480,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
             "/dev/stdin" => Some(0usize),
             "/dev/stdout" => Some(1usize),
             "/dev/stderr" => Some(2usize),
-            _ => a.strip_prefix("/dev/fd/").and_then(|n| n.parse::<usize>().ok()),
+            _ => crate::shell::dev_std_fd(a),
         };
         if let Some(fd_num) = dev_fd {
             let Some(f) = io.get_fd(fd_num) else {
@@ -4390,22 +4620,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
                 _ => false,
             }
         }
-        "-o" => match a {
-            "allexport" => sh.opts.allexport,
-            "braceexpand" => !sh.opts.nobraceexpand,
-            "errexit" => sh.opts.errexit,
-            "errtrace" => sh.opts.errtrace,
-            "posix" => sh.opts.posix,
-            "functrace" => sh.opts.functrace,
-            "hashall" | "interactive-comments" => true,
-            "noclobber" => sh.opts.noclobber,
-            "noexec" => sh.opts.noexec,
-            "noglob" => sh.opts.noglob,
-            "nounset" => sh.opts.nounset,
-            "pipefail" => sh.opts.pipefail,
-            "xtrace" => sh.opts.xtrace,
-            _ => false,
-        },
+        "-o" => set_opt_entries(sh).iter().any(|&(name, on)| name == a && on),
         // `-v 'a[SUB]'` was evaluated before the test ran (test_v_elems)
         "-v" if a.contains('[') => sh.rare.as_deref().and_then(|r| r.test_v.iter().find(|(n, _)| n == a)).is_some_and(|(_, b)| *b),
         "-v" => sh.is_set(a),
@@ -4484,7 +4699,10 @@ const UNARY: &[&str] = &[
 ];
 const BINARY: &[&str] = &["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
 
+const MAX_TEST_DEPTH: usize = 256;
+
 struct TestP<'a> {
+    depth: usize,
     a: &'a [String],
     i: usize,
     err: Option<String>,
@@ -4536,7 +4754,7 @@ fn test_eval(sh: &Shell, io: &Io, a: &[String]) -> Result<bool, String> {
         4 if s(0) == "(" && s(3) == ")" => return test_eval(sh, io, &a[1..3]),
         _ => {}
     }
-    let mut p = TestP { a, i: 0, err: None };
+    let mut p = TestP { a, i: 0, depth: 0, err: None };
     let v = test_or(sh, io, &mut p);
     if let Some(e) = p.err {
         return Err(e);
@@ -4566,11 +4784,10 @@ fn test_and(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
     v
 }
 fn test_not(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
-    if p.i < p.a.len() && p.a[p.i] == "!" {
-        p.i += 1;
-        return !test_not(sh, io, p);
-    }
-    test_prim(sh, io, p)
+    let start = p.i;
+    while p.i < p.a.len() && p.a[p.i] == "!" { p.i += 1; }
+    let invert = (p.i - start) % 2 != 0;
+    test_prim(sh, io, p) ^ invert
 }
 fn test_prim(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
     let a = p.a;
@@ -4580,7 +4797,15 @@ fn test_prim(sh: &Shell, io: &Io, p: &mut TestP) -> bool {
     }
     if a[p.i] == "(" {
         p.i += 1;
+        if p.depth >= MAX_TEST_DEPTH {
+            p.err = Some("maximum expression nesting level exceeded".into());
+            p.i = a.len();
+            return false;
+        }
+        p.depth += 1;
         let v = test_or(sh, io, p);
+        p.depth -= 1;
+        if p.err.is_some() { return false; }
         if p.i < a.len() && a[p.i] == ")" {
             p.i += 1;
         } else {
@@ -5537,24 +5762,23 @@ impl<'a> ByteSrc<'a> {
 
     /// Bulk slice scan for non-raw `read` without `-n`/`-N`/`-t`: copies slices until `delim` or `\\`.
     fn read_escaped_until(&mut self, delim: u8, out: &mut Vec<u8>, escaped: &mut Vec<usize>) -> (bool, bool) {
-        let skip_nul = delim != 0;
         loop {
             if self.pos < self.buf.len() {
                 let avail = &self.buf[self.pos..];
-                if let Some(rel) = avail.iter().position(|&b| b == delim || b == b'\\' || (skip_nul && b == 0)) {
+                if let Some(rel) = avail.iter().position(|&b| b == delim || b == b'\\' || b == 0) {
                     let hit = avail[rel];
                     out.extend_from_slice(&avail[..rel]);
                     self.pos += rel + 1;
                     if hit == delim {
                         return (true, false);
                     }
-                    if skip_nul && hit == 0 {
+                    if hit == 0 {
                         continue;
                     }
                     // hit == b'\\'
                     match self.next() {
                         Some(b'\n') => continue,
-                        Some(0) if skip_nul => continue,
+                        Some(0) => continue,
                         Some(n) => {
                             escaped.push(out.len());
                             out.push(n);
@@ -5569,7 +5793,7 @@ impl<'a> ByteSrc<'a> {
             match self.next() {
                 Some(b) if b == b'\\' => match self.next() {
                     Some(b'\n') => continue,
-                    Some(0) if skip_nul => continue,
+                    Some(0) => continue,
                     Some(n) => {
                         escaped.push(out.len());
                         out.push(n);
@@ -5577,7 +5801,7 @@ impl<'a> ByteSrc<'a> {
                     None => return (false, true),
                 },
                 Some(b) if b == delim => return (true, false),
-                Some(0) if skip_nul => continue,
+                Some(0) => continue,
                 Some(b) => out.push(b),
                 None => return (false, true),
             }
@@ -6108,7 +6332,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
                             }
                             let nx = in_bytes[p];
                             p += 1;
-                            if nx == b'\n' || (skip_nul && nx == 0) {
+                            if nx == b'\n' || nx == 0 {
                                 continue;
                             }
                             escaped_positions.push(buf.len());
@@ -6146,7 +6370,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
                     }
                     let nx = in_bytes[p];
                     p += 1;
-                    if nx == b'\n' || (skip_nul && nx == 0) {
+                    if nx == b'\n' || nx == 0 {
                         continue;
                     }
                     escaped_positions.push(buf.len());
@@ -6247,7 +6471,7 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
             let b = if !raw && b == b'\\' {
                 match src.next() {
                     Some(b'\n') => continue,
-                    Some(0) if skip_nul => continue,
+                    Some(0) => continue,
                     Some(n) => {
                         escaped_positions.push(buf.len());
                         n
@@ -6619,7 +6843,9 @@ fn read_fast_impl(sh: &mut Shell, args: &[&str], ifs_override: Option<&str>, inl
         return Ok(status);
     }
     if first_name.is_none() {
-        let _ = sh.set_var("REPLY", line);
+        if let Err(e) = sh.set_var("REPLY", line) {
+            return report_read_assign_err(sh, io, &e, false);
+        }
         return Ok(status);
     }
     let mut names = Vec::with_capacity(1 + total_extra);
@@ -7111,6 +7337,10 @@ fn format_func_entry(name: &str, entry: &crate::shell::FuncEntry) -> String {
 }
 
 fn caller_builtin(sh: &Shell, args: &[String], io: &Io) -> i32 {
+    let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+    if sh.func_depth == 0 && sh.source_depth == 0 && !args.first().is_some_and(|a| a.starts_with('-')) {
+        return 1;
+    }
     let k_opt: Option<usize> = if args.is_empty() {
         None
     } else {
@@ -7136,7 +7366,7 @@ fn caller_builtin(sh: &Shell, args: &[String], io: &Io) -> i32 {
         io.outf(format_args!("{} {}\n", top.call_line(), src));
         return 0;
     };
-    if k + 2 > n {
+    if k.checked_add(2).is_none_or(|index| index > n) {
         return 1;
     }
     let top = &frames[n - 1 - k];
@@ -7152,18 +7382,132 @@ fn times_builtin(io: &Io) -> i32 {
         let sec = v - (m as f64) * 60.0;
         format!("{}m{:.3}s", m, sec)
     };
-    io.outf(format_args!("{} {}\n{} {}\n", fmt(su), fmt(ss), fmt(cu), fmt(cs)));
-    0
+    i32::from(!io.outf(format_args!("{} {}\n{} {}\n", fmt(su), fmt(ss), fmt(cu), fmt(cs))))
 }
 
-fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool) -> Option<(String, String)> {
+const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc"];
+
+/// Generate completion candidates without invoking a command from the word list.
+fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
+    let (mut prefix, mut suffix) = ("", "");
+    let mut actions = Vec::new();
+    let mut words = Vec::new();
+    let mut patterns = Vec::new();
+    let mut it = args.iter().map(String::as_str).peekable();
+    while let Some(&opt) = it.peek() {
+        if !opt.starts_with('-') || opt == "-" { break; }
+        it.next();
+        if opt == "--" { break; }
+        let mut chars = opt[1..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                'f' => actions.push("file"),
+                'd' => actions.push("directory"),
+                'v' => actions.push("variable"),
+                'a' => actions.push("alias"),
+                'b' => actions.push("builtin"),
+                'c' => actions.push("command"),
+                'k' => actions.push("keyword"),
+                'A' | 'P' | 'S' | 'W' | 'G' => {
+                    let arg = if chars.as_str().is_empty() { it.next() } else { Some(chars.as_str()) };
+                    let Some(arg) = arg else { return Ok(usage(sh, io, "compgen: option requires an argument")); };
+                    match c {
+                        'A' => actions.push(arg),
+                        'P' => prefix = arg,
+                        'S' => suffix = arg,
+                        'W' => words.push(arg),
+                        _ => patterns.push(arg),
+                    }
+                    break;
+                }
+                _ => return Ok(usage_opt(sh, io, "compgen", c)),
+            }
+        }
+    }
+    let filter = it.next().unwrap_or("");
+    let mut result = Vec::new();
+    for list in words {
+        if let Ok(prog) = crate::parser::parse_script(&format!(": {}", list)) {
+            if let Some(crate::ast::Command::Simple(sc)) = prog.items.first().and_then(|x| x.cmd.first.cmds.first()).map(|c| &**c) {
+                result.extend(sh.expand_words(&sc.words[1..], io)?.into_iter().filter(|s| s.starts_with(filter)));
+            }
+        }
+    }
+    for pat in patterns {
+        result.extend(sh.glob(&pat.chars().map(|c| (c, false)).collect::<Vec<_>>()));
+    }
+    let keywords_only = actions == ["keyword"];
+    let mut names = Vec::new();
+    for action in actions {
+        let command = action == "command";
+        if command || action == "alias" {
+            if let Some(r) = sh.rare.as_deref() { names.extend(r.aliases.keys().cloned()); }
+        }
+        if command || action == "builtin" {
+            names.extend(BUILTINS.split_whitespace().filter(|n| sh.is_builtin_enabled(n)).map(str::to_owned));
+        }
+        if command || action == "function" { names.extend(sh.funcs.keys().cloned()); }
+        if command || action == "keyword" { names.extend(KW.iter().map(|&s| s.to_owned())); }
+        match action {
+            "alias" | "builtin" | "keyword" | "function" => {}
+            "variable" => names.extend(sorted_vars(sh).into_iter().map(|(n, _)| n.clone())),
+            "command" => {
+                names.extend(crate::applets::names().split_whitespace().map(str::to_owned));
+                for dir in crate::shell::split_path_list(&sh.get_str("PATH").unwrap_or_default()) {
+                    let path = if dir.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, &dir) };
+                    if let Ok(entries) = std::fs::read_dir(path) {
+                        for entry in entries.flatten() {
+                            let n = entry.file_name().to_string_lossy().into_owned();
+                            if !n.starts_with(filter) || !entry.path().is_file() { continue; }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if !entry.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) { continue; }
+                            }
+                            #[cfg(windows)]
+                            if !sh.get_str("PATHEXT").unwrap_or_else(|| ".exe;.cmd;.com;.bat".into())
+                                .split(';').any(|ext| !ext.is_empty() && n.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase())) {
+                                continue;
+                            }
+                            names.push(n);
+                        }
+                    }
+                }
+            }
+            "file" | "directory" => {
+                let (base, leaf) = filter.split_at(filter.rfind('/').map_or(0, |i| i + 1));
+                let dir = if base.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, base) };
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let n = entry.file_name().to_string_lossy().into_owned();
+                        if n.starts_with('.') && !leaf.starts_with('.') { continue; }
+                        if action == "directory" && !entry.path().is_dir() { continue; }
+                        names.push(format!("{base}{n}"));
+                    }
+                }
+            }
+            _ => return Ok(usage(sh, io, "compgen: invalid action name")),
+        }
+    }
+    if !keywords_only {
+        crate::applets::sort_strs(&mut names);
+        names.dedup();
+    }
+    result.extend(names.into_iter().filter(|n| n.starts_with(filter)));
+    if result.is_empty() { return Ok(1); }
+    for n in result {
+        if !io.outf(format_args!("{prefix}{n}{suffix}\n")) { return Ok(1); }
+    }
+    Ok(0)
+}
+
+fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool, search: Option<&str>) -> Option<(String, String)> {
     // (kind, path-ish or alias value)
     if check_aliases && sh.opts.expand_aliases {
         if let Some(val) = sh.rare.as_deref().and_then(|r| r.aliases.get(n)) {
             return Some(("alias".into(), val.clone()));
         }
     }
-    const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function", "[[", "]]", "{", "}", "!", "in", "time"];
     if KW.contains(&n) {
         return Some(("keyword".into(), n.into()));
     }
@@ -7173,7 +7517,7 @@ fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool) -
     if sh.is_builtin_enabled(n) {
         return Some(("builtin".into(), n.into()));
     }
-    match sh.resolve_command(n) {
+    match sh.resolve_command_with_path(n, search) {
         crate::shell::Resolved::Applet => Some(("applet".into(), n.into())),
         crate::shell::Resolved::Path(p) => Some(("file".into(), path::to_posix(&p))),
         crate::shell::Resolved::SelfShell => std::env::current_exe().ok().map(|p| ("file".to_string(), path::to_posix(&p))),
@@ -7183,6 +7527,10 @@ fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool) -
 
 #[inline(never)]
 fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    if sh.opts.nohash {
+        sh.err_kv(io, "hash", "hashing disabled");
+        return 1;
+    }
     let (mut clear, mut delete, mut list, mut print_t) = (false, false, false, false);
     let mut set_path: Option<String> = None;
     let mut names: Vec<&str> = Vec::new();
@@ -7235,6 +7583,10 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
         return 0;
     }
+    if names.is_empty() && (delete || print_t) {
+        sh.err_kv(io, "hash", if delete { "-d: option requires an argument" } else { "-t: option requires an argument" });
+        return 1;
+    }
     if delete {
         for n in names {
             let removed = sh.rare.as_deref_mut().and_then(|r| r.hash_tbl.remove(n)).is_some();
@@ -7246,9 +7598,6 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         return st;
     }
     if print_t {
-        if names.is_empty() {
-            return usage(sh, io, "hash: -t: option requires an argument");
-        }
         let multi = names.len() > 1;
         for n in names {
             match sh.rare.as_deref().and_then(|r| r.hash_tbl.get(n)) {
@@ -7441,7 +7790,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
                         all.push(("file".into(), p));
                     }
                 }
-            } else if let Some(d) = describe_cmd_ex(sh, a, fflag, false) {
+            } else if let Some(d) = describe_cmd_ex(sh, a, fflag, false, None) {
                 all.push(d);
             }
             if all.is_empty() {
@@ -7455,7 +7804,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             }
             continue;
         }
-        match describe_cmd_ex(sh, a, fflag, name != "which") {
+        match describe_cmd_ex(sh, a, fflag, name != "which", None) {
             None => {
                 if !quiet_missing {
                     sh.err_kv2(io, "type", &(a), "not found");
@@ -7476,6 +7825,7 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     let mut i = 0;
     let mut v = false;
     let mut vv = false;
+    let mut standard = false;
     while i < args.len() && args[i].starts_with('-') && args[i].len() > 1 {
         let a = args[i].as_str();
         if a == "--" {
@@ -7486,7 +7836,7 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
             match c {
                 'v' => { v = true; vv = false; }
                 'V' => { vv = true; v = false; }
-                'p' => {}
+                'p' => standard = true,
                 _ => {
                     sh.errf(io, format_args!("command: -{}: invalid option", c));
                     return Ok(2);
@@ -7499,10 +7849,20 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     if rest.is_empty() {
         return Ok(0);
     }
+    // -p affects lookup only. The child still inherits the caller's PATH.
+    let search = standard.then(|| {
+        #[cfg(windows)]
+        {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            format!(r"/usr/bin;/bin;{root}\System32;{root}")
+        }
+        #[cfg(unix)]
+        { "/usr/bin:/bin".to_owned() }
+    });
     if v || vv {
         let mut any_found = false;
         for a in rest {
-            match describe_cmd_ex(sh, a, false, true) {
+            match describe_cmd_ex(sh, a, false, true, search.as_deref()) {
                 Some((kind, p)) => {
                     any_found = true;
                     if vv {
@@ -7535,7 +7895,7 @@ fn command_builtin(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     if sh.is_builtin_enabled(&rest[0]) {
         return run(sh, rest, io);
     }
-    sh.run_external(rest, &[], io)
+    sh.run_external_search(rest, io, search.as_deref())
 }
 
 #[inline(never)]
@@ -7690,8 +8050,7 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         return st;
     }
     if !had_dd && args[0] == "-l" {
-        list_signals(io);
-        return 0;
+        return list_signals(io);
     }
     if let Some(r) = sh.rare.as_deref_mut() {
         r.subshell_traps.clear();
@@ -7709,6 +8068,10 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     for s in sigs {
         match trap_name(s) {
             Some(name) => {
+                #[cfg(unix)]
+                if crate::jobs::sig_num(&name).is_some_and(crate::proc::was_inherited_ignored) {
+                    continue;
+                }
                 if name == "DEBUG" && (action.is_some() || sh.traps.contains_key("DEBUG")) {
                     sh.trap_debug_gen = sh.trap_debug_gen.wrapping_add(1);
                 } else if name == "ERR" && (action.is_some() || sh.traps.contains_key("ERR")) {
@@ -7748,7 +8111,7 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let silent = optstring.starts_with(':');
     let spec = if silent { &optstring[1..] } else { optstring.as_str() };
     let double_colon = spec.starts_with(':');
-    let opterr = sh.get_str("OPTERR").map_or(true, |s| s != "0");
+    let opterr = sh.get_str("OPTERR").is_none_or(|s| s.trim().parse::<i64>().unwrap_or(0) != 0);
     let mut optind: usize = sh.get_str("OPTIND").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
     let max_optind = params.len() + 1;
     let assign_var = |sh: &mut Shell, val: String, ok_rc: i32| -> i32 {
@@ -7986,6 +8349,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
                 sh.errf(io, format_args!("wait: pid {} is not a child of this shell", id));
             } else {
                 sh.errf(io, format_args!("wait: '{}': not a pid or valid job spec", id));
+                return Ok(1);
             }
         }
     }
@@ -8025,6 +8389,13 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         } else {
             specs.push(a.clone());
+        }
+    }
+    let mut st = 0;
+    for spec in &specs {
+        if sh.jobs.find(spec).is_none() {
+            sh.err_kv2(io, "jobs", spec, "no such job");
+            st = 1;
         }
     }
     let j = &mut sh.jobs;
@@ -8076,12 +8447,12 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     for i in done.into_iter().rev() {
         j.reap(i);
     }
-    io.out(&out);
-    0
+    if !out.is_empty() && !io.out(&out) { return 1; }
+    st
 }
 
 #[inline(never)]
-fn list_signals(io: &Io) {
+fn list_signals(io: &Io) -> i32 {
     use std::fmt::Write as _;
     let mut s = String::new();
     for (k, (n, name)) in crate::jobs::SIGNALS.iter().enumerate() {
@@ -8091,7 +8462,7 @@ fn list_signals(io: &Io) {
     if !s.ends_with('\n') {
         s.push('\n');
     }
-    io.out(&s);
+    i32::from(!io.out(&s))
 }
 
 fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
@@ -8134,12 +8505,12 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     if list {
         if targets.is_empty() {
-            list_signals(io);
-            return 0;
+            return list_signals(io);
         }
         for t in &targets {
             if let Ok(n) = t.parse::<i32>() {
                 let n = if n > 128 { n - 128 } else { n };
+                if n == 0 { st |= i32::from(!io.out("EXIT\n")); continue; }
                 match jobs::sig_name(n) {
                     Some(name) => {
                         io.outf(format_args!("{}\n", name));
@@ -8184,6 +8555,14 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         if t.starts_with('%') {
             sh.err_kv2(io, "kill", &(t), "no such job");
             st = 1;
+            continue;
+        }
+        #[cfg(unix)]
+        if let Ok(group @ ..=-1) = t.parse::<i32>() {
+            if unsafe { libc::kill(group, sig) } != 0 {
+                sh.errf(io, format_args!("kill: ({}) - {}", group, std::io::Error::last_os_error()));
+                st = 1;
+            }
             continue;
         }
         let pid: u32 = match t.parse() {
@@ -8380,7 +8759,7 @@ mod builtin_table_tests {
             assert!(super::is_builtin(b), "{}", b);
             count += 1;
         }
-        assert_eq!(count, 52);
+        assert_eq!(count, 53);
         assert!(!super::is_builtin("ls") && !super::is_builtin("") && !super::is_builtin("[["));
     }
 }

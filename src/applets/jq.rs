@@ -527,11 +527,9 @@ fn sorted_keys(o: &[(Rc<str>, J)]) -> Vec<Rc<str>> {
 
 // ------------------------------------------------------------------ JSON parsing
 
-/// Nesting limits. JSON input: jq 1.7's MAX_PARSING_DEPTH. Output: jq prints values nested
-/// deeper than this as `<skipped: too deep>`. Filter text and evaluation get limits of their own
-/// so no input or program can run the recursive code off a 1 MiB (Windows main thread) stack.
+/// Input parsing follows jq 1.7's MAX_PARSING_DEPTH. Output uses an explicit
+/// stack because filters can build much deeper values than the parser accepts.
 const MAX_PARSE_DEPTH: usize = 256;
-const MAX_PRINT_DEPTH: usize = 256;
 const MAX_FILTER_DEPTH: usize = 256;
 const MAX_EVAL_DEPTH: u32 = 512;
 /// Longest filter accepted, in tokens: bounds how deep an operator chain (`1+1+1...`, `a|b|c...`)
@@ -1597,7 +1595,9 @@ impl<'a> Parser<'a> {
             let ndig = i - d0;
             // Short canonical JSON integer (|n| < 10^15 < 2^53, no leading zero):
             // exact in f64, prints and compares identically with `lit = None` (zero heap alloc).
-            if ndig <= 15 {
+            // Retain the spelling of parsed -0 so length can distinguish it
+            // from the computed result of unary minus on zero.
+            if ndig <= 15 && !(neg && acc == 0) {
                 self.i = i;
                 let v = if neg { -(acc as f64) } else { acc as f64 };
                 return Ok(J::Num(v, None));
@@ -2702,6 +2702,7 @@ impl<'a> Parser<'a> {
                 }
                 RowSlot::Val(vr) => match vr {
                     J::Null => {}
+                    J::Num(n, _) if n.is_nan() => {}
                     J::Bool(_) | J::Num(..) => dump(out, vr, None, 0, false),
                     J::Str(st) => row_string(out, st, is_csv),
                     J::Arr(_) | J::Obj(_) => unreachable!(),
@@ -6960,10 +6961,6 @@ fn append_json_ascii(dst: &mut String, json: &str) {
 }
 
 fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize, sort_keys: bool) {
-    if level > MAX_PRINT_DEPTH {
-        out.push_str("<skipped: too deep>");
-        return;
-    }
     match v {
         J::Null => out.push_str("null"),
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -6979,65 +6976,69 @@ fn dump(out: &mut String, v: &J, indent: Option<usize>, level: usize, sort_keys:
             _ => out.push_str(&fmt_num(*x)),
         },
         J::Str(s) => put_str(out, s),
-        J::Arr(a) => {
-            if a.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                newline(out, indent, level + 1);
-                dump(out, x, indent, level + 1, sort_keys);
-            }
-            newline(out, indent, level);
-            out.push(']');
-        }
+        J::Arr(a) => dump_container(out, Container::Array(a), indent, level, sort_keys),
         J::Obj(o) => dump_obj(out, o, indent, level, sort_keys),
     }
 }
 
+#[derive(Clone, Copy)]
+enum Container<'a> {
+    Array(&'a [J]),
+    Object(&'a JObj),
+}
+
 fn dump_obj(out: &mut String, o: &JObj, indent: Option<usize>, level: usize, sort_keys: bool) {
-    if o.is_empty() {
-        out.push_str("{}");
-        return;
-    }
-    out.push('{');
-    if sort_keys && o.len() > 1 {
-        let sl = o.as_slice();
-        let mut order: Vec<usize> = (0..sl.len()).collect();
-        order.sort_by(|&a, &b| sl[a].0.as_bytes().cmp(sl[b].0.as_bytes()));
-        for (i, idx) in order.into_iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            newline(out, indent, level + 1);
-            let (k, x) = &sl[idx];
-            put_str(out, k);
-            out.push(':');
-            if indent.is_some() {
-                out.push(' ');
-            }
-            dump(out, x, indent, level + 1, sort_keys);
+    dump_container(out, Container::Object(o), indent, level, sort_keys);
+}
+
+fn dump_container(out: &mut String, root: Container<'_>, indent: Option<usize>, level: usize, sort_keys: bool) {
+    // One frame per open container, independent of the number of siblings.
+    let mut stack = vec![(root, 0usize, Vec::<usize>::new())];
+    while !stack.is_empty() {
+        let depth = level + stack.len();
+        let (container, i, order) = stack.last_mut().unwrap();
+        let (open, close, len) = match container {
+            Container::Array(a) => ('[', ']', a.len()),
+            Container::Object(o) => ('{', '}', o.len()),
+        };
+        if *i == 0 {
+            out.push(open);
         }
-    } else {
-        for (i, (k, x)) in o.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        if *i == len {
+            if len != 0 { newline(out, indent, depth - 1); }
+            out.push(close);
+            stack.pop();
+            continue;
+        }
+        if *i != 0 { out.push(','); }
+        newline(out, indent, depth);
+        let child = match *container {
+            Container::Array(a) => &a[*i],
+            Container::Object(o) => {
+                let entries = o.as_slice();
+                if sort_keys && len > 1 && *i == 0 {
+                    order.extend(0..len);
+                    order.sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+                }
+                let (key, value) = &entries[order.get(*i).copied().unwrap_or(*i)];
+                put_str(out, key);
+                out.push(':');
+                if indent.is_some() { out.push(' '); }
+                value
             }
-            newline(out, indent, level + 1);
-            put_str(out, k);
-            out.push(':');
-            if indent.is_some() {
-                out.push(' ');
-            }
-            dump(out, x, indent, level + 1, sort_keys);
+        };
+        *i += 1;
+        // jq 1.7 prints values at levels 0 through 256, including scalars.
+        if depth > 256 {
+            out.push_str("<skipped: too deep>");
+            continue;
+        }
+        match child {
+            J::Arr(a) => stack.push((Container::Array(a), 0, Vec::new())),
+            J::Obj(o) => stack.push((Container::Object(o), 0, Vec::new())),
+            scalar => dump(out, scalar, indent, depth, sort_keys),
         }
     }
-    newline(out, indent, level);
-    out.push('}');
 }
 
 const INDENT_TAB: usize = usize::MAX;
@@ -8516,21 +8517,25 @@ fn arith(o: &str, a: &J, b: &J) -> Result<J, String> {
                 }
                 // Preserve the established floating-point boundary behavior at +2^63.
                 let integer = |v: &J| match v {
+                    // jq's integer conversion maps either infinity to the signed
+                    // boundary. Keep both operands on the exact remainder path.
+                    J::Num(n, _) if n.is_infinite() => Some(i64::MIN),
                     J::Num(n, lit) if *n >= i64::MIN as f64 && *n < -(i64::MIN as f64) =>
                         Some(lit.as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(*n as i64)),
                     _ => None,
                 };
-                if let (Some(xi), Some(yi)) = (integer(a), integer(b)) {
+                let (ix, iy) = (integer(a), integer(b));
+                if let (Some(xi), Some(yi)) = (ix, iy) {
                     if yi == 0 { return bad("divided because the divisor is zero"); }
                     let rem = xi.wrapping_rem(yi);
                     let literal = (rem.unsigned_abs() > (1 << 53)).then(|| Rc::from(rem.to_string()));
                     return Ok(J::Num(rem as f64, literal));
                 }
-                let yi = y.trunc();
+                let xi = ix.map_or_else(|| x.trunc(), |n| n as f64);
+                let yi = iy.map_or_else(|| y.trunc(), |n| n as f64);
                 if yi == 0.0 {
                     return bad("divided because the divisor is zero");
                 }
-                let xi = x.trunc();
                 let r = if xi.is_finite() && yi.is_finite() && xi.abs() < 1e38 && yi.abs() < 1e38 {
                     ((xi as i128) % (yi as i128)) as f64
                 } else {
@@ -8558,17 +8563,27 @@ fn short(v: &J) -> String {
     s
 }
 
+fn empty_container(v: &J) -> bool {
+    match v {
+        J::Null => true,
+        J::Str(s) => s.is_empty(),
+        J::Obj(o) => o.is_empty(),
+        J::Arr(a) => a.is_empty(),
+        _ => false,
+    }
+}
+
 fn length(v: &J) -> Result<J, String> {
     Ok(match v {
         J::Null => J::num(0.0),
         J::Bool(_) => return Err(format!("boolean ({}) has no length", short(v))),
+        J::Num(_, Some(l)) if &**l == "-0" => v.clone(),
         J::Num(x, l) => {
-            // Parsed JSON -0 has no literal and retains its sign for compatibility.
-            if *x < 0.0 || (x.is_sign_negative() && l.is_some()) {
-                J::Num(x.abs(), l.as_deref().map(|s| s.trim_start_matches('-').into()))
-            } else {
-                J::Num(*x, l.clone())
-            }
+            // Preserve integer digits that would be rounded by f64 conversion.
+            let exact = l.as_deref().map(|s| s.trim_start_matches('-')).filter(|s| {
+                x.abs() >= 9_007_199_254_740_992.0 && s.bytes().all(|b| b.is_ascii_digit())
+            });
+            J::Num(x.abs(), exact.map(Rc::from))
         }
         J::Str(s) => J::num(s.chars().count() as f64),
         J::Arr(a) => J::num(a.len() as f64),
@@ -8591,6 +8606,14 @@ impl From<String> for JE {
 }
 
 type R = Result<(), JE>;
+
+// A thrown null is visible to catch, but silent when it escapes the filter.
+fn finish_eval(result: R) -> R {
+    match result {
+        Err(JE { pass: 0, val: Some(J::Null), .. }) => Ok(()),
+        other => other,
+    }
+}
 
 fn collect(f: &F, v: &J, env: &Env) -> Result<Vec<J>, JE> {
     let mut acc = vec![];
@@ -8684,17 +8707,24 @@ fn cmp_key_vecs(a: &[J], b: &[J]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn jq_flatten(items: &[J], depth: Option<usize>, guard: usize, out: &mut Vec<J>) -> Result<(), JE> {
+fn container_values(v: &J) -> Result<std::borrow::Cow<'_, [J]>, JE> {
+    match v {
+        J::Arr(items) => Ok(std::borrow::Cow::Borrowed(items)),
+        _ => iter_items(v).map(std::borrow::Cow::Owned),
+    }
+}
+
+fn jq_flatten(items: &[J], depth: f64, guard: usize, out: &mut Vec<J>) -> Result<(), JE> {
     if guard > MAX_EVAL_DEPTH as usize {
         return Err("flatten nested too deeply".to_string().into());
     }
-    if depth == Some(0) {
+    if depth <= 0.0 {
         out.extend_from_slice(items);
         return Ok(());
     }
     for x in items {
         if let J::Arr(sub) = x {
-            jq_flatten(sub, depth.map(|d| d - 1), guard + 1, out)?;
+            jq_flatten(sub, depth - 1.0, guard + 1, out)?;
         } else {
             out.push(x.clone());
         }
@@ -9084,6 +9114,13 @@ fn eval_reduce_fast(
             other => extract_var_field(other, var).map(RhsNum::Field),
         }
     }
+    // An empty update resets the accumulator only if the generator ran.
+    // The arithmetic and tally specializations below always yield one value.
+    if pred_opt.is_none() && matches!(upd, F::Call("empty", _)) {
+        if let F::Lit(start) = init {
+            return Some(out(if arr.is_empty() { start.clone() } else { J::Null }));
+        }
+    }
     // Pattern 1: scalar numeric accumulation (`0; . + $x.ms` or `0; . + 1` or `100; . - $x.ms`)
     if let F::Lit(init_j @ J::Num(init_n, _)) = init {
         if let F::Bin(op @ ("+" | "-"), lhs, rhs) = upd {
@@ -9265,9 +9302,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                         next_acc = Some(u);
                         Ok(())
                     })?;
-                    if let Some(na) = next_acc {
-                        acc = na;
-                    }
+                    acc = next_acc.unwrap_or(J::Null);
                     Ok(())
                 })?;
                 out(acc)
@@ -9587,7 +9622,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
         }
         F::Neg(e) => eval(e, v, env, &mut |x| match &x {
             J::Num(n, lit) => {
-                let nlit = lit.as_ref().map(|l| {
+                let nlit = lit.as_ref().filter(|_| *n != 0.0).map(|l| {
                     l.strip_prefix('-')
                         .map(|r| Rc::from(r))
                         .unwrap_or_else(|| Rc::from(format!("-{}", l)))
@@ -9867,6 +9902,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 _ => Err(format!("{} ({}) cannot be sorted, as it is not an array", v.kind(), short(v)).into()),
             },
+            "reverse" if empty_container(v) => out(J::Arr(Rc::new(vec![]))),
             "reverse" => match v {
                 J::Arr(a) => {
                     let mut res = a.to_vec();
@@ -10161,29 +10197,27 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 _ => Err(format!("{} ({}) cannot be iterated over", v.kind(), short(v)).into()),
             },
-            "flatten" => match v {
-                J::Arr(a) => {
-                    if args.is_empty() {
-                        let mut res = Vec::with_capacity(a.len());
-                        jq_flatten(a, None, 0, &mut res)?;
-                        out(J::Arr(Rc::new(res)))
-                    } else {
-                        eval(&args[0], v, env, &mut |d| {
-                            let J::Num(n, _) = d else {
-                                return Err("Flatten depth must be a number".to_string().into());
-                            };
-                            if n < 0.0 {
-                                return Err("Flatten depth must not be negative".to_string().into());
-                            }
-                            let depth = if n.is_finite() { n.trunc().min(1024.0) as usize } else { 1024 };
-                            let mut res = Vec::with_capacity(a.len());
-                            jq_flatten(a, Some(depth), 0, &mut res)?;
-                            out(J::Arr(Rc::new(res)))
-                        })
-                    }
+            "flatten" => {
+                let items = container_values(v)?;
+                let mut flatten = |depth| {
+                    let mut res = Vec::with_capacity(items.len());
+                    jq_flatten(&items, depth, 0, &mut res)?;
+                    out(J::Arr(Rc::new(res)))
+                };
+                if let Some(arg) = args.first() {
+                    eval(arg, v, env, &mut |d| {
+                        let J::Num(n, _) = d else {
+                            return Err("Flatten depth must be a number".to_string().into());
+                        };
+                        if n < 0.0 {
+                            return Err("Flatten depth must not be negative".to_string().into());
+                        }
+                        flatten(n)
+                    })
+                } else {
+                    flatten(f64::INFINITY)
                 }
-                _ => Err(format!("Cannot iterate over {} ({})", v.kind(), short(v)).into()),
-            },
+            }
             "any" | "all" => {
                 let is_any = *name == "any";
                 let mut result = !is_any;
@@ -10220,7 +10254,12 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 out(index(v, &n)?)
             }),
-            "first" | "last" | "nth" | "limit" => {
+            "last" => {
+                let mut last = J::Null;
+                eval(&args[0], v, env, &mut |x| { last = x; Ok(()) })?;
+                out(last)
+            }
+            "first" | "nth" | "limit" => {
                 select_stream(name, args, v, env, |src, emit| eval(src, v, env, emit), out)
             }
             "skip" => eval(&args[0], v, env, &mut |n| {
@@ -10269,20 +10308,17 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 Ok(())
             }
             "bsearch" => eval(&args[0], v, env, &mut |target| {
+                if empty_container(v) {
+                    return out(J::num(-1.0));
+                }
                 let J::Arr(a) = v else {
                     return Err(format!("{} ({}) cannot be searched from", v.kind(), short(v)).into());
                 };
-                let (mut lo, mut hi) = (0usize, a.len());
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    match cmp(&a[mid], &target) {
-                        std::cmp::Ordering::Equal => return out(J::num(mid as f64)),
-                        std::cmp::Ordering::Less => lo = mid + 1,
-                        std::cmp::Ordering::Greater => hi = mid,
-                    }
-                }
-                out(J::num(-1.0 - (lo as f64)))
+                let lo = a.partition_point(|item| cmp(item, &target).is_lt());
+                let found = a.get(lo).is_some_and(|item| cmp(item, &target).is_eq());
+                out(J::num(if found { lo as f64 } else { -1.0 - lo as f64 }))
             }),
+            "combinations" if args.is_empty() && empty_container(v) => out(J::Arr(Rc::new(vec![]))),
             "combinations" => {
                 let emit_combos = |lists: &[&[J]], out: &mut dyn FnMut(J) -> R| -> R {
                     if lists.is_empty() {
@@ -10329,12 +10365,15 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     }
                     emit_combos(&lists, out)
                 } else {
-                    let J::Arr(a) = v else {
-                        return Err(format!("Cannot iterate over {} ({})", v.kind(), short(v)).into());
-                    };
                     eval(&args[0], v, env, &mut |nv| {
                         let J::Num(nf, _) = nv else {
                             return Err("combinations count must be a number".to_string().into());
+                        };
+                        if nf == 0.0 {
+                            return emit_combos(&[], out);
+                        }
+                        let J::Arr(a) = v else {
+                            return Err(format!("Cannot iterate over {} ({})", v.kind(), short(v)).into());
                         };
                         let n = nf as usize;
                         if n > 1_000_000 {
@@ -10453,9 +10492,6 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             }
             "error" => {
                 let throw_val = |ev: J| -> R {
-                    if matches!(ev, J::Null) {
-                        return Ok(());
-                    }
                     let msg = match &ev {
                         J::Str(s) => s.to_string(),
                         other => {
@@ -10499,6 +10535,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 _ => Err(format!("{} ({}) only strings can be parsed", v.kind(), short(v)).into()),
             },
+            "abs" if !matches!(v, J::Num(..)) => out(v.clone()),
             "floor" | "ceil" | "round" | "sqrt" | "fabs" | "abs" | "trunc" => match v {
                 J::Num(n, _) => {
                     let res = match *name {
@@ -10543,8 +10580,8 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     let mut buf = String::with_capacity(a.len());
                     for item in a.iter() {
                         match item {
-                            J::Num(n, _) if n.is_finite() => {
-                                let cp = n.trunc() as i64;
+                            J::Num(n, _) => {
+                                let cp = if n.is_finite() { n.trunc() as i64 } else { -1 };
                                 let ch = if (0..=0x10FFFF).contains(&cp) {
                                     char::from_u32(cp as u32).unwrap_or('\u{FFFD}')
                                 } else {
@@ -10561,30 +10598,30 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 _ => Err("implode input must be an array".to_string().into()),
             },
-            "transpose" => match v {
-                J::Arr(rows) => {
-                    let mut max_len = 0usize;
-                    for r in rows.iter() {
-                        match r {
-                            J::Arr(a) => max_len = max_len.max(a.len()),
-                            other => return Err(format!("Cannot index {} with number", other.kind()).into()),
-                        }
+            "transpose" => {
+                let rows = container_values(v)?;
+                let mut max_len = 0;
+                for row in rows.iter() {
+                    match row {
+                        J::Arr(a) => max_len = max_len.max(a.len()),
+                        J::Null => {}
+                        other => return Err(format!("Cannot index {} with number", other.kind()).into()),
                     }
-                    let mut res = Vec::with_capacity(max_len);
-                    for col in 0..max_len {
-                        let mut out_row = Vec::with_capacity(rows.len());
-                        for r in rows.iter() {
-                            if let J::Arr(a) = r {
-                                out_row.push(a.get(col).cloned().unwrap_or(J::Null));
-                            }
-                        }
-                        res.push(J::Arr(Rc::new(out_row)));
-                    }
-                    out(J::Arr(Rc::new(res)))
                 }
-                _ => Err(format!("Cannot iterate over {} ({})", v.kind(), short(v)).into()),
-            },
+                let mut res = Vec::with_capacity(max_len);
+                for col in 0..max_len {
+                    let values = rows.iter().map(|row| match row {
+                        J::Arr(a) => a.get(col).cloned().unwrap_or(J::Null),
+                        _ => J::Null,
+                    }).collect();
+                    res.push(J::Arr(Rc::new(values)));
+                }
+                out(J::Arr(Rc::new(res)))
+            }
             "index" | "rindex" | "indices" => eval(&args[0], v, env, &mut |needle| {
+                if *name == "indices" && matches!(v, J::Obj(_) | J::Null) {
+                    return out(index(v, &needle)?);
+                }
                 let positions = jq_index_positions(v, &needle)?;
                 match *name {
                     "index" => out(positions.first().map_or(J::Null, |&i| J::num(i as f64))),
@@ -10989,40 +11026,30 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     let (rx, global) = jq_compile_regex(pat, flags)?;
                     let skip_empty = flags.contains('n');
                     match *name {
-                        "test" => out(J::Bool(rx.find_iter(s).any(|m| !skip_empty || !m.is_empty()))),
-                        "match" | "capture" => {
-                            for caps in rx.captures_iter(s).filter(|c| !skip_empty || !c.get(0).unwrap().is_empty()) {
-                                if *name == "match" { out(jq_match_obj(s, &rx, &caps))?; }
-                                else { out(jq_capture_obj(&rx, &caps))?; }
-                                if !global { break; }
-                            }
-                            Ok(())
+                        "test" => {
+                            let mut matched = false;
+                            rx.visit(s, false, skip_empty, false, |_| { matched = true; Ok(()) })?;
+                            out(J::Bool(matched))
                         }
+                        "match" | "capture" => rx.visit(s, global, skip_empty, true, |caps| {
+                            if *name == "match" { out(jq_match_obj(s, &rx, &caps)) }
+                            else { out(jq_capture_obj(&rx, &caps)) }
+                        }),
                         "scan" => {
                             let ncap = rx.captures_len();
-                            for caps in rx.captures_iter(s).filter(|c| !skip_empty || !c.get(0).unwrap().is_empty()) {
+                            rx.visit(s, true, skip_empty, ncap > 1, |caps| {
                                 if ncap <= 1 {
-                                    let m = caps.get(0).unwrap();
-                                    out(J::Str(m.as_str().into()))?;
+                                    out(J::Str(caps.get(0).unwrap().as_str().into()))
                                 } else {
-                                    let mut arr = Vec::with_capacity(ncap - 1);
-                                    for gi in 1..ncap {
-                                        arr.push(match caps.get(gi) {
-                                            Some(m) => J::Str(m.as_str().into()),
-                                            None => J::Null,
-                                        });
-                                    }
-                                    out(J::Arr(Rc::new(arr)))?;
+                                    let arr = (1..ncap).map(|gi| match caps.get(gi) {
+                                        Some(m) => J::Str(m.as_str().into()),
+                                        None => J::Null,
+                                    }).collect();
+                                    out(J::Arr(Rc::new(arr)))
                                 }
-                            }
-                            Ok(())
+                            })
                         }
-                        "splits" => {
-                            for piece in jq_split(&rx, s, flags.contains('n')) {
-                                out(J::Str(piece.into()))?;
-                            }
-                            Ok(())
-                        }
+                        "splits" => jq_split(&rx, s, skip_empty, out),
                         _ => unreachable!(),
                     }
                 };
@@ -11180,7 +11207,11 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                                 _ => return Err("regex flags must be a string".to_string().into()),
                             };
                             let (rx, _) = jq_compile_regex(&pat, flags)?;
-                            let parts: Vec<J> = jq_split(&rx, s, flags.contains('n')).map(|p| J::Str(p.into())).collect();
+                            let mut parts = vec![];
+                            jq_split(&rx, s, flags.contains('n'), &mut |part| {
+                                parts.push(part);
+                                Ok(())
+                            })?;
                             out(J::Arr(Rc::new(parts)))
                         })
                     })
@@ -11339,33 +11370,26 @@ fn jq_emit_paths(
             MAX_EVAL_DEPTH
         )));
     }
+    let mut visit = |key: J, x: &J| -> R {
+        cur.push(key);
+        let mut emit = || out(J::Arr(Rc::new(cur.clone())));
+        match pred {
+            Some(f) => eval(f, x, env, &mut |y| if y.truthy() { emit() } else { Ok(()) })?,
+            None => emit()?,
+        }
+        jq_emit_paths(x, cur, pred, env, out)?;
+        cur.pop();
+        Ok(())
+    };
     match v {
         J::Arr(a) => {
             for (i, x) in a.iter().enumerate() {
-                cur.push(J::num(i as f64));
-                let emit = match pred {
-                    None => true,
-                    Some(f) => collect(f, x, env)?.iter().any(J::truthy),
-                };
-                if emit {
-                    out(J::Arr(Rc::new(cur.clone())))?;
-                }
-                jq_emit_paths(x, cur, pred, env, out)?;
-                cur.pop();
+                visit(J::num(i as f64), x)?;
             }
         }
         J::Obj(o) => {
             for (k, x) in o.iter() {
-                cur.push(J::Str(k.clone()));
-                let emit = match pred {
-                    None => true,
-                    Some(f) => collect(f, x, env)?.iter().any(J::truthy),
-                };
-                if emit {
-                    out(J::Arr(Rc::new(cur.clone())))?;
-                }
-                jq_emit_paths(x, cur, pred, env, out)?;
-                cur.pop();
+                visit(J::Str(k.clone()), x)?;
             }
         }
         _ => {}
@@ -11950,50 +11974,534 @@ fn apply_str_update(cur: &J, op: StrUpdateOp<'_>) -> Result<J, String> {
             }
             let skip_empty = flags.contains('n');
             let (rx, _) = jq_compile_regex(pat, flags).map_err(|e| e.msg)?;
-            if global {
-                let mut it = rx.find_iter(s).filter(|m| !skip_empty || !m.is_empty());
-                let Some(first) = it.next() else {
-                    return Ok(cur.clone());
-                };
-                let mut buf = String::with_capacity(s.len());
-                buf.push_str(&s[..first.start()]);
-                buf.push_str(repl);
-                let mut last = first.end();
-                for m in it {
-                    buf.push_str(&s[last..m.start()]);
-                    buf.push_str(repl);
-                    last = m.end();
-                }
-                buf.push_str(&s[last..]);
-                Ok(J::Str(buf.into()))
-            } else {
-                let Some(m) = rx.find_iter(s).find(|m| !skip_empty || !m.is_empty()) else {
-                    return Ok(cur.clone());
-                };
-                let mut buf = String::with_capacity(s.len() - (m.end() - m.start()) + repl.len());
-                buf.push_str(&s[..m.start()]);
-                buf.push_str(repl);
-                buf.push_str(&s[m.end()..]);
-                Ok(J::Str(buf.into()))
-            }
+            Ok(jq_sub_literal(s, &rx, repl, global, skip_empty)
+                .map_err(|e| e.msg)?.unwrap_or_else(|| cur.clone()))
         }
     }
 }
 
-fn jq_split<'a>(rx: &'a regex::Regex, s: &'a str, skip_empty: bool) -> impl Iterator<Item = &'a str> {
-    let mut last = 0;
-    rx.find_iter(s).filter(move |m| !skip_empty || !m.is_empty())
-        .map(|m| (m.start(), m.end())).chain(std::iter::once((s.len(), s.len())))
-        .map(move |(start, end)| {
-            let part = &s[last..start];
-            last = end;
-            part
-        })
+// Only patterns requiring assertions, backreferences or longest-match selection
+// enter this interpreter. Ordinary patterns use regex's native iterators.
+mod backtrack {
+    use super::JE;
+    use std::rc::Rc;
+
+    type Groups = Vec<Option<(usize, usize)>>;
+    type Expr = Vec<Vec<Term>>;
+    struct Term {
+        atom: Atom,
+        min: usize,
+        max: usize,
+        lazy: bool,
+    }
+    enum Atom {
+        Literal(char),
+        Class(Rc<regex::Regex>),
+        Start,
+        End,
+        AbsoluteStart,
+        AbsoluteEnd,
+        Boundary(bool),
+        Backref(usize),
+        Group(Option<usize>, Expr),
+        Look { positive: bool, behind: bool, body: Expr, width: Option<usize> },
+    }
+
+    pub(super) struct Pattern {
+        body: Expr,
+        pub(super) names: Vec<Option<String>>,
+        insensitive: bool,
+        multiline: bool,
+        longest: bool,
+    }
+
+    struct Parser<'a> {
+        rest: &'a str,
+        flags: &'a str,
+        names: Vec<Option<String>>,
+        max_ref: usize,
+        classes: rustc_hash::FxHashMap<&'a str, Rc<regex::Regex>>,
+    }
+
+    fn failure(why: &str) -> JE {
+        format!("Regex failure: {why}").into()
+    }
+
+    impl<'a> Parser<'a> {
+        fn take(&mut self, prefix: &str) -> bool {
+            if let Some(tail) = self.rest.strip_prefix(prefix) {
+                self.rest = tail;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn next(&mut self) -> Result<char, JE> {
+            let ch = self.rest.chars().next().ok_or_else(|| failure("unexpected end of pattern"))?;
+            self.rest = &self.rest[ch.len_utf8()..];
+            Ok(ch)
+        }
+
+        fn skip(&mut self) {
+            if self.flags.contains('x') {
+                loop {
+                    self.rest = self.rest.trim_start();
+                    if !self.take("#") { break; }
+                    self.rest = self.rest.split_once('\n').map_or("", |(_, r)| r);
+                }
+            }
+        }
+
+        fn expr(&mut self, depth: usize) -> Result<Expr, JE> {
+            if depth > 32 { return Err(failure("nesting limit exceeded")); }
+            let mut branches = vec![];
+            let mut terms = vec![];
+            loop {
+                self.skip();
+                if self.rest.is_empty() || self.rest.starts_with(')') { break; }
+                if self.take("|") {
+                    branches.push(std::mem::take(&mut terms));
+                    continue;
+                }
+                let atom = self.atom(depth)?;
+                self.skip();
+                let (min, max) = if self.take("*") {
+                    (0, usize::MAX)
+                } else if self.take("+") {
+                    (1, usize::MAX)
+                } else if self.take("?") {
+                    (0, 1)
+                } else if self.take("{") {
+                    let bad = || failure("invalid repetition");
+                    let (bounds, rest) = self.rest.split_once('}').ok_or_else(bad)?;
+                    self.rest = rest;
+                    let (lo, hi) = bounds.split_once(',').unwrap_or((bounds, bounds));
+                    let lo = lo.parse().map_err(|_| bad())?;
+                    let hi = if hi.is_empty() { usize::MAX } else { hi.parse().map_err(|_| bad())? };
+                    if lo > hi { return Err(bad()); }
+                    (lo, hi)
+                } else {
+                    terms.push(Term { atom, min: 1, max: 1, lazy: false });
+                    continue;
+                };
+                self.skip();
+                terms.push(Term { atom, min, max, lazy: self.take("?") });
+            }
+            branches.push(terms);
+            Ok(branches)
+        }
+
+        fn group(&mut self, depth: usize) -> Result<Atom, JE> {
+            let look = if self.take("?=") { Some((true, false)) }
+                else if self.take("?!") { Some((false, false)) }
+                else if self.take("?<=") { Some((true, true)) }
+                else if self.take("?<!") { Some((false, true)) }
+                else { None };
+            let slot = if look.is_some() || self.take("?:") {
+                None
+            } else {
+                let name = if self.take("?<") || self.take("?P<") {
+                    let (name, tail) = self.rest.split_once('>').ok_or_else(|| failure("missing group name"))?;
+                    if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+                        return Err(failure("invalid group name"));
+                    }
+                    self.rest = tail;
+                    Some(name.to_string())
+                } else if self.rest.starts_with('?') {
+                    return Err(failure("unsupported group"));
+                } else {
+                    None
+                };
+                if self.names.len() > 128 { return Err(failure("capture limit exceeded")); }
+                self.names.push(name);
+                Some(self.names.len() - 1)
+            };
+            let body = self.expr(depth + 1)?;
+            if !self.take(")") { return Err(failure("unclosed group")); }
+            Ok(if let Some((positive, behind)) = look {
+                let width = fixed_width(&body);
+                Atom::Look { positive, behind, body, width }
+            } else {
+                Atom::Group(slot, body)
+            })
+        }
+
+        fn atom(&mut self, depth: usize) -> Result<Atom, JE> {
+            let start = self.rest;
+            match self.next()? {
+                '(' => return self.group(depth),
+                '*' | '?' | '+' | '{' => return Err(failure("missing repetition operand")),
+                '^' => return Ok(Atom::Start),
+                '$' => return Ok(Atom::End),
+                '[' => {
+                    let mut level = 1;
+                    while level > 0 {
+                        match self.next()? {
+                            '\\' => { self.next()?; }
+                            '[' => level += 1,
+                            ']' => level -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                '\\' => match self.next()? {
+                    c @ '1'..='9' => {
+                        let slot = c as usize - '0' as usize;
+                        self.max_ref = self.max_ref.max(slot);
+                        return Ok(Atom::Backref(slot));
+                    }
+                    'A' => return Ok(Atom::AbsoluteStart),
+                    'z' => return Ok(Atom::AbsoluteEnd),
+                    'b' => return Ok(Atom::Boundary(true)),
+                    'B' => return Ok(Atom::Boundary(false)),
+                    c @ ('p' | 'P' | 'x' | 'u' | 'U') => {
+                        if self.take("{") {
+                            while self.next()? != '}' {}
+                        } else {
+                            let n = match c { 'x' => 2, 'u' => 4, 'U' => 8, _ => 1 };
+                            for _ in 0..n { self.next()?; }
+                        }
+                    }
+                    _ => {}
+                },
+                '.' => {}
+                c => return Ok(Atom::Literal(c)),
+            }
+            // Delegate single-scalar character classes and escapes to regex.
+            let src = &start[..start.len() - self.rest.len()];
+            if let Some(re) = self.classes.get(src) {
+                return Ok(Atom::Class(re.clone()));
+            }
+            if self.classes.len() >= 128 { return Err(failure("character class limit exceeded")); }
+            let re = regex::RegexBuilder::new(src)
+                .case_insensitive(self.flags.contains('i'))
+                .dot_matches_new_line(self.flags.contains(['m', 'p']))
+                .build().map_err(|e| failure(&e.to_string()))?;
+            let re = Rc::new(re);
+            self.classes.insert(src, re.clone());
+            Ok(Atom::Class(re))
+        }
+    }
+
+    // Fixed-width lookbehind only needs one attempt, even on long inputs.
+    fn fixed_width(expr: &Expr) -> Option<usize> {
+        let mut width = None;
+        for branch in expr {
+            let mut len = 0usize;
+            for t in branch {
+                if t.min != t.max { return None; }
+                let n = match &t.atom {
+                    Atom::Literal(_) | Atom::Class(_) => 1,
+                    Atom::Group(_, body) => fixed_width(body)?,
+                    Atom::Backref(_) => return None,
+                    _ => 0,
+                };
+                len = len.checked_add(t.min.checked_mul(n)?)?;
+            }
+            if width.is_some_and(|w| w != len) { return None; }
+            width = Some(len);
+        }
+        width
+    }
+
+    #[derive(Clone, Copy)]
+    enum Task<'a> {
+        Seq(&'a [Term]),
+        Repeat(&'a Term, usize, Option<usize>),
+        Consume(&'a Atom),
+        End(usize, usize),
+    }
+
+    #[derive(Clone)]
+    struct State<'a> {
+        pos: usize,
+        groups: Rc<Groups>,
+        todo: Vec<Task<'a>>,
+    }
+
+    // Bound both CPU and outstanding choices. Captures are copied only on writes.
+    struct Budget {
+        steps: usize,
+        pending: usize,
+    }
+
+    impl Budget {
+        fn charge(&mut self, cost: usize) -> Result<(), JE> {
+            self.steps = self.steps.checked_sub(cost).ok_or_else(|| failure("step limit exceeded"))?;
+            Ok(())
+        }
+
+        fn push<'a>(&mut self, stack: &mut Vec<State<'a>>, state: State<'a>) -> Result<(), JE> {
+            self.charge(1 + state.todo.len())?;
+            self.pending += 1 + state.todo.len() + state.groups.len();
+            if self.pending > 500_000 { return Err(failure("backtracking limit exceeded")); }
+            stack.push(state);
+            Ok(())
+        }
+    }
+
+    impl Pattern {
+        pub(super) fn compile(pat: &str, flags: &str) -> Result<Self, JE> {
+            if pat.len() > 8192 { return Err(failure("pattern too long")); }
+            let mut parser = Parser {
+                rest: pat, flags, names: vec![None], max_ref: 0, classes: Default::default(),
+            };
+            let body = parser.expr(0)?;
+            if !parser.rest.is_empty() { return Err(failure("unmatched parenthesis")); }
+            if parser.max_ref >= parser.names.len() { return Err(failure("invalid backreference")); }
+            Ok(Self {
+                body,
+                names: parser.names,
+                insensitive: flags.contains('i'),
+                multiline: !flags.contains(['s', 'p']),
+                longest: flags.contains('l'),
+            })
+        }
+
+        fn equal(&self, a: char, b: char) -> bool {
+            a == b || (self.insensitive && a.to_lowercase().eq(b.to_lowercase()))
+        }
+
+        // Repetition and alternatives use a work stack. Only nested assertions
+        // recurse, with depth bounded by the parser. Positions are UTF-8 boundaries.
+        fn run(
+            &self, text: &str, expr: &Expr, start: usize, end: Option<usize>,
+            groups: Rc<Groups>, nonempty: bool, budget: &mut Budget,
+        ) -> Result<Option<(usize, Rc<Groups>)>, JE> {
+            let mut stack = vec![];
+            let pending = budget.pending;
+            let mut best = None;
+            for branch in expr.iter().rev() {
+                budget.push(&mut stack, State {
+                    pos: start, groups: groups.clone(), todo: vec![Task::Seq(branch)],
+                })?;
+            }
+            'choice: while let Some(mut st) = stack.pop() {
+                budget.pending -= 1 + st.todo.len() + st.groups.len();
+                while let Some(task) = st.todo.pop() {
+                    budget.charge(1)?;
+                    let pos = st.pos;
+                    if end.is_some_and(|limit| pos > limit) { continue 'choice; }
+                    let atom = match task {
+                        Task::Seq(terms) => {
+                            if let Some((t, rest)) = terms.split_first() {
+                                if !rest.is_empty() { st.todo.push(Task::Seq(rest)); }
+                                if t.min == 1 && t.max == 1 {
+                                    st.todo.push(Task::Consume(&t.atom));
+                                } else {
+                                    st.todo.push(Task::Repeat(t, 0, None));
+                                }
+                            }
+                            continue;
+                        }
+                        Task::Repeat(t, n, prev) => {
+                            if n == t.max || (n >= t.min && prev == Some(pos)) { continue; }
+                            let stop = (n >= t.min).then(|| st.clone());
+                            st.todo.push(Task::Repeat(t, n + 1, Some(pos)));
+                            st.todo.push(Task::Consume(&t.atom));
+                            if let Some(mut alt) = stop {
+                                if t.lazy { std::mem::swap(&mut alt, &mut st); }
+                                budget.push(&mut stack, alt)?;
+                            }
+                            continue;
+                        }
+                        Task::End(slot, begin) => {
+                            Rc::make_mut(&mut st.groups)[slot] = Some((begin, pos));
+                            continue;
+                        }
+                        Task::Consume(atom) => atom,
+                    };
+                    let tail = &text[pos..];
+                    let ok = match atom {
+                        Atom::Start => pos == 0 || (self.multiline && text[..pos].ends_with('\n')),
+                        Atom::End => tail.is_empty() || (self.multiline && tail.starts_with('\n')),
+                        Atom::AbsoluteStart => pos == 0,
+                        Atom::AbsoluteEnd => tail.is_empty(),
+                        Atom::Boundary(want) => {
+                            let word = |c: char| c == '_' || c.is_alphanumeric();
+                            let left = text[..pos].chars().next_back().is_some_and(word);
+                            let right = tail.chars().next().is_some_and(word);
+                            (left != right) == *want
+                        }
+                        Atom::Literal(_) | Atom::Class(_) => {
+                            let Some(ch) = tail.chars().next() else { continue 'choice };
+                            st.pos += ch.len_utf8();
+                            match atom {
+                                Atom::Literal(lit) => self.equal(ch, *lit),
+                                Atom::Class(re) => re.is_match(&text[pos..st.pos]),
+                                _ => unreachable!(),
+                            }
+                        }
+                        Atom::Backref(slot) => {
+                            let Some((a, b)) = st.groups[*slot] else { continue 'choice };
+                            let mut chars = tail.chars();
+                            for c in text[a..b].chars() {
+                                budget.charge(1)?;
+                                let Some(ch) = chars.next() else { continue 'choice };
+                                if !self.equal(c, ch) { continue 'choice; }
+                                st.pos += ch.len_utf8();
+                            }
+                            true
+                        }
+                        Atom::Group(slot, branches) => {
+                            if let Some(slot) = slot { st.todo.push(Task::End(*slot, pos)); }
+                            for branch in branches[1..].iter().rev() {
+                                let mut alt = st.clone();
+                                alt.todo.push(Task::Seq(branch));
+                                budget.push(&mut stack, alt)?;
+                            }
+                            st.todo.push(Task::Seq(&branches[0]));
+                            true
+                        }
+                        Atom::Look { positive, behind, body, width } => {
+                            let mut hit = None;
+                            let mut at = pos;
+                            let mut distance = 0;
+                            loop {
+                                budget.charge(1)?;
+                                if !behind || width.is_none() || *width == Some(distance) {
+                                    hit = self.run(text, body, at, behind.then_some(pos), st.groups.clone(), false, budget)?;
+                                    if hit.is_some() || !behind || width.is_some() { break; }
+                                }
+                                let Some(prev) = text[..at].chars().next_back() else { break };
+                                at -= prev.len_utf8();
+                                distance += 1;
+                            }
+                            if let Some((_, groups)) = hit {
+                                st.groups = groups;
+                                *positive
+                            } else {
+                                !positive
+                            }
+                        }
+                    };
+                    if !ok { continue 'choice; }
+                }
+                if end.is_some_and(|e| e != st.pos) || (nonempty && start == st.pos) { continue; }
+                if best.as_ref().is_none_or(|(pos, _)| *pos < st.pos) {
+                    best = Some((st.pos, st.groups));
+                }
+                if !self.longest || st.pos == text.len() || end.is_some() { break; }
+            }
+            budget.pending = pending;
+            Ok(best)
+        }
+
+        pub(super) fn visit(
+            &self, text: &str, global: bool, nonempty: bool, mut emit: impl FnMut(&Groups) -> super::R,
+        ) -> super::R {
+            let mut budget = Budget { steps: 2_000_000, pending: 0 };
+            let empty = Rc::new(vec![None; self.names.len()]);
+            let mut start = 0;
+            loop {
+                if let Some((end, mut groups)) = self.run(text, &self.body, start, None, empty.clone(), nonempty, &mut budget)? {
+                    Rc::make_mut(&mut groups)[0] = Some((start, end));
+                    emit(&groups)?;
+                    if !global { break; }
+                    if end > start {
+                        start = end;
+                        continue;
+                    }
+                }
+                let Some(ch) = text[start..].chars().next() else { break };
+                start += ch.len_utf8();
+            }
+            Ok(())
+        }
+    }
 }
 
-fn jq_compile_regex(pat: &str, flags: &str) -> Result<(Rc<regex::Regex>, bool), JE> {
+enum JqRegex {
+    Fast(regex::Regex),
+    Fallback(backtrack::Pattern),
+}
+
+struct JqMatch<'a> {
+    start: usize,
+    text: &'a str,
+}
+
+impl<'a> JqMatch<'a> {
+    fn start(&self) -> usize { self.start }
+    fn end(&self) -> usize { self.start + self.text.len() }
+    fn as_str(&self) -> &'a str { self.text }
+}
+
+enum JqCaptures<'a, 's> {
+    Single(regex::Match<'s>),
+    Fast(regex::Captures<'s>),
+    Fallback(&'s str, &'a [Option<(usize, usize)>]),
+}
+
+impl<'s> JqCaptures<'_, 's> {
+    fn get(&self, i: usize) -> Option<JqMatch<'s>> {
+        let m = match self {
+            Self::Single(m) => (i == 0).then_some(*m)?,
+            Self::Fast(c) => c.get(i)?,
+            Self::Fallback(text, spans) => {
+                let (start, end) = spans.get(i).copied().flatten()?;
+                return Some(JqMatch { start, text: &text[start..end] });
+            }
+        };
+        Some(JqMatch { start: m.start(), text: m.as_str() })
+    }
+}
+
+impl JqRegex {
+    fn captures_len(&self) -> usize {
+        match self {
+            Self::Fast(rx) => rx.captures_len(),
+            Self::Fallback(rx) => rx.names.len(),
+        }
+    }
+
+    fn capture_names(&self) -> impl Iterator<Item = Option<&str>> {
+        let (fast, other) = match self {
+            Self::Fast(rx) => (Some(rx.capture_names()), None),
+            Self::Fallback(rx) => (None, Some(rx.names.iter().map(Option::as_deref))),
+        };
+        fast.into_iter().flatten().chain(other.into_iter().flatten())
+    }
+
+    fn visit<'s>(
+        &self, text: &'s str, global: bool, skip_empty: bool, captures: bool,
+        mut emit: impl FnMut(JqCaptures<'_, 's>) -> R,
+    ) -> R {
+        match self {
+            Self::Fast(rx) if !captures => {
+                for m in rx.find_iter(text).filter(|m| !skip_empty || !m.is_empty()) {
+                    emit(JqCaptures::Single(m))?;
+                    if !global { break; }
+                }
+                Ok(())
+            }
+            Self::Fast(rx) => {
+                for c in rx.captures_iter(text).filter(|c| !skip_empty || !c.get(0).unwrap().is_empty()) {
+                    emit(JqCaptures::Fast(c))?;
+                    if !global { break; }
+                }
+                Ok(())
+            }
+            Self::Fallback(rx) => rx.visit(text, global, skip_empty, |spans| emit(JqCaptures::Fallback(text, spans))),
+        }
+    }
+}
+
+fn jq_split(rx: &JqRegex, s: &str, skip_empty: bool, out: &mut dyn FnMut(J) -> R) -> R {
+    let mut last = 0;
+    rx.visit(s, true, skip_empty, false, |caps| {
+        let m = caps.get(0).unwrap();
+        let part = &s[last..m.start()];
+        last = m.end();
+        out(J::Str(part.into()))
+    })?;
+    out(J::Str(s[last..].into()))
+}
+
+fn jq_compile_regex(pat: &str, flags: &str) -> Result<(Rc<JqRegex>, bool), JE> {
     thread_local! {
-        static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<(String, String), (Rc<regex::Regex>, bool)>> =
+        static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<(String, String), (Rc<JqRegex>, bool)>> =
             std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     }
     if let Some(hit) = CACHE.with(|c| {
@@ -12019,7 +12527,19 @@ fn jq_compile_regex(pat: &str, flags: &str) -> Result<(Rc<regex::Regex>, bool), 
             other => return Err(format!("{} is not a valid regex flag", other).into()),
         }
     }
-    let rx = Rc::new(b.build().map_err(|e| JE::from(format!("Regex failure: {}", e)))?);
+    let rx = Rc::new(if flags.contains('l') {
+        JqRegex::Fallback(backtrack::Pattern::compile(pat, flags)?)
+    } else {
+        match b.build() {
+            Ok(rx) => JqRegex::Fast(rx),
+            Err(_) if ["(?=", "(?!", "(?<=", "(?<!"].iter().any(|p| pat.contains(p))
+                || pat.as_bytes().windows(2).any(|w| w[0] == b'\\' && matches!(w[1], b'1'..=b'9')) =>
+            {
+                JqRegex::Fallback(backtrack::Pattern::compile(pat, flags)?)
+            }
+            Err(e) => return Err(format!("Regex failure: {}", e).into()),
+        }
+    });
     CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() >= 64 {
@@ -12034,7 +12554,7 @@ fn jq_byte_to_char_offset(s: &str, byte_off: usize) -> usize {
     if s.is_ascii() { byte_off } else { s[..byte_off].chars().count() }
 }
 
-fn jq_match_obj(s: &str, rx: &regex::Regex, caps: &regex::Captures<'_>) -> J {
+fn jq_match_obj(s: &str, rx: &JqRegex, caps: &JqCaptures<'_, '_>) -> J {
     let m0 = caps.get(0).unwrap();
     let off0 = jq_byte_to_char_offset(s, m0.start());
     let len0 = if s.is_ascii() { m0.end() - m0.start() } else { m0.as_str().chars().count() };
@@ -12068,7 +12588,7 @@ fn jq_match_obj(s: &str, rx: &regex::Regex, caps: &regex::Captures<'_>) -> J {
     J::Obj(Rc::new(obj))
 }
 
-fn jq_capture_obj(rx: &regex::Regex, caps: &regex::Captures<'_>) -> J {
+fn jq_capture_obj(rx: &JqRegex, caps: &JqCaptures<'_, '_>) -> J {
     let mut obj = JObj::with_capacity(0);
     for (gi, name_opt) in rx.capture_names().enumerate().skip(1) {
         if let Some(name) = name_opt {
@@ -12082,78 +12602,61 @@ fn jq_capture_obj(rx: &regex::Regex, caps: &regex::Captures<'_>) -> J {
     J::Obj(Rc::new(obj))
 }
 
+fn jq_sub_literal(
+    s: &str, rx: &JqRegex, lit: &str, global: bool, skip_empty: bool,
+) -> Result<Option<J>, JE> {
+    let mut buf = None;
+    let mut last = 0;
+    rx.visit(s, global, skip_empty, false, |caps| {
+        let m = caps.get(0).unwrap();
+        let dst = buf.get_or_insert_with(|| String::with_capacity(s.len()));
+        dst.push_str(&s[last..m.start()]);
+        dst.push_str(lit);
+        last = m.end();
+        Ok(())
+    })?;
+    Ok(buf.map(|mut dst| {
+        dst.push_str(&s[last..]);
+        J::Str(dst.into())
+    }))
+}
+
 fn jq_sub_str(
     s: &str,
-    rx: &regex::Regex,
+    rx: &JqRegex,
     repl_expr: &F,
     global: bool,
     skip_empty: bool,
     env: &Env,
     out: &mut dyn FnMut(J) -> R,
 ) -> R {
-    // Fast path: plain string literal replacement (avoid captures engine & per-match JObj alloc).
     if let F::Lit(J::Str(lit)) = repl_expr {
-        if global {
-            let mut it = rx.find_iter(s).filter(|m| !skip_empty || !m.is_empty());
-            let Some(first) = it.next() else {
-                return out(J::Str(s.into()));
+        return out(jq_sub_literal(s, rx, lit, global, skip_empty)?.unwrap_or_else(|| J::Str(s.into())));
+    }
+
+    // Each output index of the replacement filter has its own result string.
+    // A missing replacement leaves the corresponding source text untouched.
+    let mut results: Vec<(String, usize)> = vec![];
+    rx.visit(s, global, skip_empty, true, |caps| {
+        let m = caps.get(0).unwrap();
+        let mut i = 0;
+        eval(repl_expr, &jq_capture_obj(rx, &caps), env, &mut |r| {
+            let J::Str(rs) = &r else {
+                return Err(format!("string and {} ({}) cannot be added", r.kind(), short(&r)).into());
             };
-            let mut buf = String::with_capacity(s.len());
-            buf.push_str(&s[..first.start()]);
-            buf.push_str(lit);
-            let mut last = first.end();
-            for m in it {
-                buf.push_str(&s[last..m.start()]);
-                buf.push_str(lit);
-                last = m.end();
-            }
-            buf.push_str(&s[last..]);
-            return out(J::Str(buf.into()));
-        } else {
-            let Some(m) = rx.find_iter(s).find(|m| !skip_empty || !m.is_empty()) else {
-                return out(J::Str(s.into()));
-            };
-            let mut buf = String::with_capacity(s.len() - (m.end() - m.start()) + lit.len());
-            buf.push_str(&s[..m.start()]);
-            buf.push_str(lit);
-            buf.push_str(&s[m.end()..]);
-            return out(J::Str(buf.into()));
-        }
-    }
-    let mut matches: Vec<(usize, usize, J)> = Vec::new();
-    for caps in rx.captures_iter(s).filter(|c| !skip_empty || !c.get(0).unwrap().is_empty()) {
-        let m0 = caps.get(0).unwrap();
-        matches.push((m0.start(), m0.end(), jq_capture_obj(rx, &caps)));
-        if !global { break; }
-    }
-    if matches.is_empty() {
-        return out(J::Str(s.into()));
-    }
-    let mut acc: Vec<String> = vec![String::new()];
-    let mut last = 0usize;
-    for (ms, me, cap_obj) in matches {
-        let prefix = &s[last..ms];
-        let reps = collect(repl_expr, &cap_obj, env)?;
-        let mut next = Vec::with_capacity(acc.len() * reps.len().max(1));
-        for base in &acc {
-            for r in &reps {
-                let J::Str(rs) = r else {
-                    return Err(format!("string and {} ({}) cannot be added", r.kind(), short(r)).into());
-                };
-                let mut ns = String::with_capacity(base.len() + prefix.len() + rs.len());
-                ns.push_str(base);
-                ns.push_str(prefix);
-                ns.push_str(rs);
-                next.push(ns);
-            }
-        }
-        acc = next;
-        last = me;
-    }
-    let tail = &s[last..];
-    for mut res in acc {
-        res.push_str(tail);
-        out(J::Str(res.into()))?;
+            if i == results.len() { results.push((String::new(), 0)); }
+            let (dst, last) = &mut results[i];
+            dst.push_str(&s[*last..m.start()]);
+            dst.push_str(rs);
+            *last = m.end();
+            i += 1;
+            Ok(())
+        })
+    })?;
+    if results.is_empty() { return out(J::Str(s.into())); }
+    for (mut dst, last) in results {
+        dst.push_str(&s[last..]);
+        out(J::Str(dst.into()))?;
     }
     Ok(())
 }
@@ -12242,6 +12745,7 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
                     if idx > 0 { b.push(','); }
                     match item {
                         J::Null => {}
+                        J::Num(n, _) if n.is_nan() => {}
                         J::Bool(_) | J::Num(..) => dump(&mut b, item, None, 0, false),
                         J::Str(st) => row_string(&mut b, st, true),
                         other => {
@@ -12260,6 +12764,7 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
                     if idx > 0 { b.push('\t'); }
                     match item {
                         J::Null => {}
+                        J::Num(n, _) if n.is_nan() => {}
                         J::Bool(_) | J::Num(..) => dump(&mut b, item, None, 0, false),
                         J::Str(st) => row_string(&mut b, st, false),
                         other => {
@@ -12358,6 +12863,7 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
             let mut b = String::with_capacity(raw.len());
             for ch in raw.chars() {
                 match ch {
+                    '\0' => b.push_str("\\0"),
                     '&' => b.push_str("&amp;"),
                     '<' => b.push_str("&lt;"),
                     '>' => b.push_str("&gt;"),
@@ -12385,63 +12891,35 @@ fn eval_format(fmt_name: &str, v: &J, out: &mut dyn FnMut(J) -> R) -> R {
             }
             b
         }
-        "base64d" => match v {
-            J::Str(st) => {
-                let dec_val = |c: u8| -> Option<u8> {
-                    match c {
-                        b'A'..=b'Z' => Some(c - b'A'),
-                        b'a'..=b'z' => Some(c - b'a' + 26),
-                        b'0'..=b'9' => Some(c - b'0' + 52),
-                        b'+' => Some(62),
-                        b'/' => Some(63),
-                        _ => None,
-                    }
-                };
-                let bytes = st.as_bytes();
-                let mut raw_out = Vec::with_capacity(bytes.len() * 3 / 4);
-                let mut quad = [0u8; 4];
-                let mut qlen = 0usize;
-                let mut pad = 0usize;
-                let mut seen_pad = false;
-                for &c in bytes {
-                    if seen_pad {
-                        return Err(format!("string ({}) is not valid base64 data", short(v)).into());
-                    }
-                    if c == b'=' {
-                        if qlen < 2 {
-                            return Err(format!("string ({}) is not valid base64 data", short(v)).into());
-                        }
-                        pad += 1;
-                        quad[qlen] = 0;
-                        qlen += 1;
-                    } else if let Some(val) = dec_val(c) {
-                        if pad > 0 {
-                            return Err(format!("string ({}) is not valid base64 data", short(v)).into());
-                        }
-                        quad[qlen] = val;
-                        qlen += 1;
-                    } else {
-                        return Err(format!("string ({}) is not valid base64 data", short(v)).into());
-                    }
-                    if qlen == 4 {
-                        raw_out.push((quad[0] << 2) | (quad[1] >> 4));
-                        if pad < 2 { raw_out.push((quad[1] << 4) | (quad[2] >> 2)); }
-                        if pad == 0 { raw_out.push((quad[2] << 6) | quad[3]); }
-                        if pad > 0 {
-                            seen_pad = true;
-                        }
-                        qlen = 0;
-                        pad = 0;
-                    }
-                }
-                if qlen != 0 {
-                    return Err(format!("string ({}) is not valid base64 data", short(v)).into());
-                }
-                String::from_utf8(raw_out)
-                    .map_err(|_| JE::from(format!("string ({}) is not valid base64 data", short(v))))?
+        "base64d" => {
+            let text = to_text(v);
+            let data = text.trim_end_matches('=');
+            let padding = text.len() - data.len();
+            let invalid = || format!("string ({}) is not valid base64 data", short(v));
+            if data.len() % 4 == 1 || padding > (4 - data.len() % 4) % 4 {
+                return Err(invalid().into());
             }
-            other => return Err(format!("{} ({}) cannot be base64-decoded", other.kind(), short(other)).into()),
-        },
+            let mut bytes = Vec::with_capacity(data.len() * 3 / 4);
+            let mut bits = 0u16;
+            let mut count = 0;
+            for c in data.bytes() {
+                let digit = match c {
+                    b'A'..=b'Z' => c - b'A',
+                    b'a'..=b'z' => c - b'a' + 26,
+                    b'0'..=b'9' => c - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(invalid().into()),
+                };
+                bits = (bits << 6) | u16::from(digit);
+                count += 6;
+                if count >= 8 {
+                    count -= 8;
+                    bytes.push((bits >> count) as u8);
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
         _ => return Err(format!("unsupported: @{}", fmt_name).into()),
     };
     out(J::Str(s.into()))
@@ -12607,6 +13085,10 @@ fn run_core(
                 while i < args.len() {
                     let arg = &args[i];
                     i += 1;
+                    if !opts_done && arg == "--" {
+                        opts_done = true;
+                        continue;
+                    }
                     if filter.is_none() {
                         filter = Some(arg.clone());
                     } else if is_json {
@@ -12686,10 +13168,7 @@ fn run_core(
                 i += 1;
                 match raw_n.parse::<isize>() {
                     Ok(n) if (0..=7).contains(&n) => o.indent = Some(n as usize),
-                    Ok(n) if n < 0 => {
-                        io.err("jq: --indent takes a number between -1 and 7\n");
-                        return 2;
-                    }
+                    Ok(-1) => o.indent = Some(INDENT_TAB),
                     _ => {
                         io.err("jq: --indent takes a number between -1 and 7\n");
                         return 2;
@@ -15115,7 +15594,7 @@ fn run_core(
                 }
                 Ok(())
             });
-            return match r {
+            return match finish_eval(r) {
                 Ok(()) => {
                     last_err = false;
                     (true, None)
@@ -15426,6 +15905,7 @@ fn run_core(
                                 };
                                 match vr {
                                     J::Null => {}
+                                    J::Num(n, _) if n.is_nan() => {}
                                     J::Bool(_) | J::Num(..) => dump(dst, vr, None, 0, false),
                                     J::Str(st) => row_string(dst, st, is_csv),
                                     _ => unreachable!(),
@@ -15545,7 +16025,7 @@ fn run_core(
             }
             Ok(())
         });
-        match r {
+        match finish_eval(r) {
             Ok(()) => {
                 last_err = false;
                 (true, unwrap_obj(v))
@@ -15570,68 +16050,97 @@ fn run_core(
         }
     };
     let mut parse_failed = false;
-    if jq_uses_input(&prog) && !o.slurp {
-        let mut q = std::collections::VecDeque::new();
-        let in_files: Vec<String> = if files.is_empty() { vec!["-".into()] } else { files.clone() };
-        for f in &in_files {
-            let owned_data: Vec<u8>;
-            let data: &[u8] = if let Some(fd) = input_fd(f) {
-                if let Some(mi) = mem_in {
-                    mi
+    let uses_input = jq_uses_input(&prog) && !o.slurp;
+    if files.is_empty() {
+        files.push("-".into());
+    }
+    // Join bytes before UTF-8 conversion, tokenization or any of the fast projections.
+    // A single in-memory pipe stays borrowed. Repeated '-' reads the same fd to EOF.
+    let mut input = std::borrow::Cow::Borrowed(&[][..]);
+    let mut mem_stdin = mem_in;
+    let mut name = "<stdin>";
+    let mut strip_cr = false;
+    if uses_input || !o.null_input {
+        for f in &files {
+            let fd = input_fd(f);
+            let mut chunk = if let Some(fd) = fd {
+                if mem_in.is_some() {
+                    std::borrow::Cow::Borrowed(mem_stdin.take().unwrap_or_default())
                 } else {
-                    owned_data = match fd_data(io, fd) {
-                        Ok(d) => d,
+                    match fd_data(io, fd) {
+                        Ok(d) => std::borrow::Cow::Owned(d),
                         Err(_) => { open_err = true; continue; }
-                    };
-                    &owned_data
+                    }
                 }
             } else {
-                let p = crate::path::resolve(&cwd, f);
-                match std::fs::read(&p) {
-                    Ok(d) => {
-                        owned_data = d;
-                        &owned_data
-                    }
+                match std::fs::read(crate::path::resolve(&cwd, f)) {
+                    Ok(d) => std::borrow::Cow::Owned(d),
                     Err(e) => {
-                        errw_flush(io, is_mem_out, &mut out);
                         io.errf(format_args!("jq: error: Could not open file {}: {}\n", f, crate::shell::io_err_text(&e)));
                         open_err = true;
                         continue;
                     }
                 }
             };
-            if o.raw_input {
-                let strip_cr = cfg!(windows) && input_fd(f).is_none();
-                for record in String::from_utf8_lossy(data).split_inclusive('\n') {
-                    let end = record.len() - usize::from(record.ends_with('\n'));
-                    let line = &record[..raw_line_end(record.as_bytes(), 0, end, strip_cr)];
-                    q.push_back(J::Str(line.into()));
-                }
-            } else {
-                let mut p = Parser::new(data);
-                if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    p.i = 3;
-                }
-                loop {
-                    p.ws();
-                    if p.i >= p.s.len() {
-                        break;
-                    }
-                    match p.value(0) {
-                        Ok(v) => q.push_back(v),
-                        Err(e) => {
-                            errw_flush(io, is_mem_out, &mut out);
-                            let line = p.line();
-                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
-                            parse_failed = true;
-                            break;
+            name = if f == "-" { "<stdin>" } else { f.as_str() };
+            if cfg!(windows) && fd.is_none() && o.raw_input && !o.slurp {
+                if files.len() == 1 {
+                    strip_cr = true;
+                } else {
+                    // Normalize only named-file CRLFs. Stdin remains binary.
+                    let bytes = chunk.to_mut();
+                    let mut i = 0;
+                    for j in 0..bytes.len() {
+                        if bytes[j] != b'\r' || bytes.get(j + 1) != Some(&b'\n') {
+                            bytes[i] = bytes[j];
+                            i += 1;
                         }
                     }
+                    bytes.truncate(i);
                 }
             }
-            if parse_failed {
-                break;
+            if input.is_empty() {
+                input = chunk;
+            } else {
+                // A trailing unpaired CR and a leading LF in separate files
+                // remain two raw records (round7); never fuse them into CRLF.
+                if o.raw_input && !o.slurp && input.ends_with(b"\r") && chunk.starts_with(b"\n") {
+                    input.to_mut().push(b'\n');
+                }
+                input.to_mut().extend_from_slice(&chunk);
+            }
+        }
+    }
+    let data: &[u8] = &input;
+    if uses_input {
+        let mut q = std::collections::VecDeque::new();
+        if o.raw_input {
+            for record in String::from_utf8_lossy(data).split_inclusive('\n') {
+                let end = record.len() - usize::from(record.ends_with('\n'));
+                let line = &record[..raw_line_end(record.as_bytes(), 0, end, strip_cr)];
+                q.push_back(J::Str(line.into()));
+            }
+        } else {
+            let mut p = Parser::new(data);
+            if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                p.i = 3;
+            }
+            loop {
+                p.ws();
+                if p.i >= p.s.len() {
+                    break;
+                }
+                match p.value(0) {
+                    Ok(v) => q.push_back(v),
+                    Err(e) => {
+                        errw_flush(io, is_mem_out, &mut out);
+                        let line = p.line();
+                        let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
+                        errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                        parse_failed = true;
+                        break;
+                    }
+                }
             }
         }
         if !parse_failed {
@@ -15653,7 +16162,7 @@ fn run_core(
                     }
                     Ok(())
                 });
-                match r {
+                match finish_eval(r) {
                     Ok(()) => last_err = false,
                     Err(e) if e.pass == u32::MAX => broken = true,
                     Err(e) if e.pass == JQ_HALT_PASS => {
@@ -15676,10 +16185,6 @@ fn run_core(
     } else if o.null_input {
         broken = !run_one(J::Null, &|| "<unknown>".to_string(), &mut out, RunMode::Normal).0;
     } else {
-        let stdin_only = files.is_empty();
-        if stdin_only {
-            files.push("-".into());
-        }
         let mut all = vec![];
         // Streaming accumulators for `SlurpFast` (zero per-record `JObj` / `Vec<J>` allocation).
         let mut sf_sum = J::Null;
@@ -15796,37 +16301,9 @@ fn run_core(
         let mut sf_mm_best: Option<(Option<J>, Vec<u8>)> = None;
         let mut sf_scratch = String::new();
         let mut sf_runtime_err: Option<String> = None;
-        'files: for f in &files {
-            let owned_data: Vec<u8>;
-            let (name, data): (&str, &[u8]) = if let Some(fd) = input_fd(f) {
-                let disp = if f == "-" { "<stdin>" } else { f.as_str() };
-                if let Some(mi) = mem_in {
-                    (disp, mi)
-                } else {
-                    owned_data = match fd_data(io, fd) {
-                        Ok(d) => d,
-                        Err(_) => { open_err = true; continue; }
-                    };
-                    (disp, &owned_data)
-                }
-            } else {
-                let p = crate::path::resolve(&cwd, f);
-                match std::fs::read(&p) {
-                    Ok(d) => {
-                        owned_data = d;
-                        (f.as_str(), &owned_data)
-                    }
-                    Err(e) => {
-                        errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error: Could not open file {}: {}\n", f, crate::shell::io_err_text(&e)));
-                        open_err = true;
-                        continue;
-                    }
-                }
-            };
+        'files: {
             let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', data).count());
             if o.raw_input {
-                let strip_cr = cfg!(windows) && input_fd(f).is_none();
                 let text = String::from_utf8_lossy(data);
                 if o.slurp {
                     all.push(J::Str(text.as_ref().into()));
@@ -15999,6 +16476,7 @@ fn run_core(
                                     match rval {
                                         RawSplitVal::Lit(j) => match j {
                                             J::Null => {}
+                                            J::Num(n, _) if n.is_nan() => {}
                                             J::Bool(_) | J::Num(..) => dump(&mut out, j, None, 0, false),
                                             J::Str(st) => row_string(&mut out, st, is_csv),
                                             J::Arr(_) | J::Obj(_) => unreachable!(),
@@ -16065,7 +16543,7 @@ fn run_core(
                         pos = if end < bytes.len() { end + 1 } else { bytes.len() };
                     }
                 }
-                continue;
+                break 'files;
             }
             // Normalize malformed input once so all byte-based projections, keys and
             // predicates see the same replacement characters as Parser::string.
@@ -17750,9 +18228,9 @@ mod tests {
         assert!(parse(&format!("{}1{}", "{\"a\":".repeat(129), "}".repeat(129))).is_err());
         assert!(parse(&format!("{}[[]]{}", "{\"a\":".repeat(127), "}".repeat(127))).is_ok());
         assert!(parse(&format!("{}[[[]]]{}", "{\"a\":".repeat(127), "}".repeat(127))).is_err());
-        // output deeper than 256 levels is elided like jq
+        // Formatting and dropping deeply nested runtime values must stay stack-safe.
         let mut v = J::Null;
-        for _ in 0..300 {
+        for _ in 0..20_000 {
             v = J::Arr(Rc::new(vec![v]));
         }
         let mut s = String::new();
@@ -17953,6 +18431,13 @@ fn paths_inner(f: &F, v: &J, cur: &Path, env: &Env, out: &mut dyn FnMut(Path, J)
                 Ok(()) => Ok(()),
             }
         }
+        F::Call("getpath", args) => eval(&args[0], v, env, &mut |pv| {
+            let segs = jq_val_to_path_segs(&pv)?;
+            let value = getpath(v, &segs)?;
+            let mut path = cur.clone();
+            path.extend(segs);
+            out(path, value)
+        }),
         F::Call(name @ ("first" | "last" | "nth" | "limit"), args) => {
             if args.is_empty() || (*name == "nth" && args.len() == 1) {
                 let key = if args.is_empty() {

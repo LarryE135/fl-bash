@@ -35,6 +35,8 @@ pub struct Parser {
     start_line: usize,
     extglob_memo: (usize, bool),
     pub extglob: Option<bool>,
+    // Backticks are parsed by Bash when expanded, after earlier commands on this line.
+    backtick_extglob: Option<bool>,
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
     in_cond: bool,
     depth: usize,
@@ -67,7 +69,12 @@ pub fn parse_script(src: &str) -> PResult<Program> {
 }
 
 pub fn parse_script_with_warnings(src: &str) -> PResult<(Program, Vec<(usize, String)>)> {
+    parse_script_opts(src, None)
+}
+
+pub fn parse_script_opts(src: &str, extglob: Option<bool>) -> PResult<(Program, Vec<(usize, String)>)> {
     let mut p = Parser::new(src);
+    p.extglob = extglob;
     let prog = p.parse_list(&|_| false)?;
     p.skip_ws_nl()?;
     if p.pos < p.s.len() {
@@ -119,6 +126,7 @@ impl Parser {
             start_line,
             extglob_memo: (0, false),
             extglob: None,
+            backtick_extglob: None,
             in_cond: false,
             depth: 0,
             aliases: None,
@@ -234,6 +242,7 @@ impl Parser {
     /// matching Bash's incremental line-by-line parse-then-execute semantics.
     pub fn parse_next_line(&mut self) -> PResult<Option<Vec<ListItem>>> {
         self.trailing_cont = false;
+        self.backtick_extglob = None;
         self.skip_ws_nl()?;
         if self.pos >= self.s.len() {
             if self.eof_is_incomplete && self.trailing_cont {
@@ -300,6 +309,7 @@ impl Parser {
                 Some(';') if self.peek_op_at1() != Some(';') && self.peek_op_at1() != Some('&') => {
                     self.pos += 1;
                     self.skip_blanks();
+                    self.note_backtick_extglob(&cmd);
                     items.push(ListItem { cmd: Arc::new(cmd), background });
                     if self.peek() == Some('\n') {
                         self.eat_newline()?;
@@ -352,6 +362,25 @@ impl Parser {
         let r = f(self);
         self.depth -= 1;
         r
+    }
+
+    // Only infer an option change from a standalone, literal shopt command.
+    // Ordinary words still use the option at the start of the line.
+    fn note_backtick_extglob(&mut self, cmd: &AndOr) {
+        if !cmd.rest.is_empty() { return; }
+        let [command] = cmd.first.cmds.as_slice() else { return };
+        let Command::Simple(sc) = &**command else { return };
+        let [name, flag, opt] = sc.words.as_slice() else { return };
+        if !matches!(name.parts.as_slice(), [WordPart::Lit(t)] if t == "shopt")
+            || opt.as_plain().as_deref() != Some("extglob")
+        {
+            return;
+        }
+        match flag.as_plain().as_deref() {
+            Some("-s") => self.backtick_extglob = Some(true),
+            Some("-u") => self.backtick_extglob = Some(false),
+            _ => {}
+        }
     }
 
     /// bash reads a script line by line, so `shopt -s extglob` only affects the lines after it.
@@ -590,8 +619,22 @@ impl Parser {
             let w = if h.quoted {
                 Word { parts: vec![WordPart::SQ(body)] }
             } else {
-                let mut sub = Parser::new(&body);
-                let parts = sub.parse_parts(Mode::Heredoc, &|_| false)?;
+                let mut sub = Parser::new_with_line(&body, h.line);
+                sub.depth = self.depth;
+                sub.extglob = self.extglob;
+                // A malformed expansion only matters if this redirection runs.
+                let parts = match sub.parse_parts(Mode::Heredoc, &|_| false) {
+                    Ok(parts) => {
+                        self.warnings.append(&mut sub.warnings);
+                        parts
+                    }
+                    Err(e) => vec![WordPart::Param(Box::new(ParamExp {
+                        name: String::new(),
+                        sub: Subscript::None,
+                        op: ParamOp::BadSubst(e.msg),
+                        unbraced: false,
+                    }))],
+                };
                 Word { parts }
             };
             let _ = h.slot.set(w);
@@ -689,6 +732,7 @@ impl Parser {
 
     /// Parse a command list until `stop` says we are at a terminator (not consumed).
     pub fn parse_list(&mut self, stop: &dyn Fn(&Parser) -> bool) -> PResult<Program> {
+        let saved_extglob = self.backtick_extglob;
         let mut items = vec![];
         loop {
             self.skip_ws_nl()?;
@@ -722,8 +766,10 @@ impl Parser {
                     return Err(self.unexpected());
                 }
             }
+            if !background { self.note_backtick_extglob(&cmd); }
             items.push(ListItem { cmd: Arc::new(cmd), background });
         }
+        self.backtick_extglob = saved_extglob;
         Ok(Program { items })
     }
 
@@ -1154,29 +1200,39 @@ impl Parser {
     }
 
     fn parse_cond_or(&mut self) -> PResult<CondExpr> {
-        let mut l = self.parse_cond_and()?;
-        loop {
-            self.cond_skip()?;
-            if self.starts_with("||") {
-                self.pos += 2;
-                let r = self.parse_cond_and()?;
-                l = CondExpr::Or(Box::new(l), Box::new(r));
-            } else {
-                return Ok(l);
-            }
-        }
+        self.cond_chain("||", Self::parse_cond_and, CondExpr::Or)
     }
 
     fn parse_cond_and(&mut self) -> PResult<CondExpr> {
-        let mut l = self.parse_cond_not()?;
+        self.cond_chain("&&", Self::parse_cond_not, CondExpr::And)
+    }
+
+    // Balance associative chains so short-circuit evaluation, cloning and
+    // destruction all use logarithmic stack without changing operand order.
+    fn cond_chain(
+        &mut self,
+        op: &str,
+        operand: fn(&mut Self) -> PResult<CondExpr>,
+        join: fn(Box<CondExpr>, Box<CondExpr>) -> CondExpr,
+    ) -> PResult<CondExpr> {
+        let mut stack = Vec::new();
+        let mut left = operand(self)?;
+        let mut count = 1usize;
         loop {
             self.cond_skip()?;
-            if self.starts_with("&&") {
-                self.pos += 2;
-                let r = self.parse_cond_not()?;
-                l = CondExpr::And(Box::new(l), Box::new(r));
-            } else {
-                return Ok(l);
+            if !self.starts_with(op) {
+                while let Some(prev) = stack.pop() {
+                    left = join(Box::new(prev), Box::new(left));
+                }
+                return Ok(left);
+            }
+            self.pos += 2;
+            stack.push(left);
+            left = operand(self)?;
+            count += 1;
+            // Combine adjacent subtrees of equal size.
+            for _ in 0..count.trailing_zeros() {
+                left = join(Box::new(stack.pop().unwrap()), Box::new(left));
             }
         }
     }
@@ -1392,13 +1448,21 @@ impl Parser {
                 let strip = *t == "<<-";
                 self.pos = end;
                 self.skip_blanks();
+                let target_start = self.pos;
                 let target = match self.read_word(false)? {
                     Some(w) => w,
                     None => return Err(self.unexpected()),
                 };
                 if *op == RedirOp::HereDoc {
-                    let quoted = target.parts.iter().any(|p| !matches!(p, WordPart::Lit(_)));
-                    let delim = word_raw_text(&target.parts);
+                    let quoted = target.parts.iter().any(|p| matches!(p,
+                        WordPart::SQ(_) | WordPart::DQ(_) | WordPart::ExtQuote(..)));
+                    // Parameter and command syntax is literal in the delimiter.
+                    let delim = if quoted {
+                        word_raw_text(&target.parts)
+                    } else {
+                        self.s[target_start..self.pos].iter().collect::<String>()
+                            .replace("\\\r\n", "").replace("\\\n", "")
+                    };
                     let slot = Arc::new(OnceLock::new());
                     let line = self.line();
                     self.pending.push(PendingHeredoc { delim, strip_tabs: strip, quoted, line, slot: slot.clone() });
@@ -1464,6 +1528,18 @@ impl Parser {
                 }
                 if decl {
                     if let Some(a) = self.try_assignment()? {
+                        // Scalar arguments with braces need the ordinary word
+                        // expansion path. Keep arrays and bare assignments intact.
+                        if a.index.is_none() {
+                            if let AssignValue::Scalar(w) = &a.value {
+                                if w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
+                                    let mut word = Word::lit(&format!("{}{}=", a.name, if a.append { "+" } else { "" }));
+                                    word.parts.extend(w.parts.iter().cloned());
+                                    sc.words.push(word);
+                                    continue;
+                                }
+                            }
+                        }
                         sc.words.push(Word::lit(&a.name));
                         sc.decl_assigns.push((sc.words.len() - 1, a));
                         continue;
@@ -1799,7 +1875,8 @@ impl Parser {
                             }
                         }
                     }
-                    let prog = parse_script(&raw)?;
+                    let extglob = self.backtick_extglob.or(self.extglob);
+                    let (prog, _) = parse_script_opts(&raw, extglob)?;
                     parts.push(WordPart::CmdSub(Arc::new(prog)));
                 }
                 '~' if {
@@ -1851,6 +1928,9 @@ impl Parser {
                 }
             }
         }
+        if mode == Mode::Normal && !self.in_cond {
+            mark_brace_tildes(&mut parts);
+        }
         // inside double quotes plain text is quoted text
         if mode == Mode::DQ || mode == Mode::ParamDQ {
             for p in parts.iter_mut() {
@@ -1898,6 +1978,10 @@ impl Parser {
             }
             Some('(') => {
                 self.pos += 1;
+                if mode == Mode::Heredoc {
+                    // Body lines are expanded in the redirection's line context.
+                    self.line_memo = (self.pos, self.start_line);
+                }
                 let prog = self.parse_cmdsub_body()?;
                 parts.push(WordPart::CmdSub(Arc::new(prog)));
             }
@@ -2001,7 +2085,15 @@ impl Parser {
         }
         self.pos += 1;
         let mut inner = std::mem::replace(&mut self.pending, saved_pending);
-        self.pending.append(&mut inner);
+        if !inner.is_empty() {
+            let line = self.line();
+            self.warnings.push((line, format!(
+                "warning: command substitution: {} unterminated here-document{}",
+                inner.len(), if inner.len() == 1 { "" } else { "s" }
+            )));
+            // Bash still collects their bodies at the next newline.
+            self.pending.append(&mut inner);
+        }
         Ok(prog)
     }
 
@@ -2122,7 +2214,10 @@ impl Parser {
                 'c' => {
                     if let Some(ch) = self.peek() {
                         self.pos += 1;
-                        out.push(((ch as u32) & 0x1f) as u8);
+                        if ch == '\\' && self.peek() == Some('\\') {
+                            self.pos += 1;
+                        }
+                        out.push(if ch == '?' { 0x7f } else { (ch as u8) & 0x1f });
                     }
                 }
                 other => {
@@ -2451,6 +2546,33 @@ fn push_sq(parts: &mut Vec<WordPart>, c: char) {
         s.push(c);
     } else {
         parts.push(WordPart::SQ(c.to_string()));
+    }
+}
+
+// Preserve leading tildes as separate parts when the alternatives will
+// become whole words. A prefix (x{~,~+}) or quoted brace is literal here.
+fn mark_brace_tildes(parts: &mut Vec<WordPart>) {
+    let [WordPart::Lit(text)] = parts.as_slice() else { return };
+    let Some(rest) = text.strip_prefix('{') else { return };
+    let Some((body, suffix)) = rest.split_once('}') else { return };
+    if !body.contains('~') || !body.contains(',') || body.contains('{') { return; }
+    let mut marked = Vec::new();
+    let mut start = 0;
+    let mut offset = 1;
+    for alt in body.split(',') {
+        if let Some(tail) = alt.strip_prefix('~') {
+            let user = tail.split('/').next().unwrap();
+            if matches!(user, "" | "+" | "-") && (tail.contains('/') || suffix.is_empty() || suffix.starts_with('/')) {
+                marked.push(WordPart::Lit(text[start..offset].into()));
+                marked.push(WordPart::Tilde(user.into()));
+                start = offset + 1 + user.len();
+            }
+        }
+        offset += alt.len() + 1;
+    }
+    if start != 0 {
+        marked.push(WordPart::Lit(text[start..].into()));
+        *parts = marked;
     }
 }
 

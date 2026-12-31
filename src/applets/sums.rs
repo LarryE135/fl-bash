@@ -145,12 +145,24 @@ fn unescape_name(s: &str) -> Option<String> {
 #[inline(never)]
 pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
     let ctx = Ctx { io, cwd, algo };
+    match run_checked(&ctx, &args) {
+        Ok(code) => code,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
+        Err(e) => {
+            ctx.errf(format_args!("write error: {}", crate::shell::io_err_text(&e)));
+            1
+        }
+    }
+}
+
+fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
+    let (io, algo) = (ctx.io, ctx.algo);
     let (mut check, mut quiet, mut status, mut binary, mut binary_set, mut tag, mut zero) =
         (false, false, false, false, false, false, false);
     let (mut warn, mut strict, mut ignore_missing) = (false, false, false);
     let mut files = vec![];
     let mut opts_done = false;
-    for a in &args {
+    for a in args {
         if opts_done || !a.starts_with('-') || a == "-" {
             files.push(a.clone());
             continue;
@@ -177,14 +189,14 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                         'z' => zero = true,
                         _ => {
                             crate::applets::err_invalid_opt(io, algo.name(), c);
-                            return 1;
+                            return Ok(1);
                         }
                     }
                 }
             }
             _ => {
                 crate::applets::err_unrec_opt(io, algo.name(), a);
-                return 1;
+                return Ok(1);
             }
         }
     }
@@ -200,7 +212,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         };
         if let Some(m) = bad_msg {
             ctx.errf(format_args!("{}", m));
-            return 1;
+            return Ok(1);
         }
     } else {
         for (flag, opt) in [
@@ -212,22 +224,22 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
         ] {
             if flag {
                 ctx.errf(format_args!("the {} option is meaningful only when verifying checksums", opt));
-                return 1;
+                return Ok(1);
             }
         }
         if tag && binary_set && !binary {
             ctx.errf(format_args!("--tag does not support --text mode"));
-            return 1;
+            return Ok(1);
         }
     }
     if files.is_empty() {
         files.push("-".into());
     }
-    let out_fd = match io.fds[1].clone() {
-        Some(f) => f,
-        None => return 1,
+    let Some(out_fd) = io.fds[1].as_deref() else {
+        ctx.errf(format_args!("write error: Bad file descriptor"));
+        return Ok(1);
     };
-    let mut out = std::io::BufWriter::new(&*out_fd);
+    let mut out = std::io::BufWriter::new(out_fd);
     let mut st = 0;
     let algo_upper = match algo {
         Algo::Md5 => "MD5",
@@ -246,24 +258,26 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                     } else {
                         ("", f.as_str())
                     };
+                    let name = crate::shell::decode_raw_bytes(disp);
                     if tag {
-                        let _ = write!(out, "{}{} ({}) = {}", lead, algo_upper, disp, h);
+                        write!(out, "{}{} (", lead, algo_upper)?;
+                        out.write_all(&name)?;
+                        write!(out, ") = {}", h)?;
                     } else {
-                        let _ = write!(out, "{}{} {}{}", lead, h, if binary { '*' } else { ' ' }, disp);
+                        write!(out, "{}{} {}", lead, h, if binary { '*' } else { ' ' })?;
+                        out.write_all(&name)?;
                     }
-                    let _ = out.write_all(eol);
+                    out.write_all(eol)?;
                 }
                 Err(e) => {
-                    let _ = out.flush();
+                    out.flush()?;
                     ctx.errf(format_args!("{}: {}", f, e));
                     st = 1;
                 }
             }
         }
-        return match out.flush() {
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
-            _ => st,
-        };
+        out.flush()?;
+        return Ok(st);
     }
     // --check
     let n = algo.hex_len();
@@ -339,21 +353,21 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                 real_name.as_str()
             };
             let report = |out: &mut dyn Write, suffix: &[u8]| {
-                let _ = out.write_all(&crate::shell::decode_raw_bytes(disp_name));
-                let _ = out.write_all(suffix);
+                out.write_all(&crate::shell::decode_raw_bytes(disp_name))?;
+                out.write_all(suffix)
             };
             match ctx.hash_operand_kind(&real_name) {
                 Ok(h) if h == want => {
                     verified += 1;
                     if !quiet && !status {
-                        report(&mut out, b": OK\n");
+                        report(&mut out, b": OK\n")?;
                     }
                 }
                 Ok(_) => {
                     verified += 1;
                     bad += 1;
                     if !status {
-                        report(&mut out, b": FAILED\n");
+                        report(&mut out, b": FAILED\n")?;
                     }
                 }
                 Err((not_found, e)) => {
@@ -361,15 +375,15 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
                         continue;
                     }
                     unreadable += 1;
-                    let _ = out.flush();
+                    out.flush()?;
                     ctx.errf(format_args!("{}: {}", disp_name, e));
                     if !status {
-                        report(&mut out, b": FAILED open or read\n");
+                        report(&mut out, b": FAILED open or read\n")?;
                     }
                 }
             }
         }
-        let _ = out.flush();
+        out.flush()?;
         if valid_lines == 0 {
             ctx.errf(format_args!("{}: no properly formatted checksum lines found", disp_list));
             overall_fail = true;
@@ -396,7 +410,7 @@ pub fn run(algo: Algo, args: Vec<String>, io: &Io, cwd: PathBuf) -> i32 {
             overall_fail = true;
         }
     }
-    if overall_fail { 1 } else { 0 }
+    Ok(i32::from(overall_fail))
 }
 
 #[cfg(test)]

@@ -88,8 +88,12 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
         }
     }
     let n = n.saturating_sub(ignore).max(1);
-    io.outf(format_args!("{}\n", n));
-    0
+    if io.outf(format_args!("{}\n", n)) {
+        0
+    } else {
+        io.err("nproc: write error: Bad file descriptor\n");
+        1
+    }
 }
 
 fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<std::fs::File> {

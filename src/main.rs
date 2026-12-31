@@ -92,6 +92,8 @@ fn main() {
     shell::INHERITED_ENCODED.store(inherited_encoded, std::sync::atomic::Ordering::Relaxed);
     proc::init();
     let mut io = Io::from_std();
+    #[cfg(unix)]
+    move_internal_stdio(&mut io);
     io.adopt_inherited_extra_fds(inherited_extra_fds.as_deref());
     let mut sh = Shell::new("flash-sh", vec![]);
     let mut from_stdin = false;
@@ -151,7 +153,7 @@ fn main() {
                 println!("flash-sh {} (bash-compatible subset)", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            "--help" | "-h" => {
+            "--help" => {
                 print!("{}", HELP);
                 return;
             }
@@ -269,7 +271,12 @@ fn main() {
             io.get_fd(fd).ok_or(std::io::ErrorKind::NotFound.into())
                 .and_then(|f| std::io::Read::read_to_end(&mut &**f, &mut buf)).map(|_| buf)
         } else {
-            std::fs::read(path::resolve(&sh.cwd, &sh.arg0))
+            let path = path::resolve(&sh.cwd, &sh.arg0);
+            if path.is_dir() {
+                eprintln!("flash-sh: {}: Is a directory", sh.arg0);
+                std::process::exit(126);
+            }
+            std::fs::read(path)
         };
         match script {
             Ok(b) => shell::encode_raw_vec(b),
@@ -281,6 +288,22 @@ fn main() {
     };
     sh.pos.extend(args);
     execute(sh, &src, &mut io, file_top);
+}
+
+// Io::from_std duplicates stdin/out/err into the lowest available slots.
+// Keep these private copies out of the same user fd range as the self-pipe.
+#[cfg(unix)]
+fn move_internal_stdio(io: &mut Io) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    for file in io.fds[..3].iter_mut().flatten() {
+        let fd = file.as_raw_fd();
+        if (3..=9).contains(&fd) {
+            let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64) };
+            if high >= 0 {
+                *file = std::sync::Arc::new(unsafe { std::fs::File::from_raw_fd(high) });
+            }
+        }
+    }
 }
 
 /// Both CLI and standby checks terminate here, without entering the execution path.
@@ -308,12 +331,29 @@ fn finish_check(src: &str, mode: check::CheckMode, json: bool) -> ! {
 fn run_bash_env(sh: &mut Shell, io: &mut Io) {
     if !sh.opts.posix && !sh.opts.noexec {
         if let Some(env_path) = sh.get_str("BASH_ENV").filter(|s| !s.is_empty()) {
+            // BASH_ENV is a single filename, even when an expansion contains spaces.
+            let mut word = match parser::parse_prompt(&env_path) {
+                Ok(word) => word,
+                Err(e) => {
+                    eprintln!("flash-sh: BASH_ENV: {}", e.msg);
+                    return;
+                }
+            };
+            if env_path == "~" || env_path.starts_with("~/") || (path::IS_WIN && env_path.starts_with("~\\")) {
+                if let Some(ast::WordPart::Lit(first)) = word.parts.first_mut() {
+                    first.remove(0);
+                    word.parts.insert(0, ast::WordPart::Tilde(String::new()));
+                }
+            }
+            let Ok(env_path) = sh.expand_nosplit(&word, io) else { return };
             let p = path::resolve(&sh.cwd, &env_path);
             if let Ok(b) = std::fs::read(&p) {
                 let env_src = shell::encode_raw_vec(b);
                 let env_src = env_src.strip_prefix('\u{feff}').unwrap_or(&env_src);
-                if let Err(Flow::Exit(s)) = sh.run_source_mode(env_src, io, true) {
-                    finish_execute(sh, io, s);
+                match sh.run_source_incremental(env_src, io, true, false, Some(&env_path)) {
+                    Ok(status) => sh.status = status,
+                    Err(Flow::Exit(s)) => finish_execute(sh, io, s),
+                    Err(_) => {}
                 }
             }
         }
@@ -328,7 +368,7 @@ fn finish_execute(sh: &mut Shell, io: &mut Io, code: i32) -> ! {
     shell::flush_procsubs();
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    std::process::exit(code);
+    proc::finish(code);
 }
 
 fn execute_stdin(mut sh: Shell, io: &mut Io) -> ! {
@@ -444,6 +484,8 @@ fn run_standby() -> ! {
     };
     let read_str = |r: &mut std::io::StdinLock, max_len: usize, budget: &mut usize, extra_budget: Option<&mut usize>| -> Option<String> {
         let buf = read_bytes(r, max_len, budget, extra_budget)?;
+        // Only cwd and environment fields use read_str. The command is raw bytes.
+        if buf.contains(&0) { return None; }
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
 
@@ -489,6 +531,7 @@ fn run_standby() -> ! {
             k == "FLASH_SH_APPLET" || k == "FLASH_SH_ENCODED"
         };
         if !is_internal_var {
+            let k = if path::IS_WIN && k.eq_ignore_ascii_case("TMPDIR") { "TMPDIR".into() } else { k };
             env_pairs.push((k, v));
         }
     }
@@ -552,6 +595,8 @@ fn run_standby() -> ! {
     let mut io = Io::from_std();
     let null_path = if path::IS_WIN { "NUL" } else { "/dev/null" };
     io.fds[0] = std::fs::File::open(null_path).ok().map(std::sync::Arc::new);
+    #[cfg(unix)]
+    move_internal_stdio(&mut io);
 
     let mut sh = Shell::new("flash-sh", vec![]);
     sh.rare.get_or_insert_with(Default::default).exec_string = Some(cmd.clone());

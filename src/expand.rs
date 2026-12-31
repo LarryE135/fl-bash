@@ -6,6 +6,22 @@ use crate::path;
 
 static PROCSUB_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+// Shell case operators map one character at a time, even when the full
+// Unicode mapping would expand into multiple characters.
+pub(crate) fn simple_upper_char(c: char) -> char {
+    let mut mapped = c.to_uppercase();
+    let first = mapped.next().unwrap();
+    if mapped.next().is_none() { first } else { c }
+}
+
+pub(crate) fn simple_lower_char(c: char) -> char {
+    // U+0130 also has a simple lowercase mapping without the combining dot.
+    if c == 'İ' { return 'i'; }
+    let mut mapped = c.to_lowercase();
+    let first = mapped.next().unwrap();
+    if mapped.next().is_none() { first } else { c }
+}
+
 /// One character of an expanded word, tagged with how it may be processed further.
 #[derive(Clone, Copy, Debug)]
 pub struct XC {
@@ -145,6 +161,18 @@ impl Shell {
     /// Expand words, appending fields directly into `out` (allows caller to reuse a pooled Vec).
     pub fn expand_words_into(&mut self, ws: &[Word], io: &Io, out: &mut Vec<String>) -> R<()> {
         for w in ws {
+            // The parser may have marked tilde alternatives before it knew
+            // whether brace expansion was enabled (set +B).
+            if self.opts.nobraceexpand && matches!(w.parts.first(), Some(WordPart::Lit(t)) if t.starts_with('{'))
+                && w.parts.iter().any(|p| matches!(p, WordPart::Tilde(_)))
+            {
+                let mut literal = w.clone();
+                for part in &mut literal.parts {
+                    if let WordPart::Tilde(user) = part { *part = WordPart::Lit(format!("~{user}")); }
+                }
+                self.expand_word_into(&literal, io, out)?;
+                continue;
+            }
             // most words have no `{`: expand them in place instead of cloning the AST
             if self.opts.nobraceexpand || !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
                 self.expand_word_into(w, io, out)?;
@@ -153,11 +181,12 @@ impl Shell {
             // Fast zero-AST path for a single plain literal brace expression (e.g. `{1..20000}`, `x{a,b}y`)
             // containing no nested braces, no `$`, and no glob metacharacters.
             if let [WordPart::Lit(t)] = w.parts.as_slice() {
-                if try_expand_plain_brace(t, out) {
+                if !t.contains('~') && try_expand_plain_brace(t, out) {
                     continue;
                 }
             }
-            for bw in brace_expand(w) {
+            for mut bw in brace_expand(w) {
+                mark_leading_tilde(&mut bw);
                 self.expand_word_into(&bw, io, out)?;
             }
         }
@@ -166,6 +195,10 @@ impl Shell {
 
     /// Expand one word (after brace expansion), appending the fields to `out` (no Vec per word).
     fn expand_word_into(&mut self, w: &Word, io: &Io, out: &mut Vec<String>) -> R<()> {
+        if matches!(w.parts.first(), Some(WordPart::Lit(t)) if t.starts_with("~+")) {
+            let mut word = w.clone();
+            if mark_leading_tilde(&mut word) { return self.expand_word_into(&word, io, out); }
+        }
         // perf: plain text (`-lt`, `100000`, `'quoted'`) is the field itself
         match w.parts.as_slice() {
             [WordPart::Lit(t)] if !may_glob(t, self) => {
@@ -449,13 +482,22 @@ impl Shell {
                 }
                 WordPart::Tilde(user) => {
                     let home = if user.is_empty() {
-                        self.get_str("HOME").unwrap_or_else(|| "~".into())
+                        self.get_str("HOME").or_else(|| {
+                            #[cfg(windows)]
+                            { self.get_str("USERPROFILE").map(|v| path::native_to_posix_w(&v, true)) }
+                            #[cfg(unix)]
+                            { std::env::home_dir().map(|p| path::to_posix(&p)) }
+                        }).unwrap_or_else(|| "~".into())
                     } else if user == "+" {
                         self.get_str("PWD").unwrap_or_else(|| "~+".into())
                     } else if user == "-" {
                         self.get_str("OLDPWD").unwrap_or_else(|| "~-".into())
                     } else {
-                        format!("~{}", user)
+                        let stack = self.dirstack_vec();
+                        let index = user.trim_start_matches(['+', '-']).parse::<usize>().ok().and_then(|n| {
+                            if user.starts_with('-') { stack.len().checked_sub(1)?.checked_sub(n) } else { Some(n) }
+                        });
+                        index.and_then(|i| stack.get(i)).cloned().unwrap_or_else(|| format!("~{}", user))
                     };
                     acc.push_str(&home, true, false);
                 }
@@ -477,9 +519,34 @@ impl Shell {
         Ok(())
     }
 
-    /// `<(cmd)`: run cmd to completion into a temp file and return its path (no /dev/fd on Windows).
+    /// `<(cmd)`: stream through a descriptor on Unix, or use a temporary file on Windows.
     /// `>(cmd)`: return a temp file path; cmd is run on it with the file as stdin when the shell exits the command.
     fn process_subst(&mut self, prog: &std::sync::Arc<Program>, input: bool, io: &Io) -> R<String> {
+        #[cfg(unix)]
+        if input {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let reader = self.input_substitution(prog, io).map_err(|e| {
+                self.errf(io, format_args!("pipe: {}", e));
+                Flow::CmdAbort(1)
+            })?;
+            // Keep the real number and shell number identical. Applets may
+            // open the path directly, or use the virtual descriptor table.
+            let mut min = 10;
+            loop {
+                let fd = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min) };
+                if !(10..=1023).contains(&fd) {
+                    if fd >= 0 { unsafe { libc::close(fd); } }
+                    self.errmsg(io, "process substitution: too many open files");
+                    return Err(Flow::CmdAbort(1));
+                }
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                if io.get_fd(fd as usize).is_none() {
+                    self.rare.get_or_insert_with(Default::default).input_subs.push((fd as usize, std::sync::Arc::new(file)));
+                    return Ok(format!("/dev/fd/{fd}"));
+                }
+                min = fd + 1;
+            }
+        }
         let mut dirs: Vec<std::path::PathBuf> = Vec::with_capacity(5);
         for key in ["TMPDIR", "TEMP", "TMP"] {
             if let Some(v) = self.get_str(key).filter(|s| !s.is_empty()) {
@@ -561,7 +628,10 @@ impl Shell {
             let pl = &prog.items[0].cmd.first;
             if pl.cmds.len() == 1 && !pl.negate {
                 if let Command::Simple(sc) = &*pl.cmds[0] {
-                    if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1 && sc.redirs[0].op == RedirOp::In {
+                    if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1
+                        && sc.redirs[0].op == RedirOp::In && matches!(sc.redirs[0].fd, None | Some(0))
+                        && sc.redirs[0].fd_var.is_none()
+                    {
                         let target = match self.expand_redirect(&sc.redirs[0].target, io) {
                             Ok(t) => t,
                             Err(crate::shell::RedirErr::Msg(e) | crate::shell::RedirErr::MsgAt(e, _)) => {
@@ -601,6 +671,7 @@ impl Shell {
         });
         crate::shell::flush_out();
         let mut sub = self.subshell_clone();
+        sub.rare.get_or_insert_with(Default::default).trace_sub_depth += 1;
         sub.jobs.inherit(&self.jobs);
         sub.paren_sub = true;
         sub.opts.errexit &= sub.opts.inherit_errexit;
@@ -769,7 +840,7 @@ impl Shell {
         let args = self.expand_words(&sc.words[1..], io)?;
         match cmd {
             "echo" => {
-                let out = crate::builtins::echo_bytes(&args, self.opts.xpg_echo);
+                let out = crate::builtins::shell_echo_bytes(self, &args);
                 Ok(Some(self.finish_subst(out, 0, io)))
             }
             "printf" => {
@@ -910,7 +981,7 @@ impl Shell {
         }
         let args0 = self.expand_words(&sc0.words[1..], io)?;
         let in_bytes = match cmd0 {
-            "echo" => crate::builtins::echo_bytes(&args0, self.opts.xpg_echo),
+            "echo" => crate::builtins::shell_echo_bytes(self, &args0),
             "printf" => match crate::builtins::printf_capture(self, &args0) {
                 Some((out, _)) => out,
                 None => return Ok(None),
@@ -1100,10 +1171,21 @@ impl Shell {
         // special forms first
         match &pe.op {
             ParamOp::BadSubst(raw) => {
-                self.errf(io, format_args!("{}: bad substitution", raw));
+                if raw == "bad substitution" {
+                    // A deferred heredoc parse error may already be the full diagnostic.
+                    self.errmsg(io, raw);
+                } else {
+                    self.errf(io, format_args!("{}: bad substitution", raw));
+                }
                 return Err(Flow::CmdAbort(1));
             }
             ParamOp::Length => {
+                if self.opts.nounset && self.func_depth == 0 && pe.name == "FUNCNAME"
+                    && matches!(pe.sub, Subscript::At | Subscript::Star)
+                {
+                    self.errmsg(io, "FUNCNAME: unbound variable");
+                    return Err(Flow::Exit(1));
+                }
                 // A count needs neither cloned values nor associative key sorting.
                 let name = pe.name.as_str();
                 let n = if matches!(name, "@" | "*") {
@@ -2295,17 +2377,12 @@ impl Shell {
                                 }
                             }
                         } else {
-                            match mode {
-                                1 => out.extend(c.to_uppercase()),
-                                0 => out.extend(c.to_lowercase()),
-                                _ => {
-                                    if c.is_uppercase() {
-                                        out.extend(c.to_lowercase())
-                                    } else {
-                                        out.extend(c.to_uppercase())
-                                    }
-                                }
-                            }
+                            out.push(match mode {
+                                1 => simple_upper_char(c),
+                                0 => simple_lower_char(c),
+                                _ if c.is_uppercase() => simple_lower_char(c),
+                                _ => simple_upper_char(c),
+                            });
                         }
                     } else {
                         out.push(c);
@@ -2424,7 +2501,7 @@ impl Shell {
                     let mut np = pattern::compile_ext(&nc, extglob);
                     np.nocase = self.opts.nocaseglob;
                     np.c_locale = c_locale;
-                    let explicit_dot = nc.first().is_some_and(|x| x.0 == '.');
+                    let explicit_dot = np.explicit_dot();
                     let include_dots = explicit_dot && !self.opts.globskipdots()
                         && !self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty());
                     Some((np, explicit_dot || self.opts.dotglob, include_dots))
@@ -2564,7 +2641,7 @@ impl Shell {
                     next.extend(acc);
                     continue;
                 }
-                let explicit_dot = comp.first().map_or(false, |x| x.0 == '.');
+                let explicit_dot = p.explicit_dot();
                 let dot_ok = explicit_dot || self.opts.dotglob;
                 let dir_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                 if let Ok(rd) = std::fs::read_dir(&dir_native) {
@@ -3383,6 +3460,20 @@ fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
     std::str::from_utf8(&buf[pos..]).unwrap()
 }
 
+fn mark_leading_tilde(w: &mut Word) -> bool {
+    let Some(WordPart::Lit(t)) = w.parts.first() else { return false };
+    let Some(rest) = t.strip_prefix('~') else { return false };
+    let user = rest.split('/').next().unwrap_or("");
+    if user.len() == rest.len() && w.parts.len() > 1 { return false; }
+    if !matches!(user, "" | "+" | "-") && user.trim_start_matches(['+', '-']).parse::<usize>().is_err() {
+        return false;
+    }
+    let suffix = rest[user.len()..].to_owned();
+    w.parts[0] = WordPart::Tilde(user.into());
+    if !suffix.is_empty() { w.parts.insert(1, WordPart::Lit(suffix)); }
+    true
+}
+
 pub fn brace_expand(w: &Word) -> Vec<Word> {
     if !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
         return vec![w.clone()];
@@ -3622,7 +3713,7 @@ pub(crate) fn quote_key(k: &str) -> String {
 }
 
 /// `${x@P}`: the prompt escapes that make sense outside an interactive shell.
-fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
+pub(crate) fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
     let expand = sh.opts.shopt_enabled("promptvars");
     let mut o = String::new();
     let mut oct: Vec<u8> = Vec::new();
@@ -3666,9 +3757,42 @@ fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
             Some('a') => o.push('\x07'),
             Some('e') => o.push('\x1b'),
             Some('s') => o.push_str("bash"),
+            Some('v') => o.push_str("5.2"),
+            Some('V') => o.push_str("5.2.0"),
+            Some(c @ ('t' | 'T' | '@' | 'A' | 'd' | 'D')) => {
+                let fmt = match c {
+                    't' => "%H:%M:%S".into(),
+                    'T' => "%I:%M:%S".into(),
+                    '@' => "%I:%M %p".into(),
+                    'A' => "%H:%M".into(),
+                    'd' => "%a %b %d".into(),
+                    _ if it.next_if_eq(&'{').is_some() => it.by_ref().take_while(|&ch| ch != '}').collect::<String>(),
+                    _ => "%X".into(),
+                };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let t = now.as_secs() as i64;
+                let (off, tz, _) = crate::applets::sys_ops::resolve_tz_at(sh.get_str("TZ").as_deref(), false, t);
+                o.push_str(&crate::applets::sys_ops::format_date(if fmt.is_empty() { "%X" } else { &fmt },
+                    t, now.subsec_nanos(), off, &tz));
+            }
             Some('u') => o.push_str(&sh.get_str("USER").or_else(|| sh.get_str("USERNAME")).unwrap_or_default()),
-            Some('w') => o.push_str(&sh.get_str("PWD").unwrap_or_default()),
-            Some('W') => o.push_str(sh.get_str("PWD").unwrap_or_default().rsplit('/').next().unwrap_or("")),
+            Some(kind @ ('w' | 'W')) => {
+                let pwd = sh.get_str("PWD").unwrap_or_default();
+                let home = sh.get_str("HOME").unwrap_or_default();
+                // An empty prefix also covers HOME=/, which Bash never abbreviates.
+                let home = home.trim_end_matches('/');
+                let suffix = pwd.strip_prefix(home).filter(|s| !home.is_empty() && (s.is_empty() || s.starts_with('/')));
+                if suffix == Some("") {
+                    o.push('~');
+                } else if kind == 'W' && pwd != "/" {
+                    o.push_str(pwd.rsplit('/').next().unwrap_or_default());
+                } else if let Some(tail) = suffix {
+                    o.push('~');
+                    o.push_str(tail);
+                } else {
+                    o.push_str(&pwd);
+                }
+            }
             Some('h') | Some('H') => o.push_str(&sh.get_str("HOSTNAME").or_else(|| sh.get_str("COMPUTERNAME")).unwrap_or_default()),
             Some('[') | Some(']') => {}
             Some(x) => {
@@ -3685,37 +3809,6 @@ fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
     let value = sh.expand_heredoc(&word, io);
     sh.eval_depth -= 1;
     value
-}
-
-/// Expand simple parameter references once. Trace prefixes are data and
-/// must never execute command substitutions or recursively trigger xtrace.
-pub(crate) fn prompt_vars(s: String, sh: &Shell) -> String {
-    if !s.contains('$') { return s; }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some((before, after)) = rest.split_once('$') {
-        out.push_str(before);
-        rest = after;
-        if let Some(braced) = after.strip_prefix('{') {
-            if let Some((name, tail)) = braced.split_once('}') {
-                if crate::parser::is_name(name) {
-                    if let Some(v) = sh.get_str(name) { out.push_str(&v); }
-                    rest = tail;
-                    continue;
-                }
-            }
-        } else {
-            let end = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
-            if crate::parser::is_name(&after[..end]) {
-                if let Some(v) = sh.get_str(&after[..end]) { out.push_str(&v); }
-                rest = &after[end..];
-                continue;
-            }
-        }
-        out.push('$');
-    }
-    out.push_str(rest);
-    out
 }
 
 /// What an indirect expansion names (see `Shell::indirect_resolve`).

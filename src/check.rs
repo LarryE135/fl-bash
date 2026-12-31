@@ -451,7 +451,7 @@ impl Checker {
                     }
                 }
                 RedirOp::DupOut => {
-                    if is_fd_dup_target(&tinfo.text) || (r.fd.is_none() && is_null_device(&tinfo.text)) {
+                    if is_fd_dup_target(&tinfo.text) || (r.fd.is_none() && is_safe_output(&tinfo.text)) {
                         // Safe fd routing (2>&1, >&2, 2>&-) or discard.
                     } else {
                         self.add_feature(">");
@@ -459,7 +459,7 @@ impl Checker {
                     }
                 }
                 RedirOp::Out | RedirOp::Append | RedirOp::Clobber | RedirOp::AndOut | RedirOp::AndAppend => {
-                    if !is_null_device(&tinfo.text) {
+                    if !is_safe_output(&tinfo.text) {
                         self.add_feature(">");
                         self.deny(format!("output redirection '{}' writes to '{}'", op_s, tinfo.text));
                     }
@@ -560,7 +560,9 @@ impl Checker {
             "cat" | "head" | "tail" | "wc" | "ls" | "stat" | "paste" | "comm" | "join" | "tac"
             | "rev" | "seq" | "basename" | "dirname" | "realpath" | "readlink" | "md5sum"
             | "sha256sum" | "du" | "nproc" | "uname" | "whoami" | "id" | "cmp" | "diff"
-            | "od" | "grep" | "egrep" | "fgrep" => {}
+            | "od" | "grep" | "egrep" | "fgrep" | "printenv" | "expand" | "expr"
+            | "cygpath" | "type" | "shuf" => {}
+            "command" if args.first().is_some_and(|a| a.text == "-v") => {}
             "base64" | "tr" | "fold" | "nl" | "cut" | "sort" | "date" | "jq" => {}
             "uniq" => return self.check_uniq(args),
             "find" => {
@@ -589,6 +591,7 @@ impl Checker {
         // itself be "--", or expand into more than one argument before dispatch.
         let takes_value = match head {
             "sort" => "kStTo",
+            "shuf" => "nio",
             "cut" => "bcdf",
             "nl" => "bdfhilnsvw",
             "base64" | "fold" => "w",
@@ -600,8 +603,16 @@ impl Checker {
             _ => "",
         };
         let mut values = 0;
-        for a in args {
-            self.check_glob(a);
+        for (index, a) in args.iter().enumerate() {
+            // Even *.txt can match -o.txt. Limit this exception to inspection
+            // applets without options that write files or execute commands.
+            let extension = matches!(head, "ls" | "cat" | "wc" | "grep" | "egrep" | "fgrep" | "head")
+                && a.text.strip_prefix("*.").is_some_and(|ext| {
+                    !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                });
+            if !extension {
+                self.check_glob(a);
+            }
             if values > 0 {
                 values -= 1;
                 continue;
@@ -612,6 +623,8 @@ impl Checker {
             }
             let (flags, needs_arg) = short_flags(t, takes_value);
             values = match (head, t) {
+                ("shuf", opt) if ["--head-count", "--input-range", "--random-source"]
+                    .iter().any(|name| long_option_prefix(opt, name)) => 1,
                 ("sort", "--temporary-directory" | "--field-separator" | "--key" | "--batch-size"
                     | "--buffer-size" | "--parallel" | "--random-source" | "--files0-from" | "--sort")
                 | ("awk" | "gawk", "--source" | "--field-separator" | "--assign")
@@ -629,8 +642,21 @@ impl Checker {
             };
             let name = long_name(t);
             match head {
-                "sort" if flags.contains('o') || matches!(name, "--output" | "--compress-program") => {
-                    self.deny("sort -o/--output/--compress-program is not allowed in read-only mode");
+                "shuf" if flags.contains('o') || long_option_prefix(name, "--output") => {
+                    self.deny("shuf -o/--output writes to a file");
+                }
+                "sort" if flags.contains('o')
+                    || (name.len() >= 4 && ["--output", "--compress-program", "--files0-from"]
+                        .iter().any(|option| long_option_prefix(name, option))) => {
+                    self.deny(format!("sort option '{}' is not allowed in read-only mode", t));
+                }
+                "sort" if flags.contains('T') || (name.len() >= 4 && long_option_prefix(name, "--temporary-directory")) => {
+                    // Preserve the existing -T -- operand boundary. The following --
+                    // (if present) still terminates option processing.
+                    if needs_arg && args.get(index + 1).is_some_and(|v| v.text == "--") {
+                        continue;
+                    }
+                    self.deny("sort temporary directory may receive writes");
                 }
                 "base64" | "tr" | "fold" | "nl" | "cut" if flags.contains('o') || name == "--output" => {
                     self.deny(format!("{} output flag (-o/--output) is not allowed in read-only mode", head));
@@ -710,12 +736,12 @@ impl Checker {
                 self.deny("sed -f/--file cannot be statically audited");
                 return;
             }
-            if t == "--version" {
+            if matches!(t, "--version" | "--help") {
                 version = true;
                 continue;
             }
             if matches!(t, "--quiet" | "--silent" | "--regexp-extended" | "--null-data"
-                | "--unbuffered" | "--separate" | "--posix")
+                | "--unbuffered" | "--separate" | "--posix" | "--follow-symlinks" | "--sandbox")
             {
                 continue;
             }
@@ -753,6 +779,9 @@ impl Checker {
     }
 
     fn check_awk(&mut self, args: &[WordInfo]) {
+        if matches!(args, [a] if matches!(a.text.as_str(), "--version" | "-V")) {
+            return;
+        }
         let mut scripts: Vec<&str> = Vec::new();
         let mut saw_e = false;
         let mut i = 0;
@@ -892,7 +921,7 @@ impl Checker {
             }
             if matches!(
                 t,
-                "--no-pager" | "-P" | "--literal-pathspecs"
+                "--no-pager" | "--no-advice" | "-P" | "--literal-pathspecs"
                     | "--glob-pathspecs" | "--noglob-pathspecs" | "--icase-pathspecs"
                     | "--no-optional-locks" | "--no-replace-objects" | "--bare"
                     | "--version" | "-v" | "--help" | "-h"
@@ -923,9 +952,11 @@ impl Checker {
             _ => "",
         };
         let mut skip_value = false;
+        let mut consumed_separator = false;
         for (index, a) in sub_args.iter().enumerate() {
             self.check_glob(a);
             if skip_value {
+                consumed_separator |= a.text == "--";
                 skip_value = false;
                 continue;
             }
@@ -937,15 +968,15 @@ impl Checker {
             skip_value = needs_arg || match sub {
                 "grep" => ["--threads", "--parent-basename", "--max-depth", "--max-count",
                     "--before-context", "--after-context", "--context", "--regexp", "--file"]
-                    .iter().any(|opt| git_prefix(t, opt)),
-                "hash-object" => git_prefix(t, "--path"),
-                "cat-file" => git_prefix(t, "--path") || t == "--filter",
+                    .iter().any(|opt| long_option_prefix(t, opt)),
+                "hash-object" => long_option_prefix(t, "--path"),
+                "cat-file" => long_option_prefix(t, "--path") || t == "--filter",
                 "config" => matches!(t, "--file" | "--blob" | "--type" | "--default"),
                 "branch" | "tag" => matches!(t, "--sort" | "--format"),
                 "reflog" => matches!(t, "--max-count" | "--skip"),
                 "notes" => t == "--ref",
                 "interpret-trailers" => ["--trailer", "--where", "--if-exists", "--if-missing"]
-                    .iter().any(|opt| git_prefix(t, opt)),
+                    .iter().any(|opt| long_option_prefix(t, opt)),
                 _ => false,
             };
             // A revision option can consume "--". Keep inspecting other flag-like
@@ -962,21 +993,24 @@ impl Checker {
                     | "--diff-filter" | "--find-object" | "--encoding" | "--glob" | "--exclude"
                     | "-I" | "-O")
                     || ["--ignore-matching-lines", "--line-prefix", "--src-prefix", "--dst-prefix",
-                        "--anchored", "--rotate-to", "--skip-to"]
-                        .iter().any(|opt| git_prefix(t, opt))
+                        "--anchored", "--rotate-to", "--skip-to",
+                        "--contents", "--ignore-rev", "--ignore-revs-file"]
+                        .iter().any(|opt| long_option_prefix(t, opt))
                     // --word-diff itself takes an optional mode only with '='.
-                    || (t.starts_with("--word-diff-") && git_prefix(t, "--word-diff-regex"));
+                    || (t.starts_with("--word-diff-") && long_option_prefix(t, "--word-diff-regex"));
             }
             let name = long_name(t);
             let forbidden = match sub {
-                "grep" => flags.contains('O') || git_prefix(name, "--open-files-in-pager")
-                    || git_prefix(name, "--ext-diff") || git_prefix(name, "--textconv"),
+                "blame" | "annotate" => (consumed_separator && flags.contains('o'))
+                    || long_option_prefix(name, "--output"),
+                "grep" => flags.contains('O') || long_option_prefix(name, "--open-files-in-pager")
+                    || long_option_prefix(name, "--ext-diff") || long_option_prefix(name, "--textconv"),
                 // Singular --filter takes a value. Abbreviations can select --filters.
-                "cat-file" => git_prefix(name, "--textconv")
-                    || (name != "--filter" && git_prefix(name, "--filters")),
+                "cat-file" => long_option_prefix(name, "--textconv")
+                    || (name != "--filter" && long_option_prefix(name, "--filters")),
                 "hash-object" => short_flags(t, "").0.contains('w'),
-                "interpret-trailers" => git_prefix(name, "--in-place"),
-                "fsck" | "fsck-objects" => git_prefix(name, "--lost-found"),
+                "interpret-trailers" => long_option_prefix(name, "--in-place"),
+                "fsck" | "fsck-objects" => long_option_prefix(name, "--lost-found"),
                 _ => false,
             };
             if forbidden || matches!(name, "--output" | "--ext-diff" | "--textconv" | "--open-files-in-pager") {
@@ -1006,8 +1040,8 @@ fn redir_op_str(op: &RedirOp) -> &'static str {
     }
 }
 
-fn is_null_device(s: &str) -> bool {
-    s == "/dev/null" || (cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
+fn is_safe_output(s: &str) -> bool {
+    matches!(s, "/dev/null" | "/dev/stdout") || (cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
 }
 
 fn is_fd_dup_target(s: &str) -> bool {
@@ -1081,19 +1115,6 @@ fn short_flags<'a>(t: &'a str, takes_value: &str) -> (&'a str, bool) {
     (flags, false)
 }
 
-// Only replacements and text arguments decode escapes before finding their terminator.
-// Match decode_sed_char_escape in applets/sed.rs without evaluating the escape.
-fn sed_escape_len(s: &[char]) -> usize {
-    let (radix, limit) = match s[1] {
-        'c' => return 3.min(s.len()),
-        'x' => (16, 2),
-        'o' => (8, 3),
-        'd' => (10, 3),
-        _ => return 2,
-    };
-    2 + s[2..].iter().take(limit).take_while(|c| c.is_digit(radix)).count()
-}
-
 /// Strictly inspect a `sed` script for commands/flags that write files, read external files,
 /// or execute shell commands (`e`, `w`, `W`, `r`, `R`, `s///e`, `s///w`, `s///W`). Fail-closed.
 fn sed_script_is_dangerous(prog: &str) -> bool {
@@ -1101,7 +1122,7 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
     let n = chars.len();
     let mut i = 0usize;
 
-    enum Field { Regex, Replacement, Plain }
+    enum Field { Regex, Plain }
     let skip_delim = |i: &mut usize, delim: char, field: Field| -> bool {
         let mut in_br = false;
         while *i < n {
@@ -1111,7 +1132,7 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
                 return true;
             }
             if ch == '\\' && *i + 1 < n && !(in_br && chars[*i + 1] == ']') {
-                *i += if matches!(field, Field::Replacement) { sed_escape_len(&chars[*i..]) } else { 2 };
+                *i += 2;
                 continue;
             }
             if matches!(field, Field::Regex) && !in_br && ch == '[' {
@@ -1208,12 +1229,13 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
             if !skip_delim(&mut i, delim, if cmd == 's' { Field::Regex } else { Field::Plain }) {
                 return true;
             }
-            if !skip_delim(&mut i, delim, if cmd == 's' { Field::Replacement } else { Field::Plain }) {
+            if !skip_delim(&mut i, delim, Field::Plain) {
                 return true;
             }
             if cmd == 's' {
                 while i < n && !matches!(chars[i], ';' | '\n' | '\r' | '}' | '#') {
-                    if matches!(chars[i], 'e' | 'w' | 'W') {
+                    // Only non-effectful, recognized substitution flags are safe.
+                    if !matches!(chars[i], 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9' | ' ' | '\t') {
                         return true;
                     }
                     i += 1;
@@ -1231,7 +1253,12 @@ fn sed_script_is_dangerous(prog: &str) -> bool {
             }
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
-                    i += if chars[i + 1..].starts_with(&['\r', '\n']) { 3 } else { sed_escape_len(&chars[i..]) };
+                    // GNU sed rejects recursive escaping after \c. Do not
+                    // trust a continuation across this ambiguous boundary.
+                    if chars[i + 1..].starts_with(&['c', '\\']) && chars.get(i + 3) != Some(&'\\') {
+                        return true;
+                    }
+                    i += if chars[i + 1..].starts_with(&['\r', '\n']) { 3 } else { 2 };
                     continue;
                 }
                 if chars[i] == '\n' {
@@ -1256,6 +1283,8 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
     let n = bytes.len();
     let mut i = 0usize;
     let mut operand = false;
+    let mut control_keyword = false;
+    let mut parens = Vec::new();
     let mut label_pos = true;
     // Some(depth) while scanning print arguments. Parenthesized '>' is a comparison.
     let mut print_depth: Option<usize> = None;
@@ -1283,6 +1312,7 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             continue;
         }
         if ch == b'\n' {
+            control_keyword = false;
             line_break = !continues && print_depth == Some(0);
             i += 1;
             operand = false;
@@ -1295,6 +1325,7 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
         }
         line_break = false;
         continues = false;
+        let after_control = std::mem::take(&mut control_keyword);
         let at_label = label_pos;
         label_pos = matches!(ch, b'{' | b';' | b':');
         if ch == b'"' {
@@ -1361,6 +1392,7 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
                 i += c.len_utf8();
             }
             let word = &src[start..i];
+            control_keyword = matches!(word, "if" | "while" | "for");
             if word == "system" {
                 return Some("awk system() executes shell commands");
             }
@@ -1419,7 +1451,10 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
         match ch {
             b'@' => return Some("awk '@' directive (@load/@include) is fail-closed in read-only mode"),
             b';' | b'}' => print_depth = None,
-            b'(' => print_depth = print_depth.map(|d| d + 1),
+            b'(' => {
+                parens.push(after_control);
+                print_depth = print_depth.map(|d| d + 1);
+            }
             b')' => print_depth = print_depth.map(|d| d.saturating_sub(1)),
             b'|' if next == Some(&b'|') => i += 1,
             b'|' => return Some("awk pipe/coprocess '|' executes external commands"),
@@ -1431,13 +1466,13 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
         }
         continues = matches!(ch, b',' | b'?' | b':' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/'
             | b'%' | b'^' | b'!' | b'~' | b'=' | b'<' | b'>' | b'[' | b'$');
-        operand = matches!(ch, b')' | b']' | b'$');
+        operand = matches!(ch, b']' | b'$') || (ch == b')' && !parens.pop().unwrap_or(false));
         i += first.len_utf8();
     }
     None
 }
 
-fn git_prefix(name: &str, option: &str) -> bool {
+fn long_option_prefix(name: &str, option: &str) -> bool {
     name.starts_with("--") && name.len() > 2 && option.starts_with(name)
 }
 
@@ -1458,7 +1493,8 @@ fn git_config_query(args: &[WordInfo]) -> bool {
                 break;
             }
             "--list" => (0, 0),
-            "--get" | "--get-all" | "--get-regexp" => (1, 2),
+            "--all" if arity == Some((1, 1)) => continue,
+            "--get-color" | "--get" | "--get-all" | "--get-regexp" => (1, 2),
             "--get-urlmatch" => (2, 2),
             "--file" | "--blob" | "--type" | "--default" => {
                 if it.next().is_none() {
@@ -1523,7 +1559,7 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
                         return false;
                     }
                 } else if !a.text.starts_with('-') {
-                    return false;
+                    return a.text == "HEAD" && it.len() == 0;
                 }
             }
             true
@@ -1591,9 +1627,9 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
                 }
                 if !t.starts_with('-') || t == "-" {
                     pos += 1;
-                } else if matches!(t, "-l" | "--list") {
+                } else if matches!(t, "-l" | "--list") || (sub == "tag" && matches!(t, "-v" | "--verify")) {
                     has_list = true;
-                } else if sub == "branch" && matches!(t,
+                } else if matches!(t,
                     "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at")
                 {
                     // A single revision may follow, never consume a flag or an expanding glob.
@@ -1604,8 +1640,9 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
                     if it.next().is_none() {
                         return false;
                     }
-                } else if sub == "tag" && t == "-n" {
-                    if it.peek().is_some_and(|a| is_digits(&a.text)) {
+                } else if sub == "tag" && matches!(t, "-n" | "-ln" | "-li") {
+                    has_list |= t.contains('l');
+                    if t.ends_with('n') && it.peek().is_some_and(|a| is_digits(&a.text)) {
                         it.next();
                     }
                 } else if sub == "branch" && !t.starts_with("--") {

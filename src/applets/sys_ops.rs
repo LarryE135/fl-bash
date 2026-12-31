@@ -1215,20 +1215,20 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let sign = if ago { -sign } else { sign };
             consumed += usize::from(ago);
             let token = &toks[num_idx];
-            // A positive zone immediately after a clock consumes the number,
-            // leaving one relative unit. Keep attached negative quantities
-            // (e.g. "-15 minutes") and date-only "+ 1 week" relative.
-            let zone = if num_idx != idx && token.bytes().all(|b| b.is_ascii_digit()) {
-                Some(format!("{}{}", low, token))
-            } else if token.starts_with('+') && parse_tz_offset_tok(token).is_some() {
-                Some(token.clone())
+            // A valid positive zone after a clock leaves one relative unit.
+            // Negative quantities are relative with either spacing, as are
+            // positive quantities outside the zone range (e.g. + 24 hours).
+            let zone = if low == "+" {
+                parse_tz_offset_tok(&format!("+{}", token))
+            } else if token.starts_with('+') {
+                parse_tz_offset_tok(token)
             } else {
                 None
             };
-            if let Some(zone) = zone.filter(|_| explicit_off.is_none() && has_base_time && idx > 0
+            if let Some(offset) = zone.filter(|_| explicit_off.is_none() && has_base_time && idx > 0
                 && parse_time_tok(&toks[idx - 1]).is_some())
             {
-                explicit_off = Some(parse_tz_offset_tok(&zone).ok_or_else(bad_date)?);
+                explicit_off = Some(offset);
                 if !apply_unit(if ago { -1 } else { 1 }, unit, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
                     return Err(bad_date());
                 }
@@ -1553,6 +1553,8 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
         if !done && a.starts_with('-') && a.len() > 1 {
             if a == "--utc" || a == "--universal" {
                 utc = true;
+            } else if a == "--debug" {
+                // Accepted for GNU compatibility.
             } else if a == "--date" {
                 i += 1;
                 match args.get(i) {

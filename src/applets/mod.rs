@@ -14,7 +14,7 @@ pub mod sys_ops;
 pub mod text;
 pub mod xargs;
 
-const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expand expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv readlink realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname uniq wc whoami xargs yes";
+const BUILTIN_APPLETS: &str = "awk base64 basename cat cmp comm cp cut cygpath date diff dirname du egrep env expand expr fgrep find fold gawk grep head join jq ln ls md5sum mkdir mktemp mv nl nproc od paste printenv readlink realpath rm rmdir sed seq sha256sum shuf sleep sort split tac tail tee timeout touch tr uname unexpand uniq wc whoami xargs yes";
 
 /// Applets that only stand in when the real program is not on PATH (a minimal jq must never
 /// shadow a real one). `FLASH_SH_JQ=builtin` forces flash-sh's own.
@@ -30,7 +30,7 @@ pub fn has(name: &str) -> bool {
             | "gawk" | "grep" | "head" | "join" | "jq" | "ln" | "ls" | "md5sum" | "mkdir"
             | "mktemp" | "mv" | "nl" | "nproc" | "od" | "paste" | "printenv" | "readlink" | "realpath" | "rm"
             | "rmdir" | "sed" | "seq" | "sha256sum" | "shuf" | "sleep" | "sort" | "split" | "tac"
-            | "tail" | "tee" | "timeout" | "touch" | "tr" | "uname" | "uniq" | "wc" | "whoami"
+            | "tail" | "tee" | "timeout" | "touch" | "tr" | "uname" | "unexpand" | "uniq" | "wc" | "whoami"
             | "xargs" | "yes"
     )
 }
@@ -217,8 +217,9 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
     } else if name == "mktemp" {
         std::env::var_os("TMPDIR").map(|v| v.to_string_lossy().into_owned())
     } else if name == "du" {
-        ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
-            .or_else(|| std::env::var_os("POSIXLY_CORRECT").map(|_| "512".into()))
+        let block = ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| std::env::var(k).ok())
+            .or_else(|| std::env::var_os("POSIXLY_CORRECT").map(|_| "512".into()));
+        Some(format!("{}\0{}", block.unwrap_or_default(), std::env::var("TZ").unwrap_or_default()))
     } else if name == "wc" {
         let c = text::is_c_locale_env();
         let p = std::env::var_os("POSIXLY_CORRECT").is_some();
@@ -244,7 +245,7 @@ pub fn env_applet_ctx(name: &str) -> Option<String> {
         listing_ctx(text::is_c_locale_env(), p, std::env::var("TZ").ok())
     } else if name == "cut" {
         text::byte_offsets_locale(env_locale_cat("LC_CTYPE").as_deref()).then(|| "C".into())
-    } else if matches!(name, "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" | "diff") && text::is_c_locale_env() {
+    } else if matches!(name, "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "unexpand" | "join" | "cmp" | "diff") && text::is_c_locale_env() {
         Some("C".to_string())
     } else if matches!(name, "basename" | "dirname") && std::env::var_os("POSIXLY_CORRECT").is_some() {
         Some("P".to_string())
@@ -283,6 +284,7 @@ pub fn run(args: Vec<String>, extra_fds: Option<&str>) -> i32 {
             let mut sh = crate::shell::Shell::new("timeout", vec![]);
             crate::timeout::run(&mut sh, &args, &[], &io)
         }
+        "split" => text::split(rest, &io, &cwd),
         "sleep" => sys_ops::sleep_cmd(rest, &io),
         "env" => sys_ops::env_main(rest, &io),
         "printenv" => sys_ops::printenv_main(rest, &io),

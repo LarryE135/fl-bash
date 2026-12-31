@@ -110,16 +110,21 @@ fn sed_needs_shell_env(args: &[String]) -> bool {
     !has_explicit_script && first_non_opt.is_some_and(|s| s.contains('e'))
 }
 
+fn split_needs_env(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == "--filter" || a.starts_with("--filter="))
+}
+
 /// True if `argv[0]` with `args` can execute completely statelessly (needs only `cwd`, optional
 /// `TZ`, and `&Io` — no `&Shell` clone needed for pipeline stages).
 pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
     match name {
         "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "tac" | "paste"
-        | "comm" | "nl" | "fold" | "expand" | "join" | "split" | "shuf" | "base64" | "od" | "seq" | "expr"
+        | "comm" | "nl" | "fold" | "expand" | "unexpand" | "join" | "shuf" | "base64" | "od" | "seq" | "expr"
         | "basename" | "dirname" | "yes" | "mkdir" | "rm" | "rmdir" | "cp" | "mv" | "touch"
         | "ls" | "ln" | "readlink" | "realpath" | "mktemp" | "du" | "date" | "uname" | "whoami"
         | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
         | "sha256sum" | "nproc" | "cmp" => true,
+        "split" => !split_needs_env(args),
         "sed" => !sed_needs_shell_env(args),
         "awk" | "gawk" => !awk_needs_shell_env(args),
         "jq" => !jq_needs_shell_env(args),
@@ -154,7 +159,8 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "fold" => Some(text::fold(args, io, cwd)),
         "expand" => Some(text::expand_with_locale(args, io, cwd, tz == Some("C"))),
         "join" => Some(text::join_with_locale(args, io, cwd, tz == Some("C"))),
-        "split" => Some(text::split(args, io, cwd)),
+        "split" if !split_needs_env(args) => Some(text::split(args, io, cwd)),
+        "unexpand" => Some(text::unexpand(args, io, cwd, tz == Some("C"))),
         "shuf" => Some(text::shuf(args, io, cwd)),
         "base64" => Some(text::base64(args, io, cwd)),
         "od" => Some(text::od(args, io, cwd)),
@@ -244,9 +250,12 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
         #[cfg(unix)]
         "mktemp" => sh.get_exported("TMPDIR", temps),
         "date" | "touch" => sh.get_exported("TZ", temps),
-        "du" => ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|k| {
-            sh.get_exported(k, temps)
-        }).or_else(|| sh.get_exported("POSIXLY_CORRECT", temps).map(|_| "512".into())),
+        "du" => {
+            let block = ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter()
+                .find_map(|k| sh.get_exported(k, temps))
+                .or_else(|| sh.get_exported("POSIXLY_CORRECT", temps).map(|_| "512".into()));
+            Some(format!("{}\0{}", block.unwrap_or_default(), sh.get_exported("TZ", temps).unwrap_or_default()))
+        }
         "wc" => {
             let c = sh.is_c_locale(temps);
             let p = sh.get_exported("POSIXLY_CORRECT", temps).is_some();
@@ -281,7 +290,7 @@ pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<
             crate::applets::listing_ctx(sh.is_c_locale(temps), p, sh.get_exported("TZ", temps))
         }
         "cut" => text::byte_offsets_locale(shell_locale_cat(sh, "LC_CTYPE", temps).as_deref()).then(|| "C".into()),
-        "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "join" | "cmp" | "diff" => {
+        "awk" | "gawk" | "sed" | "expr" | "grep" | "egrep" | "fgrep" | "nl" | "expand" | "unexpand" | "join" | "cmp" | "diff" => {
             if sh.is_c_locale(temps) { Some("C".to_string()) } else { None }
         }
         "basename" | "dirname" => {

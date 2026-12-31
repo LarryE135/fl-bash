@@ -1,9 +1,7 @@
 //! Child-process bookkeeping: timeouts, Ctrl+C / termination of the whole process tree.
 //!
-//! * Windows: at start-up flash-sh puts itself into a Job Object with
-//!   KILL_ON_JOB_CLOSE. Every process it starts (and their children) is in that job,
-//!   so terminating the job kills the whole tree, and if flash-sh itself is killed the
-//!   job handle closes and Windows kills the rest.
+//! * Windows: all children join a Job Object with KILL_ON_JOB_CLOSE. The shell owns
+//!   the handle outside the job so it can terminate descendants before reporting timeout.
 //! * Unix: every child gets its own process group (when stdin is not a terminal) and we
 //!   remember it; on timeout / SIGINT / SIGTERM we SIGKILL each group.
 use std::io;
@@ -27,23 +25,44 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static IGNORED_SIGS: AtomicU64 = AtomicU64::new(0);
 /// True once the shell has installed an `EXIT` or catchable signal trap.
 static HAS_TRAP: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 /// PID of the active foreground child process (used on Unix to interrupt a waited child on trapped signals).
 static FG_CHILD_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(unix)]
 static UNIX_PENDING_SIGS: AtomicU64 = AtomicU64::new(0);
+
+// Keep the existing 1-based signal bits, with bit zero reserved for signal 64.
+fn sig_bit(sig: i32) -> u64 {
+    1u64 << (sig & 63)
+}
+
+#[cfg(unix)]
+fn first_signal(mask: u64) -> i32 {
+    match mask.trailing_zeros() {
+        0 => 64,
+        n => n as i32,
+    }
+}
 
 pub(crate) fn set_has_trap(has: bool) {
     HAS_TRAP.store(has, Ordering::Release);
 }
 
 pub(crate) fn set_sig_ignored(sig: i32, ignored: bool) {
-    if (1..=63).contains(&sig) {
-        let bit = 1u64 << (sig as u32);
+    if !(1..=64).contains(&sig) { return; }
+    #[cfg(unix)]
+    {
         if ignored {
-            IGNORED_SIGS.fetch_or(bit, Ordering::SeqCst);
-        } else {
-            IGNORED_SIGS.fetch_and(!bit, Ordering::SeqCst);
+            ignore_signal(sig);
+        } else if IGNORED_SIGS.load(Ordering::Acquire) & sig_bit(sig) != 0 {
+            restore_default_signal(sig);
         }
+    }
+    #[cfg(windows)]
+    if ignored {
+        IGNORED_SIGS.fetch_or(sig_bit(sig), Ordering::SeqCst);
+    } else {
+        IGNORED_SIGS.fetch_and(!sig_bit(sig), Ordering::SeqCst);
     }
 }
 
@@ -284,7 +303,7 @@ pub(crate) fn peek_unignored_signal() -> Option<i32> {
         let cur = UNIX_PENDING_SIGS.load(Ordering::Acquire);
         let active = cur & !ign;
         if active != 0 {
-            Some(active.trailing_zeros() as i32)
+            Some(first_signal(active))
         } else {
             if cur != 0 {
                 UNIX_PENDING_SIGS.fetch_and(!cur, Ordering::SeqCst);
@@ -306,8 +325,8 @@ pub(crate) fn take_pending_signal() -> Option<i32> {
             if cur == 0 {
                 return None;
             }
-            let sig = cur.trailing_zeros() as i32;
-            let bit = 1u64 << (sig as u32);
+            let sig = first_signal(cur);
+            let bit = sig_bit(sig);
             if (UNIX_PENDING_SIGS.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
                 return Some(sig);
             }
@@ -420,40 +439,100 @@ unsafe fn errno_ptr() -> Option<*mut libc::c_int> {
 }
 
 #[cfg(unix)]
+static INHERITED_IGN: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static TRAPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+pub(crate) fn was_inherited_ignored(sig: i32) -> bool {
+    (1..=64).contains(&sig) && INHERITED_IGN.load(Ordering::Acquire) & sig_bit(sig) != 0
+}
+
+#[cfg(unix)]
+fn set_action(sig: i32, action: libc::sighandler_t) -> bool {
+    if !(1..=64).contains(&sig) || matches!(sig, libc::SIGKILL | libc::SIGSTOP)
+        || was_inherited_ignored(sig) {
+        return false;
+    }
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = action;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(sig, &sa, std::ptr::null_mut()) == 0
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn install_trap_signal(sig: i32) {
+    if set_action(sig, on_signal as *const () as libc::sighandler_t) {
+        IGNORED_SIGS.fetch_and(!sig_bit(sig), Ordering::SeqCst);
+        TRAPPED.fetch_or(sig_bit(sig), Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn ignore_signal(sig: i32) {
+    if set_action(sig, libc::SIG_IGN) {
+        IGNORED_SIGS.fetch_or(sig_bit(sig), Ordering::SeqCst);
+        TRAPPED.fetch_and(!sig_bit(sig), Ordering::SeqCst);
+        UNIX_PENDING_SIGS.fetch_and(!sig_bit(sig), Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn restore_default_signal(sig: i32) {
+    if !(1..=64).contains(&sig) || was_inherited_ignored(sig) { return; }
+    // Retain the shell's tree-cleanup handler for the three lifecycle signals.
+    if matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP) {
+        install_trap_signal(sig);
+    } else if (TRAPPED.load(Ordering::Acquire) | IGNORED_SIGS.load(Ordering::Acquire)) & sig_bit(sig) != 0 {
+        set_action(sig, libc::SIG_DFL);
+    }
+    TRAPPED.fetch_and(!sig_bit(sig), Ordering::SeqCst);
+    IGNORED_SIGS.fetch_and(!sig_bit(sig), Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+unsafe fn reraise(sig: i32) -> ! {
+    // A handler runs with its signal masked. Unblock it before raising it
+    // again so waitpid observes WIFSIGNALED, even without a helper thread.
+    libc::signal(sig, libc::SIG_DFL);
+    let mut mask = std::mem::zeroed();
+    libc::sigemptyset(&mut mask);
+    libc::sigaddset(&mut mask, sig);
+    libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+    libc::raise(sig);
+    libc::_exit(128 + sig)
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
-    if (1..=63).contains(&sig) && HAS_TRAP.load(Ordering::Acquire) {
-        let bit = 1u64 << (sig as u32);
-        if (IGNORED_SIGS.load(Ordering::Acquire) & bit) != 0 {
-            return;
-        }
-        UNIX_PENDING_SIGS.fetch_or(bit, Ordering::SeqCst);
-        let fg = FG_CHILD_PID.load(Ordering::Acquire);
-        if fg > 1 && fg <= i32::MAX as u32 {
-            unsafe {
-                if OWN_GROUPS.load(Ordering::Acquire) {
-                    libc::kill(-(fg as i32), sig);
+    let bit = sig_bit(sig);
+    if IGNORED_SIGS.load(Ordering::Acquire) & bit != 0 { return; }
+    unsafe {
+        let ep = errno_ptr();
+        let saved = ep.map(|p| *p);
+        if HAS_TRAP.load(Ordering::Acquire) || TRAPPED.load(Ordering::Acquire) & bit != 0 {
+            UNIX_PENDING_SIGS.fetch_or(bit, Ordering::SeqCst);
+            let fg = FG_CHILD_PID.load(Ordering::Acquire);
+            if matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
+                && fg > 1 && fg <= i32::MAX as u32 {
+                if !OWN_GROUPS.load(Ordering::Acquire) || libc::kill(-(fg as i32), sig) != 0 {
+                    libc::kill(fg as i32, sig);
                 }
-                libc::kill(fg as i32, sig);
+            }
+        } else {
+            // Only fatal signals go to the cleanup thread. Traps are consumed
+            // synchronously from UNIX_PENDING_SIGS by the shell.
+            let wr = SIG_PIPE_W.load(Ordering::Acquire);
+            let b = sig as u8;
+            if !SIG_THREAD_UP.load(Ordering::Acquire) || wr < 0
+                || libc::write(wr, std::ptr::addr_of!(b).cast(), 1) != 1 {
+                reraise(sig);
             }
         }
-        return;
-    }
-    if !SIG_THREAD_UP.load(std::sync::atomic::Ordering::SeqCst) {
-        // no child process was ever started, so there is nothing to kill: leave right here
-        // (async-signal-safe), with the same status the helper thread would use
-        unsafe { libc::_exit(128 + sig) }
-    }
-    let b = sig as u8;
-    let wr = SIG_PIPE_W.load(std::sync::atomic::Ordering::Relaxed);
-    if wr >= 0 {
-        unsafe {
-            let ep = errno_ptr();
-            let saved = ep.map(|p| *p);
-            let _ = libc::write(wr, &b as *const u8 as *const libc::c_void, 1);
-            if let (Some(p), Some(e)) = (ep, saved) {
-                *p = e;
-            }
-        }
+        if let (Some(p), Some(e)) = (ep, saved) { *p = e; }
     }
 }
 
@@ -491,23 +570,33 @@ pub fn init() {
         // inherited by every child process, so `kill -TERM` / Ctrl+C never reached them.
         let mut fds = [0 as libc::c_int; 2];
         if libc::pipe(fds.as_mut_ptr()) == 0 {
-            for fd in fds {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            // Never expose the signal pipe through shell descriptors 3..9.
+            for fd in &mut fds {
+                let high = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 64);
+                libc::close(*fd);
+                *fd = high;
             }
             let fl = libc::fcntl(fds[1], libc::F_GETFL);
-            if fl >= 0 {
-                libc::fcntl(fds[1], libc::F_SETFL, fl | libc::O_NONBLOCK);
+            if fds[0] >= 0 && fl >= 0 && libc::fcntl(fds[1], libc::F_SETFL, fl | libc::O_NONBLOCK) == 0 {
+                SIG_PIPE_R.store(fds[0], Ordering::Release);
+                SIG_PIPE_W.store(fds[1], Ordering::Release);
+            } else {
+                for fd in fds { if fd >= 0 { libc::close(fd); } }
             }
-            SIG_PIPE_W.store(fds[1], std::sync::atomic::Ordering::SeqCst);
-            SIG_PIPE_R.store(fds[0], std::sync::atomic::Ordering::SeqCst);
-            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = on_signal as *const () as usize;
-                sa.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(s, &sa, std::ptr::null_mut());
+        }
+        let mut inherited = 0;
+        for sig in 1..=64 {
+            // Rust startup sets SIGPIPE to SIG_IGN, and non-interactive shells ignore SIGINT on `&`
+            // jobs; flash-sh still traps SIGINT so `kill -INT` tears down its process tree.
+            if sig == libc::SIGPIPE || sig == libc::SIGINT { continue; }
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN {
+                inherited |= sig_bit(sig);
             }
-            // the reader thread starts with the first child process (start_sig_thread)
+        }
+        INHERITED_IGN.store(inherited, Ordering::Release);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            restore_default_signal(sig);
         }
     }
     #[cfg(windows)]
@@ -528,16 +617,13 @@ pub fn init() {
     }
 }
 
-/// Windows: put flash-sh into a Job Object with KILL_ON_JOB_CLOSE, once, before the first child
-/// process is created (children inherit the job, so terminating it kills the whole tree, and if
-/// flash-sh itself dies the job handle closes and Windows kills the rest). No-op elsewhere.
+/// Create the Windows job once. win_spawn admits each child before it runs.
 pub fn ensure_job() {
     #[cfg(windows)]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| unsafe {
             use windows_sys::Win32::System::JobObjects::*;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if !job.is_null() {
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -548,7 +634,7 @@ pub fn ensure_job() {
                     &info as *const _ as *const core::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                if configured != 0 && AssignProcessToJobObject(job, GetCurrentProcess()) != 0 {
+                if configured != 0 {
                     JOB.store(job as isize, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     windows_sys::Win32::Foundation::CloseHandle(job);
@@ -558,25 +644,55 @@ pub fn ensure_job() {
     }
 }
 
+// spawn_with_io calls configure after the applet has built the command.
+// Scope timeout's overrides to that launch, never to sibling pipelines.
+#[cfg(unix)]
+thread_local! {
+    static TIMEOUT_LAUNCH: std::cell::Cell<Option<(bool, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn spawn_timeout(
+    cmd: &mut Command, io: &crate::shell::Io, foreground: bool, sig: i32,
+) -> io::Result<Child> {
+    #[cfg(unix)]
+    let previous = TIMEOUT_LAUNCH.replace(Some((foreground, sig)));
+    #[cfg(windows)]
+    let _ = (foreground, sig);
+    let result = crate::shell::spawn_with_io(cmd, io, CommandKind::Timeout);
+    #[cfg(unix)]
+    TIMEOUT_LAUNCH.set(previous);
+    result
+}
+
 /// Prepare a command so we can kill its whole tree later.
 pub fn configure(_cmd: &mut Command) {
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        let _wait = EXIT_LOCK.lock();
+    }
     ensure_job();
     #[cfg(unix)]
     start_sig_thread();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        if OWN_GROUPS.load(std::sync::atomic::Ordering::SeqCst) {
+        let timeout = TIMEOUT_LAUNCH.get();
+        if timeout.map_or_else(|| OWN_GROUPS.load(Ordering::Acquire), |(fg, _)| !fg) {
             _cmd.process_group(0);
         }
-        let ignored = IGNORED_SIGS.load(Ordering::Acquire);
-        if ignored != 0 {
+        let mut ignored = IGNORED_SIGS.load(Ordering::Acquire);
+        let reset = timeout.map(|(_, sig)| sig)
+            .filter(|&s| s > 0 && !matches!(s, libc::SIGKILL | libc::SIGSTOP));
+        if let Some(sig) = reset { ignored &= !sig_bit(sig); }
+        if ignored != 0 || reset.is_some() {
             // Only async-signal-safe operations are permitted between fork and exec.
             unsafe {
                 _cmd.pre_exec(move || {
+                    if let Some(sig) = reset {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
                     let mut mask = ignored;
                     while mask != 0 {
-                        let sig = mask.trailing_zeros() as i32;
+                        let sig = first_signal(mask);
                         mask &= mask - 1;
                         if sig != libc::SIGKILL && sig != libc::SIGSTOP {
                             libc::signal(sig, libc::SIG_IGN);
@@ -616,7 +732,33 @@ pub(crate) fn status_with_io(cmd: &mut Command, io: &crate::shell::Io) -> io::Re
 }
 
 pub fn register(c: &Child) {
-    CHILDREN.lock().unwrap().push(c.id());
+    let pid = c.id();
+    let mut v = CHILDREN.lock().unwrap();
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        drop(v);
+        #[cfg(unix)]
+        unsafe {
+            if pid > 1 && pid <= i32::MAX as u32 {
+                if OWN_GROUPS.load(Ordering::Acquire) {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                TerminateProcess(h, 124);
+                CloseHandle(h);
+            }
+        }
+        let _wait = EXIT_LOCK.lock();
+        return;
+    }
+    v.push(pid);
 }
 
 pub fn unregister(pid: u32) {
@@ -665,10 +807,8 @@ pub(crate) fn signal(child: &Child, sig: i32) {
     #[cfg(unix)]
     unsafe {
         let pid = child.id();
-        if pid > 1 && pid <= i32::MAX as u32 {
-            libc::kill(-(pid as i32), sig);
-        }
-        if pid > 0 && pid <= i32::MAX as u32 {
+        if pid > 1 && pid <= i32::MAX as u32 && libc::kill(-(pid as i32), sig) != 0 {
+            // --foreground leaves this child in the caller's process group.
             libc::kill(pid as i32, sig);
         }
     }
@@ -747,10 +887,14 @@ impl CommandTree {
     }
 
     fn active(job: &OwnedHandle) -> Option<u32> {
+        Self::active_raw(job.as_raw_handle())
+    }
+
+    fn active_raw(job: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
         let mut info = job::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
             job::QueryInformationJobObject(
-                job.as_raw_handle(),
+                job,
                 job::JobObjectBasicAccountingInformation,
                 std::ptr::addr_of_mut!(info).cast(),
                 std::mem::size_of_val(&info) as u32,
@@ -761,48 +905,74 @@ impl CommandTree {
     }
 }
 
+// A waited child can finish as soon as termination starts. Keep the main
+// thread from exiting the process before the watchdog has flushed its marker.
+static EXIT_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn finish(code: i32) -> ! {
+    let _guard = EXIT_LOCK.lock();
+    std::process::exit(code)
+}
+
 pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
     use std::io::Write;
-    crate::shell::flush_out();
-    let _ = std::io::stdout().flush();
-    if let Some(m) = msg {
-        eprintln!("{}", m);
-    }
-    let _ = std::io::stderr().flush();
+    use std::time::{Duration, Instant};
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let _guard = EXIT_LOCK.lock();
+    let deadline = Instant::now() + Duration::from_millis(100);
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        let job = JOB.load(std::sync::atomic::Ordering::SeqCst);
-        if job != 0 {
-            TerminateJobObject(job as _, code as u32);
-        }
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-        for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
-            if pid == 0 {
-                continue;
+        use windows_sys::Win32::System::Threading::*;
+        let job = JOB.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HANDLE;
+        if !job.is_null() && job::TerminateJobObject(job, code as u32) != 0 {
+            while matches!(CommandTree::active_raw(job), Some(n) if n != 0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
-                TerminateProcess(h, code as u32);
-                CloseHandle(h);
+        } else {
+            let mut handles = Vec::new();
+            for &pid in CHILDREN.lock().unwrap().iter() {
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    TerminateProcess(h, code as u32);
+                    handles.push(OwnedHandle::from_raw_handle(h));
+                }
+            }
+            for h in handles {
+                let ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                WaitForSingleObject(h.as_raw_handle(), ms as u32);
             }
         }
     }
     #[cfg(unix)]
     unsafe {
-        let own = OWN_GROUPS.load(std::sync::atomic::Ordering::SeqCst);
-        for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
-            if pid == 0 || pid > i32::MAX as u32 {
-                continue;
-            }
-            if own && pid > 1 {
+        let own = OWN_GROUPS.load(Ordering::Acquire);
+        let mut pids = CHILDREN.lock().unwrap().clone();
+        pids.retain(|&pid| pid > 1 && pid <= i32::MAX as u32);
+        for &pid in &pids {
+            if own {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
             libc::kill(pid as i32, libc::SIGKILL);
         }
+        while !pids.is_empty() && Instant::now() < deadline {
+            pids.retain(|&pid| {
+                libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) == 0
+                    || (own && libc::kill(-(pid as i32), 0) == 0)
+            });
+            if !pids.is_empty() { std::thread::sleep(Duration::from_millis(1)); }
+        }
     }
+    crate::shell::flush_out();
     let _ = std::io::stdout().flush();
+    let mut stderr = std::io::stderr().lock();
+    if let Some(m) = msg {
+        let _ = writeln!(stderr, "{}", m);
+    }
+    let _ = stderr.flush();
+    #[cfg(unix)]
+    if msg.is_none() && (129..=192).contains(&code) {
+        unsafe { reraise(code - 128) }
+    }
     std::process::exit(code)
 }
 
