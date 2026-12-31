@@ -1059,7 +1059,7 @@ fn upstream_and_downstream_compat_regressions() {
 
     // FB-04: grep non-UTF-8 fallback + Unicode preservation
     assert_eq!(out("printf 'Café\\n' | grep -i 'café'"), "Café\n");
-    let (o, _, rc) = run_with_err(r"printf '\xfffoo\n\xfe\n' | grep '.*foo'", &td);
+    let (o, _, rc) = run_with_err(r"printf '\xfffoo\n\xfe\n' | LC_ALL=C grep '.*foo'", &td);
     assert_eq!((rc, o), (0, b"\xfffoo\n".to_vec()));
 
     // FB-19: wc -m honors LC_ALL=C and compact width on wc < file

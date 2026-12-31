@@ -29,6 +29,7 @@ impl Work {
             .current_dir(&self.0)
             .env("LC_ALL", "C.UTF-8")
             .env("TZ", "UTC")
+            .env("FLASH_SH_JQ", "builtin")
             .env_remove("GREP_COLORS")
             .env_remove("GREP_COLOR")
             .env_remove("FLASH_SH_NO_INPROC")
