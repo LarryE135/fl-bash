@@ -2,6 +2,38 @@
 
 All notable changes to `flash-sh` (distributed via `fl-bash`) are documented in this file.
 
+## [1.2.8] - 2027-01-01
+
+### Added
+- Added the built-in `compgen` command (53 shell builtins total) and embedded a pure-Rust COFF `<longPathAware>` PE manifest via `build.rs` so Windows paths exceeding 260 characters work natively across child spawns and filesystem operations.
+- Added pure-Rust 80-bit x87 `long double` parsing and formatting for shell `printf` (`%f`/`%e`/`%g`/`%a`/`%A`) and `sort -g` tie comparisons, plus GNU `diff -n`/`--rcs` and `--speed-large-files`.
+
+### Fixed
+- **Crash, stack-safety, signal and process-tree resilience.**
+  - Eliminate `0xC00000FD` stack overflows across `test`/`[`, arithmetic `,`/`=`/`?:`/`**`, deep `[[ ... && ... ]]`/`||`/`!`, `find` 20k-predicate expressions, and `jq` 20k-level nesting; eliminate `extglob` exponential backtracking on 128+ `*a` repetitions via bounded memoization (~25 ms vs 40s+).
+  - Fix Windows long-path (>260 chars) `lpApplicationName` and `lpCurrentDirectory` spawning in `win_spawn`, Windows `.bat`/`.cmd` trailing-backslash doubling in `win_spawn/command.rs`, POSIX-prepended `PATH` translation to Windows `;`-separated `PATH` for external children, `shebang_for()` preserving explicit interpreter directories, timeout marker emission ordering after process-tree termination (fixing false `timedOut: false`), and Linux `SHUTTING_DOWN` grandchild race plus dynamic signal disposition syncing (`install_trap_signal` / `ignore_signal` / `restore_default_signal`).
+- **Shell core, builtins, parser and expansion parity.**
+  - Fix `[[ -v arr[$k] ]]` double expansion and quote/bracket splitting, `[[ =~ ]]` wired to `posix_ere_match` (GNU ERE backreferences `\1..\9`, `.` matching `\n`, strict POSIX dialect rejection of non-ERE extensions), `set -T` (`functrace`) preserving `DEBUG` traps inside pipeline function stages, parent `DEBUG` trap stdout flushing before pipeline stages, `set -o posix` special builtin aborting, `DIRSTACK`/`BASH_ALIASES` mutations, `read -d ''` NUL safety, `printf *` `i32` width/precision overflow errors, `declare -p` ANSI-C `$'...'` quoting for control characters, `readonly -p NAME`/`export -p NAME` silent behavior, single-codepoint Unicode case mapping (`${v^^}`, `${v,,}`, `declare -u/-l`), `${v@P}` `\w`/`\W` `$HOME` `~` abbreviation, `-O extglob -n` and backtick `extglob` propagation, `$(3<file)` fast-read guard, deferred runtime error reporting for malformed unquoted heredocs, `BASH_ENV` expansion & syntax recovery, `-h` CLI flag (`hashall`), `PS4` indirection-depth repetition, and `a+=("$@")` / `local` hot-path performance.
+- **Built-in text, search, filesystem applets and `/proc/self/fd/N`.**
+  - Virtualize `/proc/self/fd/N` across `awk`, `sed`, `fs_ops`, `text`, and `xargs`; align closed standard-stream (`1>&-`/`<&-`) exit codes across `awk`, `sed`, `sha256sum`, and `md5sum`.
+  - Fix `awk` `if`/`while`/`for` post-condition regex lexing, `sub`/`gsub`/compound-assign lvalue single evaluation, fast aggregation preserving nonzero initial `NR`/`FNR`, signed `±nan` strnum fields and IEEE `NaN == NaN` comparison, lowercase `%f/%e/%g` `+inf` formatting, empty `FPAT=""` splitting, raised recursion cap (2048), non-POSIX ERE rejection, and `-v` unknown-escape backslash stripping.
+  - Fix `sed` delimiter/newline boundary scanning before `\c`/`\x`/`\d`/`\o` decoding, `sed --posix` disabling GNU regex extensions and `s///I`, and `sed -i` with no files exiting `4`; fix `grep -E ')'` literal paren and invalid interval / unknown POSIX class exit `2`.
+  - Fix Windows `find` `-ctime`/`-cnewer`/`-newer?m` using true NTFS `ChangeTime` (`FileBasicInfo`) and consistent directory `-size` (`0`) across roots and children; fix `du -B` canonical GNU suffix casing, `sort -gs` 80-bit `long double` tie stability, `wc --files0-from=FILE` column alignment, `diff -r` shell quoting and `LC_ALL=C` `-c`/`-p` ctime headers, and `xargs -d` spurious NUL warning.
+- **Built-in `jq` 1.7 semantics and CLI parity.**
+  - Fix `reduce` update yielding `empty` (`null`), catchable `error(null)`/`null | error`, `getpath(...)` in path/update expressions, regex lookaround/backreferences and `"l"` longest-match fallback engine, multi-file concatenated single-stream parsing, `--args`/`--jsonargs` with `--` option terminator, `--indent -1` (`--tab`), `(-0.0)` canonicalization, `@html` NUL `\0` escaping, `infinite % 1`, number `length`/`abs`, `indices`/`bsearch`/`flatten`/`combinations`/`transpose`/`reverse`/`sub`/`gsub`/`@csv`/`@tsv` `NaN`/`@base64d` unpadded & U+FFFD/`paths` multi-truthy/`implode ±infinite`/`last(empty)`.
+- **Static read-only checker (`src/check.rs` / `FSC1`) and standalone MCP (`fl-bash-mcp 1.2.8`).**
+  - Close `awk` control-flow post-`)` regex desync (`src/check.rs` + `lib/core.js`), `sed` `\c`/`\x`/`\d`/`\o` delimiter-swallowing desync (`src/check.rs`), `lex()` CRLF `\\\r\n` line-continuation desync (`lib/core.js`), indirect parameter assignment `${!x:=...}` in `FL_BASH_APPROVAL=risky`, Git `checkout-index`/`apply`/`am`/destructive long-option prefix abbreviations, `sbAlwaysConfirmed` `curl`/`wget` value consumption and `pip --targ=`/`-tDIR`, `rg --pre`, `sort`/`sed` GNU long-option prefixes and `jq`/`sort` external-path tracking, state-changing/network Git subcommands (`stash store/branch`, `notes`, `worktree repair`, `reflog drop`, `remote show`, `ls-remote`), `git tag -v/--verify/--points-at` read-only alignment, and repo-local `.git/config` external-helper detection paired with `core.fsmonitor=false` in `GIT_SAFE_CONFIG`, plus MCP installer/TOML/standby hardening.
+
+### Tests
+- Added 10 new Rust integration test suites across Rounds 11–14: [round12_check_awk_sed.rs](tests/round12_check_awk_sed.rs), [round12_data_fs.rs](tests/round12_data_fs.rs), [round12_proc_cli_parser.rs](tests/round12_proc_cli_parser.rs), [round12_search_diff.rs](tests/round12_search_diff.rs), [round12_shell_builtins.rs](tests/round12_shell_builtins.rs), [round13_fs_win.rs](tests/round13_fs_win.rs), [round13_jq.rs](tests/round13_jq.rs), [round13_parser_pattern.rs](tests/round13_parser_pattern.rs), [round13_shell_builtins.rs](tests/round13_shell_builtins.rs), and [round13_text_engines.rs](tests/round13_text_engines.rs).
+- Expanded standalone MCP self-tests from 208 to **617** checks (all passing, alongside 74/74 `agent_mcp.mjs` session checks).
+
+### Verification
+- Windows GNU full release test suite passed **617/617** tests across all 31 targets (0 failed, 0 ignored); A/B `compat-edge --suite all` (908 cases × 3 modes, default & `FLASH_SH_NO_INPROC=1`) and all 8 specialized suites recorded **0 regressions** vs `v1.2.7` (`exact` improved `873 → 875`).
+- Passed 517/517 Windows Agent checks (501 passed + 16 known CRLF, 0 failed), 75/75 NTFS checks, 11/11 cross-volume FS checks, 30/30 `wintest.py`, 35/35 `job_control.py`, 61/61 `awk-gawk`, 181/181 `jq`, 480/490 Windows conformance, and 617/617 + 74/74 unpacked `fl-bash-mcp 1.2.8` checks.
+- Static Linux musl ELF verified in unprivileged WSL Ubuntu-24.04 (`uid=65534`): **314/314** Rust integration tests across 16 suites, 17/17 process tests, 181/181 `jq`, and 486/490 conformance (99.2%).
+- The Windows x64 size-optimized build (`BUILD_STD=1`) is 3,514,880 bytes (3.35 MiB), up 99.0 KiB (+2.97%) from v1.2.7, with embedded `<longPathAware>` PE manifest and zero new Cargo dependencies.
+
 ## [1.2.7] - 2026-12-30
 
 ### Fixed
