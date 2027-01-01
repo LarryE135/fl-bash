@@ -419,6 +419,115 @@ fn functions_restore_flags_and_target_the_correct_binding() {
 }
 
 #[test]
+fn background_redirection_failure_is_a_new_waitable_job() {
+    let w = Work::new();
+    for prefix in ["unset old; ", "sleep 0.05 & old=$!; "] {
+        let script = format!(
+            r#"{prefix}cat < missing & echo launch=$?
+p=$!; [[ -n $p && $p != "${{old-}}" ]] || exit 90
+wait "$p"; rc=$?
+if [[ -n ${{old-}} ]]; then wait "$old" || exit 91; fi
+exit "$rc""#
+        );
+        let out = w.check(&["--timeout", "5", "-c", &script], 1, "launch=0\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).matches("missing").count(), 1);
+    }
+    let script = r#"cat 2>errors < missing & p=$!
+wait -np found; rc=$?
+[[ -n $p && $found == "$p" ]] || exit 92
+exit "$rc""#;
+    let out = w.check(&["--timeout", "5", "-c", script], 1, "");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(fs::read_to_string(w.0.join("errors")).unwrap().matches("missing").count(), 1);
+}
+
+#[test]
+fn background_expansions_do_not_modify_the_parent() {
+    let script = r#"n=0; unset arg
+sleep "$((n++))" & wait "$!" || exit 90
+sleep "${arg:=0}" & wait "$!" || exit 91
+echo "$n:${arg-unset}"
+a=(0); declare -n ref='a[n++]'
+sleep "$ref" & wait "$!" || exit 92
+sleep 0 > "$((n++))" & wait "$!" || exit 93
+echo "$n""#;
+    Work::new().check(&["--timeout", "5", "-c", script], 0, "0:unset\n0\n");
+}
+
+#[test]
+fn background_expansion_errors_do_not_replay_substitutions_or_diagnostics() {
+    let w = Work::new();
+    let script = r#"unset x
+cat "$(echo once >> count; echo missing)" "${x:?need x}" & wait "$!""#;
+    let out = w.check(&["--timeout", "5", "-c", script], 127, "");
+    assert_eq!(fs::read(w.0.join("count")).unwrap(), b"once\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("need x").count(), 1);
+
+    let script = r#"shopt -s failglob; cat *.missing & wait "$!""#;
+    let out = w.check(&["--timeout", "5", "-c", script], 1, "");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("no match").count(), 1);
+}
+
+#[test]
+fn background_simple_process_keeps_its_real_pid() {
+    let script = r#"set -u; file=pid; declare -n unrelated=file
+bash -c 'echo $$ > "$1"' _ "$file" & p=$!; wait "$p" || exit 90
+[[ $(<pid) == "$p" ]] || exit 91
+bash -c 'echo $$' > pid & p=$!; wait "$p" || exit 92
+[[ $(<pid) == "$p" ]]"#;
+    Work::new().check_env(&["--timeout", "5", "-c", script], &[("FLASH_SH_SELF_SH", "1")], 0, "");
+}
+
+#[cfg(windows)]
+#[test]
+fn background_spawn_fallback_does_not_reopen_redirects() {
+    let w = Work::new();
+    w.write("bad.exe", "invalid executable");
+    // Replaying the redirect after CreateProcess fails would hit noclobber
+    // and mask the original status (126) with a redirect failure (1).
+    let script = r#"set -C; ./bad.exe > out & wait "$!""#;
+    w.check(&["--timeout", "5", "-c", script], 126, "");
+    assert!(w.0.join("out").is_file());
+}
+
+#[test]
+fn background_wait_skips_earlier_process_substitutions() {
+    let w = Work::new();
+    let script = r#"exec 3> >(cat; exit 7); consumer=$!
+sleep 0.03 & job=$!
+wait || exit 90
+echo done >&3; exec 3>&-
+wait "$consumer"; echo consumer=$?
+wait "$job" 2>/dev/null; echo job=$?"#;
+    w.check(&["--timeout", "5", "-c", script], 0, "done\nconsumer=7\njob=127\n");
+
+    let script = r#"exec 3> >(cat; exit 8); consumer=$!
+sleep 0.03 & job=$!
+wait -np found || exit 91
+[[ $found == "$job" ]] || exit 92
+wait
+echo again >&3; exec 3>&-
+wait "$consumer""#;
+    w.check(&["--timeout", "5", "-c", script], 8, "again\n");
+}
+
+#[test]
+fn background_wait_includes_the_last_process_substitution_and_ordinary_jobs() {
+    let script = r#"sleep 0.03 & job=$!
+exec 3> >(cat; echo drained; exit 9); consumer=$!
+echo data >&3; exec 3>&-
+wait || exit 90
+echo waited
+wait "$consumer" 2>/dev/null; echo consumer=$?
+wait "$job" 2>/dev/null; echo job=$?"#;
+    Work::new().check(
+        &["--timeout", "5", "-c", script],
+        0,
+        "data\ndrained\nwaited\nconsumer=127\njob=127\n",
+    );
+}
+
+#[test]
 fn wait_consumes_a_job_once_but_remembers_its_status() {
     let w = Work::new();
     w.check(&["-c", r#"(exit 7) & p=$!; wait -np who "$p"; rc=$?; [[ $who == "$p" ]]; echo "$rc:$?"; wait "$p"; echo $?; wait -np who; echo "$?:${who-none}"; jobs; wait; wait "$p""#], 127, "7:0\n7\n127:none\n");

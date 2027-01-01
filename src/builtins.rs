@@ -8446,7 +8446,12 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     } else if args.is_empty() {
-        while !sh.jobs.list.is_empty() {
+        // Bare wait includes a process substitution only while it is $!.
+        // Earlier consumers may need this shell to close their pipe after
+        // wait returns. Leave them available for an explicit wait by PID.
+        let last_bg = sh.last_bg;
+        let included = |job: &crate::jobs::Entry| !job.procsub || Some(job.pid) == last_bg;
+        while sh.jobs.list.iter().any(included) {
             if let Some(sig) = interrupted(sh) {
                 sh.check_pending_signals(io)?;
                 return Ok(128 + sig);
@@ -8454,7 +8459,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
             let mut progressed = false;
             let mut i = 0;
             while i < sh.jobs.list.len() {
-                if sh.jobs.list[i].poll() {
+                if included(&sh.jobs.list[i]) && sh.jobs.list[i].poll() {
                     let _ = sh.jobs.reap(i);
                     progressed = true;
                 } else {
