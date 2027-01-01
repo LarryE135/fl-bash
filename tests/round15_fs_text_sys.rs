@@ -139,7 +139,7 @@ cd {} && pwd"#, fixtures.display(), drive(&fixtures));
 #[test]
 fn junction_mode_size_and_target() {
     for child in [false, true] {
-        let out = run(r#"mkdir dir && cmd //c mklink //J j dir >/dev/null || exit 1
+        let out = run(r#"cd "$(realpath .)" && mkdir dir && cmd //c mklink //J j dir >/dev/null || exit 1
 realpath dir; readlink j; readlink -f j; ls -ld j"#, child, 0);
         assert!(out.stderr.is_empty(), "{out:?}");
         let text = String::from_utf8(out.stdout).unwrap();

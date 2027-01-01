@@ -20,12 +20,11 @@ fn jq(args: &[&str]) -> Command {
 fn run(args: &[&str], input: &str, code: i32) -> Output {
     let mut child = jq(args).spawn().unwrap();
     if !input.is_empty() {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{args:?}: {err}");
+        }
+    } else {
+        drop(child.stdin.take());
     }
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(code), "{args:?}: {o:?}");

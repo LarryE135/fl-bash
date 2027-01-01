@@ -18,12 +18,13 @@ fn run(args: &[&str], input: &str, status: i32) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    if !input.is_empty() {
+        if let Err(err) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{args:?}: {err}");
+        }
+    } else {
+        drop(child.stdin.take());
+    }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(status), "{args:?}: {out:?}");
     out
