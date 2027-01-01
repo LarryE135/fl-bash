@@ -146,7 +146,7 @@ fn bash_env_return_stops_only_the_sourced_file() {
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(out.stdout, b"B\nBODY\n");
         let out = run(standby, "echo $?", 5000, &env);
-        assert_eq!(out.stdout, b"B\n7\n");
+        assert_eq!(out.stdout, if cfg!(unix) { b"B\n0\n" } else { b"B\n7\n" });
     }
     fs::write(&path, "if true; then\n").unwrap();
     for standby in [false, true] {

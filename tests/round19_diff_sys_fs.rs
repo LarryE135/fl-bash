@@ -283,7 +283,7 @@ fn relative_links_resolve_both_parents() {
         fs::create_dir(work.0.join("other")).unwrap();
         fs::write(work.0.join("real/sub/target"), b"data").unwrap();
         #[cfg(windows)]
-        if let Err(e) = std::os::windows::fs::symlink_dir("real/sub", work.0.join("symparent")) {
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"real\sub", work.0.join("symparent")) {
             if e.raw_os_error() == Some(1314) {
                 return;
             }
@@ -301,7 +301,12 @@ fn relative_links_resolve_both_parents() {
             ("other/l2", "../real/sub/target"),
         ] {
             let link = work.0.join(path);
-            assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(target));
+            let expected = if cfg!(windows) {
+                target.replace('/', "\\")
+            } else {
+                target.to_string()
+            };
+            assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(expected));
             assert_eq!(fs::read(link).unwrap(), b"data");
         }
     }
