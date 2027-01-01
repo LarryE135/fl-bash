@@ -497,7 +497,7 @@ fn pcre_classes(pat: &str) -> String {
 
 fn pcre_needs_vm(p: &str) -> bool {
     if crate::applets::sed::has_backref(p)
-        || ["(?=", "(?!", "(?<=", "(?<!", "(?>", "(?x", "(?#", "(?P=", "\\k<"].iter().any(|s| p.contains(s))
+        || ["(?=", "(?!", "(?<=", "(?<!", "(?>", "(?x", "(?#", "(?P=", "(?(", "(?|", "(?R)", "(?J", "(?&", "(?P>", "\\k<"].iter().any(|s| p.contains(s))
     {
         return true;
     }
@@ -505,7 +505,18 @@ fn pcre_needs_vm(p: &str) -> bool {
     let mut chars = p.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
-            '\\' => { chars.next(); }
+            '\\' => {
+                if chars.next().is_some_and(|(_, ch)| "hHvVRe0pPZG".contains(ch) || (bracket && ch.is_digit(8))) { return true; }
+            }
+            '(' if !bracket && p[i..].starts_with("(?") => {
+                let flags = &p[i+2..];
+                if flags.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    || flags.strip_prefix('-').is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                    || flags.chars().take_while(|c| "ixmsUJ-".contains(*c)).any(|c| matches!(c, 'U' | 'J' | 'x'))
+                {
+                    return true;
+                }
+            }
             '[' => bracket = true,
             ']' => bracket = false,
             '*' | '+' | '?' | '}' if !bracket && chars.peek().is_some_and(|&(_, c)| c == '+') => {
@@ -531,7 +542,7 @@ pub(super) fn grep_ere_to_rust(ere: &str, c_locale: bool) -> String {
         let ch = cs[i];
         if ch == '\\' && i + 1 < cs.len() {
             let nx = cs[i + 1];
-            if matches!(nx, 't' | 'n' | 'r' | 'f' | 'v' | 'a' | 'd' | 'D' | 'x' | 'A' | 'z' | 'Z' | 'p' | 'P' | 'u' | 'U') {
+            if nx.is_ascii_alphabetic() && !"wWsSbB".contains(nx) {
                 cleaned.push(nx);
             } else {
                 cleaned.push('\\');
@@ -588,6 +599,7 @@ fn checked_ere(s: &str, dialect: RegexDialect) -> Result<std::borrow::Cow<'_, st
     let mut depth = 0usize;
     let mut fixed = String::new();
     let mut copied = 0;
+    let mut branch_start = 0;
     while i < b.len() {
         match b[i] {
             b'\\' => i += 2,
@@ -628,6 +640,11 @@ fn checked_ere(s: &str, dialect: RegexDialect) -> Result<std::borrow::Cow<'_, st
                 }
                 depth += 1;
                 i += 1;
+                branch_start = i;
+            }
+            b'|' => {
+                i += 1;
+                branch_start = i;
             }
             b')' => {
                 if depth > 0 {
@@ -658,13 +675,23 @@ fn checked_ere(s: &str, dialect: RegexDialect) -> Result<std::borrow::Cow<'_, st
                 let bound = |n: &str| n.parse::<u16>().ok().filter(|&v| v <= 32767).ok_or("Regular expression too big");
                 let min = if lo.is_empty() { 0 } else { bound(lo)? };
                 if !hi.is_empty() && bound(hi)? < min { return Err("Invalid interval"); }
+                if dialect == RegexDialect::Ere && start - 1 == branch_start {
+                    fixed.push_str(&s[copied..branch_start]);
+                    branch_start = i + 1;
+                    eprintln!("grep: warning: {{...}} at start of expression");
+                    copied = i + 1;
+                } else if body == "," {
+                    fixed.push_str(&s[copied..start - 1]);
+                    fixed.push('*');
+                    copied = i + 1;
+                }
                 i += 1;
             }
             _ => i += 1,
         }
     }
     if depth != 0 { return Err("Unmatched ("); }
-    if fixed.is_empty() {
+    if copied == 0 && fixed.is_empty() {
         Ok(std::borrow::Cow::Borrowed(s))
     } else {
         fixed.push_str(&s[copied..]);
@@ -720,16 +747,33 @@ pub fn ere_to_rust(s: &str) -> String {
     ere_to_rust_locale(s, false)
 }
 
+// GNU C.UTF-8 treats non-breaking spaces as printable, non-alphanumeric
+// graphics. This differs from both Unicode White_Space and PCRE \p{P}.
+pub(super) fn posix_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
+pub(super) fn posix_graph(c: char) -> bool {
+    !c.is_control() && !posix_space(c)
+}
+
+pub(super) fn posix_punct(c: char) -> bool {
+    posix_graph(c) && !c.is_alphanumeric()
+}
+
 // The slim regex build has no Unicode general-category tables. Reuse Rust's
 // character predicates, building only the requested non-ASCII ranges once.
-fn unicode_class(name: &str) -> &'static str {
+pub(super) fn unicode_class(name: &str) -> &'static str {
     use std::sync::OnceLock;
-    static RANGES: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+    static RANGES: [OnceLock<String>; 7] = [const { OnceLock::new() }; 7];
     let (idx, test): (usize, fn(char) -> bool) = match name {
         "alpha" => (0, char::is_alphabetic),
         "alnum" => (1, char::is_alphanumeric),
         "upper" => (2, char::is_uppercase),
         "lower" => (3, char::is_lowercase),
+        "graph" => (4, posix_graph),
+        "print" => (5, |c| !c.is_control()),
+        "punct" => (6, posix_punct),
         _ => return "",
     };
     RANGES[idx].get_or_init(|| {
@@ -742,7 +786,10 @@ fn unicode_class(name: &str) -> &'static str {
             out.push(lo);
             if hi != lo {
                 out.push('-');
-                out.push(hi);
+                // A literal U+10FFFF would be decoded as a tunneled byte
+                // when the generated class is combined with a user pattern.
+                if hi == char::MAX { out.push_str(r"\x{10ffff}"); }
+                else { out.push(hi); }
             }
         }
         out
@@ -885,6 +932,7 @@ fn translate_bre(s: &str) -> (String, bool) {
     let mut o = String::new();
     let mut i = 0;
     let mut at_start = true;
+    let mut after_anchor = false;
     while i < c.len() {
         let ch = c[i];
         if ch == '\\' && i + 1 < c.len() {
@@ -904,6 +952,7 @@ fn translate_bre(s: &str) -> (String, bool) {
                     o.push(n);
                 }
             }
+            after_anchor = false;
             at_start = n == '(' || n == '|';
             i += 2;
             continue;
@@ -913,7 +962,7 @@ fn translate_bre(s: &str) -> (String, bool) {
                 o.push('\\');
                 o.push(ch);
             }
-            '*' if at_start => o.push_str("\\*"),
+            '*' if at_start || after_anchor => o.push_str("\\*"),
             '^' if !at_start => o.push_str("\\^"),
             '$' if i + 1 < c.len() && !(c[i + 1] == '\\' && i + 2 < c.len() && (c[i + 2] == ')' || c[i + 2] == '|')) => o.push_str("\\$"),
             '[' => {
@@ -939,11 +988,13 @@ fn translate_bre(s: &str) -> (String, bool) {
                 o.extend(c[st..=end].iter());
                 i = end + 1;
                 at_start = false;
+                after_anchor = false;
                 continue;
             }
             _ => o.push(ch),
         }
-        at_start = ch == '^' && at_start;
+        after_anchor = ch == '^' && at_start;
+        at_start = false;
         i += 1;
     }
     (o, unclosed)
@@ -2251,6 +2302,10 @@ struct Colors {
     bn: String,
     se: String,
     matched: String,
+    matched_context: String,
+    selected: String,
+    context: String,
+    reverse: bool,
     no_erase: bool,
 }
 
@@ -2258,14 +2313,16 @@ impl Colors {
     fn from_env() -> Self {
         let mut colors = Self {
             filename: "35".into(), ln: "32".into(), bn: "32".into(), se: "36".into(),
-            matched: "01;31".into(), no_erase: false,
+            matched: "01;31".into(), ..Default::default()
         };
         let valid = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || b == b';');
         if let Ok(s) = std::env::var("GREP_COLOR") {
             if valid(&s) && !s.is_empty() { colors.matched = s; }
         }
+        colors.matched_context.clone_from(&colors.matched);
         if let Ok(s) = std::env::var("GREP_COLORS") {
             for pair in s.split(':') {
+                if pair == "rv" { colors.reverse = true; continue; }
                 if pair == "ne" { colors.no_erase = true; continue; }
                 let Some((key, value)) = pair.split_once('=') else { continue };
                 if !valid(value) { continue; }
@@ -2274,7 +2331,14 @@ impl Colors {
                     "ln" => &mut colors.ln,
                     "bn" => &mut colors.bn,
                     "se" => &mut colors.se,
-                    "ms" | "mt" => &mut colors.matched,
+                    "sl" => &mut colors.selected,
+                    "cx" => &mut colors.context,
+                    "mc" => &mut colors.matched_context,
+                    "ms" => &mut colors.matched,
+                    "mt" => {
+                        colors.matched_context = value.to_owned();
+                        &mut colors.matched
+                    }
                     _ => continue,
                 };
                 *field = value.to_string();
@@ -2294,6 +2358,7 @@ impl Colors {
 
 #[derive(Default)]
 struct Opts {
+    line_buffered: bool,
     invert: bool,
     icase: bool,
     number: bool,
@@ -2306,6 +2371,7 @@ struct Opts {
     recursive: bool,
     dereference: bool,
     dir_skip: bool,
+    devices_read: Option<bool>,
     only: bool,
     word: bool,
     line: bool,
@@ -2428,8 +2494,12 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 "no-filename" => "h", "extended-regexp" => "E", "fixed-strings" => "F",
                 "basic-regexp" => "G", "perl-regexp" => "P", "text" => "a", "binary" => "U",
                 "byte-offset" => "b", "null" => "Z", "null-data" => "z",
-                "initial-tab" => "T",
-                "line-buffered" | "unix-byte-offsets" => "u",
+                "initial-tab" => "T", "devices" => "D",
+                "line-buffered" if attached.is_none() => {
+                    o.line_buffered = true;
+                    continue;
+                }
+                "unix-byte-offsets" => "u",
                 "regexp" => "e", "file" => "f", "max-count" => "m",
                 "after-context" => "A", "before-context" => "B", "context" => "C",
                 "no-group-separator" => {
@@ -2487,7 +2557,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                                 return 2;
                             }
                         },
-                        "exclude-dir" => o.exclude_dir.push(v),
+                        "exclude-dir" => o.exclude_dir.push(v.trim_end_matches(|c| c == '/' || cfg!(windows) && c == '\\').to_owned()),
                         "directories" => match v.as_str() {
                             "read" => { o.recursive = false; o.dir_skip = false; }
                             "skip" => { o.recursive = false; o.dir_skip = true; }
@@ -2514,7 +2584,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                     return 2;
                 }
             };
-            if attached.is_some() && !"efmABC".contains(opt) {
+            if attached.is_some() && !"efmABCD".contains(opt) {
                 eprintln!("grep: option '--{}' doesn't allow an argument", key);
                 return 2;
             }
@@ -2579,13 +2649,21 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 'Z' => o.null = true,
                 'z' => o.zero = true,
                 'T' => o.initial_tab = true,
-                'e' | 'f' | 'm' | 'A' | 'B' | 'C' => {
+                'D' | 'e' | 'f' | 'm' | 'A' | 'B' | 'C' => {
                     let Some(v) = attached.or_else(|| (!opts.is_empty()).then_some(opts))
                         .map(str::to_owned).or_else(|| args.next()) else {
                         eprintln!("grep: option requires an argument -- '{}'", c);
                         return 2;
                     };
                     match c {
+                        'D' => o.devices_read = Some(match v.as_str() {
+                            "read" => true,
+                            "skip" => false,
+                            _ => {
+                                eprintln!("grep: invalid argument '{}' for '--devices'", v);
+                                return 2;
+                            }
+                        }),
                         'e' => { patterns.push(v); explicit = true; }
                         'f' => {
                             explicit = true;
@@ -2714,7 +2792,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
             || ((o.only || o.color || o.word) && p.contains('|')
                 && [")+", ")*", "){"].iter().any(|q| p.contains(q))),
     });
-    let pcre_word_brs = if !use_backref && o.mode == 'P' && o.word && !o.zero && !pat_lines.is_empty() {
+    let pcre_word_brs = if !use_backref && o.mode == 'P' && o.word && !pat_lines.is_empty() {
         let mut brs = Vec::with_capacity(pat_lines.len());
         let mut ok = true;
         for p in &pat_lines {
@@ -2824,6 +2902,10 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
         let mut src = String::new();
         if o.zero && o.mode != 'P' { src.push_str("(?s)"); }
         if o.icase { src.push_str("(?i)"); }
+        // Constrain the end inside the regex so greedy quantifiers can
+        // backtrack before punctuation without inventing a new end-of-line.
+        let word_end = o.word && !o.line && matches!(o.mode, 'E' | 'G');
+        if word_end { src.push_str("(?:"); }
         if o.line { src.push_str("^(?:"); }
         let multi = patterns.len() > 1 || patterns.first().is_some_and(|p| p.contains('\n'));
         // GNU `grep -F` uses leftmost-longest matching across patterns: sort multi-pattern `-F`
@@ -2858,6 +2940,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
         }
         if first { src.push_str(r"\b\B"); }
         if o.line { src.push_str(")$"); }
+        if word_end { src.push_str(r")\b{end-half}"); }
         let bytes_only = c_locale || !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
             && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
         let is_plain_lit = |p: &str| {
@@ -2990,6 +3073,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                     if o.line { bsrc.push_str("^(?:"); }
                     bsrc.push_str(&grep_ere_to_rust(&b, c_locale));
                     if o.line { bsrc.push_str(")$"); }
+                    if word_end { bsrc.push_str(r"\b{end-half}"); }
                     match regex::bytes::RegexBuilder::new(&bsrc).multi_line(false).unicode(!bytes_only).build() {
                         Ok(r) => compiled.push(r),
                         Err(_) => {
@@ -3086,13 +3170,17 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
                 continue;
             }
             if !o.accepts(&f) { continue; }
+            // Check before opening: opening a FIFO may block indefinitely.
+            if o.devices_read == Some(false) && rp(&f).metadata().is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+                continue;
+            }
         }
         targets.push((f, None, None));
     }
 
     // Parallel scan for large multi-file searches (e.g. `grep -rn`): splits targets into
     // contiguous chunks so stdout and stderr are flushed in exact deterministic order.
-    let nt = if targets.len() >= 16 && !o.quiet && !o.has_context && !targets.iter().any(|(f, _, _)| input_fd(f).is_some()) {
+    let nt = if !o.line_buffered && targets.len() >= 16 && !o.quiet && !o.has_context && !targets.iter().any(|(f, _, _)| input_fd(f).is_some()) {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(targets.len() / 8)
     } else {
         1
@@ -3283,9 +3371,9 @@ fn walk(
             }
             let sub_path = crate::path::win_verbatim_if_trailing(dir_path.join(&os_name));
             err |= walk(&full, &sub_path, false, o, exc_dir_pats, out, ancestors);
-        } else if ft.is_file() {
+        } else if ft.is_file() || (!ft.is_symlink() && o.devices_read == Some(true)) {
             if !o.accepts(&name) { continue; }
-            let len = if followed { None } else { e.metadata().ok().map(|m| m.len()) };
+            let len = if followed || !ft.is_file() { None } else { e.metadata().ok().map(|m| m.len()) };
             out.push((full, Some(crate::path::win_verbatim_if_trailing(dir_path.join(&os_name))), len));
         }
     }
@@ -3742,7 +3830,7 @@ impl StreamState {
                 for idx in 0..blen {
                     let (c, off, l) = &self.before[(self.before_head + idx) % blen];
                     if *c >= start && self.last_printed.is_none_or(|lp| *c > lp) {
-                        print_line(out, name, show_name, o, self.field_width, c + 1, *off, l, '-', None).map_err(|_| ())?;
+                        print_line(out, name, show_name, o, self.field_width, c + 1, *off, l, '-', (o.color && o.invert).then_some((re, l.as_slice()))).map_err(|_| ())?;
                         *any_printed = true;
                     }
                 }
@@ -3767,7 +3855,7 @@ impl StreamState {
             self.pending_after = o.after;
         } else if self.pending_after > 0 {
             if !o.only {
-                print_line(out, name, show_name, o, self.field_width, cur + 1, line_offset, raw, '-', None).map_err(|_| ())?;
+                print_line(out, name, show_name, o, self.field_width, cur + 1, line_offset, raw, '-', (o.color && o.invert).then_some((re, line))).map_err(|_| ())?;
                 *any_printed = true;
             }
             self.last_printed = Some(cur);
@@ -3886,15 +3974,15 @@ fn grep_stream(
         stop_at: None,
     };
     let skip_scan = (binary && o.bin_mode == BinMode::WithoutMatch) || o.max == Some(0);
-    let fast_plain = !binary && !o.zero && !o.color && !o.only && !show_name && !o.number
+    let fast_plain = !o.line_buffered && !binary && !o.zero && !o.color && !o.only && !show_name && !o.number
         && !o.byte_offset && !o.has_context && !o.count && !o.list && !o.list_non
         && !o.quiet && o.max.is_none();
-    let whole_buf_mode = !binary && re.whole_buf_ok && !o.has_context && !o.only && !o.color
+    let whole_buf_mode = !o.line_buffered && !binary && re.whole_buf_ok && !o.has_context && !o.only && !o.color
         && !o.byte_offset && o.max.is_none() && !o.list_non;
-    let whole_only_mode = !binary && o.only && !o.invert && !o.color && !o.has_context
+    let whole_only_mode = !o.line_buffered && !binary && o.only && !o.invert && !o.color && !o.has_context
         && !o.byte_offset && !o.number && !show_name && !o.zero && o.max.is_none()
         && !o.count && !o.list && !o.list_non && !o.quiet && re.whole_only_ok;
-    let whole_ctx_skip = !binary && re.whole_buf_ok && o.has_context && !o.invert
+    let whole_ctx_skip = !o.line_buffered && !binary && re.whole_buf_ok && o.has_context && !o.invert
         && !o.zero && !o.byte_offset && o.max.is_none() && !o.list_non && o.before <= 64;
     let whole_file = rd.is_whole();
     let mut carry: Vec<u8> = Vec::new();
@@ -4570,6 +4658,7 @@ fn grep_stream(
                 }
                 writeln!(out, "{}", count)?;
             }
+            if o.line_buffered { out.flush()?; }
         }
         Ok(())
     })();
@@ -4613,23 +4702,31 @@ fn print_line(
     if o.initial_tab && (show_name || o.number || o.byte_offset) {
         out.write_all(b"\t")?;
     }
-    if let Some((re, body)) = color_re {
+    let context = sepc == '-';
+    let base = if context ^ (o.invert && colors.reverse) { &colors.context } else { &colors.selected };
+    let matched = if context { &colors.matched_context } else { &colors.matched };
+    if let Some((re, body)) = color_re.filter(|_| !matched.is_empty()) {
         let mut last = 0usize;
         for (ms, me) in re.find_spans(body) {
             if ms < last || ms >= me || me > line.len() {
                 continue;
             }
+            if !base.is_empty() {
+                write!(out, "\x1b[{}m{}", base, if colors.no_erase { "" } else { "\x1b[K" })?;
+            }
             out.write_all(&line[last..ms])?;
-            colors.write(out, &colors.matched, &line[ms..me])?;
+            colors.write(out, matched, &line[ms..me])?;
             last = me;
         }
-        out.write_all(&line[last..])?;
+        if last < line.len() { colors.write(out, base, &line[last..])?; }
     } else if o.only && o.color {
         colors.write(out, &colors.matched, line)?;
-    } else {
-        out.write_all(line)?;
+    } else if !line.is_empty() {
+        colors.write(out, base, line)?;
     }
-    out.write_all(if o.zero { b"\0" } else { b"\n" })
+    out.write_all(if o.zero { b"\0" } else { b"\n" })?;
+    if o.line_buffered { out.flush()?; }
+    Ok(())
 }
 
 #[cfg(test)]

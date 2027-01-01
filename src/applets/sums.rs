@@ -167,16 +167,24 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
             files.push(a.clone());
             continue;
         }
-        match a.as_str() {
+        const LONG_OPTS: &[&str] = &[
+            "--check", "--quiet", "--status", "--binary", "--text", "--tag",
+            "--zero", "--warn", "--strict", "--ignore-missing",
+        ];
+        let opt = match super::text::match_long_opt(a, LONG_OPTS) {
+            Some((name, None)) => name,
+            _ => a.as_str(),
+        };
+        match opt {
             "--" => opts_done = true,
             "-c" | "--check" => check = true,
-            "--quiet" => quiet = true,
+            "--quiet" => { quiet = true; warn = false; }
             "--status" => status = true,
             "-b" | "--binary" => { binary = true; binary_set = true; }
             "-t" | "--text" => { binary = false; binary_set = true; }
             "--tag" => tag = true,
             "-z" | "--zero" => zero = true,
-            "-w" | "--warn" => warn = true,
+            "-w" | "--warn" => { warn = true; quiet = false; }
             "--strict" => strict = true,
             "--ignore-missing" => ignore_missing = true,
             s if !s.starts_with("--") => {
@@ -185,7 +193,7 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
                         'c' => check = true,
                         'b' => { binary = true; binary_set = true; }
                         't' => { binary = false; binary_set = true; }
-                        'w' => warn = true,
+                        'w' => { warn = true; quiet = false; }
                         'z' => zero = true,
                         _ => {
                             crate::applets::err_invalid_opt(io, algo.name(), c);
@@ -305,6 +313,9 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
         let disp_list = if list == "-" { "standard input" } else { list.as_str() };
         let (mut bad, mut unreadable, mut improper, mut verified, mut valid_lines) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
+        // GNU selects the untagged checksum format per input list. In
+        // reversed BSD format every byte after the space is filename data.
+        let mut reversed = None;
         for (idx, raw) in text.split(|&b| b == b'\n').enumerate() {
             let line = crate::shell::encode_raw_cow(raw);
             let line = line.strip_suffix('\r').unwrap_or(&line);
@@ -324,12 +335,18 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
                         None
                     }
                 })
-            } else if rest.len() > n + 2
+            } else if rest.len() > n + 1
                 && rest.as_bytes()[..n].iter().all(|b| b.is_ascii_hexdigit())
                 && rest.as_bytes()[n] == b' '
-                && matches!(rest.as_bytes()[n + 1], b' ' | b'*')
             {
-                Some((rest[..n].to_ascii_lowercase(), &rest[n + 2..]))
+                let field = &rest[n + 1..];
+                let marked = field.strip_prefix([' ', '*']);
+                let legacy = reversed.unwrap_or(marked.is_none());
+                let name = if legacy { Some(field) } else { marked };
+                name.filter(|s| !s.is_empty()).map(|name| {
+                    reversed = Some(legacy);
+                    (rest[..n].to_ascii_lowercase(), name)
+                })
             } else {
                 None
             };

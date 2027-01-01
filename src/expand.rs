@@ -134,13 +134,50 @@ fn lit_never_glob(t: &str) -> bool {
     }
 }
 
+#[inline]
+fn is_tunnel_ch(c: char) -> bool {
+    (0x10FF7F..=0x10FFFF).contains(&(c as u32))
+}
+// Decode Windows multibyte runs before interpreting a possible backslash trail byte.
+fn decode_comp<'a>(comp: &'a [(char, bool)]) -> std::borrow::Cow<'a, [(char, bool)]> {
+    if cfg!(unix) || !comp.iter().any(|&(c, _)| is_tunnel_ch(c)) {
+        return std::borrow::Cow::Borrowed(comp);
+    }
+    let mut out: Vec<(char, bool)> = Vec::with_capacity(comp.len());
+    let mut run = String::new();
+    let flush_run = |run: &mut String, out: &mut Vec<(char, bool)>| {
+        if run.is_empty() {
+            return;
+        }
+        let dec = path::decode_path(run);
+        for ch in dec.chars() {
+            out.push((ch, true));
+        }
+        run.clear();
+    };
+    for &(c, q) in comp {
+        let is_magic = !q && matches!(c, '*' | '?' | '[' | ']' | '(' | ')' | '|' | '@' | '+' | '!');
+        if is_magic {
+            flush_run(&mut run, &mut out);
+            out.push((c, false));
+        } else {
+            run.push(c);
+        }
+    }
+    flush_run(&mut run, &mut out);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Would pathname expansion treat these characters as a pattern? (Some `/`-separated part has
 /// an unquoted `*`, `?`, a complete `[...]` or an extglob group.)
 fn glob_has_magic(pat: &[(char, bool)], extglob: bool) -> bool {
-    if pat.iter().any(|x| !x.1 && matches!(x.0, '*' | '?')) {
-        return true;
+    // A backslash from an unquoted expansion can still escape a wildcard.
+    for &(c, quoted) in pat {
+        if quoted { continue; }
+        if c == '\\' { break; }
+        if matches!(c, '*' | '?') { return true; }
     }
-    pat.split(|x| x.0 == '/').any(|comp| !comp.is_empty() && crate::pattern::compile_ext(comp, extglob).has_magic())
+    pat.split(|x| x.0 == '/').any(|comp| !comp.is_empty() && crate::pattern::compile_ext(&decode_comp(comp), extglob).has_magic())
 }
 
 enum PVal {
@@ -181,11 +218,11 @@ impl Shell {
             // Fast zero-AST path for a single plain literal brace expression (e.g. `{1..20000}`, `x{a,b}y`)
             // containing no nested braces, no `$`, and no glob metacharacters.
             if let [WordPart::Lit(t)] = w.parts.as_slice() {
-                if !t.contains('~') && try_expand_plain_brace(t, out) {
+                if !t.contains('~') && try_expand_plain_brace(t, out).map_err(|msg| { self.errmsg(io, msg); Flow::CmdAbort(1) })? {
                     continue;
                 }
             }
-            for mut bw in brace_expand(w) {
+            for mut bw in brace_expand(w).map_err(|msg| { self.errmsg(io, msg); Flow::CmdAbort(1) })? {
                 mark_leading_tilde(&mut bw);
                 self.expand_word_into(&bw, io, out)?;
             }
@@ -322,7 +359,7 @@ impl Shell {
             _ => {}
         }
         if self.opts.posix {
-            let mut bws = if self.opts.nobraceexpand { vec![w.clone()] } else { brace_expand(w) };
+            let mut bws = if self.opts.nobraceexpand { vec![w.clone()] } else { brace_expand(w).map_err(|msg| RedirErr::Msg(msg.into()))? };
             if bws.len() != 1 {
                 return Err(RedirErr::Msg(format!("{}: ambiguous redirect", crate::jobs::word_src(w))));
             }
@@ -374,19 +411,45 @@ impl Shell {
                 out.push_str(text);
                 out.push('\'');
                 continue;
-            } else if assoc && !matches!(p, WordPart::DQ(_)) {
+            } else if assoc && !matches!(p, WordPart::DQ(parts) if parts.iter().all(|part|
+                matches!(part, WordPart::SQ(_) | WordPart::Lit(_)))) {
+                // Literal double-quoted text retains arithmetic syntax. Only
+                // substitutions can supply a key that needs protection here.
                 let mut key = Acc::fast();
                 self.expand_parts(std::slice::from_ref(p), false, &mut key, io)?;
-                let out = acc.fast.as_mut().unwrap();
-                for c in key.fast.unwrap().chars() {
-                    if matches!(c, '[' | ']' | '\\' | '\'' | '"') { out.push('\\'); }
-                    out.push(c);
-                }
+                push_arith_key(acc.fast.as_mut().unwrap(), &key.fast.unwrap());
                 continue;
             }
             self.expand_parts(std::slice::from_ref(p), false, &mut acc, io)?;
         }
         Ok(acc.fast.unwrap())
+    }
+
+    // let receives already-expanded argv. Expand only parameters still quoted
+    // into associative subscripts, without evaluating the argument as shell code.
+    pub fn expand_let_keys<'a>(&mut self, src: &'a str, io: &Io) -> R<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        if !src.contains('$') { return Ok(Cow::Borrowed(src)); }
+        let mut out = String::new();
+        let (mut pos, mut copied) = (0, 0);
+        while let Some(off) = src[pos..].find('[') {
+            let open = pos + off;
+            let Some(end) = subscript_end(src, open) else { break };
+            pos = end;
+            let name = src[..open].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap();
+            let key = &src[open + 1..end - 1];
+            if !key.contains('$') || !matches!(self.lookup(name).map(|v| &v.val), Some(Value::Assoc(_))) {
+                continue;
+            }
+            let Ok(word) = crate::parser::parse_subscript(key) else { continue };
+            if !inert_parts(&word.parts) { continue; }
+            out.push_str(&src[copied..=open]);
+            push_arith_key(&mut out, &self.expand_nosplit(&word, io)?);
+            copied = end - 1;
+        }
+        if copied == 0 { return Ok(Cow::Borrowed(src)); }
+        out.push_str(&src[copied..]);
+        Ok(Cow::Owned(out))
     }
 
     /// Expand an unquoted here-document body.
@@ -456,14 +519,9 @@ impl Shell {
         for p in parts {
             match p {
                 WordPart::Lit(t) => acc.push_str(t, dq, !dq && acc.split_lit),
-                WordPart::SQ(t) => {
+                WordPart::SQ(t) | WordPart::ExtQuote(_, t) => {
                     acc.cur_q = true;
                     acc.push_str(t, true, false);
-                }
-                WordPart::ExtQuote(raw, decoded) => {
-                    acc.cur_q = true;
-                    let text = if self.opts.extquote() { decoded } else { raw };
-                    acc.push_str(text, true, false);
                 }
                 WordPart::DQ(inner) => {
                     // A sequence of empty @ expansions can disappear even with
@@ -621,7 +679,30 @@ impl Shell {
         Ok(path::to_posix(&file))
     }
 
-    pub fn command_subst(&mut self, prog: &Program, io: &Io) -> R<String> {
+    fn command_subst(&mut self, prog: &Program, io: &Io) -> R<String> {
+        if let Some(src) = self.rare.as_deref()
+            .filter(|r| self.opts.expand_aliases && !r.aliases.is_empty())
+            .and_then(|r| r.substitutions.iter().rev().flat_map(|group| group.iter()).find(|s| std::ptr::eq(&*s.program, prog)))
+        {
+            let mut parser = crate::parser::Parser::new_with_line(&src.text, src.line);
+            parser.extglob = Some(self.opts.extglob());
+            parser.extquote = self.opts.extquote();
+            parser.set_aliases(self.aliases_for_parser());
+            let reparsed = parser.parse_list(&|_| false).map_err(|e| {
+                self.errmsg(io, &e.msg);
+                Flow::CmdAbort(2)
+            })?;
+            let sources = &mut self.rare.as_mut().unwrap().substitutions;
+            let mark = sources.len();
+            sources.push(parser.substitutions.into());
+            let result = self.run_command_subst(&reparsed, io);
+            self.rare.as_mut().unwrap().substitutions.truncate(mark);
+            return result;
+        }
+        self.run_command_subst(prog, io)
+    }
+
+    fn run_command_subst(&mut self, prog: &Program, io: &Io) -> R<String> {
         // $(< file) and pure side-effect-free single commands: $(echo ...), $(printf ...),
         // $(basename ...), $(dirname ...), $(pwd) — run in memory without pipe/thread/subshell clone.
         if prog.items.len() == 1 && !prog.items[0].background && prog.items[0].cmd.rest.is_empty() {
@@ -640,7 +721,18 @@ impl Shell {
                             }
                             Err(crate::shell::RedirErr::Flow(f)) => return Err(f),
                         };
-                        return Ok(match std::fs::read(path::resolve(&self.cwd, &target)) {
+                        let data = if let Some(n) = crate::shell::dev_std_fd(&target) {
+                            let Some(fd) = io.get_fd(n) else {
+                                self.errf(io, format_args!("{}: Bad file descriptor", target));
+                                return Ok(self.finish_subst(vec![], 1, io));
+                            };
+                            crate::builtins::note_other_reader();
+                            let mut bytes = vec![];
+                            std::io::Read::read_to_end(&mut &**fd, &mut bytes).map(|_| bytes)
+                        } else {
+                            std::fs::read(path::resolve(&self.cwd, &target))
+                        };
+                        return Ok(match data {
                             Ok(b) => self.finish_subst(b, 0, io),
                             Err(e) => {
                                 self.errmsg(io, &format!("{}: {}", target, crate::shell::io_err_text(&e)));
@@ -1141,11 +1233,11 @@ impl Shell {
                 if i < 0 {
                     let bound = match self.lookup(name).filter(|v| !v.unset).map(|v| &v.val) {
                         Some(Value::Arr(m)) => m.keys().last().map_or(0, |k| *k as i128 + 1),
-                        Some(Value::Str(_) | Value::Int(_)) => 1,
                         _ => 0,
                     };
                     if bound + (i as i128) < 0 {
                         self.errf(io, format_args!("{}: bad array subscript", name));
+                        if matches!(pe.op, ParamOp::Length) { return Err(Flow::CmdAbort(1)); }
                         return Ok(PVal::Unset);
                     }
                 }
@@ -1171,11 +1263,22 @@ impl Shell {
         // special forms first
         match &pe.op {
             ParamOp::BadSubst(raw) => {
-                if raw == "bad substitution" {
+                if !pe.name.is_empty() {
+                    match self.param_value(pe, io)? {
+                        PVal::Unset => return Ok(()),
+                        PVal::List(values, _) if values.is_empty() => return Ok(()),
+                        _ => {}
+                    }
+                }
+                if raw == "bad substitution" || raw == "unexpected EOF while looking for matching `)'" {
                     // A deferred heredoc parse error may already be the full diagnostic.
                     self.errmsg(io, raw);
                 } else {
                     self.errf(io, format_args!("{}: bad substitution", raw));
+                }
+                // Invalid @ transformations retain their parsed parameter name.
+                if self.opts.posix || !pe.name.is_empty() {
+                    return Err(Flow::Exit(self.fatal_status()));
                 }
                 return Err(Flow::CmdAbort(1));
             }
@@ -2043,7 +2146,7 @@ impl Shell {
     }
 
     #[inline]
-    fn str_len_in_locale(&self, s: &str) -> usize {
+    pub(crate) fn str_len_in_locale(&self, s: &str) -> usize {
         if s.is_ascii() {
             s.len()
         } else if self.shell_is_c_locale() {
@@ -2394,19 +2497,18 @@ impl Shell {
                 'Q' | 'K' | 'k' => quote_q(&s),
                 'E' => crate::builtins::interpret_ansic_escapes(&s),
                 'P' => prompt_expand(&s, self, io)?,
-                'U' => if self.shell_is_c_locale() { s.to_ascii_uppercase() } else { s.to_uppercase() },
+                'U' => if self.shell_is_c_locale() { s.to_ascii_uppercase() } else { s.chars().map(simple_upper_char).collect() },
                 'L' => if self.shell_is_c_locale() { s.to_ascii_lowercase() } else { s.to_lowercase() },
                 'u' => {
                     let c_loc = self.shell_is_c_locale();
                     let mut c = s.chars();
                     match c.next() {
-                        Some(f) if c_loc => {
+                        Some(f) => {
                             let mut o = String::with_capacity(s.len());
-                            o.push(f.to_ascii_uppercase());
+                            o.push(if c_loc { f.to_ascii_uppercase() } else { simple_upper_char(f) });
                             o.push_str(c.as_str());
                             o
                         }
-                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
                         None => String::new(),
                     }
                 }
@@ -2419,38 +2521,6 @@ impl Shell {
     // -------------------------------------------------------------- globbing
 
     pub fn glob(&self, pat: &[(char, bool)]) -> Vec<String> {
-        #[inline]
-        fn is_tunnel_ch(c: char) -> bool {
-            (0x10FF7F..=0x10FFFF).contains(&(c as u32))
-        }
-        fn decode_comp<'a>(comp: &'a [(char, bool)]) -> std::borrow::Cow<'a, [(char, bool)]> {
-            if cfg!(unix) || !comp.iter().any(|&(c, _)| is_tunnel_ch(c)) {
-                return std::borrow::Cow::Borrowed(comp);
-            }
-            let mut out: Vec<(char, bool)> = Vec::with_capacity(comp.len());
-            let mut run = String::new();
-            let flush_run = |run: &mut String, out: &mut Vec<(char, bool)>| {
-                if run.is_empty() {
-                    return;
-                }
-                let dec = path::decode_path(run);
-                for ch in dec.chars() {
-                    out.push((ch, true));
-                }
-                run.clear();
-            };
-            for &(c, q) in comp {
-                let is_magic = !q && matches!(c, '*' | '?' | '[' | ']' | '(' | ')' | '|' | '@' | '+' | '!');
-                if is_magic {
-                    flush_run(&mut run, &mut out);
-                    out.push((c, false));
-                } else {
-                    run.push(c);
-                }
-            }
-            flush_run(&mut run, &mut out);
-            std::borrow::Cow::Owned(out)
-        }
         fn escape_disk_name<'a>(name: &'a str) -> std::borrow::Cow<'a, str> {
             if cfg!(windows) && name.chars().any(is_tunnel_ch) {
                 std::borrow::Cow::Owned(crate::shell::encode_raw_bytes(name.as_bytes()))
@@ -2467,9 +2537,28 @@ impl Shell {
                 comps.last_mut().unwrap().push((c, q));
             }
         }
+        if self.opts.globstar {
+            // Adjacent globstars describe the same walk. Expanding both would
+            // also seed every visited directory as a new trailing-slash root.
+            comps.dedup_by(|a, b| a == &[('*', false); 2] && a == b);
+        }
         let absolute = pat.first().map_or(false, |x| x.0 == '/');
         let mut results: Vec<String> = vec![if absolute { "/".to_string() } else { String::new() }];
         let start = if absolute { 1 } else { 0 };
+        let extglob = self.opts.extglob();
+        let c_locale = self.shell_is_c_locale();
+        let matches = |p: &Pattern, name: &str| {
+            if c_locale && !name.is_ascii() { p.matches_bytes(name) } else { p.matches(name) }
+        };
+        let ignore = self.get_str("GLOBIGNORE").unwrap_or_default();
+        let pats: Vec<_> = ignore.split(':').filter(|x| !x.is_empty()).map(|raw| {
+            let mut p = pattern::compile_str_ext(raw, extglob);
+            p.nocase = self.opts.nocaseglob;
+            p.c_locale = c_locale;
+            p.pathname = true;
+            p
+        }).collect();
+        let ignored = |name: &str| pats.iter().any(|p| matches(p, name));
         let ncomp = comps.len();
         let mut ci = start;
         while ci < ncomp {
@@ -2485,11 +2574,10 @@ impl Shell {
                 ci += 1;
                 continue;
             }
-            let extglob = self.opts.extglob();
-            let c_locale = self.shell_is_c_locale();
             let mut p = pattern::compile_ext(&comp, extglob);
             p.nocase = self.opts.nocaseglob;
             p.c_locale = c_locale;
+            p.literal_leading_dot = !self.opts.dotglob;
             let globstar = self.opts.globstar && comp.len() == 2 && comp.iter().all(|x| x.0 == '*' && !x.1);
             // Fused `**/PAT` fast path: when `**` is immediately followed by the final non-empty
             // non-globstar component, match `PAT` during the single `read_dir` walk instead of
@@ -2501,9 +2589,10 @@ impl Shell {
                     let mut np = pattern::compile_ext(&nc, extglob);
                     np.nocase = self.opts.nocaseglob;
                     np.c_locale = c_locale;
+                    np.literal_leading_dot = !self.opts.dotglob;
                     let explicit_dot = np.explicit_dot();
                     let include_dots = explicit_dot && !self.opts.globskipdots()
-                        && !self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty());
+                        && ignore.is_empty();
                     Some((np, explicit_dot || self.opts.dotglob, include_dots))
                 } else {
                     None
@@ -2554,7 +2643,7 @@ impl Shell {
                                     continue;
                                 }
                                 let starts_dot = name.starts_with('.');
-                                let match_leaf = (!starts_dot || dot_ok_next) && np.matches(&name);
+                                let match_leaf = (!starts_dot || dot_ok_next) && matches(&np, &name);
                                 let can_descend = !starts_dot || dot_dir;
                                 if !match_leaf && !can_descend {
                                     continue;
@@ -2566,6 +2655,8 @@ impl Shell {
                                 }
                                 if can_descend {
                                     if is_real_dir {
+                                        let full = join_glob(&d, &name);
+                                        if ignored(&full) { continue; }
                                         let child_native = d_native.join(&os_name);
                                         let ok_rec = if depth >= 32 {
                                             match std::fs::canonicalize(&child_native) {
@@ -2582,7 +2673,7 @@ impl Shell {
                                             true
                                         };
                                         if ok_rec {
-                                            stack.push((join_glob(&d, &name), child_native, depth + 1));
+                                            stack.push((full, child_native, depth + 1));
                                         }
                                     }
                                 }
@@ -2613,6 +2704,7 @@ impl Shell {
                             let is_real_dir = ft.is_some_and(|t| globstar_directory(&entry, t));
                             if is_real_dir {
                                 let full = join_glob(&d, &name);
+                                if ignored(&full) { continue; }
                                 acc.push(full.clone());
                                 let child_native = d_native.join(&os_name);
                                 let ok_recurse = if depth >= 32 {
@@ -2632,7 +2724,10 @@ impl Shell {
                                 if ok_recurse {
                                     stack.push((full, child_native, depth + 1));
                                 }
-                            } else if last {
+                            } else if last || (cfg!(unix) && ci + 2 == ncomp && comps[ci + 1].is_empty()
+                                && ft.is_some_and(|t| t.is_symlink()) && entry.path().is_dir())
+                            {
+                                // A terminal **/ includes links to directories without descending.
                                 acc.push(join_glob(&d, &name));
                             }
                         }
@@ -2646,7 +2741,7 @@ impl Shell {
                 let dir_native = if base.is_empty() { self.cwd.clone() } else { path::resolve(&self.cwd, base) };
                 if let Ok(rd) = std::fs::read_dir(&dir_native) {
                     let mut matched: Vec<String> = Vec::new();
-                    if explicit_dot && !self.opts.globskipdots() && !self.get_str("GLOBIGNORE").is_some_and(|g| !g.is_empty()) {
+                    if explicit_dot && !self.opts.globskipdots() && ignore.is_empty() {
                         for dot_entry in [".", ".."] {
                             if p.matches(dot_entry) {
                                 matched.push(join_glob(base, dot_entry));
@@ -2659,7 +2754,7 @@ impl Shell {
                         if name == "." || name == ".." || (name.starts_with('.') && !dot_ok) {
                             continue;
                         }
-                        if p.matches(&name) {
+                        if matches(&p, &name) {
                             if !last {
                                 let is_d = match entry.file_type() {
                                     Ok(ft) if !ft.is_symlink() => ft.is_dir(),
@@ -2687,24 +2782,10 @@ impl Shell {
             ci += if fused_next.is_some() { 2 } else { 1 };
         }
         results.retain(|r| !r.is_empty());
-        if let Some(gi) = self.get_str("GLOBIGNORE").filter(|g| !g.is_empty()) {
-            let extglob = self.opts.extglob();
-            let c_locale = self.shell_is_c_locale();
-            let nocase = self.opts.nocaseglob;
-            let pats: Vec<pattern::Pattern> = gi
-                .split(':')
-                .filter(|x| !x.is_empty())
-                .map(|raw| {
-                    let mut p = pattern::compile_str_ext(raw, extglob);
-                    p.nocase = nocase;
-                    p.c_locale = c_locale;
-                    p.pathname = true;
-                    p
-                })
-                .collect();
+        if !ignore.is_empty() {
             results.retain(|r| {
                 let base = r.trim_end_matches('/').rsplit('/').next().unwrap_or(r);
-                base != "." && base != ".." && !pats.iter().any(|p| p.matches(r))
+                base != "." && base != ".." && !ignored(r)
             });
         }
         crate::applets::sort_strs(&mut results);
@@ -3332,16 +3413,19 @@ fn split_field<'a>(f: &'a [XC], trailing_quote: bool, ifs: &str) -> Vec<&'a [XC]
 /// (`{a,"b c"}` -> `a`, `b c`).
 /// Direct expansion for a single plain-literal brace expression (`{1..20000}`, `p{a,b}s`)
 /// with no nested `{`, no `$`, no `\`, and no glob metacharacters (`*`, `?`, `[`).
-fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
+const MAX_BRACE_ITEMS: usize = 2_000_000;
+const BRACE_LIMIT_ERROR: &str = "brace expansion: too many items (limit 2000000)";
+
+fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> Result<bool, &'static str> {
     let bs = s.as_bytes();
     let Some(open) = memchr::memchr(b'{', bs) else {
-        return false;
+        return Ok(false);
     };
     if open > 0 && bs[open - 1] == b'$' {
-        return false;
+        return Ok(false);
     }
     let Some(rel_close) = memchr::memchr(b'}', &bs[open + 1..]) else {
-        return false;
+        return Ok(false);
     };
     let close = open + 1 + rel_close;
     let pre = &s[..open];
@@ -3352,7 +3436,7 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
         || pre.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[' | b'(' | b'~'))
         || post.as_bytes().iter().any(|&b| matches!(b, b'{' | b'}' | b'\\' | b'*' | b'?' | b'[' | b'('))
     {
-        return false;
+        return Ok(false);
     }
     let push_joined = |out: &mut Vec<String>, item: &str| {
         if pre.is_empty() && post.is_empty() {
@@ -3378,22 +3462,22 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
         for part in inner.split(',') {
             push_joined(out, part);
         }
-        return true;
+        return Ok(true);
     }
     let mut parts_it = inner.split("..");
     let (Some(p0), Some(p1)) = (parts_it.next(), parts_it.next()) else {
-        return false;
+        return Ok(false);
     };
     let p2 = parts_it.next();
     if parts_it.next().is_some() {
-        return false;
+        return Ok(false);
     }
     let step: i64 = match p2 {
         Some(ps) => match ps.parse::<i64>() {
-            Ok(i64::MIN) => return false,
+            Ok(i64::MIN) => return Ok(false),
             Ok(0) => 1,
             Ok(v) => v.abs(),
-            Err(_) => return false,
+            Err(_) => return Ok(false),
         },
         None => 1,
     };
@@ -3404,10 +3488,11 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
         } else {
             0
         };
-        let cap = (a.abs_diff(b) / step as u64).min(100_000) as usize + 1;
-        out.reserve(cap);
+        // Check the number of intervals before adding one (even MIN..MAX).
+        let intervals = a.abs_diff(b) / step as u64;
+        if intervals >= MAX_BRACE_ITEMS as u64 { return Err(BRACE_LIMIT_ERROR); }
+        out.reserve(intervals as usize + 1);
         let mut x = a;
-        let mut n = 0usize;
         let mut num_buf = [0u8; 24];
         loop {
             if width > 0 {
@@ -3416,10 +3501,6 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
             } else {
                 let s_num = fmt_i64_stack(x, &mut num_buf);
                 push_joined(out, s_num);
-            }
-            n += 1;
-            if n > 100_000 {
-                break;
             }
             if a <= b {
                 match x.checked_add(step) {
@@ -3433,9 +3514,9 @@ fn try_expand_plain_brace(s: &str, out: &mut Vec<String>) -> bool {
                 }
             }
         }
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 #[inline]
@@ -3474,9 +3555,9 @@ fn mark_leading_tilde(w: &mut Word) -> bool {
     true
 }
 
-pub fn brace_expand(w: &Word) -> Vec<Word> {
+fn brace_expand(w: &Word) -> Result<Vec<Word>, &'static str> {
     if !w.parts.iter().any(|p| matches!(p, WordPart::Lit(t) if t.contains('{'))) {
-        return vec![w.clone()];
+        return Ok(vec![w.clone()]);
     }
     let mut units: Vec<BU> = vec![];
     for p in &w.parts {
@@ -3485,17 +3566,19 @@ pub fn brace_expand(w: &Word) -> Vec<Word> {
             other => units.push(BU::P(other.clone())),
         }
     }
-    match find_brace(&units) {
-        None => vec![w.clone()],
+    match find_brace(&units)? {
+        None => Ok(vec![w.clone()]),
         Some((pre, alts, post)) => {
             let mut out = vec![];
             for a in alts {
                 let mut u: Vec<BU> = pre.to_vec();
                 u.extend(a);
                 u.extend_from_slice(post);
-                out.extend(brace_expand(&units_word(&u)));
+                let expanded = brace_expand(&units_word(&u))?;
+                if out.len() + expanded.len() > MAX_BRACE_ITEMS { return Err(BRACE_LIMIT_ERROR); }
+                out.extend(expanded);
             }
-            out
+            Ok(out)
         }
     }
 }
@@ -3533,7 +3616,7 @@ fn units_word(u: &[BU]) -> Word {
 }
 
 #[allow(clippy::type_complexity)]
-fn find_brace(cs: &[BU]) -> Option<(&[BU], Vec<Vec<BU>>, &[BU])> {
+fn find_brace(cs: &[BU]) -> Result<Option<(&[BU], Vec<Vec<BU>>, &[BU])>, &'static str> {
     let is = |k: usize, ch: char| matches!(cs.get(k), Some(BU::C(c)) if *c == ch);
     let mut i = 0;
     while i < cs.len() {
@@ -3566,11 +3649,11 @@ fn find_brace(cs: &[BU]) -> Option<(&[BU], Vec<Vec<BU>>, &[BU])> {
                         st = cm + 1;
                     }
                     alts.push(cs[st..c].to_vec());
-                    return Some((&cs[..i], alts, &cs[c + 1..]));
+                    return Ok(Some((&cs[..i], alts, &cs[c + 1..])));
                 }
                 let inner: Option<String> = cs[i + 1..c].iter().map(|u| if let BU::C(ch) = u { Some(*ch) } else { None }).collect();
-                if let Some(seq) = inner.as_deref().and_then(brace_seq) {
-                    return Some((
+                if let Some(seq) = brace_seq(inner.as_deref().unwrap_or(""))? {
+                    return Ok(Some((
                         &cs[..i],
                         seq.into_iter()
                             .map(|t| {
@@ -3582,57 +3665,28 @@ fn find_brace(cs: &[BU]) -> Option<(&[BU], Vec<Vec<BU>>, &[BU])> {
                             })
                             .collect(),
                         &cs[c + 1..],
-                    ));
+                    )));
                 }
             }
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
-fn brace_seq(inner: &str) -> Option<Vec<String>> {
+fn brace_seq(inner: &str) -> Result<Option<Vec<String>>, &'static str> {
+    // Use the same bounds, stepping and padding for mixed and plain words.
+    let mut numbers = Vec::new();
+    if try_expand_plain_brace(&format!("{{{}}}", inner), &mut numbers)? {
+        return Ok(Some(numbers));
+    }
+    Ok(letter_seq(inner))
+}
+
+fn letter_seq(inner: &str) -> Option<Vec<String>> {
     let parts: Vec<&str> = inner.split("..").collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return None;
-    }
-    let step: i64 = if parts.len() == 3 {
-        match parts[2].parse::<i64>().ok()? {
-            i64::MIN => return None,
-            0 => 1,
-            v => v.abs(),
-        }
-    } else {
-        1
-    };
-    if let (Ok(a), Ok(b)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
-        let is_zpad = |t: &str| (t.starts_with('0') && t.len() > 1) || (t.starts_with("-0") && t.len() > 2);
-        let width = if is_zpad(parts[0]) || is_zpad(parts[1]) {
-            parts[0].len().max(parts[1].len())
-        } else {
-            0
-        };
-        let mut v = vec![];
-        let mut x = a;
-        loop {
-            v.push(if width > 0 { format!("{:0w$}", x, w = width) } else { x.to_string() });
-            if v.len() > 100000 {
-                break;
-            }
-            if a <= b {
-                match x.checked_add(step) {
-                    Some(nx) if nx <= b => x = nx,
-                    _ => break,
-                }
-            } else {
-                match x.checked_sub(step) {
-                    Some(nx) if nx >= b => x = nx,
-                    _ => break,
-                }
-            }
-        }
-        return Some(v);
-    }
+    if parts.len() < 2 || parts.len() > 3 { return None; }
+    let step = if parts.len() == 3 { parts[2].parse::<i64>().ok()?.checked_abs()?.max(1) } else { 1 };
     let (ca, cb): (Vec<char>, Vec<char>) = (parts[0].chars().collect(), parts[1].chars().collect());
     if ca.len() == 1 && cb.len() == 1 && ca[0].is_ascii_alphabetic() && cb[0].is_ascii_alphabetic() {
         let (a, b) = (ca[0] as i64, cb[0] as i64);
@@ -3662,6 +3716,9 @@ fn brace_seq(inner: &str) -> Option<Vec<String>> {
 
 /// `${x@Q}`: quoted so it can be reused as shell input ('...' or $'...' for control characters).
 pub fn quote_q(s: &str) -> String {
+    if crate::shell::has_raw_bytes(s) {
+        return crate::builtins::shell_quote_locale(s, true);
+    }
     if s.chars().any(|c| c.is_control()) {
         let mut o = String::from("$'");
         for c in s.chars() {
@@ -3693,6 +3750,9 @@ pub fn quote_q(s: &str) -> String {
 }
 
 fn dquote(s: &str) -> String {
+    if s.chars().any(char::is_control) || crate::shell::has_raw_bytes(s) {
+        return quote_q(s);
+    }
     let mut o = String::from("\"");
     for c in s.chars() {
         if matches!(c, '"' | '\\' | '$' | '`') {
@@ -3709,6 +3769,38 @@ pub(crate) fn quote_key(k: &str) -> String {
         k.to_string()
     } else {
         dquote(k)
+    }
+}
+
+#[cfg(windows)]
+fn prompt_identity(user: bool) -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" { fn GetUserNameW(buf: *mut u16, len: *mut u32) -> i32; }
+    #[link(name = "kernel32")]
+    extern "system" { fn GetComputerNameW(buf: *mut u16, len: *mut u32) -> i32; }
+    let mut buf = [0u16; 257];
+    let mut len = buf.len() as u32;
+    // Both APIs take the capacity in WCHARs. Only GetUserNameW counts the NUL.
+    let get = if user { GetUserNameW } else { GetComputerNameW };
+    if unsafe { get(buf.as_mut_ptr(), &mut len) } == 0 || len == 0 { return None; }
+    Some(String::from_utf16_lossy(&buf[..len as usize - usize::from(user)]))
+}
+
+#[cfg(unix)]
+fn prompt_identity(user: bool) -> Option<String> {
+    let mut buf = [0u8; 16384];
+    // getpwuid_r stores the name in our buffer, safe across pipeline workers.
+    unsafe {
+        if user {
+            let mut pwd = std::mem::zeroed();
+            let mut result = std::ptr::null_mut();
+            if libc::getpwuid_r(libc::geteuid(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut result) != 0
+                || result.is_null() || pwd.pw_name.is_null() { return None; }
+            Some(std::ffi::CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
+        } else {
+            if libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) != 0 { return None; }
+            Some(std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_string_lossy().into_owned())
+        }
     }
 }
 
@@ -3743,12 +3835,14 @@ pub(crate) fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
                         _ => break,
                     }
                 }
-                oct.push((v & 0xff) as u8);
+                if v as u8 != 0 { oct.push(v as u8); }
                 continue;
             }
             _ => flush_oct(&mut o, &mut oct),
         }
         match it.next() {
+            #[cfg(unix)]
+            Some('$') if unsafe { libc::geteuid() } == 0 => o.push('#'),
             Some('$') if expand => o.push_str("\\$"),
             Some('$') => o.push('$'),
             Some('\\') => o.push('\\'),
@@ -3775,7 +3869,14 @@ pub(crate) fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
                 o.push_str(&crate::applets::sys_ops::format_date(if fmt.is_empty() { "%X" } else { &fmt },
                     t, now.subsec_nanos(), off, &tz));
             }
-            Some('u') => o.push_str(&sh.get_str("USER").or_else(|| sh.get_str("USERNAME")).unwrap_or_default()),
+            Some('j') => {
+                let count = sh.jobs.list.iter_mut().filter_map(|j| (!j.procsub && !j.poll()).then_some(())).count();
+                o.push_str(&count.to_string());
+            }
+            // Bash keeps the interactive command number at one in non-interactive scripts.
+            Some('#') => o.push('1'),
+            Some('u') => o.push_str(&prompt_identity(true)
+                .or_else(|| sh.get_str("USER")).or_else(|| sh.get_str("USERNAME")).unwrap_or_default()),
             Some(kind @ ('w' | 'W')) => {
                 let pwd = sh.get_str("PWD").unwrap_or_default();
                 let home = sh.get_str("HOME").unwrap_or_default();
@@ -3793,7 +3894,11 @@ pub(crate) fn prompt_expand(s: &str, sh: &mut Shell, io: &Io) -> R<String> {
                     o.push_str(&pwd);
                 }
             }
-            Some('h') | Some('H') => o.push_str(&sh.get_str("HOSTNAME").or_else(|| sh.get_str("COMPUTERNAME")).unwrap_or_default()),
+            Some(kind @ ('h' | 'H')) => {
+                let host = prompt_identity(false)
+                    .or_else(|| sh.get_str("HOSTNAME")).or_else(|| sh.get_str("COMPUTERNAME")).unwrap_or_default();
+                o.push_str(if kind == 'h' { host.split('.').next().unwrap_or("") } else { &host });
+            }
             Some('[') | Some(']') => {}
             Some(x) => {
                 o.push('\\');
@@ -3856,6 +3961,13 @@ fn indirect_target(t: &str) -> Option<ParamExp> {
         }
     };
     plain(name.to_string(), sub)
+}
+
+fn push_arith_key(out: &mut String, key: &str) {
+    for c in key.chars() {
+        if matches!(c, '[' | ']' | '\\' | '\'' | '"') { out.push('\\'); }
+        out.push(c);
+    }
 }
 
 /// `name[subscript]` split into the name and the subscript text, or None when it is not that

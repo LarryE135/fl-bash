@@ -176,6 +176,10 @@ pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 pub const INHERITED_TMPDIR_BIT: u8 = 1 << TEMP_VARS.len();
 #[cfg(windows)]
 pub const LOCAL_TEMP_BIT: u8 = INHERITED_TMPDIR_BIT << 1;
+#[cfg(windows)]
+pub const MIXED_TEMP_BIT: u8 = LOCAL_TEMP_BIT << 1;
+#[cfg(windows)]
+pub const UNSET_TEMP_BIT: u8 = MIXED_TEMP_BIT << 1;
 
 #[cfg(windows)]
 impl Drop for TempScope {
@@ -196,20 +200,43 @@ pub fn bind_temp(root: Option<PathBuf>) -> TempScope {
 
 #[cfg(windows)]
 pub fn shell_temp_value(sh: &crate::shell::Shell, temps: &[(String, String)]) -> Option<String> {
-    let mut changed = sh.rare.as_ref().map_or(0, |r| r.temp_changed);
-    for (key, _) in temps {
-        if let Some(i) = TEMP_VARS.iter().position(|k| k == key) { changed |= 1 << i; }
+    let changed = sh.rare.as_ref().map_or(0, |r| r.temp_changed);
+    if changed == 0 && temps.is_empty() { return None; }
+
+    // Resolve explicit shell writes even for unexported variables. Mixed-case
+    // aliases use the same write order as the native child environment.
+    let temp_value = |key: &str| {
+        let mut binding = sh.lookup_raw(key);
+        if changed & MIXED_TEMP_BIT != 0 {
+            binding = sh.globals.keys().chain(sh.locals.iter().rev().flatten().flat_map(|f| f.keys()))
+                .filter(|n| n.eq_ignore_ascii_case(key))
+                .filter_map(|n| sh.lookup_raw(n).filter(|v| !v.unset).map(|v| (n, v)))
+                .max_by_key(|(n, v)| (v.export_order, *n))
+                .map(|(_, v)| v);
+        }
+        binding.and_then(|v| v.scalar()).filter(|s| !s.is_empty())
+    };
+    for (i, key) in TEMP_VARS.iter().enumerate() {
+        if let Some((_, value)) = temps.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            if !value.is_empty() { return Some(value.clone()); }
+            continue;
+        }
+        let local = changed & LOCAL_TEMP_BIT != 0 && sh.locals.iter().rev().flatten()
+            .any(|f| f.keys().any(|k| k.eq_ignore_ascii_case(key)));
+        if local || changed & (1 << i) != 0 {
+            if let Some(value) = temp_value(key) { return Some(value); }
+        }
     }
-    if changed == 0 { return None; }
-    let exported = |key| sh.get_exported(key, temps).filter(|s| !s.is_empty());
-    TEMP_VARS.iter().enumerate().find_map(|(i, k)| {
-        let local = changed & LOCAL_TEMP_BIT != 0 && sh.locals.iter().rev().flatten().any(|f| f.contains_key(*k));
-        if !local && changed & (1 << i) == 0 { return None; }
-        exported(k)
-    }).or_else(|| {
-        if changed & INHERITED_TMPDIR_BIT == 0 { return None; }
-        exported("TMPDIR")
-    })
+    if changed & INHERITED_TMPDIR_BIT != 0 {
+        if let Some(value) = temp_value("TMPDIR") { return Some(value); }
+    }
+    // Empty command prefixes retain the process default. An explicit unset
+    // instead changes the native fallback chain, without mutating std::env.
+    if changed & UNSET_TEMP_BIT != 0 {
+        return ["TMP", "TEMP", "USERPROFILE", "SYSTEMROOT"].into_iter()
+            .find_map(|key| sh.get_exported(key, &[]).filter(|s| !s.is_empty()));
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -283,18 +310,22 @@ pub fn to_native(s: &str) -> String {
     posix_to_native_w(&decoded, IS_WIN, None)
 }
 
-/// Decode shell raw-byte tunnel sentinels (Windows CP936/system codepage & escaped PUA-B)
-/// once without rewriting POSIX drive prefixes (`/c/...`, `/tmp/...`).
-/// Strings returned by `decode_path` must NOT be passed back to `path::resolve` (which would
-/// interpret literal PUA-B as raw bytes); use `resolve_decoded` or `Path::join` instead.
+/// Prepare a path for splitting into components. Windows must decode DBCS
+/// before looking for separators. Unix keeps the reversible encoding (even
+/// for literal PUA characters) until a component becomes an OS string.
 pub fn decode_path(s: &str) -> Cow<'_, str> {
-    decode_native_path(s)
+    #[cfg(unix)]
+    { Cow::Borrowed(s) }
+    #[cfg(windows)]
+    { decode_native_path(s) }
 }
 
-/// Resolve an already-decoded (non-tunneled) path string against `cwd`.
+/// Resolve a slice returned by `decode_path`, decoding exactly once.
 pub fn resolve_decoded(cwd: &Path, decoded: &str) -> PathBuf {
-    let n = posix_to_native_w(decoded, IS_WIN, None);
-    resolve_native(cwd, &n)
+    #[cfg(unix)]
+    { resolve(cwd, decoded) }
+    #[cfg(windows)]
+    { resolve_native(cwd, &posix_to_native_w(decoded, true, None)) }
 }
 
 /// Decode a shell-tunneled path string to raw bytes and normalize Windows `\` path separators
@@ -557,7 +588,11 @@ fn resolve_native_inner(cwd: &Path, n: &str, lexical: bool) -> PathBuf {
             },
             _ => None,
         };
-        if !cwd.is_absolute() || drive != Some(n.as_bytes()[0].to_ascii_uppercase())
+        let same_drive = drive == Some(n.as_bytes()[0].to_ascii_uppercase());
+        if n.len() == 2 && !same_drive {
+            return PathBuf::from(format!("{}\\", n));
+        }
+        if !cwd.is_absolute() || !same_drive
             || matches!(Path::new(&n[2..]).components().next(), Some(Component::Prefix(_))) {
             return PathBuf::from(INVALID_PREFIX);
         }
@@ -687,7 +722,8 @@ fn convert_path_list_w(s: &str, win: bool, tmp: Option<&str>) -> Option<String> 
     let mut out = String::new();
     let mut count = 0usize;
     for seg in s.split(':') {
-        if seg.is_empty() || !looks_posix_path(seg) {
+        let drive_root = matches!(seg.as_bytes(), [b'/', d] if d.is_ascii_alphabetic());
+        if !drive_root && !looks_posix_path(seg) {
             return None;
         }
         if count > 0 {
@@ -719,36 +755,31 @@ pub fn arg_conv_excluded(arg: &str, no_pathconv: bool, excl: Option<&str>) -> bo
 
 /// True when an env value for `MSYS_NO_PATHCONV` disables POSIX-to-Windows conversion.
 pub fn is_no_pathconv(val: Option<&str>) -> bool {
-    matches!(val, Some(v) if !v.is_empty() && v != "0")
+    val.is_some()
 }
 
-/// Convert command arguments for a native Windows program: only args that clearly
-/// are POSIX drive paths, colon-separated POSIX drive path lists (`/c/a:/d/b`), or
-/// `--opt=/c/...` are converted; everything else is passed as is.
+/// Recognize the path portion only at a known argument boundary. In
+/// particular, leave URLs, standalone /X switches and mixed mount lists alone.
 fn convert_arg_w(a: &str, win: bool, tmp: Option<&str>) -> String {
     if !win {
         return a.to_string();
     }
-    if let Some(list) = convert_path_list_w(a, win, tmp) {
-        return list;
-    }
-    if !a.contains(':') && looks_posix_path(a) {
-        return posix_to_native_w(a, win, tmp);
-    }
-    // MSYS convention: `cmd //c dir` -> `/c`; a leading double slash escapes the conversion
     if a.len() > 2 && a.starts_with("//") && !a.trim_start_matches('/').contains('/') && !a.ends_with('/') {
         return a[1..].to_string();
     }
-    if a.starts_with('-') {
-        if let Some(eq) = a.find('=') {
-            let (k, v) = a.split_at(eq + 1);
-            if let Some(list) = convert_path_list_w(v, win, tmp) {
-                return format!("{}{}", k, list);
-            }
-            if !v.contains(':') && looks_posix_path(v) {
-                return format!("{}{}", k, posix_to_native_w(v, win, tmp));
-            }
-        }
+    let start = match a.as_bytes() {
+        [b'@' | b'+', b'/', ..] => 1,
+        [b'-', opt, b'/', ..] if opt.is_ascii_alphabetic() => 2,
+        _ => a.split_once('=').filter(|(k, _)| {
+            crate::parser::is_name(k) || (k.starts_with('-') && !k.contains(['/', ':']))
+        }).map_or(0, |(k, _)| k.len() + 1),
+    };
+    let (prefix, value) = a.split_at(start);
+    if let Some(list) = convert_path_list_w(value, win, tmp) {
+        return format!("{prefix}{list}");
+    }
+    if !value.contains(':') && looks_posix_path(value) {
+        return format!("{prefix}{}", posix_to_native_w(value, win, tmp));
     }
     a.to_string()
 }
@@ -760,25 +791,33 @@ pub fn convert_arg_with_env(a: &str, no_pathconv: bool, excl: Option<&str>) -> S
     convert_arg_w(a, true, None)
 }
 
+pub fn env_conv_excluded(key: &str, excl: Option<&str>) -> bool {
+    excl.is_some_and(|list| list.split(';').any(|prefix| {
+        !prefix.is_empty() && (prefix == "*" || key.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)))
+    }))
+}
+
 /// Strictly convert POSIX drive/tmp paths (and colon-separated lists of them) inside an
 /// environment variable value passed to an external native Windows program.
 pub fn convert_env_val_with_env(k: &str, v: &str, no_pathconv: bool, excl: Option<&str>) -> String {
-    if !IS_WIN || no_pathconv || v.is_empty() || arg_conv_excluded(v, false, excl) {
+    if !IS_WIN || no_pathconv || v.is_empty() || env_conv_excluded(k, excl) {
         return v.to_string();
     }
     if k.eq_ignore_ascii_case("PATH")
-        || k.eq_ignore_ascii_case("PWD")
-        || k.eq_ignore_ascii_case("OLDPWD")
-        || k.eq_ignore_ascii_case("HOME")
         || k.eq_ignore_ascii_case("SHLVL")
         || k.eq_ignore_ascii_case("TERM")
         || k.eq_ignore_ascii_case("TZ")
         || k.eq_ignore_ascii_case("LANG")
         || k.to_ascii_uppercase().starts_with("LC_")
-        || k.to_ascii_uppercase().starts_with("MSYS")
+        || k.eq_ignore_ascii_case("MSYS_NO_PATHCONV")
+        || k.eq_ignore_ascii_case("MSYS2_ENV_CONV_EXCL")
+        || k.eq_ignore_ascii_case("MSYS2_ARG_CONV_EXCL")
         || k.to_ascii_uppercase().starts_with("FLASH_SH_")
     {
         return v.to_string();
+    }
+    if k.eq_ignore_ascii_case("HOME") && v.starts_with('/') && !v.contains(':') {
+        return to_native(v);
     }
     if let Some(list) = convert_path_list_w(v, true, None) {
         return list;
@@ -934,46 +973,96 @@ mod tests {
 
 // ------------------------------------------------------------------ cygpath (r4)
 
-/// `cygpath [-u|-w|-m|-a] PATH...` like Git for Windows: -u -> /c/x, -w -> C:\x, -m -> C:/x.
+#[cfg(windows)]
+fn cygpath_name(cwd: &Path, native: &str, short: bool) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+    if native.is_empty() || native.contains('\0') { return None; }
+    let relative = !Path::new(native).has_root() && !drive_relative(native);
+    let full = if relative { cwd.join(native) } else { PathBuf::from(native) };
+    let input: Vec<u16> = full.as_os_str().encode_wide().chain([0]).collect();
+    let convert = if short { GetShortPathNameW } else { GetLongPathNameW };
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: input is NUL terminated and the buffer length is in WCHARs.
+        let n = unsafe { convert(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 { return None; }
+        if n < buf.len() {
+            let name = String::from_utf16(&buf[..n]).ok()?;
+            if !relative { return Some(name); }
+            // Shortening can rename cwd components too. Remove them by count.
+            let mut parts = Path::new(&name).components();
+            for _ in cwd.components() { parts.next()?; }
+            let tail = parts.as_path().to_str()?;
+            return (!tail.is_empty()).then(|| tail.to_owned());
+        }
+        // On insufficient space the returned size includes the terminator.
+        buf.resize(n, 0);
+    }
+}
+
+fn cygpath_type(name: &str) -> Option<char> {
+    match name {
+        "unix" => Some('u'),
+        "windows" => Some('w'),
+        "mixed" => Some('m'),
+        "dos" => Some('d'),
+        _ => None,
+    }
+}
+
+/// Convert individual paths or path lists using Git for Windows conventions.
 #[inline(never)]
 pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
     let mut mode = 'u';
-    let mut abs = false;
+    let (mut abs, mut list, mut long) = (false, false, false);
     let mut paths = vec![];
-    let mut done = false;
-    for a in args {
-        if !done && a == "--" {
-            done = true;
-            continue;
-        }
-        if done {
-            paths.push(a.clone());
-            continue;
-        }
-        match a.as_str() {
-            "-u" | "--unix" => mode = 'u',
-            "-w" | "--windows" => mode = 'w',
-            "-m" | "--mixed" => mode = 'm',
-            "-a" | "--absolute" => abs = true,
-            "-p" | "--path" | "-l" | "--long-name" => {}
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        let mut kind = None;
+        match a {
+            "--" => { paths.extend(args); break; }
+            "--unix" => mode = 'u',
+            "--windows" => mode = 'w',
+            "--mixed" => mode = 'm',
+            "--dos" => mode = 'd',
+            "--absolute" => abs = true,
+            "--path" => list = true,
+            "--long-name" => long = true,
+            "--type" => kind = Some(args.next().unwrap_or("")),
+            s if s.starts_with("--type=") => kind = Some(&s[7..]),
             s if s.starts_with("--") => {
-                io.err(&format!("cygpath: unrecognized option '{}'\n", s));
+                io.errf(format_args!("cygpath: unrecognized option '{}'\n", s));
                 return 1;
             }
             s if s.starts_with('-') && s.len() > 1 => {
-                for c in s[1..].chars() {
+                let mut flags = s[1..].chars();
+                while let Some(c) = flags.next() {
                     match c {
-                        'u' | 'w' | 'm' => mode = c,
+                        'u' | 'w' | 'm' | 'd' => mode = c,
                         'a' => abs = true,
-                        'p' | 'l' => {}
+                        'p' => list = true,
+                        'l' => long = true,
+                        't' => {
+                            let rest = flags.as_str();
+                            kind = Some(if rest.is_empty() { args.next().unwrap_or("") } else { rest });
+                            break;
+                        }
                         _ => {
-                            io.err(&format!("cygpath: invalid option -- '{}'\n", c));
+                            io.errf(format_args!("cygpath: invalid option -- '{}'\n", c));
                             return 1;
                         }
                     }
                 }
             }
-            _ => paths.push(a.clone()),
+            _ => paths.push(a),
+        }
+        if let Some(name) = kind {
+            let Some(ty) = cygpath_type(name) else {
+                io.errf(format_args!("cygpath: invalid type '{}'\n", name));
+                return 1;
+            };
+            mode = ty;
         }
     }
     if paths.is_empty() {
@@ -981,31 +1070,39 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
         return 1;
     }
     let mut out = String::new();
-    for p in paths {
-        let mut p = p;
-        if abs {
-            let path = resolve_lexical(cwd, &p);
-            if invalid_prefix(&path) {
-                io.errf(format_args!("cygpath: '{}': No such file or directory\n", p));
-                return 1;
-            }
-            p = disk_name(normalize(&path).as_os_str()).into_owned();
-        } else if IS_WIN && crate::shell::has_raw_tunnel(&p) {
-            p = decode_native_path(&p).into_owned();
-        }
-        let native = posix_to_native_w(&p, true, None);
-        let r = match mode {
-            'w' => native.replace('/', "\\"),
-            'm' => native.replace('\\', "/"),
-            _ => {
-                if native.as_bytes().get(1) == Some(&b':') || native.starts_with(r"\\?\") {
-                    native_to_posix_w(&native, true)
-                } else {
-                    p.replace('\\', "/")
+    for operand in paths {
+        let parts = if !list { vec![operand.to_owned()] }
+            else if mode == 'u' { operand.split(';').map(str::to_owned).collect() }
+            else { crate::shell::split_path_list(operand) };
+        for (i, mut p) in parts.into_iter().enumerate() {
+            if i != 0 { out.push(if mode == 'u' { ':' } else { ';' }); }
+            let trailing = p.ends_with(['/', '\\']);
+            if abs {
+                let path = resolve_lexical(cwd, &p);
+                if invalid_prefix(&path) {
+                    io.errf(format_args!("cygpath: '{}': No such file or directory\n", p));
+                    return 1;
                 }
+                p = disk_name(normalize(&path).as_os_str()).into_owned();
+            } else if IS_WIN && crate::shell::has_raw_tunnel(&p) {
+                p = decode_native_path(&p).into_owned();
             }
-        };
-        out.push_str(&r);
+            let native = posix_to_native_w(&p, true, None);
+            #[cfg(windows)]
+            let native = if long || mode == 'd' {
+                cygpath_name(cwd, &native, mode == 'd').unwrap_or(native)
+            } else { native };
+            #[cfg(not(windows))]
+            let _ = long;
+            let mut result = match mode {
+                'w' | 'd' => native.replace('/', "\\"),
+                'm' => native.replace('\\', "/"),
+                _ if native == "NUL" && p == "/dev/null" => p,
+                _ => native_to_posix_w(&native, true),
+            };
+            if mode == 'u' && trailing && !result.ends_with('/') { result.push('/'); }
+            out.push_str(&result);
+        }
         out.push('\n');
     }
     io.out(&out);

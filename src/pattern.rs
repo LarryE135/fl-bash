@@ -24,6 +24,7 @@ pub struct Pattern {
     pub nocase: bool,
     pub c_locale: bool,
     pub pathname: bool,
+    pub literal_leading_dot: bool,
 }
 
 /// Input: characters with a "quoted" flag. Quoted characters always match literally.
@@ -34,11 +35,12 @@ pub fn compile(chars: &[(char, bool)]) -> Pattern {
 pub fn compile_ext(chars: &[(char, bool)], extglob: bool) -> Pattern {
     let (toks, _) = compile_toks(chars, 0, 0, extglob)
         .unwrap_or_else(|| (vec![P::Class(false, vec![])], 0));
-    Pattern { toks, nocase: false, c_locale: false, pathname: false }
+    Pattern { toks, nocase: false, c_locale: false, pathname: false, literal_leading_dot: false }
 }
 
-/// Find the `)` closing an extglob group that opens at `open` (the `(`), or None.
-fn ext_close(chars: &[(char, bool)], open: usize) -> Option<usize> {
+/// Return the closing parenthesis and whether every bracket class was closed.
+fn ext_close(chars: &[(char, bool)], open: usize) -> Option<(usize, bool)> {
+    let mut valid = true;
     let mut depth = 0;
     let mut i = open;
     while i < chars.len() {
@@ -51,12 +53,13 @@ fn ext_close(chars: &[(char, bool)], open: usize) -> Option<usize> {
                         i = next;
                         continue;
                     }
+                    valid = false;
                 }
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(i);
+                        return Some((i, valid));
                     }
                 }
                 _ => {}
@@ -79,7 +82,13 @@ fn compile_toks(chars: &[(char, bool)], start: usize, depth: usize, extglob: boo
             return Some((toks, i));
         }
         if extglob && !q && matches!(c, '?' | '*' | '+' | '@' | '!') && i + 1 < chars.len() && chars[i + 1] == ('(', false) {
-            if let Some(close) = ext_close(chars, i + 1) {
+            if let Some((close, valid)) = ext_close(chars, i + 1) {
+                if !valid {
+                    // The leading * or ? belongs to the malformed group too.
+                    toks.extend(chars[i..=close].iter().map(|&(ch, _)| P::Lit(ch)));
+                    i = close + 1;
+                    continue;
+                }
                 let mut alts = vec![];
                 let mut j = i + 2;
                 loop {
@@ -190,9 +199,11 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
             ch = chars[i].0;
         }
         if i + 2 < chars.len() && chars[i + 1].0 == '-' && !chars[i + 1].1 && !(chars[i + 2].0 == ']' && !chars[i + 2].1) {
-            let hi = chars[i + 2].0;
+            i += 2;
+            if chars[i] == ('\\', false) { i += 1; }
+            let hi = chars.get(i)?.0;
             items.push(ClassItem::Range(ch, hi));
-            i += 3;
+            i += 1;
             continue;
         }
         items.push(ClassItem::Ch(ch));
@@ -278,18 +289,21 @@ impl Pattern {
             .collect()
     }
 
-    /// Nullable extglobs may consume nothing before a literal leading dot.
-    /// Ordinary glob stars still cannot expose a dot in this position.
+    /// Only optional/repeating groups can be skipped before a literal dot.
+    /// An empty alternative in @(...) does not expose the following dot.
     pub fn explicit_dot(&self) -> bool {
-        for tok in &self.toks {
-            match tok {
-                P::Lit('.') => return true,
-                P::Ext('?' | '*', _) => continue,
-                P::Ext(..) if Matcher::run(self, std::slice::from_ref(tok), &[]) => continue,
-                _ => return false,
+        fn leading_dot(tokens: &[P]) -> bool {
+            for tok in tokens {
+                match tok {
+                    P::Lit('.') => return true,
+                    P::Ext('?' | '*' | '+' | '@', alts) if alts.iter().any(|alt| leading_dot(alt)) => return true,
+                    P::Ext('?' | '*', _) => continue,
+                    _ => return false,
+                }
             }
+            false
         }
-        false
+        leading_dot(&self.toks)
     }
 
     pub fn matches(&self, s: &str) -> bool {
@@ -303,19 +317,64 @@ impl Pattern {
     // C locale wildcards consume bytes. Keep multibyte literals intact by
     // expanding their UTF-8 bytes on the pattern side as well.
     pub fn matches_bytes(&self, s: &str) -> bool {
-        let raw = crate::shell::decode_raw_bytes(s);
-        let mut pat = self.clone();
-        pat.c_locale = true;
-        if self.toks.iter().any(|p| matches!(p, P::Lit(c) if !c.is_ascii())) {
-            pat.toks.clear();
-            for tok in &self.toks {
-                if let P::Lit(c) = tok {
-                    pat.toks.extend(c.encode_utf8(&mut [0; 4]).bytes().map(|b| P::Lit(b as char)));
-                } else {
-                    pat.toks.push(tok.clone());
+        fn byte_class(items: &[ClassItem]) -> Vec<ClassItem> {
+            // Decode runs together so an escaped literal private-use character
+            // stays intact even when one half is a range endpoint. In the C
+            // locale only the two bytes adjacent to '-' form the range.
+            let mut out = Vec::with_capacity(items.len());
+            let mut run = String::new();
+            let mut lower = None;
+            let flush = |run: &mut String, lower: &mut Option<char>, out: &mut Vec<ClassItem>| {
+                let bytes = crate::shell::decode_raw_bytes(run);
+                let mut chars = bytes.iter().map(|&b| b as char);
+                if let Some(lo) = lower.take() {
+                    out.push(ClassItem::Range(lo, chars.next().unwrap()));
+                }
+                out.extend(chars.map(ClassItem::Ch));
+                run.clear();
+            };
+            for item in items {
+                match item {
+                    ClassItem::Ch(c) => run.push(*c),
+                    ClassItem::Range(lo, hi) => {
+                        run.push(*lo);
+                        flush(&mut run, &mut lower, &mut out);
+                        let Some(ClassItem::Ch(c)) = out.pop() else { unreachable!() };
+                        lower = Some(c);
+                        run.push(*hi);
+                    }
+                    ClassItem::Named(_) => {
+                        flush(&mut run, &mut lower, &mut out);
+                        out.push(item.clone());
+                    }
                 }
             }
+            flush(&mut run, &mut lower, &mut out);
+            out
         }
+
+        fn byte_tokens(tokens: &[P]) -> Vec<P> {
+            let mut out = Vec::with_capacity(tokens.len());
+            let mut iter = tokens.iter().peekable();
+            while let Some(tok) = iter.next() {
+                match tok {
+                    P::Lit(c) if !c.is_ascii() => {
+                        let mut text = c.to_string();
+                        while let Some(P::Lit(next)) = iter.peek() {
+                            text.push(*next);
+                            iter.next();
+                        }
+                        out.extend(crate::shell::decode_raw_bytes(&text).iter().map(|&b| P::Lit(b as char)));
+                    }
+                    P::Ext(kind, alts) => out.push(P::Ext(*kind, alts.iter().map(|a| byte_tokens(a)).collect())),
+                    P::Class(neg, items) => out.push(P::Class(*neg, byte_class(items))),
+                    _ => out.push(tok.clone()),
+                }
+            }
+            out
+        }
+        let raw = crate::shell::decode_raw_bytes(s);
+        let pat = Pattern { toks: byte_tokens(&self.toks), c_locale: true, ..*self };
         if pat.has_ext() {
             pat.match_chars(&raw.iter().map(|&b| b as char).collect::<Vec<_>>())
         } else {
@@ -422,9 +481,7 @@ impl Pattern {
         while si < s.len() {
             if pi < p.len() {
                 let ok = match &p[pi] {
-                    P::Lit(c) => {
-                        *c == s[si] || (self.nocase && c.to_lowercase().eq(s[si].to_lowercase()))
-                    }
+                    t @ P::Lit(_) => one(t, s[si], self.nocase, self.c_locale),
                     P::Any => !self.pathname || s[si] != '/',
                     P::Class(neg, items) => (!self.pathname || s[si] != '/') && class_match(*neg, items, s[si], self.nocase, self.c_locale),
                     P::Ext(..) => false,
@@ -550,7 +607,11 @@ impl Pattern {
 
 fn one(t: &P, c: char, nocase: bool, c_locale: bool) -> bool {
     match t {
-        P::Lit(x) => *x == c || (nocase && x.to_lowercase().eq(c.to_lowercase())),
+        P::Lit(x) => *x == c || (nocase && if c_locale {
+            x.eq_ignore_ascii_case(&c)
+        } else {
+            x.to_lowercase().eq(c.to_lowercase())
+        }),
         P::Any => true,
         P::Class(neg, items) => class_match(*neg, items, c, nocase, c_locale),
         _ => false,
@@ -567,6 +628,8 @@ enum Step {
 
 struct Matcher<'a> {
     pat: &'a Pattern,
+    // Alternatives receive subslices. Only protect the first dot of the original name.
+    leading_dot: Option<*const char>,
     // Alternatives can see prefixes with the same start but different ends.
     failed: rustc_hash::FxHashSet<(usize, usize, usize, usize)>,
     steps: usize,
@@ -574,7 +637,8 @@ struct Matcher<'a> {
 
 impl Matcher<'_> {
     fn run(pat: &Pattern, p: &[P], s: &[char]) -> bool {
-        let mut m = Matcher { pat, failed: Default::default(), steps: 16_000_000 };
+        let leading_dot = (pat.literal_leading_dot && s.first() == Some(&'.')).then_some(s.as_ptr());
+        let mut m = Matcher { pat, leading_dot, failed: Default::default(), steps: 16_000_000 };
         m.rmatch(p, s, 0).unwrap_or(false)
     }
 
@@ -590,6 +654,7 @@ impl Matcher<'_> {
     fn rmatch(&mut self, p: &[P], s: &[char], depth: usize) -> Option<bool> {
         const MAX_STATES: usize = 512 * 1024;
         if depth > MAX_EXTGLOB_DEPTH { return None; }
+        let at_dot = !s.is_empty() && self.leading_dot == Some(s.as_ptr());
         let key = |i: usize, j: usize| {
             (p[i..].as_ptr() as usize, p.len() - i, s[j..].as_ptr() as usize, s.len() - j)
         };
@@ -618,6 +683,9 @@ impl Matcher<'_> {
                 }
                 Step::Visit(i, j) => (i, j),
             };
+            if at_dot && j == 0 && matches!(p.get(i), Some(P::Any | P::Class(..) | P::Star | P::Ext('!', _))) {
+                continue;
+            }
             while let Some(t @ (P::Lit(_) | P::Any | P::Class(..))) = p.get(i) {
                 self.steps = self.steps.checked_sub(1)?;
                 if j == s.len() || (self.pat.pathname && !matches!(t, P::Lit('/')) && s[j] == '/')
@@ -642,7 +710,11 @@ impl Matcher<'_> {
                         if !self.pat.pathname || !s[j..].contains(&'/') { return Some(true); }
                         continue;
                     }
-                    if j < s.len() && !(self.pat.pathname && s[j] == '/') {
+                    // Bash retries a following negation only at characters, never
+                    // by walking the star off the end of a non-empty remainder.
+                    let before_neg = matches!(p[i + 1], P::Ext('!', _));
+                    if before_neg && j == s.len() { return Some(true); }
+                    if j < s.len() && !(self.pat.pathname && s[j] == '/') && !(before_neg && j + 1 == s.len()) {
                         stack.push(Step::Visit(i, j + 1));
                     }
                     next = Some(Step::Visit(i + 1, j));

@@ -1,6 +1,7 @@
 //! Lean, zero-extra-dep system & time applets: `date`, `sleep`, `env`, `printenv`, `uname`, `whoami`.
 //! Replaces `uu_date` (which pulled in `jiff` + `jiff-tzdb` + 19 `icu_*` crates + `parse_datetime`),
 //! `uu_sleep`, `uu_env`, `uu_printenv`, `uu_uname`, `uu_whoami`.
+use crate::applets::small::write_text;
 use crate::path;
 use crate::shell::Io;
 use std::path::PathBuf;
@@ -74,6 +75,8 @@ fn last_weekday_of_month(y: i64, m: u32, wd_sun0: u32) -> i64 {
 #[derive(Clone, Copy)]
 enum DstRule {
     None,
+    Egypt,
+    Israel,
     Us, // 02:00 local time; dates changed in 2007
     Eu, // last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC
     Au, // 1st Sun Oct 02:00 local std -> 1st Sun Apr 03:00 local dst
@@ -96,6 +99,16 @@ fn is_dst_at(unix_secs: i64, std_off: i64, rule: DstRule) -> bool {
     match rule {
         DstRule::None => false,
         DstRule::Us => us_dst_at(unix_secs, y, std_off, std_off + 3600),
+        DstRule::Egypt | DstRule::Israel => {
+            let (start_day, end_day, hour) = match rule {
+                // Egypt resumed daylight saving in 2023, ending at Thursday 24:00.
+                DstRule::Egypt if y < 2023 => return false,
+                DstRule::Egypt => (last_weekday_of_month(y, 4, 5), last_weekday_of_month(y, 10, 4) + 1, 0),
+                _ => (last_weekday_of_month(y, 3, 0) - 2, last_weekday_of_month(y, 10, 0), 2),
+            };
+            let local = i128::from(unix_secs) + i128::from(std_off) - hour * 3600;
+            local >= i128::from(start_day) * 86400 && local + 3600 < i128::from(end_day) * 86400
+        }
         DstRule::Eu => {
             let start = i128::from(last_weekday_of_month(y, 3, 0)) * 86400 + 3600;
             let end = i128::from(last_weekday_of_month(y, 10, 0)) * 86400 + 3600;
@@ -148,9 +161,19 @@ fn lookup_zoneinfo(name: &str, unix_secs: i64) -> Option<(i64, String)> {
         let idx_off = t_off + timecnt * ts_size;
         let type_off = idx_off + timecnt;
         let abbr_off = type_off + typecnt * 6;
-        let _end = abbr_off + charcnt + leapcnt * (ts_size + 4) + ttisstdcnt + ttisutcnt;
+        let end = abbr_off + charcnt + leapcnt * (ts_size + 4) + ttisstdcnt + ttisutcnt;
         if abbr_off + charcnt > bytes.len() {
             return None;
+        }
+        // A v2+ file can end its explicit transition table with a recurring rule.
+        if v2 && (timecnt == 0 || unix_secs >= rd_i64(idx_off - 8)?) {
+            if let Some(zone) = bytes.get(end..)
+                .and_then(|b| b.strip_prefix(b"\n")?.strip_suffix(b"\n"))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|tz| parse_posix_tz(tz, unix_secs))
+            {
+                return Some(zone);
+            }
         }
         let mut chosen = 0usize;
         if timecnt > 0 {
@@ -234,7 +257,8 @@ fn lookup_iana_builtin(name: &str, unix_secs: i64) -> Option<(i64, String)> {
         (&["Europe/Moscow", "W-SU", "MSK"], 180, "MSK", "MSK", DstRule::None),
         (&["Asia/Riyadh", "Asia/Baghdad", "Asia/Qatar", "Asia/Kuwait", "Europe/Istanbul", "Turkey", "Africa/Nairobi"], 180, "+03", "+03", DstRule::None),
         (&["Africa/Johannesburg", "SAST"], 120, "SAST", "SAST", DstRule::None),
-        (&["Africa/Cairo", "Asia/Jerusalem", "Asia/Tel_Aviv"], 120, "EET", "EET", DstRule::None),
+        (&["Africa/Cairo"], 120, "EET", "EEST", DstRule::Egypt),
+        (&["Asia/Jerusalem", "Asia/Tel_Aviv"], 120, "IST", "IDT", DstRule::Israel),
         (&["Africa/Lagos", "WAT"], 60, "WAT", "WAT", DstRule::None),
         (&["America/New_York", "US/Eastern", "America/Toronto", "America/Detroit", "America/Indiana/Indianapolis"], -300, "EST", "EDT", DstRule::Us),
         (&["America/Chicago", "US/Central", "America/Winnipeg"], -360, "CST", "CDT", DstRule::Us),
@@ -583,18 +607,19 @@ fn parse_iso_date_tok(tok: &str) -> Option<(i64, u32, u32)> {
         }
         return None;
     }
-    // MM/DD/YYYY (slash-separated US form)
+    // MM/DD/YYYY or MM/DD/YY (slash-separated US form)
     if tok.contains('/') && !tok.contains('-') {
         let sp: Vec<&str> = tok.split('/').collect();
         if sp.len() == 3
             && sp[0].len() <= 2
             && sp[1].len() <= 2
-            && sp[2].len() == 4
+            && matches!(sp[2].len(), 2 | 4)
             && sp.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         {
             let m = sp[0].parse::<u32>().ok()?;
             let d = sp[1].parse::<u32>().ok()?;
-            let y = sp[2].parse::<i64>().ok()?;
+            let mut y = sp[2].parse::<i64>().ok()?;
+            if sp[2].len() == 2 { y += if y < 69 { 2000 } else { 1900 }; }
             if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
                 return Some((y, m, d));
             }
@@ -819,6 +844,13 @@ fn parse_time_toks(toks: &[String], idx: usize) -> Option<(i64, i64, i64, u32, O
             return Some((adjust_12h(h, is_pm)?, 0, 0, 0, None, 2));
         }
     }
+    // A bare hour is a time unless it quantifies a relative unit.
+    if tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_digit())
+        && !toks.get(idx + 1).is_some_and(|t| is_rel_unit(t))
+    {
+        let h = tok.parse::<i64>().ok()?;
+        return (h < 24).then_some((h, 0, 0, 0, None, 1));
+    }
     // Case 3: standard 24-hour `HH:MM[:SS][.frac][Z|±HH[:]MM]`
     parse_time_tok(tok).map(|(h, m, s, ns, eo)| (h, m, s, ns, eo, 1))
 }
@@ -981,6 +1013,23 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
     } else {
         (s, tz_fixed, tz_env, utc)
     };
+    // Treat balanced (possibly nested) mail date comments as whitespace.
+    let mut uncommented = String::new();
+    let s = if s.contains('(') {
+        let mut depth = 0usize;
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '(' => { depth += 1; if depth == 1 { uncommented.push(' '); } }
+                ')' => depth = depth.checked_sub(1).ok_or_else(bad_date)?,
+                '\\' if depth > 0 => { chars.next(); }
+                _ if depth == 0 => uncommented.push(ch),
+                _ => {}
+            }
+        }
+        if depth != 0 { return Err(bad_date()); }
+        uncommented.trim()
+    } else { s };
     let resolve_off = |t: i64| -> i64 {
         match tz_fixed {
             Some(off) => off,
@@ -1170,7 +1219,19 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             continue;
         }
         // `next|last|this <unit|weekday>`
-        let ordinal = ["first", "second", "third", "fourth", "fifth"].iter().position(|&s| s == low);
+        // "second" is a unit, including before a weekday.
+        if is_rel_unit(&low) {
+            let ago = toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("ago"));
+            if !apply_unit(if ago { -1 } else { 1 }, &low, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
+                return Err(bad_date());
+            }
+            idx += 1 + usize::from(ago);
+            continue;
+        }
+        let ordinal = match low.as_str() {
+            "first" => Some(1), "third" => Some(3), "fourth" => Some(4), "fifth" => Some(5),
+            _ => None,
+        };
         if (ordinal.is_some() || matches!(low.as_str(), "next" | "last" | "this")) && idx + 1 < toks.len() {
             let dir = match low.as_str() {
                 "next" => 1i64,
@@ -1179,7 +1240,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             };
             let nxt = toks[idx + 1].to_ascii_lowercase();
             if let Some(wd) = parse_weekday_name(&nxt) {
-                target_wd = Some((ordinal.map_or(dir as i32, |n| n as i32 + 2), wd));
+                target_wd = Some((ordinal.map_or(dir as i32, |n| n + 1), wd));
                 if !has_base_time && !has_base_date {
                     h = 0; min = 0; sec = 0; ns = 0;
                 }
@@ -1215,12 +1276,19 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let sign = if ago { -sign } else { sign };
             consumed += usize::from(ago);
             let token = &toks[num_idx];
-            // A valid positive zone after a clock leaves one relative unit.
-            // Negative quantities are relative with either spacing, as are
-            // positive quantities outside the zone range (e.g. + 24 hours).
-            let zone = if low == "+" {
-                parse_tz_offset_tok(&format!("+{}", token))
-            } else if token.starts_with('+') {
+            // After a clock, a signed zone leaves a relative unit of one.
+            // Preserve the established relative interpretation of negative
+            // sub-hour units and the singular "-1 hour" (with either spacing).
+            let relative = low.starts_with('-') && match unit.to_ascii_lowercase().as_str() {
+                "min" | "mins" | "minute" | "minutes" | "sec" | "secs" | "second" | "seconds" => true,
+                "hour" => token.trim_start_matches('-') == "1",
+                _ => false,
+            };
+            let zone = if relative {
+                None
+            } else if matches!(low.as_str(), "+" | "-") {
+                parse_tz_offset_tok(&format!("{low}{token}"))
+            } else if token.starts_with(['+', '-']) {
                 parse_tz_offset_tok(token)
             } else {
                 None
@@ -1400,10 +1468,18 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             'n' => out.push('\n'),
             't' => out.push('\t'),
             'Y' => push_date_num(&mut out, y, 4, explicit_width, pad, '0'),
-            'y' => push_date_num(&mut out, y.rem_euclid(100), 2, explicit_width, pad, '0'),
+            'y' => push_date_num(&mut out, (y.unsigned_abs() % 100) as i64, 2, explicit_width, pad, '0'),
             'G' => push_date_num(&mut out, iso_y, 4, explicit_width, pad, '0'),
-            'g' => push_date_num(&mut out, iso_y.rem_euclid(100), 2, explicit_width, pad, '0'),
-            'C' => push_date_num(&mut out, y.div_euclid(100), 2, explicit_width, pad, '0'),
+            'g' => push_date_num(&mut out, (iso_y.unsigned_abs() % 100) as i64, 2, explicit_width, pad, '0'),
+            'C' if (-99..0).contains(&y) => {
+                // Integer division loses the sign of century zero.
+                let n = explicit_width.unwrap_or(2).saturating_sub(2);
+                if pad == Some('_') { out.push_str(&" ".repeat(n)); }
+                out.push('-');
+                if !matches!(pad, Some('-' | '_')) { out.push_str(&"0".repeat(n)); }
+                out.push('0');
+            }
+            'C' => push_date_num(&mut out, y / 100, 2, explicit_width, pad, '0'),
             'm' => push_date_num(&mut out, m as i64, 2, explicit_width, pad, '0'),
             'd' => push_date_num(&mut out, d as i64, 2, explicit_width, pad, '0'),
             'e' => push_date_num(&mut out, d as i64, 2, explicit_width, pad, ' '),
@@ -1445,49 +1521,42 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             'F' => { use std::fmt::Write; let _ = write!(out, "{:04}-{:02}-{:02}", y, m, d); }
             'T' => { use std::fmt::Write; let _ = write!(out, "{:02}:{:02}:{:02}", hour, min, sec); }
             'R' => { use std::fmt::Write; let _ = write!(out, "{:02}:{:02}", hour, min); }
-            'D' => { use std::fmt::Write; let _ = write!(out, "{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)); }
+            'D' => { use std::fmt::Write; let _ = write!(out, "{:02}/{:02}/{:02}", m, d, y.unsigned_abs() % 100); }
             'r' => {
                 use std::fmt::Write;
                 let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
                 let _ = write!(out, "{:02}:{:02}:{:02} {}", h12, min, sec, if hour < 12 { "AM" } else { "PM" });
             }
-            ':' => {
-                use std::fmt::Write;
-                let mut colons = 1usize;
-                while i + colons < cs.len() && cs[i + colons] == ':' && colons < 3 {
-                    colons += 1;
-                }
-                if i + colons < cs.len() && cs[i + colons] == 'z' {
-                    let sign = if off >= 0 { '+' } else { '-' };
-                    let a = off.unsigned_abs();
-                    let hh = a / 3600;
-                    let mm = (a % 3600) / 60;
-                    let ss = a % 60;
-                    match colons {
-                        1 => { let _ = write!(out, "{}{:02}:{:02}", sign, hh, mm); }
-                        2 => { let _ = write!(out, "{}{:02}:{:02}:{:02}", sign, hh, mm, ss); }
-                        _ => {
-                            if ss != 0 {
-                                let _ = write!(out, "{}{:02}:{:02}:{:02}", sign, hh, mm, ss);
-                            } else if mm != 0 {
-                                let _ = write!(out, "{}{:02}:{:02}", sign, hh, mm);
-                            } else {
-                                let _ = write!(out, "{}{:02}", sign, hh);
-                            }
-                        }
-                    }
-                    i += colons;
+            ':' | 'z' => {
+                let colons = cs[i..].iter().take(3).take_while(|&&c| c == ':').count();
+                if cs.get(i + colons) != Some(&'z') {
+                    out.extend(&cs[spec_start..=i]);
                 } else {
-                    for &ch in &cs[spec_start..=i] {
-                        out.push(ch);
-                    }
+                    i += colons;
+                    let a = off.unsigned_abs();
+                    let (hh, mm, ss) = (a / 3600, a / 60 % 60, a % 60);
+                    let digits = match colons {
+                        0 => (hh * 100 + mm).to_string(),
+                        1 => format!("{hh}:{mm:02}"),
+                        2 => format!("{hh}:{mm:02}:{ss:02}"),
+                        _ if ss != 0 => format!("{hh}:{mm:02}:{ss:02}"),
+                        _ if mm != 0 => format!("{hh}:{mm:02}"),
+                        _ => hh.to_string(),
+                    };
+                    let default_width = match colons {
+                        0 => 5,
+                        1 => 6,
+                        2 => 9,
+                        _ if ss != 0 => 9,
+                        _ if mm != 0 => 6,
+                        _ => 3,
+                    };
+                    let n = explicit_width.unwrap_or(default_width).saturating_sub(1 + digits.len());
+                    if pad == Some('_') { out.push_str(&" ".repeat(n)); }
+                    out.push(if off < 0 { '-' } else { '+' });
+                    if !matches!(pad, Some('-' | '_')) { out.push_str(&"0".repeat(n)); }
+                    out.push_str(&digits);
                 }
-            }
-            'z' => {
-                use std::fmt::Write;
-                let sign = if off >= 0 { '+' } else { '-' };
-                let a = off.unsigned_abs();
-                let _ = write!(out, "{}{:02}{:02}", sign, a / 3600, (a % 3600) / 60);
             }
             'Z' => out.push_str(tz_name),
             'c' => {
@@ -1498,7 +1567,7 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
                     DAYS_SHORT[wday as usize], MON_SHORT[(m - 1) as usize], d, hour, min, sec, y
                 );
             }
-            'x' => { use std::fmt::Write; let _ = write!(out, "{:02}/{:02}/{:02}", m, d, y.rem_euclid(100)); }
+            'x' => { use std::fmt::Write; let _ = write!(out, "{:02}/{:02}/{:02}", m, d, y.unsigned_abs() % 100); }
             'X' => { use std::fmt::Write; let _ = write!(out, "{:02}:{:02}:{:02}", hour, min, sec); }
             'U' => {
                 let wk = (doy - 1 + 7 - wday) / 7;
@@ -1784,7 +1853,10 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                 }
             }
         };
-        let Some(out_f) = io.fds[1].as_deref() else { return 1 };
+        let Some(out_f) = io.fds[1].as_deref() else {
+            io.err("date: write error: Bad file descriptor\n");
+            return 1;
+        };
         let mut rd = std::io::BufReader::new(in_f);
         let mut out = std::io::BufWriter::new(out_f);
         let mut line = Vec::new();
@@ -1808,7 +1880,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
                             let mut s = format_date(format_str, secs, nanos, off, &tz_name);
                             s.push('\n');
                             if let Err(e) = out.write_all(s.as_bytes()) {
-                                return if e.kind() == std::io::ErrorKind::BrokenPipe { 141 } else { 1 };
+                                return super::output_error(io, "date", &e, 1);
                             }
                         }
                         Err(e) => {
@@ -1827,8 +1899,7 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
         }
         return match out.flush() {
             Ok(()) => st,
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
-            Err(_) => 1,
+            Err(e) => super::output_error(io, "date", &e, 1),
         };
     }
     let (secs, nanos) = if let Some(ref rf) = rfile {
@@ -1867,12 +1938,12 @@ pub fn date(args: &[String], io: &Io, cwd: &std::path::Path, tz_env: Option<&str
 
     let mut s = format_date(format_str, secs, nanos, off, &tz_name);
     s.push('\n');
-    if io.out(&s) { 0 } else { 141 }
+    write_text(io, "date", &s, 0, 1)
 }
 
 // ========================================================================= sleep
 
-fn parse_sleep_arg(a: &str) -> Option<f64> {
+pub(crate) fn parse_sleep_arg(a: &str) -> Option<f64> {
     let t = a.trim_start_matches(|c: char| c.is_ascii_whitespace());
     if t.is_empty() {
         return None;
@@ -1998,7 +2069,7 @@ fn printenv_common(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 
             out.push_str(&v);
             out.push_str(sep);
         }
-        return if io.out(&out) { 0 } else { 141 };
+        return write_text(io, "printenv", &out, 0, 2);
     }
     let mut st = 0;
     let mut out = String::new();
@@ -2011,27 +2082,212 @@ fn printenv_common(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 
             st = 1;
         }
     }
-    if !out.is_empty() && !io.out(&out) {
-        return 141;
-    }
-    st
+    write_text(io, "printenv", &out, st, 2)
 }
 
 pub fn printenv_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> i32 {
     printenv_common(args, io, env)
 }
 
+// Shell exports already use the raw-byte tunnel. Standalone multicall
+// applets receive native OS strings and must encode both halves exactly once.
+fn process_env() -> Vec<(String, String)> {
+    let encoded = crate::shell::INHERITED_ENCODED.load(std::sync::atomic::Ordering::Relaxed);
+    std::env::vars_os().map(|(k, v)| (
+        crate::shell::encode_os_str(&k, encoded),
+        crate::shell::encode_os_str(&v, encoded),
+    )).collect()
+}
+
 pub fn printenv_main(args: &[String], io: &Io) -> i32 {
-    printenv_common(args, io, std::env::vars().collect())
+    printenv_common(args, io, process_env())
+}
+
+#[derive(Default, Clone, Copy)]
+struct EnvSignal {
+    ignore: Option<bool>,
+    block: Option<bool>,
 }
 
 struct EnvSpec {
+    signals: [EnvSignal; 65],
+    list_signals: bool,
+    debug: bool,
     ignore: bool,
     nul: bool,
     chdir: Option<String>,
     unsets: Vec<String>,
     sets: Vec<(String, String)>,
     cmd_args: Vec<String>,
+}
+
+fn env_rtmin() -> i32 {
+    // musl reserves one more internal signal than glibc.
+    #[cfg(target_os = "linux")]
+    { libc::SIGRTMIN() }
+    #[cfg(not(target_os = "linux"))]
+    { 34 }
+}
+
+fn env_signal_name(sig: i32) -> String {
+    let min = env_rtmin();
+    if let Some(name) = crate::jobs::sig_name(sig) { return name.to_string(); }
+    if sig == min { return "RTMIN".into(); }
+    if sig == 64 { return "RTMAX".into(); }
+    if sig - min <= 64 - sig { format!("RTMIN+{}", sig - min) }
+    else { format!("RTMAX-{}", 64 - sig) }
+}
+
+fn env_signal_num(name: &str) -> Option<i32> {
+    let upper = name.to_ascii_uppercase();
+    let s = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let min = env_rtmin();
+    let sig = match s {
+        "RTMIN" => min,
+        "RTMAX" => 64,
+        "IOT" => 6,
+        "POLL" => 29,
+        _ if s.starts_with("RTMIN+") => min + i32::from(s[6..].parse::<u8>().ok()?),
+        _ if s.starts_with("RTMAX-") => {
+            let sig = 64 - i32::from(s[6..].parse::<u8>().ok()?);
+            if sig < min { return None; }
+            sig
+        }
+        _ => crate::jobs::sig_num(name)?,
+    };
+    ((1..=31).contains(&sig) || (min..=64).contains(&sig)).then_some(sig)
+}
+
+impl EnvSpec {
+    fn set_signals(&mut self, opt: &str, names: Option<&str>, io: &Io) -> Result<(), i32> {
+        let mut set = |sig: i32| {
+            if matches!(sig, 9 | 19) {
+                if names.is_some() && opt != "--block-signal" {
+                    io.errf(format_args!("env: failed to set signal action for signal {sig}: Invalid argument\n"));
+                    return Err(125);
+                }
+                return Ok(());
+            }
+            let action = &mut self.signals[sig as usize];
+            match opt {
+                "--ignore-signal" => action.ignore = Some(true),
+                "--block-signal" => action.block = Some(true),
+                _ => { action.ignore = Some(false); action.block = Some(false); }
+            }
+            Ok(())
+        };
+        if let Some(names) = names {
+            for name in names.split(',').filter(|s| !s.is_empty()) {
+                let Some(sig) = env_signal_num(name) else {
+                    io.errf(format_args!("env: '{name}': invalid signal\n"));
+                    return Err(125);
+                };
+                set(sig)?;
+            }
+        } else {
+            for sig in (1..=31).chain(env_rtmin()..=64) { set(sig)?; }
+        }
+        Ok(())
+    }
+
+    fn report(&self, io: &Io) {
+        if self.debug {
+            if self.ignore { io.err("cleaning environ\n"); }
+            for k in &self.unsets { io.errf(format_args!("unset:    {k}\n")); }
+            for (k, v) in &self.sets { io.errf(format_args!("setenv:   {k}={v}\n")); }
+            for (sig, action) in self.signals.iter().enumerate() {
+                if let Some(ignore) = action.ignore {
+                    let state = if ignore { "IGNORE" } else { "DEFAULT" };
+                    io.errf(format_args!("Reset signal {} ({sig}) to {state}\n", env_signal_name(sig as i32)));
+                }
+            }
+            for (sig, action) in self.signals.iter().enumerate() {
+                if let Some(block) = action.block {
+                    let state = if block { "BLOCK" } else { "UNBLOCK" };
+                    io.errf(format_args!("signal {} ({sig}) mask set to {state}\n", env_signal_name(sig as i32)));
+                }
+            }
+        }
+        // Without a command, only debug traces of explicitly requested changes apply.
+        if self.list_signals && (self.debug || !self.cmd_args.is_empty()) {
+            #[cfg(unix)]
+            let mask = unsafe {
+                let mut mask = std::mem::zeroed();
+                libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+                mask
+            };
+            for sig in (1..=31).chain(env_rtmin()..=64) {
+                let action = self.signals[sig as usize];
+                if self.cmd_args.is_empty() && action.block.is_none() && action.ignore.is_none() {
+                    continue;
+                }
+                #[cfg(unix)]
+                let (blocked, ignored) = unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    let ignored = if sig == libc::SIGPIPE {
+                        crate::proc::was_inherited_ignored(sig)
+                    } else {
+                        libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+                    };
+                    (libc::sigismember(&mask, sig) == 1, ignored)
+                };
+                #[cfg(not(unix))]
+                let (blocked, ignored) = (false, false);
+                let state = match (action.block.unwrap_or(blocked), action.ignore.unwrap_or(ignored)) {
+                    (true, true) => "BLOCK,IGNORE",
+                    (true, false) => "BLOCK",
+                    (false, true) => "IGNORE",
+                    _ => continue,
+                };
+                io.errf(format_args!("{:<10} ({sig:2}): {state}\n", env_signal_name(sig)));
+            }
+        }
+        if self.debug {
+            if let Some(dir) = &self.chdir { io.errf(format_args!("chdir:    '{dir}'\n")); }
+            if let Some(cmd) = self.cmd_args.first() {
+                io.errf(format_args!("executing: {cmd}\n"));
+                for (i, arg) in self.cmd_args.iter().enumerate() {
+                    io.errf(format_args!("   arg[{i}]= '{arg}'\n"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn env_child_signals(cmd: &mut std::process::Command, signals: [EnvSignal; 65]) {
+    use std::os::unix::process::CommandExt;
+    if signals.iter().all(|s| s.ignore.is_none() && s.block.is_none()) { return; }
+    // Only the child may change dispositions. Do not allocate or acquire
+    // locks after fork. Set dispositions before unblocking pending signals.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut block = std::mem::zeroed();
+            let mut unblock = std::mem::zeroed();
+            libc::sigemptyset(&mut block);
+            libc::sigemptyset(&mut unblock);
+            for (sig, action) in signals.iter().enumerate() {
+                let sig = sig as i32;
+                if let Some(ignore) = action.ignore {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(b) = action.block {
+                    libc::sigaddset(if b { &mut block } else { &mut unblock }, sig);
+                }
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &block, std::ptr::null_mut()) != 0
+                || libc::sigprocmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Split a GNU `env -S` / `--split-string` argument into separate arguments.
@@ -2152,6 +2408,7 @@ fn split_env_string(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<
 
 fn parse_env_args(args: &[String], io: &Io, lookup: &dyn Fn(&str) -> Option<String>) -> Result<EnvSpec, i32> {
     let mut spec = EnvSpec {
+        signals: [EnvSignal::default(); 65], debug: false, list_signals: false,
         ignore: false, nul: false, chdir: None,
         unsets: Vec::new(), sets: Vec::new(), cmd_args: Vec::new(),
     };
@@ -2171,7 +2428,14 @@ fn parse_env_args(args: &[String], io: &Io, lookup: &dyn Fn(&str) -> Option<Stri
             continue;
         }
         if !opts_done && a.starts_with("--") {
-            if a == "--ignore-environment" {
+            let (opt, names) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+            if matches!(opt, "--ignore-signal" | "--default-signal" | "--block-signal") {
+                spec.set_signals(opt, names, io)?;
+            } else if a == "--list-signal-handling" {
+                spec.list_signals = true;
+            } else if a == "--debug" {
+                spec.debug = true;
+            } else if a == "--ignore-environment" {
                 spec.ignore = true;
             } else if a == "--null" {
                 spec.nul = true;
@@ -2234,6 +2498,7 @@ fn parse_env_args(args: &[String], io: &Io, lookup: &dyn Fn(&str) -> Option<Stri
             while let Some(c) = chars.next() {
                 match c {
                     'i' => spec.ignore = true,
+                    'v' => spec.debug = true,
                     '0' => spec.nul = true,
                     'u' => {
                         let rest = chars.as_str();
@@ -2347,7 +2612,7 @@ fn emit_env_list(map: Vec<(String, String)>, nul: bool, io: &Io) -> i32 {
         out.push_str(&v);
         out.push_str(sep);
     }
-    if io.out(&out) { 0 } else { 141 }
+    write_text(io, "env", &out, 0, 125)
 }
 
 pub fn env_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> Option<i32> {
@@ -2363,6 +2628,7 @@ pub fn env_inproc(args: &[String], io: &Io, env: Vec<(String, String)>) -> Optio
     if !spec.cmd_args.is_empty() {
         return None;
     }
+    spec.report(io);
     let base = if spec.ignore { Vec::new() } else { env };
     let map = build_env_list(base, &spec.unsets, spec.sets);
     Some(emit_env_list(map, spec.nul, io))
@@ -2401,12 +2667,14 @@ fn env_is_self_shell(prog: &str, env_list: &[(String, String)]) -> bool {
 }
 
 pub fn env_main(args: &[String], io: &Io) -> i32 {
-    let lookup = |k: &str| std::env::var(k).ok();
+    let env = process_env();
+    let lookup = |k: &str| env_list_get(&env, k).map(str::to_owned);
     let spec = match parse_env_args(args, io, &lookup) {
         Ok(s) => s,
         Err(c) => return c,
     };
-    let base = if spec.ignore { Vec::new() } else { std::env::vars().collect() };
+    spec.report(io);
+    let base = if spec.ignore { Vec::new() } else { env };
     let mut env_list = build_env_list(base, &spec.unsets, spec.sets);
     if spec.cmd_args.is_empty() {
         return emit_env_list(env_list, spec.nul, io);
@@ -2439,6 +2707,21 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         .unwrap_or(prog.as_str());
     let is_applet = env_allows_applet(eff_prog, &env_list);
     let is_self_shell = !is_applet && env_is_self_shell(eff_prog, &env_list);
+    let run = |cmd: &mut std::process::Command| {
+        #[cfg(unix)]
+        {
+            env_child_signals(cmd, spec.signals);
+            // env_main runs in its own applet process with inherited streams.
+            // The normal launcher restores inherited SIG_IGN for SIGPIPE in a
+            // later pre_exec hook. An explicit reset must take precedence.
+            if spec.signals[libc::SIGPIPE as usize].ignore == Some(false)
+                && crate::proc::was_inherited_ignored(libc::SIGPIPE)
+            {
+                return crate::proc::status(cmd);
+            }
+        }
+        crate::proc::status_with_io(cmd, io)
+    };
     let status = if is_applet || is_self_shell {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flash-sh"));
         let mut c = std::process::Command::new(exe);
@@ -2452,7 +2735,7 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
                 c.env("FLASH_SH_NO_HOME", "1");
             }
         }
-        crate::proc::status_with_io(c.args(rest), io)
+        run(c.args(rest))
     } else {
         // Share the shell's PATHEXT, shebang, path conversion and raw argv handling.
         // Only env_list may supply exports, especially after env -i or -u.
@@ -2480,13 +2763,13 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
         } else {
             let exe = executable.unwrap_or_else(|| PathBuf::from(path::to_native(eff_prog)));
             match sh.build_resolved(&spec.cmd_args, &env_list, Resolved::Path(exe)) {
-                Ok(mut c) => crate::proc::status_with_io(&mut c, io),
+                Ok(mut c) => run(&mut c),
                 Err((code, msg)) => { crate::applets::err_msg(io, "env", &msg); return code; }
             }
         }
     };
     match status {
-        Ok(s) => s.code().unwrap_or(1),
+        Ok(s) => crate::proc::status_code(s),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 && !crate::applets::has(eff_prog)
@@ -2507,8 +2790,8 @@ pub fn env_main(args: &[String], io: &Io) -> i32 {
             if path::IS_WIN && !env_list.iter().any(|(k, _)| k.eq_ignore_ascii_case("HOME")) {
                 fb.env("FLASH_SH_NO_HOME", "1");
             }
-            match crate::proc::status_with_io(&mut fb, io) {
-                Ok(s) => s.code().unwrap_or(1),
+            match run(&mut fb) {
+                Ok(s) => crate::proc::status_code(s),
                 Err(e2) => {
                     io.errf(format_args!("env: '{}': {}\n", prog, crate::shell::io_err_text(&e2)));
                     if e2.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
@@ -2625,7 +2908,7 @@ pub fn uname(args: &[String], io: &Io) -> i32 {
     if hw { parts.push("unknown"); }
     if o { parts.push(os); }
     let out = format!("{}\n", parts.join(" "));
-    if io.out(&out) { 0 } else { 141 }
+    write_text(io, "uname", &out, 0, 1)
 }
 
 #[cfg(windows)]
@@ -2672,7 +2955,7 @@ pub fn whoami(args: &[String], io: &Io) -> i32 {
     let u = account_name()
         .or_else(|| ["USERNAME", "USER", "LOGNAME"].iter().find_map(|k| std::env::var(k).ok()))
         .unwrap_or_else(|| "user".into());
-    if io.outf(format_args!("{}\n", u)) { 0 } else { 141 }
+    write_text(io, "whoami", &format!("{}\n", u), 0, 1)
 }
 
 #[cfg(test)]

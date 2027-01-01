@@ -46,7 +46,8 @@ fn diff_bre(pat: &str, c_locale: bool) -> Result<DiffRegex, String> {
         return super::sed::BackrefRegex::compile_ere(&ere, false, c_locale, false)
             .map(|re| DiffRegex::Backref(Box::new(re)));
     }
-    regex::bytes::RegexBuilder::new(&super::grep::ere_to_rust_locale(&ere, c_locale))
+    let pattern = super::grep::ere_to_rust_locale(&ere, c_locale);
+    regex::bytes::RegexBuilder::new(&super::grep::rewrite_raw_tunnel_in_regex(&pattern))
         .unicode(!c_locale).build().map(DiffRegex::Regular).map_err(|e| e.to_string())
 }
 
@@ -81,6 +82,9 @@ struct Formats {
     new: Option<String>,
     unchanged: Option<String>,
     changed: Option<String>,
+    old_group: Option<String>,
+    new_group: Option<String>,
+    unchanged_group: Option<String>,
 }
 
 struct Opts {
@@ -91,6 +95,9 @@ struct Opts {
     expand_tabs: bool,
     initial_tab: bool,
     color: bool,
+    palette: [String; 4],
+    suppress_blank_empty: bool,
+    ignore_filename_case: bool,
     tz: Option<String>,
     c_locale: bool,
     style: DiffStyle,
@@ -119,8 +126,23 @@ struct Opts {
     ignore_re: Vec<DiffRegex>,
 }
 
+const LONG_OPTIONS: &[&str] = &[
+    "--binary", "--brief", "--color", "--context", "--ed", "--exclude", "--exclude-from",
+    "--expand-tabs", "--from-file", "--help", "--horizon-lines", "--ifdef", "--ignore-all-space",
+    "--ignore-blank-lines", "--ignore-case", "--ignore-file-name-case", "--ignore-matching-lines",
+    "--ignore-space-change", "--ignore-tab-expansion", "--ignore-trailing-space", "--initial-tab",
+    "--label", "--left-column", "--line-format", "--minimal", "--new-file", "--no-dereference",
+    "--no-ignore-file-name-case", "--normal", "--paginate", "--palette", "--rcs", "--recursive",
+    "--report-identical-files", "--show-c-function", "--show-function-line", "--side-by-side",
+    "--speed-large-files", "--starting-file", "--strip-trailing-cr", "--suppress-blank-empty",
+    "--suppress-common-lines", "--tabsize", "--text", "--to-file", "--unidirectional-new-file",
+    "--unified", "--version", "--width", "--old-group-format", "--new-group-format",
+    "--changed-group-format", "--unchanged-group-format", "--new-line-format", "--old-line-format",
+    "--unchanged-line-format",
+];
+
 #[inline(never)]
-pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
+pub fn run(mut args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut relative_to = None;
     let mut o = Opts {
         formats: Formats::default(),
@@ -130,6 +152,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         expand_tabs: false,
         initial_tab: false,
         color: false,
+        palette: ["1".into(), "36".into(), "31".into(), "32".into()],
+        suppress_blank_empty: false,
+        ignore_filename_case: false,
         tz: std::env::var("TZ").ok(),
         c_locale,
         style: DiffStyle::Normal,
@@ -179,6 +204,9 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut files = vec![];
     let mut i = 0;
     while i < args.len() {
+        if let std::borrow::Cow::Owned(full) = crate::fast::expand_option(&args[i], LONG_OPTIONS) {
+            args[i] = full;
+        }
         let a = &args[i];
         if a == "--" {
             files.extend(args[i + 1..].iter().cloned());
@@ -186,7 +214,8 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
         }
         let (key, attached) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(key, "--from-file" | "--to-file" | "--tabsize" | "--horizon-lines" | "--ifdef"
-            | "--new-line-format" | "--old-line-format" | "--unchanged-line-format" | "--changed-group-format") {
+            | "--palette" | "--old-group-format" | "--new-group-format" | "--unchanged-group-format"
+            | "--line-format" | "--new-line-format" | "--old-line-format" | "--unchanged-line-format" | "--changed-group-format") {
             o.raw_opts.push(a.clone());
             let value = if let Some(v) = attached { v } else {
                 i += 1;
@@ -200,7 +229,16 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                         io.err("diff: conflicting --from-file and --to-file options\n");
                         return 2;
                     }
-                    relative_to = Some((key == "--from-file", value));
+                    relative_to = Some((key == "--from-file", value.to_string()));
+                }
+                "--palette" => {
+                    for entry in value.split(':') {
+                        let Some((key, sgr)) = entry.split_once('=') else { continue };
+                        let Some(i) = ["hd", "ln", "de", "ad"].iter().position(|&k| k == key) else { continue };
+                        if sgr.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                            o.palette[i] = sgr.to_string();
+                        }
+                    }
                 }
                 "--tabsize" | "--horizon-lines" => {
                     let tab = key == "--tabsize";
@@ -219,6 +257,14 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                     o.style = DiffStyle::Formatted;
                     let slot = match key {
                         "--ifdef" => &mut o.formats.ifdef,
+                        "--old-group-format" => &mut o.formats.old_group,
+                        "--new-group-format" => &mut o.formats.new_group,
+                        "--unchanged-group-format" => &mut o.formats.unchanged_group,
+                        "--line-format" => {
+                            o.formats.old = Some(value.to_string());
+                            o.formats.new = Some(value.to_string());
+                            &mut o.formats.unchanged
+                        }
                         "--new-line-format" => &mut o.formats.new,
                         "--old-line-format" => &mut o.formats.old,
                         "--unchanged-line-format" => &mut o.formats.unchanged,
@@ -227,6 +273,15 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
                     *slot = Some(value.to_string());
                 }
             }
+        } else if matches!(a.as_str(), "--ignore-file-name-case" | "--no-ignore-file-name-case"
+            | "--suppress-blank-empty" | "--binary")
+        {
+            match a.as_str() {
+                "--suppress-blank-empty" => o.suppress_blank_empty = true,
+                "--binary" => {}
+                _ => o.ignore_filename_case = a == "--ignore-file-name-case",
+            }
+            o.raw_opts.push(a.clone());
         } else if key == "--color" {
             o.color = match attached.unwrap_or("always") {
                 "always" => true,
@@ -723,7 +778,7 @@ pub fn run(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
     let mut out: Vec<u8> = Vec::new();
     let st = if let Some((from, base)) = relative_to {
         files.iter().map(|path| {
-            let (a, b) = if from { (base, path.as_str()) } else { (path.as_str(), base) };
+            let (a, b) = if from { (base.as_str(), path.as_str()) } else { (path.as_str(), base.as_str()) };
             diff_paths(a, b, &o, io, &cwd, &mut out, true)
         }).max().unwrap_or(0)
     } else {
@@ -798,6 +853,15 @@ fn diff_paths(a: &str, b: &str, o: &Opts, io: &Io, cwd: &Path, out: &mut Vec<u8>
     let (da, db) = (is_dir(a, &pa), is_dir(b, &pb));
     if da && db {
         return diff_dirs(a, b, &pa, &pb, o, io, cwd, out);
+    }
+    // Empty native paths are the same sentinel used for absent subtrees.
+    let missing = |name: &str, path: &Path| input_fd(name).is_none()
+        && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if da && o.new_file && missing(b, &pb) {
+        return diff_dirs(a, b, &pa, Path::new(""), o, io, cwd, out);
+    }
+    if db && (o.new_file || o.unidirectional) && missing(a, &pa) {
+        return diff_dirs(a, b, Path::new(""), &pb, o, io, cwd, out);
     }
     // `diff file dir` compares with dir/file
     if (da && b == "-") || (db && a == "-") {
@@ -937,7 +1001,11 @@ fn collect_dir_tasks(
     let mut read = |path: &Path, name: &str| read_dir_typed(path, o.no_dereference).map_err(|e| {
         tasks.push(DirTask::Emit(2, format!("diff: {}: {}", name, crate::shell::io_err_text(&e))));
     });
-    let (Ok(ea), Ok(eb)) = (read(pa, a), read(pb, b)) else { return };
+    let (Ok(mut ea), Ok(mut eb)) = (read(pa, a), read(pb, b)) else { return };
+    if o.ignore_filename_case {
+        ea.sort_by_cached_key(|e| e.0.to_lowercase());
+        eb.sort_by_cached_key(|e| e.0.to_lowercase());
+    }
     let mut ids = [None; 2];
     if o.recursive {
         for (i, (name, path)) in [(a, pa), (b, pb)].into_iter().enumerate() {
@@ -958,6 +1026,7 @@ fn collect_dir_tasks(
     };
     while ia < ea.len() || ib < eb.len() {
         let ord = match (ea.get(ia), eb.get(ib)) {
+            (Some(xa), Some(xb)) if o.ignore_filename_case => xa.0.to_lowercase().cmp(&xb.0.to_lowercase()),
             (Some(xa), Some(xb)) => xa.0.cmp(&xb.0),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -980,7 +1049,7 @@ fn collect_dir_tasks(
                         if o.recursive {
                             collect_dir_tasks(&sa, &sb, &sub, Path::new(""), o, false, tasks, ancestors);
                         } else {
-                            tasks.push(DirTask::Emit(1, format!("Only in {}: {}", a.trim_end_matches('/'), n)));
+                            tasks.push(DirTask::Emit(0, format!("Common subdirectories: {} and {}", sa, sb)));
                         }
                     } else {
                         tasks.push(DirTask::CompareFiles { sa, sb, pa: sub, pb: PathBuf::new(), size_a: len, size_b: Some(0) });
@@ -1005,7 +1074,7 @@ fn collect_dir_tasks(
                         if o.recursive {
                             collect_dir_tasks(&sa, &sb, Path::new(""), &sub, o, false, tasks, ancestors);
                         } else {
-                            tasks.push(DirTask::Emit(1, format!("Only in {}: {}", b.trim_end_matches('/'), n)));
+                            tasks.push(DirTask::Emit(0, format!("Common subdirectories: {} and {}", sa, sb)));
                         }
                     } else {
                         tasks.push(DirTask::CompareFiles { sa, sb, pa: PathBuf::new(), pb: sub, size_a: Some(0), size_b: len });
@@ -1016,16 +1085,16 @@ fn collect_dir_tasks(
             }
             std::cmp::Ordering::Equal => {
                 let (ref n, xa, la) = ea[ia];
-                let (_, xb, lb) = (&eb[ib].0, eb[ib].1, eb[ib].2);
+                let (ref other, xb, lb) = eb[ib];
                 ia += 1;
                 ib += 1;
                 if skip_start(n) || o.excludes.iter().any(|p| p.matches(n)) {
                     continue;
                 }
                 let sa = join_slash(a, n);
-                let sb = join_slash(b, n);
+                let sb = join_slash(b, other);
                 let sub_a = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pa, n));
-                let sub_b = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pb, n));
+                let sub_b = crate::path::win_verbatim_if_trailing(crate::path::join_raw(pb, other));
                 if let Some((rc, line)) = compare_links(&sa, &sb, &sub_a, &sub_b, o) {
                     if !line.is_empty() { tasks.push(DirTask::Emit(rc, line)); }
                 } else if xa && xb {
@@ -1282,7 +1351,9 @@ fn diff_data(
             out.push(b' ');
             out.extend_from_slice(&crate::shell::decode_raw_bytes(&quote_option(opt)));
         }
-        path_line(out, &format!(" {} {}", quote_filename(label_a), quote_filename(label_b)));
+        // Keep literal Unicode in the command line of UTF-8 unified patches.
+        let literal_pua = !o.c_locale && matches!(o.style, DiffStyle::Unified(_));
+        let _ = writeln!(out, " {} {}", quote_filename(label_a, literal_pua), quote_filename(label_b, literal_pua));
     }
     if matches!(o.style, DiffStyle::Formatted) && !o.brief {
         formatted(&script, &ignored, &la, &lb, o, out);
@@ -1434,7 +1505,7 @@ fn quote_option(s: &str) -> String {
     }
 }
 
-fn quote_filename(s: &str) -> String {
+fn quote_filename(s: &str, literal_pua: bool) -> String {
     if !s.bytes().any(|b| b <= b' ' || matches!(b, b'"' | b'\\' | 127)) && !crate::shell::has_raw_tunnel(s) {
         return s.to_string();
     }
@@ -1447,6 +1518,11 @@ fn quote_filename(s: &str) -> String {
                 '\t' => quoted.push_str("\\t"),
                 '\\' | '"' => { quoted.push('\\'); quoted.push(ch); }
                 c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u8)),
+                '\u{10ff7f}'..='\u{10ffff}' if !literal_pua || ch >= '\u{10fffe}' => {
+                    for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                        quoted.push_str(&format!("\\{byte:03o}"));
+                    }
+                }
                 _ => quoted.push(ch),
             }
         }
@@ -1457,12 +1533,12 @@ fn quote_filename(s: &str) -> String {
 }
 
 fn write_u_header(out: &mut Vec<u8>, pfx: &[u8], label: Option<&str>, p: &str, missing: bool, cwd: &Path, o: &Opts) {
-    if o.color { out.extend_from_slice(b"\x1b[1m"); }
+    if o.color { let _ = write!(out, "\x1b[{}m", o.palette[0]); }
     out.extend_from_slice(pfx);
     if let Some(lbl) = label {
         out.extend_from_slice(&crate::shell::decode_raw_bytes(lbl));
     } else {
-        out.extend_from_slice(quote_filename(p).as_bytes());
+        out.extend_from_slice(quote_filename(p, false).as_bytes());
         let t = if missing {
             std::time::UNIX_EPOCH
         } else if input_fd(p).is_some() {
@@ -2507,8 +2583,12 @@ fn end_line(out: &mut Vec<u8>, color: bool) {
 }
 
 fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>, o: &Opts, color: u8) {
-    if o.color && color != 0 { let _ = write!(out, "\x1b[{color}m"); }
-    if o.initial_tab {
+    if o.color && color != 0 {
+        let _ = write!(out, "\x1b[{}m", o.palette[if color == 31 { 2 } else { 3 }]);
+    }
+    if o.suppress_blank_empty && l.text.is_empty() {
+        if prefix[0] != b' ' { out.push(prefix[0]); }
+    } else if o.initial_tab {
         if prefix != b" " { out.push(prefix[0]); }
         out.push(b'\t');
     } else {
@@ -2522,17 +2602,73 @@ fn push_line(out: &mut Vec<u8>, prefix: &[u8], l: &Line<'_>, o: &Opts, color: u8
 // GNU line and group formats share literal bytes, character escapes and numeric
 // fields. The caller supplies the line- or group-specific substitutions.
 fn render_format(out: &mut Vec<u8>, fmt: &str, mut field: impl FnMut(&mut Vec<u8>, u8, bool) -> Option<usize>) {
+    fn operand(raw: &[u8], i: &mut usize, out: &mut Vec<u8>,
+               field: &mut impl FnMut(&mut Vec<u8>, u8, bool) -> Option<usize>) -> Option<usize> {
+        let key = *raw.get(*i)?;
+        if !key.is_ascii_digit() {
+            *i += 1;
+            return field(out, key, true);
+        }
+        let start = *i;
+        while raw.get(*i).is_some_and(u8::is_ascii_digit) { *i += 1; }
+        std::str::from_utf8(&raw[start..*i]).ok()?.parse().ok()
+    }
+
+    fn size(raw: &[u8], i: &mut usize) -> usize {
+        let mut n = 0;
+        while let Some(&b) = raw.get(*i).filter(|b| b.is_ascii_digit()) {
+            n = (10 * n + usize::from(b - b'0')).min(1_048_576);
+            *i += 1;
+        }
+        n
+    }
+
     let raw = crate::shell::decode_raw_bytes(fmt);
+    // Save the enclosing branch and the pending else branch on the heap.
+    // Skipped branches still consume escapes, but never expand lines.
+    let mut branches: Vec<(bool, Option<bool>)> = Vec::new();
+    let mut active = true;
     let mut i = 0;
     while i < raw.len() {
+        if let Some((parent, alternate)) = branches.last_mut() {
+            if raw[i] == b':' {
+                if let Some(take_else) = alternate.take() {
+                    active = take_else;
+                    i += 1;
+                    continue;
+                }
+            }
+            if raw[i] == b')' && alternate.is_none() {
+                active = *parent;
+                branches.pop();
+                i += 1;
+                continue;
+            }
+        }
         if raw[i] != b'%' || i + 1 == raw.len() {
-            out.push(raw[i]);
+            if active { out.push(raw[i]); }
             i += 1;
             continue;
         }
         let start = i;
         i += 1;
-        if raw[i] == b'%' { out.push(b'%'); i += 1; continue; }
+        if raw[i] == b'%' { if active { out.push(b'%'); } i += 1; continue; }
+        if raw[i] == b'(' {
+            let mut j = i + 1;
+            let condition = (|| {
+                let a = operand(&raw, &mut j, out, &mut field)?;
+                if raw.get(j) != Some(&b'=') { return None; }
+                j += 1;
+                let b = operand(&raw, &mut j, out, &mut field)?;
+                (raw.get(j) == Some(&b'?')).then_some(a == b)
+            })();
+            if let Some(equal) = condition {
+                branches.push((active, Some(active && !equal)));
+                active &= equal;
+                i = j + 1;
+                continue;
+            }
+        }
         if raw[i..].starts_with(b"c'") {
             if let Some(len) = raw[i+2..].iter().position(|&b| b == b'\'') {
                 let data = &raw[i+2..i+2+len];
@@ -2541,29 +2677,37 @@ fn render_format(out: &mut Vec<u8>, fmt: &str, mut field: impl FnMut(&mut Vec<u8
                     [b] => Some(*b),
                     _ => None,
                 };
-                if let Some(b) = value { out.push(b); i += len + 3; continue; }
+                if let Some(b) = value { if active { out.push(b); } i += len + 3; continue; }
             }
         }
-        let zero = raw[i] == b'0';
-        let mut width = 0;
-        while i < raw.len() && raw[i].is_ascii_digit() {
-            width = (width * 10 + (raw[i] - b'0') as usize).min(1_048_576);
+        let left = raw[i] == b'-';
+        i += usize::from(left);
+        let zero = raw.get(i) == Some(&b'0');
+        let width = size(&raw, &mut i);
+        let precision = if raw.get(i) == Some(&b'.') {
             i += 1;
-        }
+            Some(size(&raw, &mut i))
+        } else { None };
         let numeric = raw.get(i).is_some_and(|b| b"doxX".contains(b));
         let kind = raw.get(i).copied();
         if numeric { i += 1; }
+        if !active { continue; }
         if let Some(&key) = raw.get(i) {
             if let Some(value) = field(out, key, numeric) {
                 if numeric {
                     let digits = match kind {
+                        _ if value == 0 && precision == Some(0) => String::new(),
                         Some(b'o') => format!("{value:o}"),
                         Some(b'x') => format!("{value:x}"),
                         Some(b'X') => format!("{value:X}"),
                         _ => value.to_string(),
                     };
-                    out.resize(out.len() + width.saturating_sub(digits.len()), if zero { b'0' } else { b' ' });
+                    let min_digits = precision.unwrap_or(if zero && !left { width } else { 0 });
+                    let spaces = width.saturating_sub(min_digits.max(digits.len()));
+                    if !left { out.resize(out.len() + spaces, b' '); }
+                    out.resize(out.len() + min_digits.saturating_sub(digits.len()), b'0');
                     out.extend_from_slice(digits.as_bytes());
+                    if left { out.resize(out.len() + spaces, b' '); }
                 }
                 i += 1;
                 continue;
@@ -2615,19 +2759,26 @@ fn formatted(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], 
                 let _ = writeln!(out, "a{x} {}", y - right);
                 new(out);
             }
-        } else if unchanged {
+        } else if unchanged && f.unchanged_group.is_none() {
             format_lines(out, &a[left..x], left, f.unchanged.as_deref(), o);
         } else if let Some(name) = &f.ifdef {
+            let name = crate::shell::decode_raw_bytes(name);
+            let directive = |out: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]| {
+                out.extend_from_slice(prefix);
+                out.extend_from_slice(&name);
+                out.extend_from_slice(suffix);
+            };
             if x > left {
-                let _ = writeln!(out, "#ifndef {name}");
+                directive(out, b"#ifndef ", b"\n");
                 old(out);
-                if y > right { let _ = writeln!(out, "#else /* {name} */"); }
-            } else { let _ = writeln!(out, "#ifdef {name}"); }
+                if !out.ends_with(b"\n") { out.push(b'\n'); }
+                if y > right { directive(out, b"#else /* ", b" */\n"); }
+            } else { directive(out, b"#ifdef ", b"\n"); }
             new(out);
-            let neg = if y == right { "! " } else { "" };
-            let _ = writeln!(out, "#endif /* {neg}{name} */");
-        } else if let Some(fmt) = &f.changed {
-            render_format(out, fmt, |out, key, numeric| {
+            if !out.ends_with(b"\n") { out.push(b'\n'); }
+            directive(out, if y == right { b"#endif /* ! " } else { b"#endif /* " }, b" */\n");
+        } else {
+            let group = |out: &mut Vec<u8>, fmt: &str| render_format(out, fmt, |out, key, numeric| {
                 if numeric {
                     let (start, end) = if key.is_ascii_uppercase() { (right, y) } else { (left, x) };
                     return match key.to_ascii_lowercase() {
@@ -2636,13 +2787,29 @@ fn formatted(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], 
                     };
                 }
                 match key {
-                    b'<' => old(out), b'>' => new(out), b'=' => {}, _ => return None,
+                    b'<' if !unchanged => old(out),
+                    b'>' if !unchanged => new(out),
+                    b'=' if unchanged => format_lines(out, &a[left..x], left, f.unchanged.as_deref(), o),
+                    b'<' | b'>' | b'=' => {}
+                    _ => return None,
                 }
                 Some(0)
             });
-        } else {
-            old(out);
-            new(out);
+            if unchanged {
+                group(out, f.unchanged_group.as_deref().unwrap());
+            } else if let Some(fmt) = if x == left { f.new_group.as_ref().or(f.changed.as_ref()) }
+                else if y == right { f.old_group.as_ref().or(f.changed.as_ref()) }
+                else { f.changed.as_ref() }
+            {
+                group(out, fmt);
+            } else {
+                if x > left {
+                    if let Some(fmt) = &f.old_group { group(out, fmt); } else { old(out); }
+                }
+                if y > right {
+                    if let Some(fmt) = &f.new_group { group(out, fmt); } else { new(out); }
+                }
+            }
         }
     }
 }
@@ -2753,7 +2920,7 @@ fn unified(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], ct
             Some(y) => y + 1,
             None => scan_b,
         };
-        if o.color { out.extend_from_slice(b"\x1b[36m"); }
+        if o.color { let _ = write!(out, "\x1b[{}m", o.palette[1]); }
         out.extend_from_slice(b"@@ -");
         if ac == 1 { let _ = write!(out, "{}", a_start); } else { let _ = write!(out, "{},{}", a_start, ac); }
         out.extend_from_slice(b" +");
@@ -2852,7 +3019,7 @@ fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
             }
         }
         out.push(b'\n');
-        if o.color { out.extend_from_slice(b"\x1b[36m"); }
+        if o.color { let _ = write!(out, "\x1b[{}m", o.palette[1]); }
         out.extend_from_slice(b"*** ");
         if ac <= 1 {
             let _ = write!(out, "{}", a_start);
@@ -2866,7 +3033,7 @@ fn context_diff(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
                 push_line(out, pfx, &a[*x], o, 31);
             }
         }
-        if o.color { out.extend_from_slice(b"\x1b[36m"); }
+        if o.color { let _ = write!(out, "\x1b[{}m", o.palette[1]); }
         out.extend_from_slice(b"--- ");
         if bc <= 1 {
             let _ = write!(out, "{}", b_start);
@@ -2914,7 +3081,7 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], o: 
                     nb += ins.len();
                     continue;
                 }
-                if o.color { out.extend_from_slice(b"\x1b[36m"); }
+                if o.color { let _ = write!(out, "\x1b[{}m", o.palette[1]); }
                 let wr = |out: &mut Vec<u8>, s: usize, c: usize| {
                     if c <= 1 { let _ = write!(out, "{}", s); } else { let _ = write!(out, "{},{}", s, s + c - 1); }
                 };

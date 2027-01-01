@@ -4,6 +4,26 @@ use crate::shell::Io;
 use std::io::Read;
 use std::path::Path;
 
+/// Small applets with one completed output buffer must see the actual write
+/// result, including errors that would otherwise surface after applet exit.
+pub(super) fn write_stdout(io: &Io, cmd: &str, data: &[u8], status: i32, failure: i32) -> i32 {
+    use std::io::Write;
+    if data.is_empty() { return status; }
+    let Some(fd) = io.fds[1].as_ref() else {
+        io.errf(format_args!("{}: write error: Bad file descriptor\n", cmd));
+        return failure;
+    };
+    crate::builtins::before_fd_write(fd);
+    match (&**fd).write_all(data) {
+        Ok(()) => status,
+        Err(e) => super::output_error(io, cmd, &e, failure),
+    }
+}
+
+pub(super) fn write_text(io: &Io, cmd: &str, s: &str, status: i32, failure: i32) -> i32 {
+    write_stdout(io, cmd, &crate::shell::decode_raw_bytes(s), status, failure)
+}
+
 /// `nproc [--all] [--ignore=N]` (GNU): honours OMP_NUM_THREADS / OMP_THREAD_LIMIT like GNU nproc.
 #[inline(never)]
 pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
@@ -12,7 +32,8 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
     let mut i = 0;
     let mut done = false;
     while i < args.len() {
-        let a = args[i].as_str();
+        let opt = crate::fast::expand_option(&args[i], &["--all", "--ignore", "--help", "--version"]);
+        let a = if done { args[i].as_str() } else { opt.as_ref() };
         if !done && a == "--" {
             done = true;
         } else if !done && a == "--all" {
@@ -88,12 +109,7 @@ pub fn nproc_with_omp(args: &[String], io: &Io, omp: Option<&str>) -> i32 {
         }
     }
     let n = n.saturating_sub(ignore).max(1);
-    if io.outf(format_args!("{}\n", n)) {
-        0
-    } else {
-        io.err("nproc: write error: Bad file descriptor\n");
-        1
-    }
+    write_text(io, "nproc", &format!("{}\n", n), 0, 1)
 }
 
 fn open_in(name: &str, io: &Io, cwd: &Path) -> std::io::Result<std::fs::File> {
@@ -221,6 +237,10 @@ pub fn cmp_with_locale(args: &[String], io: &Io, cwd: &Path, c_locale: bool) -> 
         if !opts_done && a.starts_with('-') && a.len() > 1 {
             if a == "--" {
                 opts_done = true;
+            } else if a == "--help" {
+                return write_stdout(io, "cmp", b"Usage: cmp [OPTION]... FILE1 [FILE2 [SKIP1 [SKIP2]]]\nCompare two files byte by byte.\n", 0, 2);
+            } else if a == "--version" {
+                return write_stdout(io, "cmp", b"cmp (flash-sh)\n", 0, 2);
             } else if a == "--silent" || a == "--quiet" {
                 silent = true;
             } else if a == "--verbose" {
@@ -395,10 +415,16 @@ fn is_cmp_process_substitution(name: &str) -> bool {
 
 fn cmp_write_out(io: &Io, s: &str) -> Result<(), i32> {
     use std::io::Write;
-    let Some(mut f) = io.fds[1].as_deref() else {
-        return Err(2);
-    };
-    if let Err(e) = f.write_all(s.as_bytes()) {
+    // GNU cmp treats closed stdout like a silent comparison. A real
+    // output failure (e.g. a full disk) still reports trouble.
+    let Some(mut f) = io.fds[1].as_deref() else { return Err(1) };
+    if let Err(e) = f.write_all(&crate::shell::decode_raw_bytes(s)) {
+        #[cfg(windows)]
+        let closed = e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32);
+        #[cfg(unix)]
+        let closed = e.raw_os_error() == Some(libc::EBADF);
+        if closed { return Err(1); }
+        if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) { return Err(141); }
         io.errf(format_args!("cmp: standard output: {}\n", crate::shell::io_err_text(&e)));
         return Err(2);
     }
@@ -421,9 +447,6 @@ fn cmp_readers(
 ) -> i32 {
     use std::fmt::Write as _;
     let verbose = width != 0;
-    if io.fds[1].is_none() {
-        return 2;
-    }
     let mut out = String::new();
     let (mut byte, mut line) = (0u64, 1u64);
     let mut differ = false;

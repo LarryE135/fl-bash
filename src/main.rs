@@ -20,6 +20,8 @@ mod tests;
 
 use shell::{Flow, Io, Shell};
 
+const TIMEOUT_TOKEN_ENV: &str = "FLASH_SH_TIMEOUT_TOKEN";
+
 const HELP: &str = "flash-sh - Bash-compatible shell (non-interactive)
 
 usage:
@@ -43,7 +45,31 @@ options:
   --version          print version
 ";
 
+#[cfg(windows)]
+fn stdin_is_closed() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    unsafe { GetStdHandle(STD_INPUT_HANDLE) == INVALID_HANDLE_VALUE }
+}
+
+fn run_applet(argv: Vec<String>, extra_fds: Option<&str>) -> i32 {
+    // Rust represents INVALID_HANDLE_VALUE as a null Stdin handle and can
+    // clone it successfully. Restore the shell's closed fd before dispatch.
+    #[cfg(windows)]
+    if stdin_is_closed() && fast::is_stateless_applet(&argv[0], &argv[1..]) {
+        let mut io = Io::from_std();
+        io.fds[0] = None;
+        io.adopt_inherited_extra_fds(extra_fds);
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let ctx = applets::env_applet_ctx(applets::xargs::context_name(&argv));
+        return fast::try_run_stateless(&argv, &cwd, ctx.as_deref(), &io).unwrap_or(1);
+    }
+    applets::run(argv, extra_fds)
+}
+
 fn main() {
+    let timeout_token = std::env::var(TIMEOUT_TOKEN_ENV).ok();
+    std::env::remove_var(TIMEOUT_TOKEN_ENV);
     proc::hide_own_console_if_noninteractive();
     let applet = std::env::var_os("FLASH_SH_APPLET").is_some();
     let inherited_encoded = applet || std::env::var_os("FLASH_SH_ENCODED").is_some();
@@ -70,6 +96,13 @@ fn main() {
             let cwd = std::env::current_dir().unwrap_or_default();
             let scoped = std::env::var("FLASH_SH_TEMP_OVERRIDE").ok();
             std::env::remove_var("FLASH_SH_TEMP_OVERRIDE");
+            // GetTempPathW can return an invalid path for a defined but empty TMP,
+            // including while resolving a scoped /tmp path. Lookups ignore case.
+            for key in path::TEMP_VARS {
+                if std::env::var_os(key).is_some_and(|v| v.is_empty()) {
+                    std::env::remove_var(key);
+                }
+            }
             if argv[0] == "mktemp" {
                 if let Some(value) = &scoped { std::env::set_var("TMPDIR", value); }
             }
@@ -80,7 +113,7 @@ fn main() {
                     .then(|| path::resolve(&cwd, &value))
             })))
         };
-        let code = applets::run(argv, inherited_extra_fds.as_deref());
+        let code = run_applet(argv, inherited_extra_fds.as_deref());
         shell::flush_out();
         std::process::exit(code);
     }
@@ -89,9 +122,12 @@ fn main() {
     if arg.as_deref() == Some("--standby") && args.len() == 0 {
         run_standby();
     }
+    proc::set_timeout_token(timeout_token);
     shell::INHERITED_ENCODED.store(inherited_encoded, std::sync::atomic::Ordering::Relaxed);
     proc::init();
     let mut io = Io::from_std();
+    #[cfg(windows)]
+    if stdin_is_closed() { io.fds[0] = None; }
     #[cfg(unix)]
     move_internal_stdio(&mut io);
     io.adopt_inherited_extra_fds(inherited_extra_fds.as_deref());
@@ -350,8 +386,19 @@ fn run_bash_env(sh: &mut Shell, io: &mut Io) {
             if let Ok(b) = std::fs::read(&p) {
                 let env_src = shell::encode_raw_vec(b);
                 let env_src = env_src.strip_prefix('\u{feff}').unwrap_or(&env_src);
-                match sh.run_source_incremental(env_src, io, true, false, Some(&env_path)) {
+                #[cfg(unix)]
+                let saved_status = sh.status;
+                sh.source_depth += 1;
+                let result = sh.run_source_incremental(env_src, io, false, false, Some(&env_path));
+                sh.source_depth -= 1;
+                match result {
                     Ok(status) => sh.status = status,
+                    // On Unix return only terminates the startup file. Keep
+                    // the existing Windows CLI and standby return convention.
+                    #[cfg(unix)]
+                    Err(Flow::Return(_)) => sh.status = saved_status,
+                    #[cfg(windows)]
+                    Err(Flow::Return(status)) => sh.status = status,
                     Err(Flow::Exit(s)) => finish_execute(sh, io, s),
                     Err(_) => {}
                 }
@@ -522,20 +569,20 @@ fn run_standby() -> ! {
         std::process::exit(2);
     }
     let mut env_pairs: Vec<(String, String)> = Vec::with_capacity((env_count as usize).min(256));
+    let mut timeout_token = None;
     for _ in 0..env_count {
         let Some(k) = read_str(&mut stdin, 64 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
         let Some(v) = read_str(&mut stdin, 1024 * 1024, &mut frame_rem, Some(&mut env_rem)) else { std::process::exit(2); };
-        let is_internal_var = if path::IS_WIN {
-            k.eq_ignore_ascii_case("FLASH_SH_APPLET") || k.eq_ignore_ascii_case("FLASH_SH_ENCODED")
-        } else {
-            k == "FLASH_SH_APPLET" || k == "FLASH_SH_ENCODED"
-        };
-        if !is_internal_var {
-            let k = if path::IS_WIN && k.eq_ignore_ascii_case("TMPDIR") { "TMPDIR".into() } else { k };
+        let matches_key = |key: &str| if path::IS_WIN { k.eq_ignore_ascii_case(key) } else { k == key };
+        if matches_key(TIMEOUT_TOKEN_ENV) {
+            timeout_token = Some(v);
+        } else if !matches_key("FLASH_SH_APPLET") && !matches_key("FLASH_SH_ENCODED") {
+            let k = if path::IS_WIN && matches_key("TMPDIR") { "TMPDIR".into() } else { k };
             env_pairs.push((k, v));
         }
     }
     drop(stdin);
+    proc::set_timeout_token(timeout_token);
 
     // Reconcile OS process env with parent's sanitized env (diff-only to avoid redundant syscalls).
     let cur: Vec<(String, String)> = std::env::vars().collect();
@@ -563,6 +610,8 @@ fn run_standby() -> ! {
     std::env::remove_var("FLASH_SH_EXTRA_FDS");
     shell::INHERITED_ENCODED.store(false, std::sync::atomic::Ordering::Relaxed);
 
+    #[cfg(windows)]
+    let mut exact_cwd = None;
     if !cwd.is_empty() {
         #[cfg(windows)]
         let _tmp = path::bind_temp(path::TEMP_VARS.iter().find_map(|key| {
@@ -572,16 +621,28 @@ fn run_standby() -> ! {
         let base = std::env::current_dir().unwrap_or_default();
         let native_cwd = path::resolve(&base, &cwd);
         #[cfg(windows)]
-        let native_cwd = {
-            // SetCurrentDirectoryW trims the final component even with a
-            // verbatim prefix unless it is followed by a directory separator.
-            let mut dir = native_cwd;
-            if matches!(dir.as_os_str().as_encoded_bytes().last(), Some(b'.' | b' ')) {
-                dir.as_mut_os_string().push("\\");
+        let result = {
+            let mut dir = path::win_verbatim_if_trailing(native_cwd);
+            // SetCurrentDirectoryW strips a single dot even with a verbatim
+            // prefix and a final separator. It may silently select a sibling.
+            // Validate the exact directory and use the shell's own cwd as cd does.
+            if dir.components().any(|c| matches!(c, std::path::Component::Normal(s)
+                if s.as_encoded_bytes().ends_with(b"."))) {
+                std::fs::metadata(&dir).and_then(|m| {
+                    if !m.is_dir() { return Err(std::io::ErrorKind::NotADirectory.into()); }
+                    exact_cwd = Some(dir);
+                    Ok(())
+                })
+            } else {
+                if dir.as_os_str().as_encoded_bytes().ends_with(b" ") {
+                    dir.as_mut_os_string().push("\\");
+                }
+                std::env::set_current_dir(dir)
             }
-            dir
         };
-        if let Err(e) = std::env::set_current_dir(&native_cwd) {
+        #[cfg(unix)]
+        let result = std::env::set_current_dir(&native_cwd);
+        if let Err(e) = result {
             eprintln!("flash-sh: {}: {}", cwd, shell::io_err_text(&e));
             std::process::exit(1);
         }
@@ -599,6 +660,11 @@ fn run_standby() -> ! {
     move_internal_stdio(&mut io);
 
     let mut sh = Shell::new("flash-sh", vec![]);
+    #[cfg(windows)]
+    if let Some(dir) = exact_cwd {
+        sh.cwd = dir;
+        let _ = sh.set_var("PWD", path::to_posix(&sh.cwd));
+    }
     sh.rare.get_or_insert_with(Default::default).exec_string = Some(cmd.clone());
     execute(sh, &cmd, &mut io, false);
 }

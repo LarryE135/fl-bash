@@ -12,16 +12,42 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLASH_SH_NO_INPROC").is_none())
 }
 
+/// Resolve only option names. Keep unknown and ambiguous names intact so
+/// each caller can use its normal invalid-option path.
+pub(crate) fn option_name<'a>(arg: &'a str, options: &[&'static str]) -> &'a str {
+    let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+    if !key.starts_with("--") || key.len() == 2 { return key; }
+    let mut matches = options.iter().copied().filter(|name| name.starts_with(key));
+    match (matches.next(), matches.next()) {
+        (Some(name), None) => name,
+        _ => key,
+    }
+}
+
+pub(crate) fn expand_option<'a>(arg: &'a str, options: &[&'static str]) -> std::borrow::Cow<'a, str> {
+    if arg.starts_with("--") {
+        let name = option_name(arg, options);
+        if !arg.starts_with(name) {
+            let suffix = &arg[arg.find('=').unwrap_or(arg.len())..];
+            return format!("{name}{suffix}").into();
+        }
+    }
+    arg.into()
+}
+
 fn awk_needs_shell_env(args: &[String]) -> bool {
     args.iter().any(|a| {
-        a.contains("ENVIRON")
+        a.contains("ENVIRON") || a.contains("SYMTAB")
             || a.contains("system") || a.contains("getline") || a.contains('@')
             || a.contains("strftime") || a.contains("mktime")
             || a.contains('|')
             || a == "-f"
             || a.starts_with("-f")
-            || a == "--file"
-            || a.starts_with("--file=")
+            // Numeric locale is independent of LC_CTYPE. Keep locale-sensitive
+            // programs on the path which carries the shell's merged environment.
+            || a == "-N"
+            || matches!(option_name(a, crate::applets::awk::LONG_OPTIONS),
+                "--file" | "--posix" | "--use-lc-numeric")
     })
 }
 
@@ -51,6 +77,8 @@ fn sed_needs_shell_env(args: &[String]) -> bool {
             continue;
         }
         if !opts_done && a.starts_with('-') && a.len() > 1 {
+            let expanded = expand_option(a, crate::applets::sed::LONG_OPTIONS);
+            let a = expanded.as_ref();
             if a == "--file" || a.starts_with("--file=") {
                 return true;
             }
@@ -125,7 +153,9 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
         | "grep" | "egrep" | "fgrep" | "diff" | "cygpath" | "md5sum"
         | "sha256sum" | "nproc" | "cmp" => true,
         "split" => !split_needs_env(args),
-        "sed" => !sed_needs_shell_env(args),
+        // The in-memory stage receives only LC_CTYPE. Scripts with N also
+        // need the shell's exported POSIXLY_CORRECT, including an unset.
+        "sed" => !sed_needs_shell_env(args) && !args.iter().any(|a| a.contains('N')),
         "awk" | "gawk" => !awk_needs_shell_env(args),
         "jq" => !jq_needs_shell_env(args),
         "find" => !find_needs_subprocess(args),
@@ -190,7 +220,9 @@ pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io)
         "uname" => Some(sys_ops::uname(args, io)),
         "whoami" => Some(sys_ops::whoami(args, io)),
         // Specialized applets
-        "sed" if !sed_needs_shell_env(args) => Some(crate::applets::sed::run_with_locale(args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"))),
+        "sed" if !sed_needs_shell_env(args) => Some(crate::applets::sed::run_with_env(
+            args.to_vec(), io, cwd.to_path_buf(), tz == Some("C"), std::env::var_os("POSIXLY_CORRECT").is_some(), None,
+        )),
         "grep" | "egrep" | "fgrep" => {
             let mut a: Vec<String> = args.to_vec();
             match argv[0].as_str() {
@@ -233,14 +265,7 @@ fn merged_env(sh: &Shell, temps: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 fn shell_locale_cat(sh: &Shell, cat: &str, temps: &[(String, String)]) -> Option<String> {
-    for k in ["LC_ALL", cat, "LANG"] {
-        if let Some(v) = sh.get_exported(k, temps) {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    crate::applets::locale_cat_from(cat, |key| sh.get_exported(key, temps))
 }
 
 pub fn applet_ctx(sh: &Shell, name: &str, temps: &[(String, String)]) -> Option<String> {
@@ -326,13 +351,13 @@ pub fn try_run(sh: &Shell, argv: &[String], temps: &[(String, String)], io: &Io)
             sys_ops::env_inproc(args, io, ev)
         }
         "sed" => {
-            let ctx = applet_ctx(sh, "sed", temps);
+            let posix = sh.get_exported("POSIXLY_CORRECT", temps).is_some();
             let ev = if sed_needs_shell_env(args) || !temps.is_empty() {
                 Some(merged_env(sh, temps))
             } else {
                 None
             };
-            Some(crate::applets::sed::run_with_env(args.to_vec(), io, sh.cwd.clone(), ctx.as_deref() == Some("C"), ev))
+            Some(crate::applets::sed::run_with_env(args.to_vec(), io, sh.cwd.clone(), sh.is_c_locale(temps), posix, ev))
         }
         "awk" | "gawk" => {
             let ev = if awk_needs_shell_env(args) || !temps.is_empty() {

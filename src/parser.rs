@@ -26,7 +26,18 @@ struct PendingHeredoc {
     slot: Arc<OnceLock<Word>>,
 }
 
+// A command substitution can see aliases installed by earlier commands on
+// this logical line. Keep the original text alongside its syntax-checked AST.
+#[derive(Clone, Debug)]
+pub(crate) struct SubstSource {
+    pub program: Arc<Program>,
+    pub text: Arc<str>,
+    pub line: usize,
+}
+
 pub struct Parser {
+    defer_aliases: bool,
+    pub(crate) substitutions: Vec<SubstSource>,
     s: Vec<char>,
     pos: usize,
     pending: Vec<PendingHeredoc>,
@@ -35,6 +46,12 @@ pub struct Parser {
     start_line: usize,
     extglob_memo: (usize, bool),
     pub extglob: Option<bool>,
+    pub c_locale: bool,
+    pub extquote: bool,
+    in_cmdsub: bool,
+    // Set only on a parser expanding a here-document body.
+    heredoc_crlf: Option<bool>,
+    prompt: bool,
     // Backticks are parsed by Bash when expanded, after earlier commands on this line.
     backtick_extglob: Option<bool>,
     /// inside `[[ ]]`: extglob groups are always recognised there (as in bash)
@@ -62,6 +79,12 @@ pub fn is_name(s: &str) -> bool {
         _ => return false,
     }
     it.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+pub(crate) fn is_nameref_target(s: &str) -> bool {
+    is_name(s) || s.split_once('[').is_some_and(|(base, rest)| {
+        is_name(base) && rest.ends_with(']') && rest.len() > 1
+    })
 }
 
 pub fn parse_script(src: &str) -> PResult<Program> {
@@ -97,6 +120,7 @@ pub fn parse_script_opts(src: &str, extglob: Option<bool>) -> PResult<(Program, 
 
 pub fn parse_prompt(src: &str) -> PResult<Word> {
     let mut p = Parser::new(src);
+    p.prompt = true;
     Ok(Word { parts: p.parse_parts(Mode::Heredoc, &|_| false)? })
 }
 
@@ -126,9 +150,16 @@ impl Parser {
             start_line,
             extglob_memo: (0, false),
             extglob: None,
+            c_locale: false,
+            extquote: true,
+            in_cmdsub: false,
+            heredoc_crlf: None,
+            prompt: false,
             backtick_extglob: None,
             in_cond: false,
             depth: 0,
+            defer_aliases: false,
+            substitutions: vec![],
             aliases: None,
             active_aliases: vec![],
             eof_is_incomplete: false,
@@ -281,7 +312,9 @@ impl Parser {
             if self.at_list_end() {
                 return Err(self.unexpected());
             }
+            self.defer_aliases = !items.is_empty();
             let cmd = self.parse_and_or()?;
+            self.defer_aliases = false;
             self.skip_blanks();
             let mut background = false;
             match self.peek() {
@@ -572,25 +605,32 @@ impl Parser {
     }
 
     fn read_heredocs(&mut self, crlf: bool) -> PResult<()> {
-        let pend = std::mem::take(&mut self.pending);
-        for h in pend {
+        let mut pend = std::mem::take(&mut self.pending).into_iter();
+        while let Some(h) = pend.next() {
             let mut body = String::new();
             let mut found = false;
+            let mut at_cmdsub_end = false;
             let mut continued = false;
             while self.pos < self.s.len() {
                 let start = self.pos;
                 while self.pos < self.s.len() && self.s[self.pos] != '\n' {
                     self.pos += 1;
                 }
-                let mut line: String = self.s[start..self.pos].iter().collect();
-                let had_nl = self.pos < self.s.len();
-                if had_nl {
-                    self.pos += 1;
-                }
+                let mut line_start = start;
                 if h.strip_tabs && !continued {
-                    line = line.trim_start_matches('\t').to_string();
+                    while self.s.get(line_start) == Some(&'\t') { line_start += 1; }
                 }
-                let cmp = line.strip_suffix('\r').unwrap_or(&line);
+                let line: String = self.s[line_start..self.pos].iter().collect();
+                if self.pos < self.s.len() { self.pos += 1; }
+                let cmp = if crlf { line.strip_suffix('\r').unwrap_or(&line) } else { &line };
+                if !continued && self.in_cmdsub && self.heredoc_crlf.is_none()
+                    && cmp.strip_prefix(&h.delim).is_some_and(|tail| tail.trim_start_matches([' ', '\t']).starts_with(')'))
+                {
+                    // Warn as at EOF, leaving the ')' and outer text for the caller.
+                    self.pos = line_start + h.delim.chars().count();
+                    at_cmdsub_end = true;
+                    break;
+                }
                 if !continued && cmp == h.delim {
                     found = true;
                     break;
@@ -599,11 +639,11 @@ impl Parser {
                     let bs = cmp.bytes().rev().take_while(|&b| b == b'\\').count();
                     continued = bs % 2 == 1;
                 }
-                body.push_str(if crlf { cmp } else { &line });
+                body.push_str(cmp);
                 body.push('\n');
             }
             if !found {
-                if self.eof_is_incomplete {
+                if self.eof_is_incomplete && !at_cmdsub_end {
                     return Err(ParseError {
                         msg: "syntax error: unexpected end of file".into(),
                         line: self.line(),
@@ -615,6 +655,9 @@ impl Parser {
                     warn_line,
                     format!("warning: here-document at line {} delimited by end-of-file (wanted `{}')", h.line, h.delim),
                 ));
+                if self.in_cmdsub && self.heredoc_crlf.is_some() {
+                    return self.err("unexpected EOF while looking for matching `)'");
+                }
             }
             let w = if h.quoted {
                 Word { parts: vec![WordPart::SQ(body)] }
@@ -622,12 +665,14 @@ impl Parser {
                 let mut sub = Parser::new_with_line(&body, h.line);
                 sub.depth = self.depth;
                 sub.extglob = self.extglob;
+                sub.c_locale = self.c_locale;
+                sub.extquote = self.extquote;
+                sub.heredoc_crlf = Some(crlf);
                 // A malformed expansion only matters if this redirection runs.
-                let parts = match sub.parse_parts(Mode::Heredoc, &|_| false) {
-                    Ok(parts) => {
-                        self.warnings.append(&mut sub.warnings);
-                        parts
-                    }
+                let parsed = sub.parse_parts(Mode::Heredoc, &|_| false);
+                self.warnings.append(&mut sub.warnings);
+                let parts = match parsed {
+                    Ok(parts) => parts,
                     Err(e) => vec![WordPart::Param(Box::new(ParamExp {
                         name: String::new(),
                         sub: Subscript::None,
@@ -638,6 +683,13 @@ impl Parser {
                 Word { parts }
             };
             let _ = h.slot.set(w);
+            if at_cmdsub_end {
+                // The caller must consume ')' before collecting the remaining
+                // bodies at the next newline outside the substitution.
+                self.in_cmdsub = false;
+                self.pending.extend(pend);
+                break;
+            }
         }
         Ok(())
     }
@@ -648,7 +700,7 @@ impl Parser {
         while self.pos + 1 < self.s.len() && self.s[self.pos] == '\\' {
             if self.s[self.pos + 1] == '\n' {
                 self.pos += 2;
-            } else if self.s[self.pos + 1] == '\r' && self.s.get(self.pos + 2) == Some(&'\n') {
+            } else if self.heredoc_crlf != Some(false) && self.s[self.pos + 1] == '\r' && self.s.get(self.pos + 2) == Some(&'\n') {
                 self.pos += 3;
             } else {
                 break;
@@ -783,6 +835,9 @@ impl Parser {
 
     fn parse_and_or(&mut self) -> PResult<AndOr> {
         let first = self.parse_pipeline()?;
+        // Later pipelines and compound-list arms can observe aliases installed
+        // by this one. Only command substitutions use this runtime lookup.
+        self.defer_aliases = true;
         let mut rest = vec![];
         loop {
             self.skip_blanks();
@@ -820,6 +875,7 @@ impl Parser {
                 }
                 time = Some(posix || time == Some(true));
                 self.skip_blanks();
+                if self.eat_keyword("--") { self.skip_blanks(); }
                 self.expand_aliases_at_cmd();
                 continue;
             }
@@ -1182,10 +1238,9 @@ impl Parser {
 
     fn try_arith_command(&mut self) -> PResult<Option<Compound>> {
         let save = self.pos;
-        let line = self.line();
         self.pos += 2;
         match self.parse_arith_until_close()? {
-            Some(word) => Ok(Some(Compound::Arith(word, line))),
+            Some(word) => Ok(Some(Compound::Arith(word, self.line()))),
             None => {
                 self.pos = save;
                 Ok(None)
@@ -1273,10 +1328,12 @@ impl Parser {
         let w1 = self.cond_word()?;
         if let Some(op) = w1.as_plain() {
             if op.len() == 2 && op.starts_with('-') && "abcdefghknoprstuvwxzGLNOSR".contains(&op[1..]) {
-                // unary operator, unless followed by a binary operator / end
                 let save = self.pos;
-                self.skip_blanks();
-                let at_end = self.starts_with("]]") || self.starts_with("&&") || self.starts_with("||") || self.peek() == Some(')');
+                self.cond_skip()?;
+                if self.keyword_end("]]").is_some() {
+                    return self.err(&format!("missing argument to conditional unary operator {op}"));
+                }
+                let at_end = self.starts_with("&&") || self.starts_with("||") || self.peek() == Some(')');
                 if !at_end {
                     let arg = self.cond_word()?;
                     return Ok(CondExpr::Unary(op, arg));
@@ -1381,9 +1438,10 @@ impl Parser {
                 return None;
             }
         }
+        let op = self.skip_cont_at(i + 1);
         if self.s.get(i) == Some(&'}')
-            && matches!(self.s.get(i + 1), Some('<') | Some('>'))
-            && self.s.get(i + 2) != Some(&'(')
+            && matches!(self.s.get(op), Some('<') | Some('>'))
+            && self.s.get(op + 1) != Some(&'(')
         {
             Some(i)
         } else {
@@ -1402,7 +1460,7 @@ impl Parser {
         while i < self.s.len() && self.s[i].is_ascii_digit() {
             i += 1;
         }
-        match self.s.get(i) {
+        match self.s.get(self.skip_cont_at(i)) {
             Some('<') | Some('>') => true,
             Some('&') if i == self.pos => self.peek_op_at1() == Some('>'),
             _ => false,
@@ -1429,6 +1487,7 @@ impl Parser {
                 fd = n.parse().ok();
             }
         }
+        self.skip_bsnl();
         let ops: &[(&str, RedirOp)] = &[
             ("&>>", RedirOp::AndAppend),
             ("&>", RedirOp::AndOut),
@@ -1580,18 +1639,17 @@ impl Parser {
     }
 
     fn try_assignment(&mut self) -> PResult<Option<Assign>> {
-        // NAME= / NAME+= / NAME[sub]=
         let start = self.pos;
-        let mut i = self.pos;
-        while i < self.s.len() && (self.s[i] == '_' || self.s[i].is_ascii_alphanumeric()) {
-            i += 1;
-        }
-        if i == start || self.s[start].is_ascii_digit() {
+        if !self.peek().is_some_and(|c| c == '_' || c.is_ascii_alphabetic()) {
             return Ok(None);
         }
-        let name: String = self.s[start..i].iter().collect();
+        let mut name = String::new();
+        while let Some(c) = self.peek().filter(|c| *c == '_' || c.is_ascii_alphanumeric()) {
+            name.push(c);
+            self.pos += 1;
+            self.skip_bsnl();
+        }
         let mut index = None;
-        self.pos = i;
         if self.peek() == Some('[') {
             self.pos += 1;
             // quotes work in a subscript (h['a]b']=1, h["$k"]=1), as in bash
@@ -1602,9 +1660,10 @@ impl Parser {
             }
             self.pos += 1;
             index = Some(Word { parts });
+            self.skip_bsnl();
         }
-        let append = if self.starts_with("+=") {
-            self.pos += 2;
+        let append = if let Some(end) = self.match_op("+=") {
+            self.pos = end;
             true
         } else if self.peek() == Some('=') {
             self.pos += 1;
@@ -1718,7 +1777,7 @@ impl Parser {
             {
                 let input = self.s[self.pos] == '<';
                 self.pos += 1;
-                let prog = self.parse_cmdsub_body()?;
+                let (prog, _) = self.parse_cmdsub_body(false)?;
                 parts.push(WordPart::ProcSub(Arc::new(prog), input));
                 continue;
             }
@@ -1745,8 +1804,25 @@ impl Parser {
                         }
                         if p.peek() == Some('[') {
                             let first = p.pos + 1 + usize::from(matches!(p.peek_at(1), Some('!' | '^')));
-                            if p.s.get(first + 1..).is_some_and(|s| s.contains(&']')) {
-                                class.set(Some(first));
+                            // ')' and '|' can be class members, but the next word
+                            // or line cannot supply a missing closing bracket.
+                            let mut i = first;
+                            let mut saw_close = false;
+                            while let Some(&ch) = p.s.get(i) {
+                                // A class in a following suffix, as in @([a)[b],
+                                // cannot complete the class in the first group.
+                                if saw_close && ch == '[' { break; }
+                                if ch == ')' { saw_close = true; }
+                                if ch == ']' && i > first {
+                                    if saw_close && !p.s[i + 1..].iter()
+                                        .take_while(|&&c| !is_meta(c) || matches!(c, '(' | ')' | '|'))
+                                        .any(|&c| c == ')') { break; }
+                                    class.set(Some(first));
+                                    break;
+                                }
+                                if is_meta(ch) && !matches!(ch, ')' | '(' | '|') { break; }
+                                if ch == '\\' { i += 1; }
+                                i += 1;
                             }
                         }
                         matches!(p.peek(), Some(')' | '|' | '\n'))
@@ -1768,6 +1844,10 @@ impl Parser {
                 continue;
             }
             match c {
+                '\r' if mode == Mode::Arith && self.peek_at(1) == Some('\n') => {
+                    // Normalize source CRLF only. Expanded carriage returns are syntax errors.
+                    self.pos += 1;
+                }
                 '\\' => {
                     let n = self.peek_at(1);
                     self.pos += 1;
@@ -1776,10 +1856,10 @@ impl Parser {
                         (_, Some('\n')) => {
                             self.pos += 1;
                         }
-                        (_, Some('\r')) if self.peek_at(1) == Some('\n') => {
+                        (_, Some('\r')) if self.heredoc_crlf != Some(false) && self.peek_at(1) == Some('\n') => {
                             self.pos += 2;
                         }
-                        (Mode::Normal | Mode::Assign | Mode::Param, Some(n)) => {
+                        (Mode::Normal | Mode::Assign | Mode::AssignParam | Mode::Param, Some(n)) => {
                             self.pos += 1;
                             push_sq(&mut parts, n);
                         }
@@ -1792,7 +1872,7 @@ impl Parser {
                             }
                         }
                         (Mode::Heredoc, Some(n)) => {
-                            if matches!(n, '$' | '`' | '\\') {
+                            if matches!(n, '$' | '`' | '\\') || (self.prompt && n == '"') {
                                 self.pos += 1;
                                 push_sq(&mut parts, n);
                             } else {
@@ -1805,7 +1885,7 @@ impl Parser {
                         }
                     }
                 }
-                '\'' if matches!(mode, Mode::Normal | Mode::Assign | Mode::Param | Mode::Arith) => {
+                '\'' if matches!(mode, Mode::Normal | Mode::Assign | Mode::AssignParam | Mode::Param | Mode::Arith) => {
                     self.pos += 1;
                     let start = self.pos;
                     while self.pos < self.s.len() && self.s[self.pos] != '\'' {
@@ -1842,6 +1922,10 @@ impl Parser {
                 '$' => {
                     self.parse_dollar(mode, &mut parts)?;
                 }
+                '`' if self.prompt && !self.s[self.pos + 1..].contains(&'`') => {
+                    self.pos += 1;
+                    push_lit(&mut parts, '`');
+                }
                 '`' => {
                     self.pos += 1;
                     let mut raw = String::new();
@@ -1877,7 +1961,11 @@ impl Parser {
                     }
                     let extglob = self.backtick_extglob.or(self.extglob);
                     let (prog, _) = parse_script_opts(&raw, extglob)?;
-                    parts.push(WordPart::CmdSub(Arc::new(prog)));
+                    let program = Arc::new(prog);
+                    if self.defer_aliases || self.aliases.is_some() {
+                        self.substitutions.push(SubstSource { program: program.clone(), text: raw.into(), line: 1 });
+                    }
+                    parts.push(WordPart::CmdSub(program));
                 }
                 '~' if {
                     let normal_assign_tilde = mode == Mode::Normal
@@ -1894,15 +1982,16 @@ impl Parser {
                                 && (self.pos == eq + 1 || self.s[self.pos - 1] == ':')
                         };
                     (mode == Mode::Normal && (self.pos == word_start || normal_assign_tilde))
-                        || (mode == Mode::Assign && (self.pos == word_start || self.s[self.pos - 1] == ':'))
+                        || (matches!(mode, Mode::Assign | Mode::AssignParam) && (self.pos == word_start || self.s[self.pos - 1] == ':'))
                         || (mode == Mode::Param && self.pos == word_start)
                 } =>
                 {
-                    let in_assign_word = mode == Mode::Assign
+                    let in_assign_word = matches!(mode, Mode::Assign | Mode::AssignParam)
                         || (mode == Mode::Normal && self.pos > word_start);
                     let mut j = self.pos + 1;
                     if j < self.s.len() && self.s[j] == '+' {
                         j += 1;
+                        while j < self.s.len() && self.s[j].is_ascii_digit() { j += 1; }
                     } else {
                         while j < self.s.len() && (self.s[j].is_ascii_alphanumeric() || matches!(self.s[j], '_' | '-' | '.')) {
                             j += 1;
@@ -1911,8 +2000,8 @@ impl Parser {
                     let end_ok = j >= self.s.len()
                         || self.s[j] == '/'
                         || is_meta(self.s[j])
-                        || (mode == Mode::Param && self.s[j] == '}')
-                        || (in_assign_word && self.s[j] == ':');
+                        || (matches!(mode, Mode::Param | Mode::AssignParam) && self.s[j] == '}')
+                        || ((self.pos == word_start || in_assign_word) && self.s[j] == ':');
                     if end_ok {
                         let user: String = self.s[self.pos + 1..j].iter().collect();
                         self.pos = j;
@@ -1943,63 +2032,62 @@ impl Parser {
     }
 
     fn parse_dollar(&mut self, mode: Mode, parts: &mut Vec<WordPart>) -> PResult<()> {
-        let n = self.peek_at(1);
+        let start = self.pos;
+        self.pos += 1;
+        self.skip_bsnl();
+        let n = self.peek();
         match n {
-            Some('\'') if matches!(mode, Mode::Normal | Mode::Assign | Mode::Param) => {
-                self.pos += 2;
+            Some('\'') if matches!(mode, Mode::Normal | Mode::Assign | Mode::AssignParam | Mode::Param) => {
+                self.pos += 1;
                 let s = self.read_ansi_c()?;
                 parts.push(WordPart::SQ(s));
             }
             Some('\'') if mode == Mode::ParamDQ => {
-                let start = self.pos;
-                self.pos += 2;
+                self.pos += 1;
                 let s = self.read_ansi_c()?;
                 let raw: String = self.s[start..self.pos].iter().collect();
-                parts.push(WordPart::ExtQuote(raw, s));
+                // extquote applies to the whole command as it was read.
+                parts.push(if self.extquote { WordPart::ExtQuote(raw, s) } else { WordPart::SQ(raw) });
             }
-            Some('"') if matches!(mode, Mode::Normal | Mode::Assign | Mode::Param | Mode::ParamDQ) => {
-                self.pos += 2;
+            Some('"') if matches!(mode, Mode::Normal | Mode::Assign | Mode::AssignParam | Mode::Param | Mode::ParamDQ) => {
+                self.pos += 1;
                 let inner = self.parse_parts(Mode::DQ, &|p: &Parser| p.peek() == Some('"'))?;
                 self.pos += 1;
                 parts.push(WordPart::DQ(inner));
             }
-            Some('(') if self.peek_at(2) == Some('(') => {
+            Some('(') if self.peek_at(1) == Some('(') => {
                 let save = self.pos;
-                self.pos += 3;
+                self.pos += 2;
                 let inner = self.parse_arith_until_close()?;
                 match inner {
                     Some(w) => parts.push(WordPart::Arith(w)),
                     None => {
-                        self.pos = save + 1;
-                        let prog = self.parse_cmdsub_body()?;
-                        parts.push(WordPart::CmdSub(Arc::new(prog)));
+                        self.pos = save;
+                        parts.push(self.command_substitution()?);
                     }
                 }
             }
             Some('(') => {
-                self.pos += 1;
                 if mode == Mode::Heredoc {
                     // Body lines are expanded in the redirection's line context.
                     self.line_memo = (self.pos, self.start_line);
                 }
-                let prog = self.parse_cmdsub_body()?;
-                parts.push(WordPart::CmdSub(Arc::new(prog)));
+                parts.push(self.command_substitution()?);
             }
             Some('{') => {
-                self.pos += 2;
+                self.pos += 1;
                 let pe = self.parse_brace_param(mode)?;
                 parts.push(WordPart::Param(Box::new(pe)));
             }
             Some('[') => {
                 // old-style $[expr]
-                self.pos += 2;
+                self.pos += 1;
                 let ps = self.index_parts(Mode::Arith)?;
                 if self.peek() != Some(']') { return self.err("missing closing ']'"); }
                 self.pos += 1;
                 parts.push(WordPart::Arith(Word { parts: ps }));
             }
             Some(c) if c == '_' || c.is_ascii_alphabetic() => {
-                self.pos += 1;
                 let mut name = String::new();
                 loop {
                     self.skip_bsnl();
@@ -2014,11 +2102,10 @@ impl Parser {
                 parts.push(WordPart::Param(Box::new(ParamExp { name, sub: Subscript::None, op: ParamOp::Plain, unbraced: true })));
             }
             Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!') => {
-                self.pos += 2;
+                self.pos += 1;
                 parts.push(WordPart::Param(Box::new(ParamExp { name: c.to_string(), sub: Subscript::None, op: ParamOp::Plain, unbraced: true })));
             }
             _ => {
-                self.pos += 1;
                 push_lit(parts, '$');
             }
         }
@@ -2074,27 +2161,74 @@ impl Parser {
         }
     }
 
-    fn parse_cmdsub_body(&mut self) -> PResult<Program> {
+    fn command_substitution(&mut self) -> PResult<WordPart> {
+        if !self.defer_aliases {
+            let parsed = self.parse_cmdsub_body(true);
+            self.defer_aliases = false;
+            return parsed.map(|(p, _)| WordPart::CmdSub(Arc::new(p)));
+        }
+        let start = self.pos + 1;
+        let line = self.line();
+        let aliases = self.aliases.take();
+        self.defer_aliases = false;
+        let parsed = self.parse_cmdsub_body(true);
+        self.defer_aliases = true;
+        self.aliases = aliases;
+        let (body, shift) = parsed?;
+        let program = Arc::new(body);
+        let line = line + shift;
+        let text = self.s[start..self.pos - 1].iter().collect::<String>().into();
+        self.substitutions.push(SubstSource { program: program.clone(), text, line });
+        Ok(WordPart::CmdSub(program))
+    }
+
+    fn parse_cmdsub_body(&mut self, command: bool) -> PResult<(Program, usize)> {
         // self.pos at '('
         self.pos += 1;
         let saved_pending = std::mem::take(&mut self.pending);
-        let prog = self.parse_list(&|p| p.peek() == Some(')'))?;
+        let outer_cmdsub = std::mem::replace(&mut self.in_cmdsub, command);
+        self.skip_ws_nl()?;
+        let first = self.line();
+        let mut prog = self.parse_list(&|p| p.peek() == Some(')'))?;
         self.skip_ws_nl()?;
         if self.peek() != Some(')') {
             return Err(self.unexpected());
         }
         self.pos += 1;
+        // A delimiter followed by ')' already produced its own warning.
+        let closed_by_delimiter = command && !self.in_cmdsub;
+        self.in_cmdsub = outer_cmdsub;
         let mut inner = std::mem::replace(&mut self.pending, saved_pending);
         if !inner.is_empty() {
-            let line = self.line();
-            self.warnings.push((line, format!(
-                "warning: command substitution: {} unterminated here-document{}",
-                inner.len(), if inner.len() == 1 { "" } else { "s" }
-            )));
+            if !closed_by_delimiter {
+                let line = self.line();
+                self.warnings.push((line, format!(
+                    "warning: command substitution: {} unterminated here-document{}",
+                    inner.len(), if inner.len() == 1 { "" } else { "s" }
+                )));
+            }
             // Bash still collects their bodies at the next newline.
             self.pending.append(&mut inner);
         }
-        Ok(prog)
+        // Bash starts a command substitution on the closing line, preserving
+        // relative line numbers after leading blank lines. Keep the outer parser
+        // and process substitutions on their original physical lines.
+        let shift = if command { self.line().saturating_sub(first) } else { 0 };
+        if shift != 0 {
+            for item in &mut prog.items {
+                let Some(ao) = Arc::get_mut(&mut item.cmd) else { continue };
+                for pl in std::iter::once(&mut ao.first).chain(ao.rest.iter_mut().map(|(_, pl)| pl)) {
+                    for cmd in &mut pl.cmds {
+                        match Arc::get_mut(cmd) {
+                            Some(Command::Simple(sc)) => sc.line += shift,
+                            Some(Command::Compound(Compound::Arith(_, line) | Compound::Cond(_, line), _)) => *line += shift,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok((prog, shift))
     }
 
     fn read_ansi_c(&mut self) -> PResult<String> {
@@ -2194,6 +2328,22 @@ impl Parser {
                         push_ch(&mut out, e);
                     } else if let Some(ch) = char::from_u32(v) {
                         push_ch(&mut out, ch);
+                    } else if self.c_locale || v > 0x7fff_ffff {
+                        out.push(b'\\');
+                        push_ch(&mut out, e);
+                        for &digit in &self.s[self.pos - k..self.pos] { out.push(digit as u8); }
+                    } else {
+                        // Bash emits extended UTF-8 even for non-scalar values.
+                        let (lead, tails) = match v {
+                            ..=0xffff => (0xe0, 2),
+                            ..=0x1f_ffff => (0xf0, 3),
+                            ..=0x3ff_ffff => (0xf8, 4),
+                            _ => (0xfc, 5),
+                        };
+                        out.push(lead | (v >> (6 * tails)) as u8);
+                        for i in (0..tails).rev() {
+                            out.push(0x80 | ((v >> (6 * i)) & 63) as u8);
+                        }
                     }
                 }
                 '0'..='7' => {
@@ -2212,12 +2362,15 @@ impl Parser {
                     out.push((v & 0xff) as u8);
                 }
                 'c' => {
-                    if let Some(ch) = self.peek() {
+                    if self.peek() == Some('\'') {
+                        out.extend_from_slice(br"\c");
+                    } else if let Some(ch) = self.peek() {
                         self.pos += 1;
-                        if ch == '\\' && self.peek() == Some('\\') {
+                        out.push(if ch == '?' { 0x7f } else { (ch as u8) & 0x1f });
+                        if ch == '\\' && matches!(self.peek(), Some('\\' | '\'')) {
+                            if self.peek() == Some('\'') { out.push(b'\''); }
                             self.pos += 1;
                         }
-                        out.push(if ch == '?' { 0x7f } else { (ch as u8) & 0x1f });
                     }
                 }
                 other => {
@@ -2278,17 +2431,21 @@ impl Parser {
 
     fn parse_brace_param_inner(&mut self, mode: Mode) -> PResult<ParamExp> {
         let open_pos = self.pos;
-        let in_dq = matches!(mode, Mode::DQ | Mode::ParamDQ | Mode::Heredoc);
-        let wmode = if in_dq { Mode::ParamDQ } else { Mode::Param };
+        let wmode = match mode {
+            Mode::Assign | Mode::AssignParam => Mode::AssignParam,
+            Mode::DQ | Mode::ParamDQ | Mode::Heredoc => Mode::ParamDQ,
+            _ => Mode::Param,
+        };
         let mut prefix_op = None;
         // ${#name} / ${#}
-        if self.peek() == Some('#') && self.peek_at(1) != Some('}') {
-            let nx = self.peek_at(1);
+        self.skip_bsnl();
+        if self.peek() == Some('#') {
+            let nx = self.peek_op_at1();
             if nx.map_or(false, |c| c == '_' || c.is_ascii_alphanumeric() || matches!(c, '@' | '*' | '?' | '$' | '!' | '-' | '#')) {
                 self.pos += 1;
                 prefix_op = Some(ParamOp::Length);
             }
-        } else if self.peek() == Some('!') && self.peek_at(1).map_or(false, |c| c == '_' || c.is_ascii_alphanumeric() || matches!(c, '@' | '*' | '#')) {
+        } else if self.peek() == Some('!') && self.peek_op_at1().map_or(false, |c| c == '_' || c.is_ascii_alphanumeric() || matches!(c, '@' | '*' | '#')) {
             self.pos += 1;
             prefix_op = Some(ParamOp::Indirect);
         }
@@ -2348,6 +2505,7 @@ impl Parser {
                 sub = Subscript::Index(Word { parts: ps });
             }
         }
+        self.skip_bsnl();
         let mut indirect_op = false;
         if let Some(op) = prefix_op {
             if matches!(op, ParamOp::Indirect) && matches!(sub, Subscript::None) && matches!(self.peek(), Some('*') | Some('@')) && self.peek_at(1) == Some('}') {
@@ -2377,9 +2535,10 @@ impl Parser {
         let op = if self.peek() == Some('}') {
             ParamOp::Plain
         } else {
-            let colon = self.peek() == Some(':') && matches!(self.peek_at(1), Some('-') | Some('=') | Some('?') | Some('+'));
+            let colon = self.peek() == Some(':') && matches!(self.peek_op_at1(), Some('-' | '=' | '?' | '+'));
             if colon {
                 self.pos += 1;
+                self.skip_bsnl();
             }
             match self.peek() {
                 Some('-') | Some('=') | Some('?') | Some('+') => {
@@ -2396,6 +2555,7 @@ impl Parser {
                 Some('#') | Some('%') => {
                     let c = self.peek().unwrap();
                     self.pos += 1;
+                    self.skip_bsnl();
                     let longest = self.peek() == Some(c);
                     if longest {
                         self.pos += 1;
@@ -2409,6 +2569,7 @@ impl Parser {
                 }
                 Some('/') => {
                     self.pos += 1;
+                    self.skip_bsnl();
                     let m = match self.peek() {
                         Some('/') => {
                             self.pos += 1;
@@ -2448,22 +2609,37 @@ impl Parser {
                     } else {
                         None
                     };
+                    if off.parts.is_empty() && len.is_none() {
+                        return self.defer_bad_subst(open_pos);
+                    }
                     ParamOp::Substr(off, len)
                 }
                 Some('^') | Some(',') | Some('~') => {
                     let c = self.peek().unwrap();
                     self.pos += 1;
+                    self.skip_bsnl();
                     let all = self.peek() == Some(c);
                     if all {
                         self.pos += 1;
                     }
+                    self.skip_bsnl();
                     let pat = if self.peek() == Some('}') { None } else { Some(Word { parts: self.parse_parts(Mode::Param, &close)? }) };
                     ParamOp::Case(all, match c { '^' => 1, ',' => 0, _ => 2 }, pat)
                 }
-                Some('@') if self.peek_at(1).map_or(false, |c| "QEPAKaULuk".contains(c)) && self.peek_at(2) == Some('}') => {
-                    let c = self.peek_at(1).unwrap();
-                    self.pos += 2;
-                    ParamOp::Transform(c)
+                Some('@') => {
+                    self.pos += 1;
+                    self.skip_bsnl();
+                    if let Some(c) = self.peek().filter(|&c| "QEPAKaULuk".contains(c) && self.peek_op_at1() == Some('}')) {
+                        self.pos += 1;
+                        self.skip_bsnl();
+                        ParamOp::Transform(c)
+                    } else {
+                        // Retain the parameter so expansion can distinguish unset from set.
+                        let mut bad = self.defer_bad_subst(open_pos)?;
+                        bad.name = name;
+                        bad.sub = sub;
+                        return Ok(bad);
+                    }
                 }
                 _ => return self.defer_bad_subst(open_pos),
             }
@@ -2528,6 +2704,7 @@ enum Mode {
     Assign,
     DQ,
     Param,
+    AssignParam,
     ParamDQ,
     Heredoc,
     Arith,

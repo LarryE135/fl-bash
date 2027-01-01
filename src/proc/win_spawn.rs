@@ -132,10 +132,12 @@ impl Stdio {
         let mut src_to_copy: Vec<(HANDLE, HANDLE)> = Vec::with_capacity(6);
         let process = unsafe { GetCurrentProcess() };
         for i in 0..3 {
-            // A closed output descriptor must fail writes, unlike a NUL sink.
-            if i != 0 && io.fds[i].is_none() {
+            // Keep a private NUL handle in the whitelist for closed stdin so
+            // HANDLE_LIST stays nonempty even if all three streams are closed.
+            // Never wire it to hStdInput: reads must fail, not return EOF.
+            if io.fds[i].is_none() {
                 result.slots[i] = INVALID_HANDLE_VALUE;
-                continue;
+                if i != 0 { continue; }
             }
             let mut source = io.fds[i].as_ref().map_or(null_mut(), |f| f.as_raw_handle());
             let device;
@@ -172,8 +174,8 @@ impl Stdio {
             }
             if io.fds[i].is_some() {
                 src_to_copy.push((source, copy));
+                result.slots[i] = copy;
             }
-            result.slots[i] = copy;
         }
         if pass_extra {
             let mut add_extra = |fd_num: usize, f: &std::fs::File| -> io::Result<()> {
@@ -281,6 +283,31 @@ fn unsupported(err: &io::Error) -> bool {
 
 pub(crate) fn spawn(cmd: &Command, io: &Io, kind: CommandKind, keep_desc: Option<bool>) -> io::Result<Child> {
     let mut launch = command::Launch::new(cmd)?;
+    if launch.is_self {
+        // Clearing TMP can make GetTempPathW select a different TEMP, or
+        // USERPROFILE if both are empty. Preserve the parent's native root
+        // unless the shell already supplied a scoped override.
+        let mut applet = false;
+        let mut empty_temp = false;
+        for (key, value) in cmd.get_envs() {
+            let Some(value) = value else { continue };
+            if key.eq_ignore_ascii_case("FLASH_SH_APPLET") {
+                applet = true;
+            } else if key.eq_ignore_ascii_case("FLASH_SH_TEMP_OVERRIDE")
+                || (key.eq_ignore_ascii_case("TMPDIR") && !value.is_empty())
+            {
+                empty_temp = false;
+                break;
+            } else if value.is_empty() && (key.eq_ignore_ascii_case("TMP") || key.eq_ignore_ascii_case("TEMP")) {
+                empty_temp = true;
+            }
+        }
+        if applet && empty_temp {
+            if let Some(root) = ["TMP", "TEMP"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+                launch.append_env("FLASH_SH_TEMP_OVERRIDE", &root);
+            }
+        }
+    }
     let tree = CommandTree::prepare(kind, keep_desc)?;
     let streams = Stdio::new(io, launch.is_self)?;
     if let Some(ef) = streams.extra_fds_env() {

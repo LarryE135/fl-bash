@@ -11,6 +11,12 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) const LONG_OPTIONS: &[&str] = &[
+    "--quiet", "--silent", "--posix", "--regexp-extended", "--null-data", "--separate",
+    "--unbuffered", "--line-length", "--sandbox", "--follow-symlinks", "--in-place",
+    "--expression", "--file", "--version", "--help",
+];
+
 // ===================================================================== regex engine
 
 #[derive(Clone)]
@@ -235,7 +241,127 @@ pub(crate) fn has_backref(ere: &str) -> bool {
 // ── Compact backtracking matcher for patterns containing \1..\9 ────────────
 
 #[derive(Clone)]
+enum UnicodeProperty {
+    Categories(u16),
+    Ascii,
+    Any,
+    Assigned,
+    Script(&'static [u32]),
+}
+
+// Unicode 16.0 Script_Extensions, as used by bare PCRE2 script names.
+// Each pair is [start, end). A scalar is inside after an odd number of boundaries.
+fn script_boundaries(name: &str) -> Option<&'static [u32]> {
+    Some(match name {
+        "latin" => &[
+            0x41, 0x5b, 0x61, 0x7b, 0xaa, 0xab, 0xb7, 0xb8, 0xba, 0xbb, 0xc0, 0xd7, 0xd8, 0xf7, 0xf8, 0x2b9,
+            0x2bc, 0x2bd, 0x2c7, 0x2c8, 0x2c9, 0x2cc, 0x2cd, 0x2ce, 0x2d7, 0x2d8, 0x2d9, 0x2da, 0x2e0, 0x2e5,
+            0x300, 0x30f, 0x310, 0x312, 0x313, 0x314, 0x320, 0x321, 0x323, 0x326, 0x32d, 0x32f, 0x330, 0x332,
+            0x358, 0x359, 0x35e, 0x35f, 0x363, 0x370, 0x485, 0x487, 0x951, 0x953, 0x10fb, 0x10fc, 0x1d00,
+            0x1d26, 0x1d2c, 0x1d5d, 0x1d62, 0x1d66, 0x1d6b, 0x1d78, 0x1d79, 0x1dbf, 0x1df8, 0x1df9, 0x1e00,
+            0x1f00, 0x202f, 0x2030, 0x2071, 0x2072, 0x207f, 0x2080, 0x2090, 0x209d, 0x20f0, 0x20f1, 0x212a,
+            0x212c, 0x2132, 0x2133, 0x214e, 0x214f, 0x2160, 0x2189, 0x2c60, 0x2c80, 0x2e17, 0x2e18, 0xa700,
+            0xa708, 0xa722, 0xa788, 0xa78b, 0xa7ce, 0xa7d0, 0xa7d2, 0xa7d3, 0xa7d4, 0xa7d5, 0xa7dd, 0xa7f2,
+            0xa800, 0xa92e, 0xa92f, 0xab30, 0xab5b, 0xab5c, 0xab65, 0xab66, 0xab6a, 0xfb00, 0xfb07, 0xff21,
+            0xff3b, 0xff41, 0xff5b, 0x10780, 0x10786, 0x10787, 0x107b1, 0x107b2, 0x107bb, 0x1df00, 0x1df1f,
+            0x1df25, 0x1df2b,
+        ],
+        "greek" => &[
+            0xb7, 0xb8, 0x300, 0x302, 0x304, 0x305, 0x306, 0x307, 0x308, 0x309, 0x313, 0x314, 0x342, 0x343,
+            0x345, 0x346, 0x370, 0x378, 0x37a, 0x37e, 0x37f, 0x380, 0x384, 0x385, 0x386, 0x387, 0x388, 0x38b,
+            0x38c, 0x38d, 0x38e, 0x3a2, 0x3a3, 0x3e2, 0x3f0, 0x400, 0x1d26, 0x1d2b, 0x1d5d, 0x1d62, 0x1d66,
+            0x1d6b, 0x1dbf, 0x1dc2, 0x1f00, 0x1f16, 0x1f18, 0x1f1e, 0x1f20, 0x1f46, 0x1f48, 0x1f4e, 0x1f50,
+            0x1f58, 0x1f59, 0x1f5a, 0x1f5b, 0x1f5c, 0x1f5d, 0x1f5e, 0x1f5f, 0x1f7e, 0x1f80, 0x1fb5, 0x1fb6,
+            0x1fc5, 0x1fc6, 0x1fd4, 0x1fd6, 0x1fdc, 0x1fdd, 0x1ff0, 0x1ff2, 0x1ff5, 0x1ff6, 0x1fff, 0x205d,
+            0x205e, 0x2126, 0x2127, 0xab65, 0xab66, 0x10140, 0x1018f, 0x101a0, 0x101a1, 0x1d200, 0x1d246,
+        ],
+        "cyrillic" => &[
+            0x2bc, 0x2bd, 0x300, 0x303, 0x304, 0x305, 0x306, 0x307, 0x308, 0x309, 0x30b, 0x30c, 0x311, 0x312,
+            0x400, 0x530, 0x1c80, 0x1c8b, 0x1d2b, 0x1d2c, 0x1d78, 0x1d79, 0x1df8, 0x1df9, 0x2de0, 0x2e00,
+            0x2e43, 0x2e44, 0xa640, 0xa6a0, 0xfe2e, 0xfe30, 0x1e030, 0x1e06e, 0x1e08f, 0x1e090,
+        ],
+        "han" => &[
+            0xb7, 0xb8, 0x2e80, 0x2e9a, 0x2e9b, 0x2ef4, 0x2f00, 0x2fd6, 0x2ff0, 0x3000, 0x3001, 0x3004, 0x3005,
+            0x3012, 0x3013, 0x3020, 0x3021, 0x302e, 0x3030, 0x3031, 0x3037, 0x3040, 0x30fb, 0x30fc, 0x3190,
+            0x31a0, 0x31c0, 0x31e6, 0x31ef, 0x31f0, 0x3220, 0x3248, 0x3280, 0x32b1, 0x32c0, 0x32cc, 0x32ff,
+            0x3300, 0x3358, 0x3371, 0x337b, 0x3380, 0x33e0, 0x33ff, 0x3400, 0x4dc0, 0x4e00, 0xa000, 0xa700,
+            0xa708, 0xf900, 0xfa6e, 0xfa70, 0xfada, 0xfe45, 0xfe47, 0xff61, 0xff66, 0x16fe2, 0x16fe4, 0x16ff0,
+            0x16ff2, 0x1d360, 0x1d372, 0x1f250, 0x1f252, 0x20000, 0x2a6e0, 0x2a700, 0x2b73a, 0x2b740, 0x2b81e,
+            0x2b820, 0x2cea2, 0x2ceb0, 0x2ebe1, 0x2ebf0, 0x2ee5e, 0x2f800, 0x2fa1e, 0x30000, 0x3134b, 0x31350,
+            0x323b0,
+        ],
+        "hiragana" => &[
+            0x3001, 0x3004, 0x3008, 0x3012, 0x3013, 0x3020, 0x3030, 0x3036, 0x3037, 0x3038, 0x303c, 0x303e,
+            0x3041, 0x3097, 0x3099, 0x30a1, 0x30fb, 0x30fd, 0xfe45, 0xfe47, 0xff61, 0xff66, 0xff70, 0xff71,
+            0xff9e, 0xffa0, 0x1b001, 0x1b120, 0x1b132, 0x1b133, 0x1b150, 0x1b153, 0x1f200, 0x1f201,
+        ],
+        "katakana" => &[
+            0x305, 0x306, 0x323, 0x324, 0x3001, 0x3004, 0x3008, 0x3012, 0x3013, 0x3020, 0x3030, 0x3036, 0x3037,
+            0x3038, 0x303c, 0x303e, 0x3099, 0x309d, 0x30a0, 0x3100, 0x31f0, 0x3200, 0x32d0, 0x32ff, 0x3300,
+            0x3358, 0xfe45, 0xfe47, 0xff61, 0xffa0, 0x1aff0, 0x1aff4, 0x1aff5, 0x1affc, 0x1affd, 0x1afff,
+            0x1b000, 0x1b001, 0x1b120, 0x1b123, 0x1b155, 0x1b156, 0x1b164, 0x1b168,
+        ],
+        "arabic" => &[
+            0x600, 0x605, 0x606, 0x6dd, 0x6de, 0x700, 0x750, 0x780, 0x870, 0x88f, 0x890, 0x892, 0x897, 0x8e2,
+            0x8e3, 0x900, 0x204f, 0x2050, 0x2e41, 0x2e42, 0xfb50, 0xfbc3, 0xfbd3, 0xfd90, 0xfd92, 0xfdc8,
+            0xfdcf, 0xfdd0, 0xfdf0, 0xfe00, 0xfe70, 0xfe75, 0xfe76, 0xfefd, 0x102e0, 0x102fc, 0x10e60, 0x10e7f,
+            0x10ec2, 0x10ec5, 0x10efc, 0x10f00, 0x1ee00, 0x1ee04, 0x1ee05, 0x1ee20, 0x1ee21, 0x1ee23, 0x1ee24,
+            0x1ee25, 0x1ee27, 0x1ee28, 0x1ee29, 0x1ee33, 0x1ee34, 0x1ee38, 0x1ee39, 0x1ee3a, 0x1ee3b, 0x1ee3c,
+            0x1ee42, 0x1ee43, 0x1ee47, 0x1ee48, 0x1ee49, 0x1ee4a, 0x1ee4b, 0x1ee4c, 0x1ee4d, 0x1ee50, 0x1ee51,
+            0x1ee53, 0x1ee54, 0x1ee55, 0x1ee57, 0x1ee58, 0x1ee59, 0x1ee5a, 0x1ee5b, 0x1ee5c, 0x1ee5d, 0x1ee5e,
+            0x1ee5f, 0x1ee60, 0x1ee61, 0x1ee63, 0x1ee64, 0x1ee65, 0x1ee67, 0x1ee6b, 0x1ee6c, 0x1ee73, 0x1ee74,
+            0x1ee78, 0x1ee79, 0x1ee7d, 0x1ee7e, 0x1ee7f, 0x1ee80, 0x1ee8a, 0x1ee8b, 0x1ee9c, 0x1eea1, 0x1eea4,
+            0x1eea5, 0x1eeaa, 0x1eeab, 0x1eebc, 0x1eef0, 0x1eef2,
+        ],
+        "hebrew" => &[
+            0x307, 0x309, 0x591, 0x5c8, 0x5d0, 0x5eb, 0x5ef, 0x5f5, 0xfb1d, 0xfb37, 0xfb38, 0xfb3d, 0xfb3e,
+            0xfb3f, 0xfb40, 0xfb42, 0xfb43, 0xfb45, 0xfb46, 0xfb50,
+        ],
+        "hangul" => &[
+            0x1100, 0x1200, 0x3001, 0x3004, 0x3008, 0x3012, 0x3013, 0x3020, 0x302e, 0x3031, 0x3037, 0x3038,
+            0x30fb, 0x30fc, 0x3131, 0x318f, 0x3200, 0x321f, 0x3260, 0x327f, 0xa960, 0xa97d, 0xac00, 0xd7a4,
+            0xd7b0, 0xd7c7, 0xd7cb, 0xd7fc, 0xfe45, 0xfe47, 0xff61, 0xff66, 0xffa0, 0xffbf, 0xffc2, 0xffc8,
+            0xffca, 0xffd0, 0xffd2, 0xffd8, 0xffda, 0xffdd,
+        ],
+        "devanagari" => &[
+            0x2bc, 0x2bd, 0x900, 0x953, 0x955, 0x980, 0x1cd0, 0x1cf7, 0x1cf8, 0x1cfa, 0x20f0, 0x20f1, 0xa830,
+            0xa83a, 0xa8e0, 0xa900, 0x11b00, 0x11b0a,
+        ],
+        _ => return None,
+    })
+}
+
+impl UnicodeProperty {
+    fn matches(&self, c: char) -> bool {
+        let inside = |bounds: &[u32]| bounds.partition_point(|&n| n <= c as u32) % 2 == 1;
+        match self {
+            Self::Ascii => c.is_ascii(),
+            Self::Any => true,
+            Self::Script(bounds) => inside(bounds),
+            Self::Assigned => {
+                // The compact C category merges Cn with Cc, Cf, Co and Cs.
+                // Retain the assigned Cc/Cf/Co ranges (char excludes surrogates).
+                const ASSIGNED_OTHER: &[u32] = &[
+                    0x0, 0x20, 0x7f, 0xa0, 0xad, 0xae, 0x600, 0x606, 0x61c, 0x61d, 0x6dd, 0x6de, 0x70f, 0x710,
+                    0x890, 0x892, 0x8e2, 0x8e3, 0x180e, 0x180f, 0x200b, 0x2010, 0x202a, 0x202f, 0x2060, 0x2065,
+                    0x2066, 0x2070, 0xe000, 0xf900, 0xfeff, 0xff00, 0xfff9, 0xfffc, 0x110bd, 0x110be, 0x110cd,
+                    0x110ce, 0x13430, 0x13440, 0x1bca0, 0x1bca4, 0x1d173, 0x1d17b, 0xe0001, 0xe0002, 0xe0020,
+                    0xe0080, 0xf0000, 0xffffe, 0x100000, 0x10fffe,
+                ];
+                unicode_category(c) != 10 || inside(ASSIGNED_OTHER)
+            }
+            Self::Categories(mask) => {
+                (mask & (1 << 14) != 0 && c == '_')
+                    || (mask & (1 << 15) != 0 && c.is_whitespace())
+                    || mask & (1 << unicode_category(c)) != 0
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 enum PosixCls {
+    Property(UnicodeProperty, bool),
     Alnum, Alpha, Blank, Cntrl, Digit, Graph, Lower, Print, Punct, Space, Upper, Xdigit, Word,
 }
 
@@ -260,21 +386,360 @@ impl PosixCls {
 
     fn matches(&self, c: char) -> bool {
         match self {
+            Self::Property(prop, neg) => prop.matches(c) != *neg,
             Self::Alnum => c.is_alphanumeric(),
             Self::Alpha => c.is_alphabetic(),
             Self::Blank => c == ' ' || c == '\t',
             Self::Cntrl => c.is_control(),
             Self::Digit => c.is_ascii_digit(),
-            Self::Graph => !c.is_whitespace() && !c.is_control(),
+            Self::Graph => super::grep::posix_graph(c),
             Self::Lower => c.is_lowercase(),
             Self::Print => !c.is_control(),
-            Self::Punct => c.is_ascii_punctuation(),
-            Self::Space => c.is_whitespace(),
+            Self::Punct => super::grep::posix_punct(c),
+            Self::Space => super::grep::posix_space(c),
             Self::Upper => c.is_uppercase(),
             Self::Xdigit => c.is_ascii_hexdigit(),
             Self::Word => c.is_alphanumeric() || c == '_',
         }
     }
+}
+
+// Unicode 16.0.0 general category runs for PCRE. The slim regex
+// build omits general categories. To regenerate, scan scalar values in
+// order with unicodedata.category(chr(cp)), retaining Lu Ll Lt Lm Lo Nd
+// and reducing the other categories to their first letter. At each change
+// emit (cp << 4) | index in [Lu Ll Lt Lm Lo Nd N P S Z C M].
+fn unicode_category(c: char) -> u32 {
+    static RUNS: &[u32] = &[
+        0xa, 0x209, 0x217, 0x248, 0x257, 0x2b8, 0x2c7, 0x305, 0x3a7, 0x3c8, 0x3f7,
+        0x410, 0x5b7, 0x5e8, 0x5f7, 0x608, 0x611, 0x7b7, 0x7c8, 0x7d7, 0x7e8, 0x7fa,
+        0xa09, 0xa17, 0xa28, 0xa77, 0xa88, 0xaa4, 0xab7, 0xac8, 0xada, 0xae8, 0xb26,
+        0xb48, 0xb51, 0xb67, 0xb88, 0xb96, 0xba4, 0xbb7, 0xbc6, 0xbf7, 0xc00, 0xd78,
+        0xd80, 0xdf1, 0xf78, 0xf81, 0x1000, 0x1011, 0x1020, 0x1031, 0x1040, 0x1051, 0x1060,
+        0x1071, 0x1080, 0x1091, 0x10a0, 0x10b1, 0x10c0, 0x10d1, 0x10e0, 0x10f1, 0x1100, 0x1111,
+        0x1120, 0x1131, 0x1140, 0x1151, 0x1160, 0x1171, 0x1180, 0x1191, 0x11a0, 0x11b1, 0x11c0,
+        0x11d1, 0x11e0, 0x11f1, 0x1200, 0x1211, 0x1220, 0x1231, 0x1240, 0x1251, 0x1260, 0x1271,
+        0x1280, 0x1291, 0x12a0, 0x12b1, 0x12c0, 0x12d1, 0x12e0, 0x12f1, 0x1300, 0x1311, 0x1320,
+        0x1331, 0x1340, 0x1351, 0x1360, 0x1371, 0x1390, 0x13a1, 0x13b0, 0x13c1, 0x13d0, 0x13e1,
+        0x13f0, 0x1401, 0x1410, 0x1421, 0x1430, 0x1441, 0x1450, 0x1461, 0x1470, 0x1481, 0x14a0,
+        0x14b1, 0x14c0, 0x14d1, 0x14e0, 0x14f1, 0x1500, 0x1511, 0x1520, 0x1531, 0x1540, 0x1551,
+        0x1560, 0x1571, 0x1580, 0x1591, 0x15a0, 0x15b1, 0x15c0, 0x15d1, 0x15e0, 0x15f1, 0x1600,
+        0x1611, 0x1620, 0x1631, 0x1640, 0x1651, 0x1660, 0x1671, 0x1680, 0x1691, 0x16a0, 0x16b1,
+        0x16c0, 0x16d1, 0x16e0, 0x16f1, 0x1700, 0x1711, 0x1720, 0x1731, 0x1740, 0x1751, 0x1760,
+        0x1771, 0x1780, 0x17a1, 0x17b0, 0x17c1, 0x17d0, 0x17e1, 0x1810, 0x1831, 0x1840, 0x1851,
+        0x1860, 0x1881, 0x1890, 0x18c1, 0x18e0, 0x1921, 0x1930, 0x1951, 0x1960, 0x1991, 0x19c0,
+        0x19e1, 0x19f0, 0x1a11, 0x1a20, 0x1a31, 0x1a40, 0x1a51, 0x1a60, 0x1a81, 0x1a90, 0x1aa1,
+        0x1ac0, 0x1ad1, 0x1ae0, 0x1b01, 0x1b10, 0x1b41, 0x1b50, 0x1b61, 0x1b70, 0x1b91, 0x1bb4,
+        0x1bc0, 0x1bd1, 0x1c04, 0x1c40, 0x1c52, 0x1c61, 0x1c70, 0x1c82, 0x1c91, 0x1ca0, 0x1cb2,
+        0x1cc1, 0x1cd0, 0x1ce1, 0x1cf0, 0x1d01, 0x1d10, 0x1d21, 0x1d30, 0x1d41, 0x1d50, 0x1d61,
+        0x1d70, 0x1d81, 0x1d90, 0x1da1, 0x1db0, 0x1dc1, 0x1de0, 0x1df1, 0x1e00, 0x1e11, 0x1e20,
+        0x1e31, 0x1e40, 0x1e51, 0x1e60, 0x1e71, 0x1e80, 0x1e91, 0x1ea0, 0x1eb1, 0x1ec0, 0x1ed1,
+        0x1ee0, 0x1ef1, 0x1f10, 0x1f22, 0x1f31, 0x1f40, 0x1f51, 0x1f60, 0x1f91, 0x1fa0, 0x1fb1,
+        0x1fc0, 0x1fd1, 0x1fe0, 0x1ff1, 0x2000, 0x2011, 0x2020, 0x2031, 0x2040, 0x2051, 0x2060,
+        0x2071, 0x2080, 0x2091, 0x20a0, 0x20b1, 0x20c0, 0x20d1, 0x20e0, 0x20f1, 0x2100, 0x2111,
+        0x2120, 0x2131, 0x2140, 0x2151, 0x2160, 0x2171, 0x2180, 0x2191, 0x21a0, 0x21b1, 0x21c0,
+        0x21d1, 0x21e0, 0x21f1, 0x2200, 0x2211, 0x2220, 0x2231, 0x2240, 0x2251, 0x2260, 0x2271,
+        0x2280, 0x2291, 0x22a0, 0x22b1, 0x22c0, 0x22d1, 0x22e0, 0x22f1, 0x2300, 0x2311, 0x2320,
+        0x2331, 0x23a0, 0x23c1, 0x23d0, 0x23f1, 0x2410, 0x2421, 0x2430, 0x2471, 0x2480, 0x2491,
+        0x24a0, 0x24b1, 0x24c0, 0x24d1, 0x24e0, 0x24f1, 0x2944, 0x2951, 0x2b03, 0x2c28, 0x2c63,
+        0x2d28, 0x2e03, 0x2e58, 0x2ec3, 0x2ed8, 0x2ee3, 0x2ef8, 0x300b, 0x3700, 0x3711, 0x3720,
+        0x3731, 0x3743, 0x3758, 0x3760, 0x3771, 0x378a, 0x37a3, 0x37b1, 0x37e7, 0x37f0, 0x380a,
+        0x3848, 0x3860, 0x3877, 0x3880, 0x38ba, 0x38c0, 0x38da, 0x38e0, 0x3901, 0x3910, 0x3a2a,
+        0x3a30, 0x3ac1, 0x3cf0, 0x3d01, 0x3d20, 0x3d51, 0x3d80, 0x3d91, 0x3da0, 0x3db1, 0x3dc0,
+        0x3dd1, 0x3de0, 0x3df1, 0x3e00, 0x3e11, 0x3e20, 0x3e31, 0x3e40, 0x3e51, 0x3e60, 0x3e71,
+        0x3e80, 0x3e91, 0x3ea0, 0x3eb1, 0x3ec0, 0x3ed1, 0x3ee0, 0x3ef1, 0x3f40, 0x3f51, 0x3f68,
+        0x3f70, 0x3f81, 0x3f90, 0x3fb1, 0x3fd0, 0x4301, 0x4600, 0x4611, 0x4620, 0x4631, 0x4640,
+        0x4651, 0x4660, 0x4671, 0x4680, 0x4691, 0x46a0, 0x46b1, 0x46c0, 0x46d1, 0x46e0, 0x46f1,
+        0x4700, 0x4711, 0x4720, 0x4731, 0x4740, 0x4751, 0x4760, 0x4771, 0x4780, 0x4791, 0x47a0,
+        0x47b1, 0x47c0, 0x47d1, 0x47e0, 0x47f1, 0x4800, 0x4811, 0x4828, 0x483b, 0x48a0, 0x48b1,
+        0x48c0, 0x48d1, 0x48e0, 0x48f1, 0x4900, 0x4911, 0x4920, 0x4931, 0x4940, 0x4951, 0x4960,
+        0x4971, 0x4980, 0x4991, 0x49a0, 0x49b1, 0x49c0, 0x49d1, 0x49e0, 0x49f1, 0x4a00, 0x4a11,
+        0x4a20, 0x4a31, 0x4a40, 0x4a51, 0x4a60, 0x4a71, 0x4a80, 0x4a91, 0x4aa0, 0x4ab1, 0x4ac0,
+        0x4ad1, 0x4ae0, 0x4af1, 0x4b00, 0x4b11, 0x4b20, 0x4b31, 0x4b40, 0x4b51, 0x4b60, 0x4b71,
+        0x4b80, 0x4b91, 0x4ba0, 0x4bb1, 0x4bc0, 0x4bd1, 0x4be0, 0x4bf1, 0x4c00, 0x4c21, 0x4c30,
+        0x4c41, 0x4c50, 0x4c61, 0x4c70, 0x4c81, 0x4c90, 0x4ca1, 0x4cb0, 0x4cc1, 0x4cd0, 0x4ce1,
+        0x4d00, 0x4d11, 0x4d20, 0x4d31, 0x4d40, 0x4d51, 0x4d60, 0x4d71, 0x4d80, 0x4d91, 0x4da0,
+        0x4db1, 0x4dc0, 0x4dd1, 0x4de0, 0x4df1, 0x4e00, 0x4e11, 0x4e20, 0x4e31, 0x4e40, 0x4e51,
+        0x4e60, 0x4e71, 0x4e80, 0x4e91, 0x4ea0, 0x4eb1, 0x4ec0, 0x4ed1, 0x4ee0, 0x4ef1, 0x4f00,
+        0x4f11, 0x4f20, 0x4f31, 0x4f40, 0x4f51, 0x4f60, 0x4f71, 0x4f80, 0x4f91, 0x4fa0, 0x4fb1,
+        0x4fc0, 0x4fd1, 0x4fe0, 0x4ff1, 0x5000, 0x5011, 0x5020, 0x5031, 0x5040, 0x5051, 0x5060,
+        0x5071, 0x5080, 0x5091, 0x50a0, 0x50b1, 0x50c0, 0x50d1, 0x50e0, 0x50f1, 0x5100, 0x5111,
+        0x5120, 0x5131, 0x5140, 0x5151, 0x5160, 0x5171, 0x5180, 0x5191, 0x51a0, 0x51b1, 0x51c0,
+        0x51d1, 0x51e0, 0x51f1, 0x5200, 0x5211, 0x5220, 0x5231, 0x5240, 0x5251, 0x5260, 0x5271,
+        0x5280, 0x5291, 0x52a0, 0x52b1, 0x52c0, 0x52d1, 0x52e0, 0x52f1, 0x530a, 0x5310, 0x557a,
+        0x5593, 0x55a7, 0x5601, 0x5897, 0x58ba, 0x58d8, 0x590a, 0x591b, 0x5be7, 0x5bfb, 0x5c07,
+        0x5c1b, 0x5c37, 0x5c4b, 0x5c67, 0x5c7b, 0x5c8a, 0x5d04, 0x5eba, 0x5ef4, 0x5f37, 0x5f5a,
+        0x6068, 0x6097, 0x60b8, 0x60c7, 0x60e8, 0x610b, 0x61b7, 0x61ca, 0x61d7, 0x6204, 0x6403,
+        0x6414, 0x64bb, 0x6605, 0x66a7, 0x66e4, 0x670b, 0x6714, 0x6d47, 0x6d54, 0x6d6b, 0x6dda,
+        0x6de8, 0x6dfb, 0x6e53, 0x6e7b, 0x6e98, 0x6eab, 0x6ee4, 0x6f05, 0x6fa4, 0x6fd8, 0x6ff4,
+        0x7007, 0x70ea, 0x7104, 0x711b, 0x7124, 0x730b, 0x74ba, 0x74d4, 0x7a6b, 0x7b14, 0x7b2a,
+        0x7c05, 0x7ca4, 0x7ebb, 0x7f43, 0x7f68, 0x7f77, 0x7fa3, 0x7fba, 0x7fdb, 0x7fe8, 0x8004,
+        0x816b, 0x81a3, 0x81bb, 0x8243, 0x825b, 0x8283, 0x829b, 0x82ea, 0x8307, 0x83fa, 0x8404,
+        0x859b, 0x85ca, 0x85e7, 0x85fa, 0x8604, 0x86ba, 0x8704, 0x8888, 0x8894, 0x88fa, 0x897b,
+        0x8a04, 0x8c93, 0x8cab, 0x8e2a, 0x8e3b, 0x9044, 0x93ab, 0x93d4, 0x93eb, 0x9504, 0x951b,
+        0x9584, 0x962b, 0x9647, 0x9665, 0x9707, 0x9713, 0x9724, 0x981b, 0x984a, 0x9854, 0x98da,
+        0x98f4, 0x991a, 0x9934, 0x9a9a, 0x9aa4, 0x9b1a, 0x9b24, 0x9b3a, 0x9b64, 0x9baa, 0x9bcb,
+        0x9bd4, 0x9beb, 0x9c5a, 0x9c7b, 0x9c9a, 0x9cbb, 0x9ce4, 0x9cfa, 0x9d7b, 0x9d8a, 0x9dc4,
+        0x9dea, 0x9df4, 0x9e2b, 0x9e4a, 0x9e65, 0x9f04, 0x9f28, 0x9f46, 0x9fa8, 0x9fc4, 0x9fd7,
+        0x9feb, 0x9ffa, 0xa01b, 0xa04a, 0xa054, 0xa0ba, 0xa0f4, 0xa11a, 0xa134, 0xa29a, 0xa2a4,
+        0xa31a, 0xa324, 0xa34a, 0xa354, 0xa37a, 0xa384, 0xa3aa, 0xa3cb, 0xa3da, 0xa3eb, 0xa43a,
+        0xa47b, 0xa49a, 0xa4bb, 0xa4ea, 0xa51b, 0xa52a, 0xa594, 0xa5da, 0xa5e4, 0xa5fa, 0xa665,
+        0xa70b, 0xa724, 0xa75b, 0xa767, 0xa77a, 0xa81b, 0xa84a, 0xa854, 0xa8ea, 0xa8f4, 0xa92a,
+        0xa934, 0xaa9a, 0xaaa4, 0xab1a, 0xab24, 0xab4a, 0xab54, 0xabaa, 0xabcb, 0xabd4, 0xabeb,
+        0xac6a, 0xac7b, 0xacaa, 0xacbb, 0xacea, 0xad04, 0xad1a, 0xae04, 0xae2b, 0xae4a, 0xae65,
+        0xaf07, 0xaf18, 0xaf2a, 0xaf94, 0xafab, 0xb00a, 0xb01b, 0xb04a, 0xb054, 0xb0da, 0xb0f4,
+        0xb11a, 0xb134, 0xb29a, 0xb2a4, 0xb31a, 0xb324, 0xb34a, 0xb354, 0xb3aa, 0xb3cb, 0xb3d4,
+        0xb3eb, 0xb45a, 0xb47b, 0xb49a, 0xb4bb, 0xb4ea, 0xb55b, 0xb58a, 0xb5c4, 0xb5ea, 0xb5f4,
+        0xb62b, 0xb64a, 0xb665, 0xb708, 0xb714, 0xb726, 0xb78a, 0xb82b, 0xb834, 0xb84a, 0xb854,
+        0xb8ba, 0xb8e4, 0xb91a, 0xb924, 0xb96a, 0xb994, 0xb9ba, 0xb9c4, 0xb9da, 0xb9e4, 0xba0a,
+        0xba34, 0xba5a, 0xba84, 0xbaba, 0xbae4, 0xbbaa, 0xbbeb, 0xbc3a, 0xbc6b, 0xbc9a, 0xbcab,
+        0xbcea, 0xbd04, 0xbd1a, 0xbd7b, 0xbd8a, 0xbe65, 0xbf06, 0xbf38, 0xbfba, 0xc00b, 0xc054,
+        0xc0da, 0xc0e4, 0xc11a, 0xc124, 0xc29a, 0xc2a4, 0xc3aa, 0xc3cb, 0xc3d4, 0xc3eb, 0xc45a,
+        0xc46b, 0xc49a, 0xc4ab, 0xc4ea, 0xc55b, 0xc57a, 0xc584, 0xc5ba, 0xc5d4, 0xc5ea, 0xc604,
+        0xc62b, 0xc64a, 0xc665, 0xc70a, 0xc777, 0xc786, 0xc7f8, 0xc804, 0xc81b, 0xc847, 0xc854,
+        0xc8da, 0xc8e4, 0xc91a, 0xc924, 0xca9a, 0xcaa4, 0xcb4a, 0xcb54, 0xcbaa, 0xcbcb, 0xcbd4,
+        0xcbeb, 0xcc5a, 0xcc6b, 0xcc9a, 0xccab, 0xccea, 0xcd5b, 0xcd7a, 0xcdd4, 0xcdfa, 0xce04,
+        0xce2b, 0xce4a, 0xce65, 0xcf0a, 0xcf14, 0xcf3b, 0xcf4a, 0xd00b, 0xd044, 0xd0da, 0xd0e4,
+        0xd11a, 0xd124, 0xd3bb, 0xd3d4, 0xd3eb, 0xd45a, 0xd46b, 0xd49a, 0xd4ab, 0xd4e4, 0xd4f8,
+        0xd50a, 0xd544, 0xd57b, 0xd586, 0xd5f4, 0xd62b, 0xd64a, 0xd665, 0xd706, 0xd798, 0xd7a4,
+        0xd80a, 0xd81b, 0xd84a, 0xd854, 0xd97a, 0xd9a4, 0xdb2a, 0xdb34, 0xdbca, 0xdbd4, 0xdbea,
+        0xdc04, 0xdc7a, 0xdcab, 0xdcba, 0xdcfb, 0xdd5a, 0xdd6b, 0xdd7a, 0xdd8b, 0xde0a, 0xde65,
+        0xdf0a, 0xdf2b, 0xdf47, 0xdf5a, 0xe014, 0xe31b, 0xe324, 0xe34b, 0xe3ba, 0xe3f8, 0xe404,
+        0xe463, 0xe47b, 0xe4f7, 0xe505, 0xe5a7, 0xe5ca, 0xe814, 0xe83a, 0xe844, 0xe85a, 0xe864,
+        0xe8ba, 0xe8c4, 0xea4a, 0xea54, 0xea6a, 0xea74, 0xeb1b, 0xeb24, 0xeb4b, 0xebd4, 0xebea,
+        0xec04, 0xec5a, 0xec63, 0xec7a, 0xec8b, 0xecfa, 0xed05, 0xedaa, 0xedc4, 0xee0a, 0xf004,
+        0xf018, 0xf047, 0xf138, 0xf147, 0xf158, 0xf18b, 0xf1a8, 0xf205, 0xf2a6, 0xf348, 0xf35b,
+        0xf368, 0xf37b, 0xf388, 0xf39b, 0xf3a7, 0xf3eb, 0xf404, 0xf48a, 0xf494, 0xf6da, 0xf71b,
+        0xf857, 0xf86b, 0xf884, 0xf8db, 0xf98a, 0xf99b, 0xfbda, 0xfbe8, 0xfc6b, 0xfc78, 0xfcda,
+        0xfce8, 0xfd07, 0xfd58, 0xfd97, 0xfdba, 0x10004, 0x102bb, 0x103f4, 0x10405, 0x104a7, 0x10504,
+        0x1056b, 0x105a4, 0x105eb, 0x10614, 0x1062b, 0x10654, 0x1067b, 0x106e4, 0x1071b, 0x10754, 0x1082b,
+        0x108e4, 0x108fb, 0x10905, 0x109ab, 0x109e8, 0x10a00, 0x10c6a, 0x10c70, 0x10c8a, 0x10cd0, 0x10cea,
+        0x10d01, 0x10fb7, 0x10fc3, 0x10fd1, 0x11004, 0x1249a, 0x124a4, 0x124ea, 0x12504, 0x1257a, 0x12584,
+        0x1259a, 0x125a4, 0x125ea, 0x12604, 0x1289a, 0x128a4, 0x128ea, 0x12904, 0x12b1a, 0x12b24, 0x12b6a,
+        0x12b84, 0x12bfa, 0x12c04, 0x12c1a, 0x12c24, 0x12c6a, 0x12c84, 0x12d7a, 0x12d84, 0x1311a, 0x13124,
+        0x1316a, 0x13184, 0x135ba, 0x135db, 0x13607, 0x13696, 0x137da, 0x13804, 0x13908, 0x139aa, 0x13a00,
+        0x13f6a, 0x13f81, 0x13fea, 0x14007, 0x14014, 0x166d8, 0x166e7, 0x166f4, 0x16809, 0x16814, 0x169b7,
+        0x169da, 0x16a04, 0x16eb7, 0x16ee6, 0x16f14, 0x16f9a, 0x17004, 0x1712b, 0x1716a, 0x171f4, 0x1732b,
+        0x17357, 0x1737a, 0x17404, 0x1752b, 0x1754a, 0x17604, 0x176da, 0x176e4, 0x1771a, 0x1772b, 0x1774a,
+        0x17804, 0x17b4b, 0x17d47, 0x17d73, 0x17d87, 0x17db8, 0x17dc4, 0x17ddb, 0x17dea, 0x17e05, 0x17eaa,
+        0x17f06, 0x17faa, 0x18007, 0x180bb, 0x180ea, 0x180fb, 0x18105, 0x181aa, 0x18204, 0x18433, 0x18444,
+        0x1879a, 0x18804, 0x1885b, 0x18874, 0x18a9b, 0x18aa4, 0x18aba, 0x18b04, 0x18f6a, 0x19004, 0x191fa,
+        0x1920b, 0x192ca, 0x1930b, 0x193ca, 0x19408, 0x1941a, 0x19447, 0x19465, 0x19504, 0x196ea, 0x19704,
+        0x1975a, 0x19804, 0x19aca, 0x19b04, 0x19caa, 0x19d05, 0x19da6, 0x19dba, 0x19de8, 0x1a004, 0x1a17b,
+        0x1a1ca, 0x1a1e7, 0x1a204, 0x1a55b, 0x1a5fa, 0x1a60b, 0x1a7da, 0x1a7fb, 0x1a805, 0x1a8aa, 0x1a905,
+        0x1a9aa, 0x1aa07, 0x1aa73, 0x1aa87, 0x1aaea, 0x1ab0b, 0x1acfa, 0x1b00b, 0x1b054, 0x1b34b, 0x1b454,
+        0x1b4da, 0x1b4e7, 0x1b505, 0x1b5a7, 0x1b618, 0x1b6bb, 0x1b748, 0x1b7d7, 0x1b80b, 0x1b834, 0x1ba1b,
+        0x1bae4, 0x1bb05, 0x1bba4, 0x1be6b, 0x1bf4a, 0x1bfc7, 0x1c004, 0x1c24b, 0x1c38a, 0x1c3b7, 0x1c405,
+        0x1c4aa, 0x1c4d4, 0x1c505, 0x1c5a4, 0x1c783, 0x1c7e7, 0x1c801, 0x1c890, 0x1c8a1, 0x1c8ba, 0x1c900,
+        0x1cbba, 0x1cbd0, 0x1cc07, 0x1cc8a, 0x1cd0b, 0x1cd37, 0x1cd4b, 0x1ce94, 0x1cedb, 0x1cee4, 0x1cf4b,
+        0x1cf54, 0x1cf7b, 0x1cfa4, 0x1cfba, 0x1d001, 0x1d2c3, 0x1d6b1, 0x1d783, 0x1d791, 0x1d9b3, 0x1dc0b,
+        0x1e000, 0x1e011, 0x1e020, 0x1e031, 0x1e040, 0x1e051, 0x1e060, 0x1e071, 0x1e080, 0x1e091, 0x1e0a0,
+        0x1e0b1, 0x1e0c0, 0x1e0d1, 0x1e0e0, 0x1e0f1, 0x1e100, 0x1e111, 0x1e120, 0x1e131, 0x1e140, 0x1e151,
+        0x1e160, 0x1e171, 0x1e180, 0x1e191, 0x1e1a0, 0x1e1b1, 0x1e1c0, 0x1e1d1, 0x1e1e0, 0x1e1f1, 0x1e200,
+        0x1e211, 0x1e220, 0x1e231, 0x1e240, 0x1e251, 0x1e260, 0x1e271, 0x1e280, 0x1e291, 0x1e2a0, 0x1e2b1,
+        0x1e2c0, 0x1e2d1, 0x1e2e0, 0x1e2f1, 0x1e300, 0x1e311, 0x1e320, 0x1e331, 0x1e340, 0x1e351, 0x1e360,
+        0x1e371, 0x1e380, 0x1e391, 0x1e3a0, 0x1e3b1, 0x1e3c0, 0x1e3d1, 0x1e3e0, 0x1e3f1, 0x1e400, 0x1e411,
+        0x1e420, 0x1e431, 0x1e440, 0x1e451, 0x1e460, 0x1e471, 0x1e480, 0x1e491, 0x1e4a0, 0x1e4b1, 0x1e4c0,
+        0x1e4d1, 0x1e4e0, 0x1e4f1, 0x1e500, 0x1e511, 0x1e520, 0x1e531, 0x1e540, 0x1e551, 0x1e560, 0x1e571,
+        0x1e580, 0x1e591, 0x1e5a0, 0x1e5b1, 0x1e5c0, 0x1e5d1, 0x1e5e0, 0x1e5f1, 0x1e600, 0x1e611, 0x1e620,
+        0x1e631, 0x1e640, 0x1e651, 0x1e660, 0x1e671, 0x1e680, 0x1e691, 0x1e6a0, 0x1e6b1, 0x1e6c0, 0x1e6d1,
+        0x1e6e0, 0x1e6f1, 0x1e700, 0x1e711, 0x1e720, 0x1e731, 0x1e740, 0x1e751, 0x1e760, 0x1e771, 0x1e780,
+        0x1e791, 0x1e7a0, 0x1e7b1, 0x1e7c0, 0x1e7d1, 0x1e7e0, 0x1e7f1, 0x1e800, 0x1e811, 0x1e820, 0x1e831,
+        0x1e840, 0x1e851, 0x1e860, 0x1e871, 0x1e880, 0x1e891, 0x1e8a0, 0x1e8b1, 0x1e8c0, 0x1e8d1, 0x1e8e0,
+        0x1e8f1, 0x1e900, 0x1e911, 0x1e920, 0x1e931, 0x1e940, 0x1e951, 0x1e9e0, 0x1e9f1, 0x1ea00, 0x1ea11,
+        0x1ea20, 0x1ea31, 0x1ea40, 0x1ea51, 0x1ea60, 0x1ea71, 0x1ea80, 0x1ea91, 0x1eaa0, 0x1eab1, 0x1eac0,
+        0x1ead1, 0x1eae0, 0x1eaf1, 0x1eb00, 0x1eb11, 0x1eb20, 0x1eb31, 0x1eb40, 0x1eb51, 0x1eb60, 0x1eb71,
+        0x1eb80, 0x1eb91, 0x1eba0, 0x1ebb1, 0x1ebc0, 0x1ebd1, 0x1ebe0, 0x1ebf1, 0x1ec00, 0x1ec11, 0x1ec20,
+        0x1ec31, 0x1ec40, 0x1ec51, 0x1ec60, 0x1ec71, 0x1ec80, 0x1ec91, 0x1eca0, 0x1ecb1, 0x1ecc0, 0x1ecd1,
+        0x1ece0, 0x1ecf1, 0x1ed00, 0x1ed11, 0x1ed20, 0x1ed31, 0x1ed40, 0x1ed51, 0x1ed60, 0x1ed71, 0x1ed80,
+        0x1ed91, 0x1eda0, 0x1edb1, 0x1edc0, 0x1edd1, 0x1ede0, 0x1edf1, 0x1ee00, 0x1ee11, 0x1ee20, 0x1ee31,
+        0x1ee40, 0x1ee51, 0x1ee60, 0x1ee71, 0x1ee80, 0x1ee91, 0x1eea0, 0x1eeb1, 0x1eec0, 0x1eed1, 0x1eee0,
+        0x1eef1, 0x1ef00, 0x1ef11, 0x1ef20, 0x1ef31, 0x1ef40, 0x1ef51, 0x1ef60, 0x1ef71, 0x1ef80, 0x1ef91,
+        0x1efa0, 0x1efb1, 0x1efc0, 0x1efd1, 0x1efe0, 0x1eff1, 0x1f080, 0x1f101, 0x1f16a, 0x1f180, 0x1f1ea,
+        0x1f201, 0x1f280, 0x1f301, 0x1f380, 0x1f401, 0x1f46a, 0x1f480, 0x1f4ea, 0x1f501, 0x1f58a, 0x1f590,
+        0x1f5aa, 0x1f5b0, 0x1f5ca, 0x1f5d0, 0x1f5ea, 0x1f5f0, 0x1f601, 0x1f680, 0x1f701, 0x1f7ea, 0x1f801,
+        0x1f882, 0x1f901, 0x1f982, 0x1fa01, 0x1fa82, 0x1fb01, 0x1fb5a, 0x1fb61, 0x1fb80, 0x1fbc2, 0x1fbd8,
+        0x1fbe1, 0x1fbf8, 0x1fc21, 0x1fc5a, 0x1fc61, 0x1fc80, 0x1fcc2, 0x1fcd8, 0x1fd01, 0x1fd4a, 0x1fd61,
+        0x1fd80, 0x1fdca, 0x1fdd8, 0x1fe01, 0x1fe80, 0x1fed8, 0x1ff0a, 0x1ff21, 0x1ff5a, 0x1ff61, 0x1ff80,
+        0x1ffc2, 0x1ffd8, 0x1fffa, 0x20009, 0x200ba, 0x20107, 0x20289, 0x202aa, 0x202f9, 0x20307, 0x20448,
+        0x20457, 0x20528, 0x20537, 0x205f9, 0x2060a, 0x20706, 0x20713, 0x2072a, 0x20746, 0x207a8, 0x207d7,
+        0x207f3, 0x20806, 0x208a8, 0x208d7, 0x208fa, 0x20903, 0x209da, 0x20a08, 0x20c1a, 0x20d0b, 0x20f1a,
+        0x21008, 0x21020, 0x21038, 0x21070, 0x21088, 0x210a1, 0x210b0, 0x210e1, 0x21100, 0x21131, 0x21148,
+        0x21150, 0x21168, 0x21190, 0x211e8, 0x21240, 0x21258, 0x21260, 0x21278, 0x21280, 0x21298, 0x212a0,
+        0x212e8, 0x212f1, 0x21300, 0x21341, 0x21354, 0x21391, 0x213a8, 0x213c1, 0x213e0, 0x21408, 0x21450,
+        0x21461, 0x214a8, 0x214e1, 0x214f8, 0x21506, 0x21830, 0x21841, 0x21856, 0x218a8, 0x218ca, 0x21908,
+        0x23087, 0x230c8, 0x23297, 0x232b8, 0x242aa, 0x24408, 0x244ba, 0x24606, 0x249c8, 0x24ea6, 0x25008,
+        0x27687, 0x27766, 0x27948, 0x27c57, 0x27c78, 0x27e67, 0x27f08, 0x29837, 0x29998, 0x29d87, 0x29dc8,
+        0x29fc7, 0x29fe8, 0x2b74a, 0x2b768, 0x2b96a, 0x2b978, 0x2c000, 0x2c301, 0x2c600, 0x2c611, 0x2c620,
+        0x2c651, 0x2c670, 0x2c681, 0x2c690, 0x2c6a1, 0x2c6b0, 0x2c6c1, 0x2c6d0, 0x2c711, 0x2c720, 0x2c731,
+        0x2c750, 0x2c761, 0x2c7c3, 0x2c7e0, 0x2c811, 0x2c820, 0x2c831, 0x2c840, 0x2c851, 0x2c860, 0x2c871,
+        0x2c880, 0x2c891, 0x2c8a0, 0x2c8b1, 0x2c8c0, 0x2c8d1, 0x2c8e0, 0x2c8f1, 0x2c900, 0x2c911, 0x2c920,
+        0x2c931, 0x2c940, 0x2c951, 0x2c960, 0x2c971, 0x2c980, 0x2c991, 0x2c9a0, 0x2c9b1, 0x2c9c0, 0x2c9d1,
+        0x2c9e0, 0x2c9f1, 0x2ca00, 0x2ca11, 0x2ca20, 0x2ca31, 0x2ca40, 0x2ca51, 0x2ca60, 0x2ca71, 0x2ca80,
+        0x2ca91, 0x2caa0, 0x2cab1, 0x2cac0, 0x2cad1, 0x2cae0, 0x2caf1, 0x2cb00, 0x2cb11, 0x2cb20, 0x2cb31,
+        0x2cb40, 0x2cb51, 0x2cb60, 0x2cb71, 0x2cb80, 0x2cb91, 0x2cba0, 0x2cbb1, 0x2cbc0, 0x2cbd1, 0x2cbe0,
+        0x2cbf1, 0x2cc00, 0x2cc11, 0x2cc20, 0x2cc31, 0x2cc40, 0x2cc51, 0x2cc60, 0x2cc71, 0x2cc80, 0x2cc91,
+        0x2cca0, 0x2ccb1, 0x2ccc0, 0x2ccd1, 0x2cce0, 0x2ccf1, 0x2cd00, 0x2cd11, 0x2cd20, 0x2cd31, 0x2cd40,
+        0x2cd51, 0x2cd60, 0x2cd71, 0x2cd80, 0x2cd91, 0x2cda0, 0x2cdb1, 0x2cdc0, 0x2cdd1, 0x2cde0, 0x2cdf1,
+        0x2ce00, 0x2ce11, 0x2ce20, 0x2ce31, 0x2ce58, 0x2ceb0, 0x2cec1, 0x2ced0, 0x2cee1, 0x2cefb, 0x2cf20,
+        0x2cf31, 0x2cf4a, 0x2cf97, 0x2cfd6, 0x2cfe7, 0x2d001, 0x2d26a, 0x2d271, 0x2d28a, 0x2d2d1, 0x2d2ea,
+        0x2d304, 0x2d68a, 0x2d6f3, 0x2d707, 0x2d71a, 0x2d7fb, 0x2d804, 0x2d97a, 0x2da04, 0x2da7a, 0x2da84,
+        0x2dafa, 0x2db04, 0x2db7a, 0x2db84, 0x2dbfa, 0x2dc04, 0x2dc7a, 0x2dc84, 0x2dcfa, 0x2dd04, 0x2dd7a,
+        0x2dd84, 0x2ddfa, 0x2de0b, 0x2e007, 0x2e2f3, 0x2e307, 0x2e508, 0x2e527, 0x2e5ea, 0x2e808, 0x2e9aa,
+        0x2e9b8, 0x2ef4a, 0x2f008, 0x2fd6a, 0x2ff08, 0x30009, 0x30017, 0x30048, 0x30053, 0x30064, 0x30076,
+        0x30087, 0x30128, 0x30147, 0x30208, 0x30216, 0x302ab, 0x30307, 0x30313, 0x30368, 0x30386, 0x303b3,
+        0x303c4, 0x303d7, 0x303e8, 0x3040a, 0x30414, 0x3097a, 0x3099b, 0x309b8, 0x309d3, 0x309f4, 0x30a07,
+        0x30a14, 0x30fb7, 0x30fc3, 0x30ff4, 0x3100a, 0x31054, 0x3130a, 0x31314, 0x318fa, 0x31908, 0x31926,
+        0x31968, 0x31a04, 0x31c08, 0x31e6a, 0x31ef8, 0x31f04, 0x32008, 0x321fa, 0x32206, 0x322a8, 0x32486,
+        0x32508, 0x32516, 0x32608, 0x32806, 0x328a8, 0x32b16, 0x32c08, 0x34004, 0x4dc08, 0x4e004, 0xa0153,
+        0xa0164, 0xa48da, 0xa4908, 0xa4c7a, 0xa4d04, 0xa4f83, 0xa4fe7, 0xa5004, 0xa60c3, 0xa60d7, 0xa6104,
+        0xa6205, 0xa62a4, 0xa62ca, 0xa6400, 0xa6411, 0xa6420, 0xa6431, 0xa6440, 0xa6451, 0xa6460, 0xa6471,
+        0xa6480, 0xa6491, 0xa64a0, 0xa64b1, 0xa64c0, 0xa64d1, 0xa64e0, 0xa64f1, 0xa6500, 0xa6511, 0xa6520,
+        0xa6531, 0xa6540, 0xa6551, 0xa6560, 0xa6571, 0xa6580, 0xa6591, 0xa65a0, 0xa65b1, 0xa65c0, 0xa65d1,
+        0xa65e0, 0xa65f1, 0xa6600, 0xa6611, 0xa6620, 0xa6631, 0xa6640, 0xa6651, 0xa6660, 0xa6671, 0xa6680,
+        0xa6691, 0xa66a0, 0xa66b1, 0xa66c0, 0xa66d1, 0xa66e4, 0xa66fb, 0xa6737, 0xa674b, 0xa67e7, 0xa67f3,
+        0xa6800, 0xa6811, 0xa6820, 0xa6831, 0xa6840, 0xa6851, 0xa6860, 0xa6871, 0xa6880, 0xa6891, 0xa68a0,
+        0xa68b1, 0xa68c0, 0xa68d1, 0xa68e0, 0xa68f1, 0xa6900, 0xa6911, 0xa6920, 0xa6931, 0xa6940, 0xa6951,
+        0xa6960, 0xa6971, 0xa6980, 0xa6991, 0xa69a0, 0xa69b1, 0xa69c3, 0xa69eb, 0xa6a04, 0xa6e66, 0xa6f0b,
+        0xa6f27, 0xa6f8a, 0xa7008, 0xa7173, 0xa7208, 0xa7220, 0xa7231, 0xa7240, 0xa7251, 0xa7260, 0xa7271,
+        0xa7280, 0xa7291, 0xa72a0, 0xa72b1, 0xa72c0, 0xa72d1, 0xa72e0, 0xa72f1, 0xa7320, 0xa7331, 0xa7340,
+        0xa7351, 0xa7360, 0xa7371, 0xa7380, 0xa7391, 0xa73a0, 0xa73b1, 0xa73c0, 0xa73d1, 0xa73e0, 0xa73f1,
+        0xa7400, 0xa7411, 0xa7420, 0xa7431, 0xa7440, 0xa7451, 0xa7460, 0xa7471, 0xa7480, 0xa7491, 0xa74a0,
+        0xa74b1, 0xa74c0, 0xa74d1, 0xa74e0, 0xa74f1, 0xa7500, 0xa7511, 0xa7520, 0xa7531, 0xa7540, 0xa7551,
+        0xa7560, 0xa7571, 0xa7580, 0xa7591, 0xa75a0, 0xa75b1, 0xa75c0, 0xa75d1, 0xa75e0, 0xa75f1, 0xa7600,
+        0xa7611, 0xa7620, 0xa7631, 0xa7640, 0xa7651, 0xa7660, 0xa7671, 0xa7680, 0xa7691, 0xa76a0, 0xa76b1,
+        0xa76c0, 0xa76d1, 0xa76e0, 0xa76f1, 0xa7703, 0xa7711, 0xa7790, 0xa77a1, 0xa77b0, 0xa77c1, 0xa77d0,
+        0xa77f1, 0xa7800, 0xa7811, 0xa7820, 0xa7831, 0xa7840, 0xa7851, 0xa7860, 0xa7871, 0xa7883, 0xa7898,
+        0xa78b0, 0xa78c1, 0xa78d0, 0xa78e1, 0xa78f4, 0xa7900, 0xa7911, 0xa7920, 0xa7931, 0xa7960, 0xa7971,
+        0xa7980, 0xa7991, 0xa79a0, 0xa79b1, 0xa79c0, 0xa79d1, 0xa79e0, 0xa79f1, 0xa7a00, 0xa7a11, 0xa7a20,
+        0xa7a31, 0xa7a40, 0xa7a51, 0xa7a60, 0xa7a71, 0xa7a80, 0xa7a91, 0xa7aa0, 0xa7af1, 0xa7b00, 0xa7b51,
+        0xa7b60, 0xa7b71, 0xa7b80, 0xa7b91, 0xa7ba0, 0xa7bb1, 0xa7bc0, 0xa7bd1, 0xa7be0, 0xa7bf1, 0xa7c00,
+        0xa7c11, 0xa7c20, 0xa7c31, 0xa7c40, 0xa7c81, 0xa7c90, 0xa7ca1, 0xa7cb0, 0xa7cd1, 0xa7cea, 0xa7d00,
+        0xa7d11, 0xa7d2a, 0xa7d31, 0xa7d4a, 0xa7d51, 0xa7d60, 0xa7d71, 0xa7d80, 0xa7d91, 0xa7da0, 0xa7db1,
+        0xa7dc0, 0xa7dda, 0xa7f23, 0xa7f50, 0xa7f61, 0xa7f74, 0xa7f83, 0xa7fa1, 0xa7fb4, 0xa802b, 0xa8034,
+        0xa806b, 0xa8074, 0xa80bb, 0xa80c4, 0xa823b, 0xa8288, 0xa82cb, 0xa82da, 0xa8306, 0xa8368, 0xa83aa,
+        0xa8404, 0xa8747, 0xa878a, 0xa880b, 0xa8824, 0xa8b4b, 0xa8c6a, 0xa8ce7, 0xa8d05, 0xa8daa, 0xa8e0b,
+        0xa8f24, 0xa8f87, 0xa8fb4, 0xa8fc7, 0xa8fd4, 0xa8ffb, 0xa9005, 0xa90a4, 0xa926b, 0xa92e7, 0xa9304,
+        0xa947b, 0xa954a, 0xa95f7, 0xa9604, 0xa97da, 0xa980b, 0xa9844, 0xa9b3b, 0xa9c17, 0xa9cea, 0xa9cf3,
+        0xa9d05, 0xa9daa, 0xa9de7, 0xa9e04, 0xa9e5b, 0xa9e63, 0xa9e74, 0xa9f05, 0xa9fa4, 0xa9ffa, 0xaa004,
+        0xaa29b, 0xaa37a, 0xaa404, 0xaa43b, 0xaa444, 0xaa4cb, 0xaa4ea, 0xaa505, 0xaa5aa, 0xaa5c7, 0xaa604,
+        0xaa703, 0xaa714, 0xaa778, 0xaa7a4, 0xaa7bb, 0xaa7e4, 0xaab0b, 0xaab14, 0xaab2b, 0xaab54, 0xaab7b,
+        0xaab94, 0xaabeb, 0xaac04, 0xaac1b, 0xaac24, 0xaac3a, 0xaadb4, 0xaadd3, 0xaade7, 0xaae04, 0xaaebb,
+        0xaaf07, 0xaaf24, 0xaaf33, 0xaaf5b, 0xaaf7a, 0xab014, 0xab07a, 0xab094, 0xab0fa, 0xab114, 0xab17a,
+        0xab204, 0xab27a, 0xab284, 0xab2fa, 0xab301, 0xab5b8, 0xab5c3, 0xab601, 0xab693, 0xab6a8, 0xab6ca,
+        0xab701, 0xabc04, 0xabe3b, 0xabeb7, 0xabecb, 0xabeea, 0xabf05, 0xabfaa, 0xac004, 0xd7a4a, 0xd7b04,
+        0xd7c7a, 0xd7cb4, 0xd7fca, 0xf9004, 0xfa6ea, 0xfa704, 0xfadaa, 0xfb001, 0xfb07a, 0xfb131, 0xfb18a,
+        0xfb1d4, 0xfb1eb, 0xfb1f4, 0xfb298, 0xfb2a4, 0xfb37a, 0xfb384, 0xfb3da, 0xfb3e4, 0xfb3fa, 0xfb404,
+        0xfb42a, 0xfb434, 0xfb45a, 0xfb464, 0xfbb28, 0xfbc3a, 0xfbd34, 0xfd3e7, 0xfd408, 0xfd504, 0xfd90a,
+        0xfd924, 0xfdc8a, 0xfdcf8, 0xfdd0a, 0xfdf04, 0xfdfc8, 0xfe00b, 0xfe107, 0xfe1aa, 0xfe20b, 0xfe307,
+        0xfe53a, 0xfe547, 0xfe628, 0xfe637, 0xfe648, 0xfe67a, 0xfe687, 0xfe698, 0xfe6a7, 0xfe6ca, 0xfe704,
+        0xfe75a, 0xfe764, 0xfefda, 0xff017, 0xff048, 0xff057, 0xff0b8, 0xff0c7, 0xff105, 0xff1a7, 0xff1c8,
+        0xff1f7, 0xff210, 0xff3b7, 0xff3e8, 0xff3f7, 0xff408, 0xff411, 0xff5b7, 0xff5c8, 0xff5d7, 0xff5e8,
+        0xff5f7, 0xff664, 0xff703, 0xff714, 0xff9e3, 0xffa04, 0xffbfa, 0xffc24, 0xffc8a, 0xffca4, 0xffd0a,
+        0xffd24, 0xffd8a, 0xffda4, 0xffdda, 0xffe08, 0xffe7a, 0xffe88, 0xffefa, 0xfffc8, 0xfffea, 0x100004,
+        0x1000ca, 0x1000d4, 0x10027a, 0x100284, 0x1003ba, 0x1003c4, 0x1003ea, 0x1003f4, 0x1004ea, 0x100504, 0x1005ea,
+        0x100804, 0x100fba, 0x101007, 0x10103a, 0x101076, 0x10134a, 0x101378, 0x101406, 0x101798, 0x1018a6, 0x1018c8,
+        0x1018fa, 0x101908, 0x1019da, 0x101a08, 0x101a1a, 0x101d08, 0x101fdb, 0x101fea, 0x102804, 0x1029da, 0x102a04,
+        0x102d1a, 0x102e0b, 0x102e16, 0x102fca, 0x103004, 0x103206, 0x10324a, 0x1032d4, 0x103416, 0x103424, 0x1034a6,
+        0x1034ba, 0x103504, 0x10376b, 0x1037ba, 0x103804, 0x1039ea, 0x1039f7, 0x103a04, 0x103c4a, 0x103c84, 0x103d07,
+        0x103d16, 0x103d6a, 0x104000, 0x104281, 0x104504, 0x1049ea, 0x104a05, 0x104aaa, 0x104b00, 0x104d4a, 0x104d81,
+        0x104fca, 0x105004, 0x10528a, 0x105304, 0x10564a, 0x1056f7, 0x105700, 0x1057ba, 0x1057c0, 0x1058ba, 0x1058c0,
+        0x10593a, 0x105940, 0x10596a, 0x105971, 0x105a2a, 0x105a31, 0x105b2a, 0x105b31, 0x105baa, 0x105bb1, 0x105bda,
+        0x105c04, 0x105f4a, 0x106004, 0x10737a, 0x107404, 0x10756a, 0x107604, 0x10768a, 0x107803, 0x10786a, 0x107873,
+        0x107b1a, 0x107b23, 0x107bba, 0x108004, 0x10806a, 0x108084, 0x10809a, 0x1080a4, 0x10836a, 0x108374, 0x10839a,
+        0x1083c4, 0x1083da, 0x1083f4, 0x10856a, 0x108577, 0x108586, 0x108604, 0x108778, 0x108796, 0x108804, 0x1089fa,
+        0x108a76, 0x108b0a, 0x108e04, 0x108f3a, 0x108f44, 0x108f6a, 0x108fb6, 0x109004, 0x109166, 0x1091ca, 0x1091f7,
+        0x109204, 0x1093aa, 0x1093f7, 0x10940a, 0x109804, 0x109b8a, 0x109bc6, 0x109be4, 0x109c06, 0x109d0a, 0x109d26,
+        0x10a004, 0x10a01b, 0x10a04a, 0x10a05b, 0x10a07a, 0x10a0cb, 0x10a104, 0x10a14a, 0x10a154, 0x10a18a, 0x10a194,
+        0x10a36a, 0x10a38b, 0x10a3ba, 0x10a3fb, 0x10a406, 0x10a49a, 0x10a507, 0x10a59a, 0x10a604, 0x10a7d6, 0x10a7f7,
+        0x10a804, 0x10a9d6, 0x10aa0a, 0x10ac04, 0x10ac88, 0x10ac94, 0x10ae5b, 0x10ae7a, 0x10aeb6, 0x10af07, 0x10af7a,
+        0x10b004, 0x10b36a, 0x10b397, 0x10b404, 0x10b56a, 0x10b586, 0x10b604, 0x10b73a, 0x10b786, 0x10b804, 0x10b92a,
+        0x10b997, 0x10b9da, 0x10ba96, 0x10bb0a, 0x10c004, 0x10c49a, 0x10c800, 0x10cb3a, 0x10cc01, 0x10cf3a, 0x10cfa6,
+        0x10d004, 0x10d24b, 0x10d28a, 0x10d305, 0x10d3aa, 0x10d405, 0x10d4a4, 0x10d4e3, 0x10d4f4, 0x10d500, 0x10d66a,
+        0x10d69b, 0x10d6e7, 0x10d6f3, 0x10d701, 0x10d86a, 0x10d8e8, 0x10d90a, 0x10e606, 0x10e7fa, 0x10e804, 0x10eaaa,
+        0x10eabb, 0x10ead7, 0x10eaea, 0x10eb04, 0x10eb2a, 0x10ec24, 0x10ec5a, 0x10efcb, 0x10f004, 0x10f1d6, 0x10f274,
+        0x10f28a, 0x10f304, 0x10f46b, 0x10f516, 0x10f557, 0x10f5aa, 0x10f704, 0x10f82b, 0x10f867, 0x10f8aa, 0x10fb04,
+        0x10fc56, 0x10fcca, 0x10fe04, 0x10ff7a, 0x11000b, 0x110034, 0x11038b, 0x110477, 0x1104ea, 0x110526, 0x110665,
+        0x11070b, 0x110714, 0x11073b, 0x110754, 0x11076a, 0x1107fb, 0x110834, 0x110b0b, 0x110bb7, 0x110bda, 0x110be7,
+        0x110c2b, 0x110c3a, 0x110d04, 0x110e9a, 0x110f05, 0x110faa, 0x11100b, 0x111034, 0x11127b, 0x11135a, 0x111365,
+        0x111407, 0x111444, 0x11145b, 0x111474, 0x11148a, 0x111504, 0x11173b, 0x111747, 0x111764, 0x11177a, 0x11180b,
+        0x111834, 0x111b3b, 0x111c14, 0x111c57, 0x111c9b, 0x111cd7, 0x111ceb, 0x111d05, 0x111da4, 0x111db7, 0x111dc4,
+        0x111dd7, 0x111e0a, 0x111e16, 0x111f5a, 0x112004, 0x11212a, 0x112134, 0x1122cb, 0x112387, 0x1123eb, 0x1123f4,
+        0x11241b, 0x11242a, 0x112804, 0x11287a, 0x112884, 0x11289a, 0x1128a4, 0x1128ea, 0x1128f4, 0x1129ea, 0x1129f4,
+        0x112a97, 0x112aaa, 0x112b04, 0x112dfb, 0x112eba, 0x112f05, 0x112faa, 0x11300b, 0x11304a, 0x113054, 0x1130da,
+        0x1130f4, 0x11311a, 0x113134, 0x11329a, 0x1132a4, 0x11331a, 0x113324, 0x11334a, 0x113354, 0x1133aa, 0x1133bb,
+        0x1133d4, 0x1133eb, 0x11345a, 0x11347b, 0x11349a, 0x1134bb, 0x1134ea, 0x113504, 0x11351a, 0x11357b, 0x11358a,
+        0x1135d4, 0x11362b, 0x11364a, 0x11366b, 0x1136da, 0x11370b, 0x11375a, 0x113804, 0x1138aa, 0x1138b4, 0x1138ca,
+        0x1138e4, 0x1138fa, 0x113904, 0x113b6a, 0x113b74, 0x113b8b, 0x113c1a, 0x113c2b, 0x113c3a, 0x113c5b, 0x113c6a,
+        0x113c7b, 0x113cba, 0x113ccb, 0x113d14, 0x113d2b, 0x113d34, 0x113d47, 0x113d6a, 0x113d77, 0x113d9a, 0x113e1b,
+        0x113e3a, 0x114004, 0x11435b, 0x114474, 0x1144b7, 0x114505, 0x1145a7, 0x1145ca, 0x1145d7, 0x1145eb, 0x1145f4,
+        0x11462a, 0x114804, 0x114b0b, 0x114c44, 0x114c67, 0x114c74, 0x114c8a, 0x114d05, 0x114daa, 0x115804, 0x115afb,
+        0x115b6a, 0x115b8b, 0x115c17, 0x115d84, 0x115dcb, 0x115dea, 0x116004, 0x11630b, 0x116417, 0x116444, 0x11645a,
+        0x116505, 0x1165aa, 0x116607, 0x1166da, 0x116804, 0x116abb, 0x116b84, 0x116b97, 0x116baa, 0x116c05, 0x116caa,
+        0x116d05, 0x116e4a, 0x117004, 0x1171ba, 0x1171db, 0x1172ca, 0x117305, 0x1173a6, 0x1173c7, 0x1173f8, 0x117404,
+        0x11747a, 0x118004, 0x1182cb, 0x1183b7, 0x1183ca, 0x118a00, 0x118c01, 0x118e05, 0x118ea6, 0x118f3a, 0x118ff4,
+        0x11907a, 0x119094, 0x1190aa, 0x1190c4, 0x11914a, 0x119154, 0x11917a, 0x119184, 0x11930b, 0x11936a, 0x11937b,
+        0x11939a, 0x1193bb, 0x1193f4, 0x11940b, 0x119414, 0x11942b, 0x119447, 0x11947a, 0x119505, 0x1195aa, 0x119a04,
+        0x119a8a, 0x119aa4, 0x119d1b, 0x119d8a, 0x119dab, 0x119e14, 0x119e27, 0x119e34, 0x119e4b, 0x119e5a, 0x11a004,
+        0x11a01b, 0x11a0b4, 0x11a33b, 0x11a3a4, 0x11a3bb, 0x11a3f7, 0x11a47b, 0x11a48a, 0x11a504, 0x11a51b, 0x11a5c4,
+        0x11a8ab, 0x11a9a7, 0x11a9d4, 0x11a9e7, 0x11aa3a, 0x11ab04, 0x11af9a, 0x11b007, 0x11b0aa, 0x11bc04, 0x11be17,
+        0x11be2a, 0x11bf05, 0x11bfaa, 0x11c004, 0x11c09a, 0x11c0a4, 0x11c2fb, 0x11c37a, 0x11c38b, 0x11c404, 0x11c417,
+        0x11c46a, 0x11c505, 0x11c5a6, 0x11c6da, 0x11c707, 0x11c724, 0x11c90a, 0x11c92b, 0x11ca8a, 0x11ca9b, 0x11cb7a,
+        0x11d004, 0x11d07a, 0x11d084, 0x11d0aa, 0x11d0b4, 0x11d31b, 0x11d37a, 0x11d3ab, 0x11d3ba, 0x11d3cb, 0x11d3ea,
+        0x11d3fb, 0x11d464, 0x11d47b, 0x11d48a, 0x11d505, 0x11d5aa, 0x11d604, 0x11d66a, 0x11d674, 0x11d69a, 0x11d6a4,
+        0x11d8ab, 0x11d8fa, 0x11d90b, 0x11d92a, 0x11d93b, 0x11d984, 0x11d99a, 0x11da05, 0x11daaa, 0x11ee04, 0x11ef3b,
+        0x11ef77, 0x11ef9a, 0x11f00b, 0x11f024, 0x11f03b, 0x11f044, 0x11f11a, 0x11f124, 0x11f34b, 0x11f3ba, 0x11f3eb,
+        0x11f437, 0x11f505, 0x11f5ab, 0x11f5ba, 0x11fb04, 0x11fb1a, 0x11fc06, 0x11fd58, 0x11ff2a, 0x11fff7, 0x120004,
+        0x1239aa, 0x124006, 0x1246fa, 0x124707, 0x12475a, 0x124804, 0x12544a, 0x12f904, 0x12ff17, 0x12ff3a, 0x130004,
+        0x13430a, 0x13440b, 0x134414, 0x13447b, 0x13456a, 0x134604, 0x143fba, 0x144004, 0x14647a, 0x161004, 0x1611eb,
+        0x161305, 0x1613aa, 0x168004, 0x16a39a, 0x16a404, 0x16a5fa, 0x16a605, 0x16a6aa, 0x16a6e7, 0x16a704, 0x16abfa,
+        0x16ac05, 0x16acaa, 0x16ad04, 0x16aeea, 0x16af0b, 0x16af57, 0x16af6a, 0x16b004, 0x16b30b, 0x16b377, 0x16b3c8,
+        0x16b403, 0x16b447, 0x16b458, 0x16b46a, 0x16b505, 0x16b5aa, 0x16b5b6, 0x16b62a, 0x16b634, 0x16b78a, 0x16b7d4,
+        0x16b90a, 0x16d403, 0x16d434, 0x16d6b3, 0x16d6d7, 0x16d705, 0x16d7aa, 0x16e400, 0x16e601, 0x16e806, 0x16e977,
+        0x16e9ba, 0x16f004, 0x16f4ba, 0x16f4fb, 0x16f504, 0x16f51b, 0x16f88a, 0x16f8fb, 0x16f933, 0x16fa0a, 0x16fe03,
+        0x16fe27, 0x16fe33, 0x16fe4b, 0x16fe5a, 0x16ff0b, 0x16ff2a, 0x170004, 0x187f8a, 0x188004, 0x18cd6a, 0x18cff4,
+        0x18d09a, 0x1aff03, 0x1aff4a, 0x1aff53, 0x1affca, 0x1affd3, 0x1afffa, 0x1b0004, 0x1b123a, 0x1b1324, 0x1b133a,
+        0x1b1504, 0x1b153a, 0x1b1554, 0x1b156a, 0x1b1644, 0x1b168a, 0x1b1704, 0x1b2fca, 0x1bc004, 0x1bc6ba, 0x1bc704,
+        0x1bc7da, 0x1bc804, 0x1bc89a, 0x1bc904, 0x1bc9aa, 0x1bc9c8, 0x1bc9db, 0x1bc9f7, 0x1bca0a, 0x1cc008, 0x1ccf05,
+        0x1ccfaa, 0x1cd008, 0x1ceb4a, 0x1cf00b, 0x1cf2ea, 0x1cf30b, 0x1cf47a, 0x1cf508, 0x1cfc4a, 0x1d0008, 0x1d0f6a,
+        0x1d1008, 0x1d127a, 0x1d1298, 0x1d165b, 0x1d16a8, 0x1d16db, 0x1d173a, 0x1d17bb, 0x1d1838, 0x1d185b, 0x1d18c8,
+        0x1d1aab, 0x1d1ae8, 0x1d1eba, 0x1d2008, 0x1d242b, 0x1d2458, 0x1d246a, 0x1d2c06, 0x1d2d4a, 0x1d2e06, 0x1d2f4a,
+        0x1d3008, 0x1d357a, 0x1d3606, 0x1d379a, 0x1d4000, 0x1d41a1, 0x1d4340, 0x1d44e1, 0x1d455a, 0x1d4561, 0x1d4680,
+        0x1d4821, 0x1d49c0, 0x1d49da, 0x1d49e0, 0x1d4a0a, 0x1d4a20, 0x1d4a3a, 0x1d4a50, 0x1d4a7a, 0x1d4a90, 0x1d4ada,
+        0x1d4ae0, 0x1d4b61, 0x1d4baa, 0x1d4bb1, 0x1d4bca, 0x1d4bd1, 0x1d4c4a, 0x1d4c51, 0x1d4d00, 0x1d4ea1, 0x1d5040,
+        0x1d506a, 0x1d5070, 0x1d50ba, 0x1d50d0, 0x1d515a, 0x1d5160, 0x1d51da, 0x1d51e1, 0x1d5380, 0x1d53aa, 0x1d53b0,
+        0x1d53fa, 0x1d5400, 0x1d545a, 0x1d5460, 0x1d547a, 0x1d54a0, 0x1d551a, 0x1d5521, 0x1d56c0, 0x1d5861, 0x1d5a00,
+        0x1d5ba1, 0x1d5d40, 0x1d5ee1, 0x1d6080, 0x1d6221, 0x1d63c0, 0x1d6561, 0x1d6700, 0x1d68a1, 0x1d6a6a, 0x1d6a80,
+        0x1d6c18, 0x1d6c21, 0x1d6db8, 0x1d6dc1, 0x1d6e20, 0x1d6fb8, 0x1d6fc1, 0x1d7158, 0x1d7161, 0x1d71c0, 0x1d7358,
+        0x1d7361, 0x1d74f8, 0x1d7501, 0x1d7560, 0x1d76f8, 0x1d7701, 0x1d7898, 0x1d78a1, 0x1d7900, 0x1d7a98, 0x1d7aa1,
+        0x1d7c38, 0x1d7c41, 0x1d7ca0, 0x1d7cb1, 0x1d7cca, 0x1d7ce5, 0x1d8008, 0x1da00b, 0x1da378, 0x1da3bb, 0x1da6d8,
+        0x1da75b, 0x1da768, 0x1da84b, 0x1da858, 0x1da877, 0x1da8ca, 0x1da9bb, 0x1daa0a, 0x1daa1b, 0x1dab0a, 0x1df001,
+        0x1df0a4, 0x1df0b1, 0x1df1fa, 0x1df251, 0x1df2ba, 0x1e000b, 0x1e007a, 0x1e008b, 0x1e019a, 0x1e01bb, 0x1e022a,
+        0x1e023b, 0x1e025a, 0x1e026b, 0x1e02ba, 0x1e0303, 0x1e06ea, 0x1e08fb, 0x1e090a, 0x1e1004, 0x1e12da, 0x1e130b,
+        0x1e1373, 0x1e13ea, 0x1e1405, 0x1e14aa, 0x1e14e4, 0x1e14f8, 0x1e150a, 0x1e2904, 0x1e2aeb, 0x1e2afa, 0x1e2c04,
+        0x1e2ecb, 0x1e2f05, 0x1e2faa, 0x1e2ff8, 0x1e300a, 0x1e4d04, 0x1e4eb3, 0x1e4ecb, 0x1e4f05, 0x1e4faa, 0x1e5d04,
+        0x1e5eeb, 0x1e5f04, 0x1e5f15, 0x1e5fba, 0x1e5ff7, 0x1e600a, 0x1e7e04, 0x1e7e7a, 0x1e7e84, 0x1e7eca, 0x1e7ed4,
+        0x1e7efa, 0x1e7f04, 0x1e7ffa, 0x1e8004, 0x1e8c5a, 0x1e8c76, 0x1e8d0b, 0x1e8d7a, 0x1e9000, 0x1e9221, 0x1e944b,
+        0x1e94b3, 0x1e94ca, 0x1e9505, 0x1e95aa, 0x1e95e7, 0x1e960a, 0x1ec716, 0x1ecac8, 0x1ecad6, 0x1ecb08, 0x1ecb16,
+        0x1ecb5a, 0x1ed016, 0x1ed2e8, 0x1ed2f6, 0x1ed3ea, 0x1ee004, 0x1ee04a, 0x1ee054, 0x1ee20a, 0x1ee214, 0x1ee23a,
+        0x1ee244, 0x1ee25a, 0x1ee274, 0x1ee28a, 0x1ee294, 0x1ee33a, 0x1ee344, 0x1ee38a, 0x1ee394, 0x1ee3aa, 0x1ee3b4,
+        0x1ee3ca, 0x1ee424, 0x1ee43a, 0x1ee474, 0x1ee48a, 0x1ee494, 0x1ee4aa, 0x1ee4b4, 0x1ee4ca, 0x1ee4d4, 0x1ee50a,
+        0x1ee514, 0x1ee53a, 0x1ee544, 0x1ee55a, 0x1ee574, 0x1ee58a, 0x1ee594, 0x1ee5aa, 0x1ee5b4, 0x1ee5ca, 0x1ee5d4,
+        0x1ee5ea, 0x1ee5f4, 0x1ee60a, 0x1ee614, 0x1ee63a, 0x1ee644, 0x1ee65a, 0x1ee674, 0x1ee6ba, 0x1ee6c4, 0x1ee73a,
+        0x1ee744, 0x1ee78a, 0x1ee794, 0x1ee7da, 0x1ee7e4, 0x1ee7fa, 0x1ee804, 0x1ee8aa, 0x1ee8b4, 0x1ee9ca, 0x1eea14,
+        0x1eea4a, 0x1eea54, 0x1eeaaa, 0x1eeab4, 0x1eebca, 0x1eef08, 0x1eef2a, 0x1f0008, 0x1f02ca, 0x1f0308, 0x1f094a,
+        0x1f0a08, 0x1f0afa, 0x1f0b18, 0x1f0c0a, 0x1f0c18, 0x1f0d0a, 0x1f0d18, 0x1f0f6a, 0x1f1006, 0x1f10d8, 0x1f1aea,
+        0x1f1e68, 0x1f203a, 0x1f2108, 0x1f23ca, 0x1f2408, 0x1f249a, 0x1f2508, 0x1f252a, 0x1f2608, 0x1f266a, 0x1f3008,
+        0x1f6d8a, 0x1f6dc8, 0x1f6eda, 0x1f6f08, 0x1f6fda, 0x1f7008, 0x1f777a, 0x1f77b8, 0x1f7daa, 0x1f7e08, 0x1f7eca,
+        0x1f7f08, 0x1f7f1a, 0x1f8008, 0x1f80ca, 0x1f8108, 0x1f848a, 0x1f8508, 0x1f85aa, 0x1f8608, 0x1f888a, 0x1f8908,
+        0x1f8aea, 0x1f8b08, 0x1f8bca, 0x1f8c08, 0x1f8c2a, 0x1f9008, 0x1fa54a, 0x1fa608, 0x1fa6ea, 0x1fa708, 0x1fa7da,
+        0x1fa808, 0x1fa8aa, 0x1fa8f8, 0x1fac7a, 0x1face8, 0x1fadda, 0x1fadf8, 0x1faeaa, 0x1faf08, 0x1faf9a, 0x1fb008,
+        0x1fb93a, 0x1fb948, 0x1fbf05, 0x1fbfaa, 0x200004, 0x2a6e0a, 0x2a7004, 0x2b73aa, 0x2b7404, 0x2b81ea, 0x2b8204,
+        0x2cea2a, 0x2ceb04, 0x2ebe1a, 0x2ebf04, 0x2ee5ea, 0x2f8004, 0x2fa1ea, 0x300004, 0x3134ba, 0x313504, 0x323b0a,
+        0xe0100b, 0xe01f0a,
+    ];
+    let end = RUNS.partition_point(|&run| (run >> 4) <= c as u32);
+    RUNS[end - 1] & 15
 }
 
 /// Expand PCRE `\Q...\E` literal quoting (and stray `\E`) before handing a `-P` pattern
@@ -408,18 +873,27 @@ pub(crate) fn pcre_reset_k(pat: &str) -> Result<bool, &'static str> {
 }
 
 #[derive(Clone)]
+enum BrCondition {
+    Groups(Vec<usize>),
+    Recursion,
+    Assertion(bool, Box<BrNode>),
+}
+
+#[derive(Clone)]
 enum BrNode {
     Case(bool, Box<BrNode>),
     Seq(Vec<BrNode>),
     Alt(Vec<BrNode>),
     Lit(char),
     RawByte(u8),
-    Any,
+    Any(bool),
     Class { neg: bool, ranges: Vec<(char, char)>, classes: Vec<PosixCls>, raw_bytes: Vec<u8> },
-    AnchorStart,
-    AnchorEnd,
+    AnchorStart(bool),
+    AnchorEnd(bool),
+    SearchStart,
     BufferStart,
     BufferEnd,
+    FinalEnd,
     WordStart,
     WordEnd,
     WordBound(bool), // true = \b, false = \B
@@ -429,6 +903,11 @@ enum BrNode {
     Lookahead(bool, Box<BrNode>),
     Lookbehind(bool, Box<BrNode>),
     Backref(usize),
+    NamedRef(Vec<usize>),
+    Conditional(BrCondition, Box<BrNode>, Box<BrNode>),
+    NamedCall(String),
+    Call(usize),
+    Newline,
     Rep { node: Box<BrNode>, min: usize, max: Option<usize>, lazy: bool },
 }
 
@@ -515,21 +994,28 @@ impl BrClass {
 enum BrInst {
     Lit(char, bool),
     RawByte(u8),
-    Any,
+    Any(bool),
     Class(usize),
-    AnchorStart,
-    AnchorEnd,
+    AnchorStart(bool),
+    AnchorEnd(bool),
+    SearchStart,
     BufferStart,
     BufferEnd,
+    FinalEnd,
     WordStart,
     WordEnd,
     WordBound(bool),
     ResetStart,
     GroupStart(usize),
     GroupEnd(usize),
-    Lookahead { want: bool, body: usize, after: usize },
+    Lookahead { want: bool, body: usize, after: usize, otherwise: Option<usize> },
     Lookbehind { want: bool, body: usize, after: usize, fixed_len: Option<usize> },
     Backref(usize, bool),
+    NamedRef(Vec<usize>, bool),
+    Conditional(Vec<usize>, usize),
+    Recursing(usize),
+    Call(usize),
+    Newline,
     Jump(usize),
     Split(usize, usize),
     AtomicStart(usize),
@@ -551,10 +1037,10 @@ pub(crate) struct BackrefRegex {
     prog: Vec<BrInst>,
     classes: Vec<BrClass>,
     num_groups: usize,
+    entries: Vec<usize>,
     num_reps: usize,
     icase: bool,
     multiline: bool,
-    dotall: bool,
     pcre: bool,
     c_locale: bool,
     anchored_start: bool,
@@ -596,15 +1082,17 @@ fn br_fixed_byte_len(node: &BrNode, icase: bool) -> Option<usize> {
             if (!ranges.is_empty() || !classes.is_empty() || !raw_bytes.is_empty())
                 && ranges.iter().all(|&(_, hi)| hi <= '\x7f')
                 && classes.iter().all(|c| {
-                    matches!(c, PosixCls::Blank | PosixCls::Digit | PosixCls::Punct | PosixCls::Xdigit)
+                    matches!(c, PosixCls::Blank | PosixCls::Digit | PosixCls::Xdigit)
                 }) =>
         {
             Some(1)
         }
-        BrNode::AnchorStart
-        | BrNode::AnchorEnd
+        BrNode::AnchorStart(_)
+        | BrNode::AnchorEnd(_)
+        | BrNode::SearchStart
         | BrNode::BufferStart
         | BrNode::BufferEnd
+        | BrNode::FinalEnd
         | BrNode::WordStart
         | BrNode::WordEnd
         | BrNode::WordBound(_)
@@ -630,7 +1118,7 @@ fn br_collect_prefix_bytes(node: &BrNode, out: &mut Vec<u8>) -> bool {
             out.push(*b);
             true
         }
-        BrNode::AnchorStart => out.is_empty(),
+        BrNode::AnchorStart(_) => out.is_empty(),
         BrNode::Group(_, inner) => br_collect_prefix_bytes(inner, out),
         BrNode::Seq(items) => {
             for it in items {
@@ -655,7 +1143,7 @@ fn br_extract_prefix(root: &BrNode, icase: bool) -> Option<(memchr::memmem::Find
     }
     // Check leading positive fixed-length lookbehind, e.g. `(?<=bar)[0-9]+`.
     let first_non_anchor = match root {
-        BrNode::Seq(items) => items.iter().find(|n| !matches!(n, BrNode::AnchorStart)),
+        BrNode::Seq(items) => items.iter().find(|n| !matches!(n, BrNode::AnchorStart(_))),
         other => Some(other),
     };
     if let Some(BrNode::Lookbehind(true, inner)) = first_non_anchor {
@@ -749,6 +1237,7 @@ fn br_extract_req_finders(root: &BrNode, icase: bool, pcre: bool) -> Vec<(memchr
 }
 
 struct BrCompiler {
+    names: std::collections::HashMap<String, Vec<usize>>,
     prog: Vec<BrInst>,
     classes: Vec<BrClass>,
     num_reps: usize,
@@ -756,21 +1245,30 @@ struct BrCompiler {
 }
 
 impl BrCompiler {
-    fn compile(node: BrNode, num_groups: usize, icase: bool, multiline: bool, pcre: bool) -> BackrefRegex {
+    fn compile(node: BrNode, num_groups: usize, icase: bool, pcre: bool, names: std::collections::HashMap<String, Vec<usize>>) -> BackrefRegex {
         let prefix_lit = br_extract_prefix(&node, icase);
         let req_finders = br_extract_req_finders(&node, icase, pcre);
-        let mut c = Self { prog: Vec::new(), classes: Vec::new(), num_reps: 0, icase };
+        let mut c = Self { names, prog: Vec::new(), classes: Vec::new(), num_reps: 0, icase };
         c.emit(node);
         c.prog.push(BrInst::Match);
-        let anchored_start = matches!(c.prog.first(), Some(BrInst::AnchorStart));
+        let anchored_start = matches!(c.prog.first(), Some(BrInst::AnchorStart(_)));
+        let multiline = matches!(c.prog.first(), Some(BrInst::AnchorStart(true)));
+        let mut entries = Vec::new();
+        if c.prog.iter().any(|op| matches!(op, BrInst::Call(_))) {
+            entries.resize(num_groups + 1, 0);
+            // A branch reset may reuse group numbers. Calls target the first definition.
+            for (pc, op) in c.prog.iter().enumerate().rev() {
+                if let BrInst::GroupStart(id) = op { entries[*id] = pc; }
+            }
+        }
         BackrefRegex {
             prog: c.prog,
+            entries,
             classes: c.classes,
             num_groups,
             num_reps: c.num_reps,
             icase,
             multiline,
-            dotall: !pcre && !multiline,
             pcre,
             c_locale: false,
             anchored_start,
@@ -788,21 +1286,50 @@ impl BrCompiler {
             }
             BrNode::Lit(ch) => self.prog.push(BrInst::Lit(ch, self.icase)),
             BrNode::RawByte(b) => self.prog.push(BrInst::RawByte(b)),
-            BrNode::Any => self.prog.push(BrInst::Any),
+            BrNode::Any(dotall) => self.prog.push(BrInst::Any(dotall)),
             BrNode::Class { neg, ranges, classes, raw_bytes } => {
                 let id = self.classes.len();
                 self.classes.push(BrClass::new(neg, ranges, classes, raw_bytes, self.icase));
                 self.prog.push(BrInst::Class(id));
             }
-            BrNode::AnchorStart => self.prog.push(BrInst::AnchorStart),
-            BrNode::AnchorEnd => self.prog.push(BrInst::AnchorEnd),
+            BrNode::AnchorStart(multiline) => self.prog.push(BrInst::AnchorStart(multiline)),
+            BrNode::AnchorEnd(multiline) => self.prog.push(BrInst::AnchorEnd(multiline)),
+            BrNode::SearchStart => self.prog.push(BrInst::SearchStart),
             BrNode::BufferStart => self.prog.push(BrInst::BufferStart),
             BrNode::BufferEnd => self.prog.push(BrInst::BufferEnd),
+            BrNode::FinalEnd => self.prog.push(BrInst::FinalEnd),
             BrNode::WordStart => self.prog.push(BrInst::WordStart),
             BrNode::WordEnd => self.prog.push(BrInst::WordEnd),
             BrNode::WordBound(w) => self.prog.push(BrInst::WordBound(w)),
             BrNode::ResetStart => self.prog.push(BrInst::ResetStart),
             BrNode::Backref(idx) => self.prog.push(BrInst::Backref(idx, self.icase)),
+            BrNode::NamedRef(ids) => self.prog.push(BrInst::NamedRef(ids, self.icase)),
+            BrNode::Newline => self.prog.push(BrInst::Newline),
+            BrNode::Call(idx) => self.prog.push(BrInst::Call(idx)),
+            BrNode::NamedCall(name) => {
+                // Resolve after parsing, so calls may precede the definition.
+                let id = self.names.get(&name).map_or(usize::MAX, |ids| ids[0]);
+                self.prog.push(BrInst::Call(id));
+            }
+            BrNode::Conditional(condition, yes, no) => {
+                let test = self.prog.len();
+                match condition {
+                    BrCondition::Groups(ids) => self.prog.push(BrInst::Conditional(ids, 0)),
+                    BrCondition::Recursion => self.prog.push(BrInst::Recursing(0)),
+                    BrCondition::Assertion(want, inner) => self.emit(BrNode::Lookahead(want, inner)),
+                }
+                self.emit(*yes);
+                let jump = self.prog.len();
+                self.prog.push(BrInst::Jump(0));
+                let otherwise = self.prog.len();
+                match &mut self.prog[test] {
+                    BrInst::Conditional(_, no) | BrInst::Recursing(no) => *no = otherwise,
+                    BrInst::Lookahead { otherwise: no, .. } => *no = Some(otherwise),
+                    _ => unreachable!(),
+                }
+                self.emit(*no);
+                self.prog[jump] = BrInst::Jump(self.prog.len());
+            }
             BrNode::Group(idx, inner) => {
                 self.prog.push(BrInst::GroupStart(idx));
                 self.emit(*inner);
@@ -810,12 +1337,12 @@ impl BrCompiler {
             }
             BrNode::Lookahead(want, inner) => {
                 let la_pc = self.prog.len();
-                self.prog.push(BrInst::Lookahead { want, body: 0, after: 0 });
+                self.prog.push(BrInst::Lookahead { want, body: 0, after: 0, otherwise: None });
                 let body_pc = self.prog.len();
                 self.emit(*inner);
                 self.prog.push(BrInst::Match);
                 let after_pc = self.prog.len();
-                self.prog[la_pc] = BrInst::Lookahead { want, body: body_pc, after: after_pc };
+                self.prog[la_pc] = BrInst::Lookahead { want, body: body_pc, after: after_pc, otherwise: None };
             }
             BrNode::Lookbehind(want, inner) => {
                 let fixed_len = br_fixed_byte_len(&inner, self.icase);
@@ -888,15 +1415,20 @@ struct BrParser {
     depth: usize,
     pcre: bool,
     default_icase: bool,
+    multiline: bool,
+    dotall: bool,
+    c_locale: bool,
     icase: bool,
     extended: bool,
-    names: std::collections::HashMap<String, usize>,
+    ungreedy: bool,
+    dup_names: bool,
+    names: std::collections::HashMap<String, Vec<usize>>,
 }
 
 impl BrParser {
-    fn parse(ere: &str, mut icase: bool, mut multiline: bool, pcre: bool) -> Result<BackrefRegex, String> {
+    fn parse(ere: &str, mut icase: bool, mut multiline: bool, pcre: bool, c_locale: bool) -> Result<BackrefRegex, String> {
         let mut src = ere;
-        let mut dotall = false;
+        let mut dotall = !pcre && !multiline;
         if pcre {
             while let Some((flags, rest)) = src.strip_prefix("(?").and_then(|s| s.split_once(')')) {
                 if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'i' | 's' | 'm')) { break; }
@@ -908,14 +1440,22 @@ impl BrParser {
         }
         let mut p = Self {
             cs: src.chars().collect(), pos: 0, groups: 0, depth: 0, pcre,
-            default_icase: icase, icase, extended: false, names: Default::default(),
+            multiline, dotall, c_locale,
+            default_icase: icase, icase, extended: false, ungreedy: false, dup_names: false, names: Default::default(),
         };
         let root = p.parse_alt()?;
         if p.pos < p.cs.len() {
             return Err("unmatched ')'".into());
         }
-        let mut re = BrCompiler::compile(root, p.groups, icase, multiline, pcre);
-        re.dotall |= dotall;
+        let mut re = BrCompiler::compile(root, p.groups, icase, pcre, p.names);
+        if re.prog.iter().any(|op| match op {
+            BrInst::Call(i) => *i > p.groups,
+            BrInst::Conditional(ids, _) => ids.iter().any(|&i| i > p.groups),
+            _ => false,
+        }) {
+            return Err("reference to non-existent subpattern".into());
+        }
+        re.c_locale = c_locale;
         Ok(re)
     }
 
@@ -934,8 +1474,8 @@ impl BrParser {
 
     fn named_ref(&mut self, end: char) -> Result<BrNode, String> {
         let name = self.group_name(end)?;
-        self.names.get(&name).copied().map(BrNode::Backref)
-            .ok_or_else(|| format!("unknown capture name '{}'", name))
+        let ids = self.names.get(&name).ok_or_else(|| format!("unknown capture name '{}'", name))?;
+        Ok(if ids.len() == 1 { BrNode::Backref(ids[0]) } else { BrNode::NamedRef(ids.clone()) })
     }
 
     // Run between tokens, never in bracket expressions or escaped literals.
@@ -955,6 +1495,26 @@ impl BrParser {
             }
         }
         Ok(())
+    }
+
+    fn octal_escape(&mut self, first: char) -> char {
+        let mut n = first.to_digit(8).unwrap();
+        for _ in 0..2 {
+            let Some(d) = self.cs.get(self.pos).and_then(|c| c.to_digit(8)) else { break };
+            n = n * 8 + d;
+            self.pos += 1;
+        }
+        char::from_u32(n).unwrap()
+    }
+
+    fn space_ranges(kind: char) -> Vec<(char, char)> {
+        if matches!(kind, 'h' | 'H') {
+            vec![('\t', '\t'), (' ', ' '), ('\u{a0}', '\u{a0}'), ('\u{1680}', '\u{1680}'),
+                ('\u{180e}', '\u{180e}'), ('\u{2000}', '\u{200a}'), ('\u{202f}', '\u{202f}'),
+                ('\u{205f}', '\u{205f}'), ('\u{3000}', '\u{3000}')]
+        } else {
+            vec![('\n', '\r'), ('\u{85}', '\u{85}'), ('\u{2028}', '\u{2029}')]
+        }
     }
 
     fn parse_hex_escape(&mut self) -> Result<char, String> {
@@ -985,21 +1545,30 @@ impl BrParser {
     }
 
     fn parse_alt(&mut self) -> Result<BrNode, String> {
+        self.parse_branches(false)
+    }
+
+    fn parse_branches(&mut self, reset: bool) -> Result<BrNode, String> {
         if self.depth >= 128 {
             return Err("regular expression nested too deeply".into());
         }
-        let saved = (self.icase, self.extended);
+        let saved = (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall);
         self.depth += 1;
         let res = (|| {
+            let base = self.groups;
             let mut branches = vec![self.parse_seq()?];
+            let mut high = self.groups;
             while self.pos < self.cs.len() && self.cs[self.pos] == '|' {
                 self.pos += 1;
+                if reset { self.groups = base; }
                 branches.push(self.parse_seq()?);
+                high = high.max(self.groups);
             }
+            self.groups = high;
             Ok(if branches.len() == 1 { branches.pop().unwrap() } else { BrNode::Alt(branches) })
         })();
         self.depth -= 1;
-        (self.icase, self.extended) = saved;
+        (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall) = saved;
         res
     }
 
@@ -1011,7 +1580,7 @@ impl BrParser {
             let group = self.cs[self.pos] == '(' && !self.cs[self.pos..].starts_with(&['(', '?', 'P', '=']);
             let mut atom = self.parse_atom()?;
             // Exact-literal accelerators must skip atoms with a local case override.
-            if !group && self.icase != self.default_icase && matches!(atom, BrNode::Lit(_) | BrNode::Class { .. } | BrNode::Backref(_)) {
+            if !group && self.icase != self.default_icase && matches!(atom, BrNode::Lit(_) | BrNode::Class { .. } | BrNode::Backref(_) | BrNode::NamedRef(_)) {
                 atom = BrNode::Case(self.icase, Box::new(atom));
             }
             self.skip_layout()?;
@@ -1043,13 +1612,14 @@ impl BrParser {
                     _ => break,
                 };
                 self.skip_layout()?;
-                let mut lazy = false;
+                let mut lazy = self.ungreedy;
                 let mut possessive = false;
                 if self.pcre && self.pos < self.cs.len() {
                     if self.cs[self.pos] == '?' {
-                        lazy = true;
+                        lazy = !lazy;
                         self.pos += 1;
                     } else if self.cs[self.pos] == '+' {
+                        lazy = false;
                         possessive = true;
                         self.pos += 1;
                     }
@@ -1103,21 +1673,95 @@ impl BrParser {
         let c = self.cs[self.pos];
         self.pos += 1;
         match c {
-            '^' => Ok(BrNode::AnchorStart),
-            '$' => Ok(BrNode::AnchorEnd),
-            '.' => Ok(BrNode::Any),
+            '^' => Ok(BrNode::AnchorStart(self.multiline)),
+            '$' => Ok(BrNode::AnchorEnd(self.multiline)),
+            '.' => Ok(BrNode::Any(self.dotall)),
             '(' => {
                 if self.pcre && self.pos < self.cs.len() && self.cs[self.pos] == '?' {
                     let kind = self.cs.get(self.pos + 1).copied();
                     match kind {
-                        Some('i' | 'x' | '-') => {
-                            let saved = (self.icase, self.extended);
+                        Some('&') | Some('P') if kind == Some('&') || self.cs.get(self.pos + 2) == Some(&'>') => {
+                            self.pos += if kind == Some('&') { 2 } else { 3 };
+                            return Ok(BrNode::NamedCall(self.group_name(')')?));
+                        }
+                        Some('-') if self.cs.get(self.pos + 2).is_some_and(char::is_ascii_digit) => {
+                            self.pos += 2;
+                            let start = self.pos;
+                            while self.cs.get(self.pos).is_some_and(char::is_ascii_digit) { self.pos += 1; }
+                            let n: usize = self.cs[start..self.pos].iter().collect::<String>().parse()
+                                .map_err(|_| "invalid group number")?;
+                            if n == 0 || n > self.groups || self.cs.get(self.pos) != Some(&')') {
+                                return Err("invalid relative subpattern call".into());
+                            }
+                            self.pos += 1;
+                            return Ok(BrNode::Call(self.groups + 1 - n));
+                        }
+                        Some('R' | '0'..='9') => {
+                            self.pos += 1;
+                            let start = self.pos;
+                            if kind == Some('R') { self.pos += 1; }
+                            else {
+                                while self.cs.get(self.pos).is_some_and(char::is_ascii_digit) { self.pos += 1; }
+                            }
+                            if self.cs.get(self.pos) != Some(&')') { return Err("invalid subpattern call".into()); }
+                            let id = if kind == Some('R') { 0 } else {
+                                self.cs[start..self.pos].iter().collect::<String>().parse().map_err(|_| "invalid group number")?
+                            };
+                            self.pos += 1;
+                            return Ok(BrNode::Call(id));
+                        }
+                        Some('(') => {
+                            self.pos += 2;
+                            let condition = if self.cs.get(self.pos) == Some(&'?')
+                                && matches!(self.cs.get(self.pos + 1), Some('=' | '!'))
+                            {
+                                let want = self.cs[self.pos + 1] == '=';
+                                self.pos += 2;
+                                BrCondition::Assertion(want, Box::new(self.parse_alt()?))
+                            } else {
+                                let start = self.pos;
+                                while self.cs.get(self.pos).is_some_and(|c| *c != ')') { self.pos += 1; }
+                                let key: String = self.cs[start..self.pos].iter().collect();
+                                if key == "R" {
+                                    BrCondition::Recursion
+                                } else if let Ok(id) = key.parse::<usize>() {
+                                    if id == 0 { return Err("invalid condition group".into()); }
+                                    BrCondition::Groups(vec![id])
+                                } else {
+                                    let name = key.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                                        .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                                        .unwrap_or(&key);
+                                    BrCondition::Groups(self.names.get(name).cloned().ok_or("unknown condition name")?)
+                                }
+                            };
+                            if self.cs.get(self.pos) != Some(&')') { return Err("unterminated condition".into()); }
+                            self.pos += 1;
+                            if self.depth >= 128 { return Err("regular expression nested too deeply".into()); }
+                            let saved = (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall);
+                            self.depth += 1;
+                            let yes = self.parse_seq()?;
+                            let no = if self.cs.get(self.pos) == Some(&'|') {
+                                self.pos += 1;
+                                self.parse_seq()?
+                            } else { BrNode::Seq(vec![]) };
+                            self.depth -= 1;
+                            (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall) = saved;
+                            if self.cs.get(self.pos) != Some(&')') { return Err("invalid conditional".into()); }
+                            self.pos += 1;
+                            return Ok(BrNode::Conditional(condition, Box::new(yes), Box::new(no)));
+                        }
+                        Some('i' | 'm' | 's' | 'x' | 'U' | 'J' | '-') => {
+                            let saved = (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall);
                             self.pos += 1;
                             let mut enable = true;
                             while let Some(&flag) = self.cs.get(self.pos) {
                                 match flag {
                                     'i' => self.icase = enable,
+                                    'm' => self.multiline = enable,
+                                    's' => self.dotall = enable,
                                     'x' => self.extended = enable,
+                                    'U' => self.ungreedy = enable,
+                                    'J' => self.dup_names = enable,
                                     '-' if enable => enable = false,
                                     _ => break,
                                 }
@@ -1132,7 +1776,7 @@ impl BrParser {
                                 _ => return Err("unsupported PCRE flags".into()),
                             }
                             let inner = self.parse_alt()?;
-                            (self.icase, self.extended) = saved;
+                            (self.icase, self.extended, self.ungreedy, self.dup_names, self.multiline, self.dotall) = saved;
                             if self.cs.get(self.pos) != Some(&')') { return Err("unmatched '('".into()); }
                             self.pos += 1;
                             return Ok(inner);
@@ -1141,9 +1785,9 @@ impl BrParser {
                             self.pos += 3;
                             return self.named_ref(')');
                         }
-                        Some(':' | '>') => {
+                        Some(':' | '>' | '|') => {
                             self.pos += 2;
-                            let inner = self.parse_alt()?;
+                            let inner = self.parse_branches(kind == Some('|'))?;
                             if self.pos >= self.cs.len() || self.cs[self.pos] != ')' {
                                 return Err("unmatched '('".into());
                             }
@@ -1177,8 +1821,11 @@ impl BrParser {
                             }
                             self.pos += 2;
                             let name = self.group_name('>')?;
-                            if self.names.insert(name, self.groups + 1).is_some() {
-                                return Err("duplicate capture name".into());
+                            let ids = self.names.entry(name).or_default();
+                            let id = self.groups + 1;
+                            if !ids.contains(&id) {
+                                if !ids.is_empty() && !self.dup_names { return Err("duplicate capture name".into()); }
+                                ids.push(id);
                             }
                         }
                         _ => return Err("unsupported PCRE group syntax".into()),
@@ -1204,6 +1851,37 @@ impl BrParser {
                     'k' if self.pcre && self.cs.get(self.pos) == Some(&'<') => {
                         self.pos += 1;
                         self.named_ref('>')
+                    }
+                    'G' if self.pcre => Ok(BrNode::SearchStart),
+                    'A' if self.pcre => Ok(BrNode::BufferStart),
+                    'z' if self.pcre => Ok(BrNode::BufferEnd),
+                    'Z' if self.pcre => Ok(BrNode::FinalEnd),
+                    'e' if self.pcre => Ok(BrNode::Lit('\x1b')),
+                    'R' if self.pcre => Ok(BrNode::Newline),
+                    'h' | 'H' | 'v' | 'V' if self.pcre => Ok(BrNode::Class {
+                        neg: n.is_ascii_uppercase(), ranges: Self::space_ranges(n), classes: vec![], raw_bytes: vec![],
+                    }),
+                    'p' | 'P' if self.pcre => Ok(BrNode::Class {
+                        neg: false, ranges: vec![], classes: vec![self.property(n)?], raw_bytes: vec![],
+                    }),
+                    '0'..='9' if self.pcre => {
+                        let start = self.pos - 1;
+                        let mut end = self.pos;
+                        while self.cs.get(end).is_some_and(char::is_ascii_digit) { end += 1; }
+                        let id = self.cs[start..end].iter().collect::<String>().parse::<usize>().unwrap_or(usize::MAX);
+                        if n != '0' && id <= self.groups {
+                            self.pos = end;
+                            Ok(BrNode::Backref(id))
+                        } else if n == '0' || (id >= 10 && n <= '7') {
+                            let ch = self.octal_escape(n);
+                            if self.c_locale && (128..=255).contains(&(ch as u32)) {
+                                Ok(BrNode::RawByte(ch as u8))
+                            } else {
+                                Ok(BrNode::Lit(ch))
+                            }
+                        } else {
+                            Err(format!("invalid backreference \\{}", id))
+                        }
                     }
                     '1'..='9' => {
                         let idx = (n as u8 - b'0') as usize;
@@ -1277,6 +1955,49 @@ impl BrParser {
         }
     }
 
+    fn property(&mut self, kind: char) -> Result<PosixCls, String> {
+        let mut neg = kind == 'P';
+        let name = if self.cs.get(self.pos) == Some(&'{') {
+            self.pos += 1;
+            if self.cs.get(self.pos) == Some(&'^') {
+                neg = !neg;
+                self.pos += 1;
+            }
+            let start = self.pos;
+            while self.cs.get(self.pos).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '&')) {
+                self.pos += 1;
+            }
+            if self.cs.get(self.pos) != Some(&'}') { return Err("invalid Unicode property".into()); }
+            self.pos += 1;
+            self.cs[start..self.pos - 1].iter().collect::<String>()
+        } else {
+            let ch = self.cs.get(self.pos).ok_or("missing Unicode property")?;
+            self.pos += 1;
+            ch.to_string()
+        };
+        // Bit positions follow unicode_category. The two high bits denote
+        // underscore and Unicode whitespace in PCRE's extended properties.
+        use UnicodeProperty::Categories;
+        let normalized = name.replace('_', "").to_ascii_lowercase();
+        let prop = match normalized.as_str() {
+            "lu" => Categories(1), "ll" => Categories(2), "lt" => Categories(4),
+            "lm" => Categories(8), "lo" => Categories(16), "l" | "letter" => Categories(31),
+            "l&" | "lc" | "casedletter" => Categories(7),
+            "nd" => Categories(32), "n" | "number" => Categories(32 | 64),
+            "p" | "punctuation" => Categories(128), "s" | "symbol" => Categories(256),
+            "z" | "separator" => Categories(512), "c" | "other" => Categories(1024),
+            "m" | "mark" => Categories(2048),
+            "xan" => Categories(127), "xwd" => Categories(127 | (1 << 14)),
+            "xsp" => Categories(1 << 15),
+            "ascii" => UnicodeProperty::Ascii,
+            "any" => UnicodeProperty::Any,
+            "assigned" => UnicodeProperty::Assigned,
+            script => UnicodeProperty::Script(script_boundaries(script)
+                .ok_or_else(|| format!("unknown Unicode property '{}'", name))?),
+        };
+        Ok(PosixCls::Property(prop, neg))
+    }
+
     fn read_bracket_atom(&mut self) -> Result<Result<char, u8>, String> {
         let c = self.cs[self.pos];
         if c == crate::shell::RAW_BYTE_ESC {
@@ -1313,6 +2034,15 @@ impl BrParser {
                     'n' => '\n',
                     'r' => '\r',
                     'x' => self.parse_hex_escape()?,
+                    'e' => '\x1b',
+                    '0'..='7' => {
+                        let ch = self.octal_escape(esc);
+                        if self.c_locale && (128..=255).contains(&(ch as u32)) {
+                            return Ok(Err(ch as u8));
+                        }
+                        ch
+                    }
+                    'p' | 'P' => return Err("invalid range endpoint".into()),
                     other => other,
                 };
                 return Ok(Ok(ch));
@@ -1351,6 +2081,27 @@ impl BrParser {
                         classes.push(cls);
                     }
                     self.pos = k + 2;
+                    continue;
+                }
+            }
+            if self.pcre && c == '\\' {
+                if let Some(&kind @ ('p' | 'P')) = self.cs.get(self.pos + 1) {
+                    self.pos += 2;
+                    classes.push(self.property(kind)?);
+                    continue;
+                }
+                if let Some(&kind @ ('h' | 'v' | 'H' | 'V')) = self.cs.get(self.pos + 1) {
+                    let set = Self::space_ranges(kind);
+                    if kind.is_ascii_lowercase() { ranges.extend(set); }
+                    else {
+                        let mut start = '\0';
+                        for (lo, hi) in set {
+                            ranges.push((start, char::from_u32(lo as u32 - 1).unwrap()));
+                            start = char::from_u32(hi as u32 + 1).unwrap();
+                        }
+                        ranges.push((start, char::MAX));
+                    }
+                    self.pos += 2;
                     continue;
                 }
             }
@@ -1468,6 +2219,7 @@ fn bytes_eq_icase(a: &[u8], b: &[u8], icase: bool, c_locale: bool) -> bool {
 }
 
 const BACKREF_STEP_LIMIT: usize = 2_000_000;
+const PCRE_DEPTH_LIMIT: usize = 256;
 
 #[derive(Clone, Copy)]
 enum BrUndo {
@@ -1475,13 +2227,25 @@ enum BrUndo {
     Cap(usize, Option<(usize, usize)>),
     Rep(usize, usize, usize),
     ResetStart(Option<usize>),
+    // A completed subroutine has already restored all its own registers.
+    Returned(usize),
 }
 
 #[derive(Clone, Copy)]
 struct BrChoice {
+    call: usize,
     pc: usize,
     pos: usize,
     trail_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BrCall {
+    id: usize,
+    parent: usize,
+    return_pc: usize,
+    trail_len: usize,
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -1495,6 +2259,47 @@ struct BrFrame {
     best_caps: Vec<Option<(usize, usize)>>,
     reset_start: Option<usize>,
     best_reset_start: Option<usize>,
+    depth: usize,
+    calls: Vec<BrCall>,
+}
+
+impl BrFrame {
+    // Return the inverse operation as well, so a successful subroutine can
+    // restore the caller's registers without discarding its own alternatives.
+    fn restore(&mut self, change: BrUndo) -> BrUndo {
+        use std::mem::replace;
+        match change {
+            BrUndo::CapStart(i, v) => BrUndo::CapStart(i, replace(&mut self.cap_starts[i], v)),
+            BrUndo::Cap(i, v) => BrUndo::Cap(i, replace(&mut self.caps[i], v)),
+            BrUndo::Rep(i, c, p) => BrUndo::Rep(i, replace(&mut self.reps[i], c), replace(&mut self.rep_pos[i], p)),
+            BrUndo::ResetStart(v) => BrUndo::ResetStart(replace(&mut self.reset_start, v)),
+            BrUndo::Returned(_) => change,
+        }
+    }
+
+    fn backtrack(&mut self) -> Option<BrChoice> {
+        let ch = self.choices.pop()?;
+        while self.trail.len() > ch.trail_len {
+            let change = self.trail.pop().unwrap();
+            self.restore(change);
+        }
+        Some(ch)
+    }
+
+    fn return_from(&mut self, start: usize) {
+        let mut i = self.trail.len();
+        while i > start {
+            i -= 1;
+            if let BrUndo::Returned(previous) = self.trail[i] {
+                i = previous;
+            } else if !matches!(self.trail[i], BrUndo::ResetStart(_)) {
+                // \K changes the whole match. Only backtracking undoes it.
+                let inverse = self.restore(self.trail[i]);
+                self.trail.push(inverse);
+            }
+        }
+        self.trail.push(BrUndo::Returned(start));
+    }
 }
 
 struct BrFrameGuard(Option<BrFrame>);
@@ -1512,6 +2317,7 @@ impl BrFrameGuard {
             c.set(pool);
             f
         }).unwrap_or_default();
+        frame.depth = 0;
         frame.caps.resize(ncaps, None);
         frame.cap_starts.resize(ncaps, 0);
         frame.reps.resize(nreps, 0);
@@ -1541,9 +2347,7 @@ impl Drop for BrFrameGuard {
 
 impl BackrefRegex {
     pub(crate) fn compile_ere(ere: &str, icase: bool, c_locale: bool, pcre: bool) -> Result<Self, String> {
-        let mut re = BrParser::parse(ere, icase, false, pcre)?;
-        re.c_locale = c_locale;
-        Ok(re)
+        BrParser::parse(ere, icase, false, pcre, c_locale)
     }
 
     #[inline]
@@ -1599,7 +2403,7 @@ impl BackrefRegex {
             }
             let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
             let f = fg.get_mut();
-            return Ok(self.exec_at(hay, 0, 0, None, word, want_longest, false, &mut steps, f)?.map(|end| (f.reset_start.unwrap_or(0), end)));
+            return Ok(self.exec_at(hay, start, 0, 0, None, word, want_longest, false, &mut steps, f)?.map(|end| (f.reset_start.unwrap_or(0), end)));
         }
 
         let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
@@ -1623,7 +2427,7 @@ impl BackrefRegex {
                 if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
                     && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
                 {
-                    if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
+                    if let Some(end) = self.exec_at(hay, start, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                         return Ok(Some((f.reset_start.unwrap_or(pos), end)));
                     }
                 }
@@ -1636,7 +2440,7 @@ impl BackrefRegex {
             if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
                 && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
             {
-                if let Some(end) = self.exec_at(hay, pos, 0, None, word, want_longest, false, &mut steps, f)? {
+                if let Some(end) = self.exec_at(hay, start, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                     return Ok(Some((f.reset_start.unwrap_or(pos), end)));
                 }
             }
@@ -1663,7 +2467,7 @@ impl BackrefRegex {
         let ncaps = self.num_groups + 1;
         let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
         let f = fg.get_mut();
-        Ok(self.exec_at(hay, 0, 0, Some(hay.len()), false, false, false, &mut steps, f)?
+        Ok(self.exec_at(hay, 0, 0, 0, Some(hay.len()), false, false, false, &mut steps, f)?
             .map(|end| (f.reset_start.unwrap_or(0).min(end), end)))
     }
 
@@ -1691,7 +2495,7 @@ impl BackrefRegex {
                     return Ok(None);
                 }
             }
-            if let Some(end) = self.exec_at(hay, 0, 0, None, false, !self.pcre, false, &mut steps, f)? {
+            if let Some(end) = self.exec_at(hay, start, 0, 0, None, false, !self.pcre, false, &mut steps, f)? {
                 let mut out = f.caps.clone();
                 out[0] = Some((0, end));
                 return Ok(Some(out));
@@ -1715,7 +2519,7 @@ impl BackrefRegex {
                     return Ok(None);
                 }
                 if !self.anchored_start || pos == 0 || hay[pos - 1] == b'\n' {
-                    if let Some(end) = self.exec_at(hay, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
+                    if let Some(end) = self.exec_at(hay, start, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
                         let mut out = f.caps.clone();
                         out[0] = Some((pos, end));
                         return Ok(Some(out));
@@ -1728,7 +2532,7 @@ impl BackrefRegex {
         let mut pos = start;
         loop {
             if !self.anchored_start || pos == 0 || hay[pos - 1] == b'\n' {
-                if let Some(end) = self.exec_at(hay, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
+                if let Some(end) = self.exec_at(hay, start, pos, 0, None, false, !self.pcre, false, &mut steps, f)? {
                     let mut out = f.caps.clone();
                     out[0] = Some((pos, end));
                     return Ok(Some(out));
@@ -1748,6 +2552,7 @@ impl BackrefRegex {
     fn exec_at(
         &self,
         hay: &[u8],
+        search_start: usize,
         start_pos: usize,
         start_pc: usize,
         require_end_at: Option<usize>,
@@ -1757,6 +2562,8 @@ impl BackrefRegex {
         steps: &mut usize,
         f: &mut BrFrame,
     ) -> Result<Option<usize>, String> {
+        // Count lookarounds too, since they can call the entire pattern again.
+        if f.depth > PCRE_DEPTH_LIMIT { return Ok(None); }
         if !preserve_caps {
             f.caps.fill(None);
             f.cap_starts.fill(0);
@@ -1765,6 +2572,10 @@ impl BackrefRegex {
         f.rep_pos.fill(usize::MAX);
         f.trail.clear();
         f.choices.clear();
+        f.calls.clear();
+        // Calls live on the heap. Each choice remembers its continuation,
+        // allowing backtracking into a returned group without Rust recursion.
+        let mut call = usize::MAX;
         f.reset_start = None;
         f.best_reset_start = None;
 
@@ -1780,6 +2591,19 @@ impl BackrefRegex {
             }
             let prune = require_end_at.is_some_and(|end| pos > end);
             if !prune {
+                if let Some(&frame) = f.calls.get(call) {
+                    let returning = match self.prog[pc] {
+                        BrInst::Match => frame.id == 0,
+                        BrInst::GroupEnd(id) => id == frame.id,
+                        _ => false,
+                    };
+                    if returning {
+                        f.return_from(frame.trail_len);
+                        pc = frame.return_pc;
+                        call = frame.parent;
+                        continue;
+                    }
+                }
                 match self.prog[pc] {
                     BrInst::Match => {
                         if require_end_at.map_or(true, |end| pos == end)
@@ -1796,18 +2620,55 @@ impl BackrefRegex {
                             }
                         }
                     }
+                    BrInst::Newline => {
+                        if hay[pos..].starts_with(b"\r\n") {
+                            pos += 2;
+                            pc += 1;
+                            continue;
+                        }
+                        if let Some((ch, len)) = next_unit(hay, pos) {
+                            if matches!(ch, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+                                pos += len;
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    BrInst::Recursing(no) => {
+                        pc = if call != usize::MAX { pc + 1 } else { no };
+                        continue;
+                    }
+                    BrInst::Conditional(ref ids, no) => {
+                        pc = if ids.iter().any(|&id| f.caps[id].is_some()) { pc + 1 } else { no };
+                        continue;
+                    }
+                    BrInst::Call(id) => {
+                        let entry = self.entries[id];
+                        let depth = f.calls.get(call).map_or(f.depth, |c| c.depth) + 1;
+                        if depth <= PCRE_DEPTH_LIMIT {
+                            f.calls.push(BrCall {
+                                id, parent: call, return_pc: pc + 1, trail_len: f.trail.len(), depth,
+                            });
+                            call = f.calls.len() - 1;
+                            pc = entry;
+                            continue;
+                        }
+                    }
                     BrInst::Jump(t) => {
                         pc = t;
                         continue;
                     }
                     BrInst::Split(a, b) => {
-                        f.choices.push(BrChoice { pc: b, pos, trail_len: f.trail.len() });
+                        f.choices.push(BrChoice { call, pc: b, pos, trail_len: f.trail.len() });
                         pc = a;
                         continue;
                     }
                     // Reuse a repetition slot to save the choice stack depth.
                     // Commit alternatives inside the group only after it succeeds.
                     BrInst::AtomicStart(slot) => {
+                        if call != usize::MAX {
+                            f.trail.push(BrUndo::Rep(slot, f.reps[slot], f.rep_pos[slot]));
+                        }
                         f.reps[slot] = f.choices.len();
                         pc += 1;
                         continue;
@@ -1828,7 +2689,7 @@ impl BackrefRegex {
                         let count = f.reps[slot];
                         // Fast tight loop for terminal greedy ASCII character-class runs (`[0-9]+`, `[a-z]*`, etc.).
                         if count == 0
-                            && !lazy
+                            && !lazy && call == usize::MAX
                             && max.is_none()
                             && !require_word_end
                             && require_end_at.is_none()
@@ -1858,18 +2719,8 @@ impl BackrefRegex {
                                         pos = p;
                                         pc = exit;
                                         continue;
-                                    } else if let Some(ch) = f.choices.pop() {
-                                        while f.trail.len() > ch.trail_len {
-                                            match f.trail.pop().unwrap() {
-                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
-                                                BrUndo::Cap(i, v) => f.caps[i] = v,
-                                                BrUndo::Rep(s, c, p) => {
-                                                    f.reps[s] = c;
-                                                    f.rep_pos[s] = p;
-                                                }
-                                                BrUndo::ResetStart(v) => f.reset_start = v,
-                                            }
-                                        }
+                                    } else if let Some(ch) = f.backtrack() {
+                                        call = ch.call;
                                         pc = ch.pc;
                                         pos = ch.pos;
                                         continue;
@@ -1889,8 +2740,8 @@ impl BackrefRegex {
                             && !self.icase
                             && max.is_none()
                             && min <= 1
-                            && matches!(self.prog.get(body), Some(BrInst::Any))
-                            && (self.dotall || memchr::memchr(b'\n', hay).is_none())
+                            && matches!(self.prog.get(body), Some(BrInst::Any(dotall))
+                                if *dotall || memchr::memchr(b'\n', hay).is_none())
                             && matches!(self.prog.get(body + 1), Some(BrInst::Jump(j)) if *j == pc)
                         {
                             let search_start = if min == 0 {
@@ -1904,7 +2755,7 @@ impl BackrefRegex {
                                         if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
                                             let cap = &hay[gs..ge];
                                             if !cap.is_empty() {
-                                                let direct_match = matches!(self.prog.get(exit + 1), Some(BrInst::Match))
+                                                let direct_match = call == usize::MAX && matches!(self.prog.get(exit + 1), Some(BrInst::Match))
                                                     && require_end_at.is_none()
                                                     && !require_word_end
                                                     && !longest;
@@ -1925,18 +2776,8 @@ impl BackrefRegex {
                                                     // impossible to match `\idx` anywhere ahead: prune immediately
                                                     // (fall through to choice pop)
                                                     // jump straight past RepStep block
-                                                    if let Some(ch) = f.choices.pop() {
-                                                        while f.trail.len() > ch.trail_len {
-                                                            match f.trail.pop().unwrap() {
-                                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
-                                                                BrUndo::Cap(i, v) => f.caps[i] = v,
-                                                                BrUndo::Rep(s, c, p) => {
-                                                                    f.reps[s] = c;
-                                                                    f.rep_pos[s] = p;
-                                                                }
-                                                                BrUndo::ResetStart(v) => f.reset_start = v,
-                                                            }
-                                                        }
+                                                    if let Some(ch) = f.backtrack() {
+                                                        call = ch.call;
                                                         pc = ch.pc;
                                                         pos = ch.pos;
                                                         continue;
@@ -1951,18 +2792,8 @@ impl BackrefRegex {
                                                 }
                                                 if direct_match {
                                                     // No match found in direct_match mode: fail immediately
-                                                    if let Some(ch) = f.choices.pop() {
-                                                        while f.trail.len() > ch.trail_len {
-                                                            match f.trail.pop().unwrap() {
-                                                                BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
-                                                                BrUndo::Cap(i, v) => f.caps[i] = v,
-                                                                BrUndo::Rep(s, c, p) => {
-                                                                    f.reps[s] = c;
-                                                                    f.rep_pos[s] = p;
-                                                                }
-                                                                BrUndo::ResetStart(v) => f.reset_start = v,
-                                                            }
-                                                        }
+                                                    if let Some(ch) = f.backtrack() {
+                                                        call = ch.call;
                                                         pc = ch.pc;
                                                         pos = ch.pos;
                                                         continue;
@@ -1980,18 +2811,8 @@ impl BackrefRegex {
                                     }
                                     Some(&BrInst::Lit(ch, false)) if ch.is_ascii() => {
                                         if memchr::memchr(ch as u8, &hay[ss..]).is_none() {
-                                            if let Some(ch) = f.choices.pop() {
-                                                while f.trail.len() > ch.trail_len {
-                                                    match f.trail.pop().unwrap() {
-                                                        BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
-                                                        BrUndo::Cap(i, v) => f.caps[i] = v,
-                                                        BrUndo::Rep(s, c, p) => {
-                                                            f.reps[s] = c;
-                                                            f.rep_pos[s] = p;
-                                                        }
-                                                        BrUndo::ResetStart(v) => f.reset_start = v,
-                                                    }
-                                                }
+                                            if let Some(ch) = f.backtrack() {
+                                                call = ch.call;
                                                 pc = ch.pc;
                                                 pos = ch.pos;
                                                 continue;
@@ -2009,18 +2830,21 @@ impl BackrefRegex {
                                 }
                             }
                         }
-                        if !(count > min && pos == f.rep_pos[slot]) {
-                            let can_more = max.map_or(true, |m| count < m);
+                        {
+                            // A successful empty iteration retains its captures.
+                            // Stop repeating at this position, but allow the exit.
+                            let can_more = max.map_or(true, |m| count < m)
+                                && !(count > min && pos == f.rep_pos[slot]);
                             let can_stop = count >= min;
                             if can_more && can_stop {
                                 if lazy {
                                     f.trail.push(BrUndo::Rep(slot, count, f.rep_pos[slot]));
                                     f.reps[slot] = count + 1;
                                     f.rep_pos[slot] = pos;
-                                    f.choices.push(BrChoice { pc: body, pos, trail_len: f.trail.len() });
+                                    f.choices.push(BrChoice { call, pc: body, pos, trail_len: f.trail.len() });
                                     pc = exit;
                                 } else {
-                                    f.choices.push(BrChoice { pc: exit, pos, trail_len: f.trail.len() });
+                                    f.choices.push(BrChoice { call, pc: exit, pos, trail_len: f.trail.len() });
                                     f.trail.push(BrUndo::Rep(slot, count, f.rep_pos[slot]));
                                     f.reps[slot] = count + 1;
                                     f.rep_pos[slot] = pos;
@@ -2051,14 +2875,15 @@ impl BackrefRegex {
                         pc += 1;
                         continue;
                     }
-                    BrInst::Lookahead { want, body, after } => {
+                    BrInst::Lookahead { want, body, after, otherwise } => {
                         let mut sub_fg = BrFrameGuard::take(f.caps.len(), self.num_reps);
                         let sub = sub_fg.get_mut();
+                        sub.depth = f.calls.get(call).map_or(f.depth, |c| c.depth) + 1;
                         if self.num_groups > 0 {
                             sub.caps.copy_from_slice(&f.caps);
                             sub.cap_starts.copy_from_slice(&f.cap_starts);
                         }
-                        let matched = self.exec_at(hay, pos, body, None, false, false, true, steps, sub)?.is_some();
+                        let matched = self.exec_at(hay, search_start, pos, body, None, false, false, true, steps, sub)?.is_some();
                         if matched == want {
                             if want && self.num_groups > 0 {
                                 for idx in 1..f.caps.len() {
@@ -2074,18 +2899,22 @@ impl BackrefRegex {
                             }
                             pc = after;
                             continue;
+                        } else if let Some(no) = otherwise {
+                            pc = no;
+                            continue;
                         }
                     }
                     BrInst::Lookbehind { want, body, after, fixed_len } => {
                         let mut sub_fg = BrFrameGuard::take(f.caps.len(), self.num_reps);
                         let sub = sub_fg.get_mut();
+                        sub.depth = f.calls.get(call).map_or(f.depth, |c| c.depth) + 1;
                         let matched = if let Some(flen) = fixed_len {
-                            if pos >= flen && (pos - flen == 0 || (hay[pos - flen] & 0xC0) != 0x80) {
+                            if pos >= flen && (pos - flen == 0 || pos - flen == hay.len() || (hay[pos - flen] & 0xC0) != 0x80) {
                                 if self.num_groups > 0 {
                                     sub.caps.copy_from_slice(&f.caps);
                                     sub.cap_starts.copy_from_slice(&f.cap_starts);
                                 }
-                                self.exec_at(hay, pos - flen, body, Some(pos), false, false, true, steps, sub)?.is_some()
+                                self.exec_at(hay, search_start, pos - flen, body, Some(pos), false, false, true, steps, sub)?.is_some()
                             } else {
                                 false
                             }
@@ -2098,7 +2927,7 @@ impl BackrefRegex {
                                         sub.caps.copy_from_slice(&f.caps);
                                         sub.cap_starts.copy_from_slice(&f.cap_starts);
                                     }
-                                    if self.exec_at(hay, cand, body, Some(pos), false, false, true, steps, sub)?.is_some() {
+                                    if self.exec_at(hay, search_start, cand, body, Some(pos), false, false, true, steps, sub)?.is_some() {
                                         hit = true;
                                         break;
                                     }
@@ -2127,14 +2956,26 @@ impl BackrefRegex {
                             continue;
                         }
                     }
-                    BrInst::AnchorStart => {
-                        if pos == 0 || (self.multiline && hay[pos - 1] == b'\n') {
+                    BrInst::AnchorStart(multiline) => {
+                        if pos == 0 || (multiline && hay[pos - 1] == b'\n') {
                             pc += 1;
                             continue;
                         }
                     }
-                    BrInst::AnchorEnd => {
-                        if pos == hay.len() || (self.multiline && hay[pos] == b'\n') {
+                    BrInst::AnchorEnd(multiline) => {
+                        if pos == hay.len() || (multiline && hay[pos] == b'\n') {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::SearchStart => {
+                        if pos == search_start {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    BrInst::FinalEnd => {
+                        if pos == hay.len() || &hay[pos..] == b"\n" {
                             pc += 1;
                             continue;
                         }
@@ -2166,8 +3007,8 @@ impl BackrefRegex {
                         pc += 1;
                         continue;
                     }
-                    BrInst::Any => {
-                        if let Some(next) = self.advance(hay, pos).filter(|_| self.dotall || hay[pos] != b'\n') {
+                    BrInst::Any(dotall) => {
+                        if let Some(next) = self.advance(hay, pos).filter(|_| dotall || hay[pos] != b'\n') {
                             pos = next;
                             pc += 1;
                             continue;
@@ -2218,8 +3059,14 @@ impl BackrefRegex {
                                                 ch >= lo && ch <= hi
                                             }
                                         });
-                                        if !hit && !self.c_locale {
-                                            hit = cls.classes.iter().any(|c| c.matches(ch));
+                                        if !hit {
+                                            hit = cls.classes.iter().any(|class| {
+                                                if self.c_locale {
+                                                    matches!(class, PosixCls::Property(..)) && class.matches(b0 as char)
+                                                } else {
+                                                    class.matches(ch)
+                                                }
+                                            });
                                         }
                                         if hit != cls.neg {
                                             pos += if self.c_locale { 1 } else { adv };
@@ -2231,8 +3078,13 @@ impl BackrefRegex {
                             }
                         }
                     }
-                    BrInst::Backref(idx, icase) => {
-                        if let Some(Some((gs, ge))) = f.caps.get(idx).copied() {
+                    BrInst::Backref(_, icase) | BrInst::NamedRef(_, icase) => {
+                        let value = match &self.prog[pc] {
+                            BrInst::Backref(idx, _) => f.caps[*idx],
+                            BrInst::NamedRef(ids, _) => ids.iter().find_map(|&id| f.caps[id]),
+                            _ => unreachable!(),
+                        };
+                        if let Some((gs, ge)) = value {
                             let slice = &hay[gs..ge];
                             if pos + slice.len() <= hay.len()
                                 && bytes_eq_icase(&hay[pos..pos + slice.len()], slice, icase, self.c_locale)
@@ -2245,18 +3097,8 @@ impl BackrefRegex {
                     }
                 }
             }
-            if let Some(ch) = f.choices.pop() {
-                while f.trail.len() > ch.trail_len {
-                    match f.trail.pop().unwrap() {
-                        BrUndo::CapStart(i, v) => f.cap_starts[i] = v,
-                        BrUndo::Cap(i, v) => f.caps[i] = v,
-                        BrUndo::Rep(s, c, p) => {
-                            f.reps[s] = c;
-                            f.rep_pos[s] = p;
-                        }
-                        BrUndo::ResetStart(v) => f.reset_start = v,
-                    }
-                }
+            if let Some(ch) = f.backtrack() {
+                call = ch.call;
                 pc = ch.pc;
                 pos = ch.pos;
             } else {
@@ -2297,10 +3139,11 @@ enum AddrEnd {
 enum SubstRepl {
     Lit(Vec<u8>),
     Group(usize), // 0 = &, 1..9 = \1..\9
-    Case(char),   // u, U, l, L, E
+    Case(char, bool),   // u, U, l, L, E
 }
 
 struct SubstCmd {
+    c_locale: bool,
     re: Option<SedRegex>, // None = reuse last regex
     repl: Vec<SubstRepl>,
     simple_repl: Option<Vec<u8>>, // fast path when no groups/case transforms
@@ -2313,13 +3156,13 @@ struct SubstCmd {
 }
 
 struct TransMap {
-    ascii_lut: Option<[u8; 256]>,
+    byte_lut: Option<[u8; 256]>,
     pairs: Vec<(char, char)>,
 }
 
 impl TransMap {
-    fn new(pairs: Vec<(char, char)>) -> Self {
-        let ascii_lut = if pairs.iter().all(|(f, t)| (*f as u32) < 0x80 && (*t as u32) < 0x80) {
+    fn new(pairs: Vec<(char, char)>, byte_mode: bool) -> Self {
+        let byte_lut = if byte_mode || pairs.iter().all(|(f, t)| (*f as u32) < 0x80 && (*t as u32) < 0x80) {
             let mut lut = [0u8; 256];
             for (i, slot) in lut.iter_mut().enumerate() {
                 *slot = i as u8;
@@ -2332,7 +3175,7 @@ impl TransMap {
         } else {
             None
         };
-        Self { ascii_lut, pairs }
+        Self { byte_lut, pairs }
     }
 }
 
@@ -2386,9 +3229,9 @@ fn reset_cmds(cmds: &mut [Cmd]) {
 }
 
 fn has_unicode_posix_class(ere: &str) -> bool {
-    const CLS: [&str; 8] = [
+    const CLS: [&str; 9] = [
         "[:alpha:]", "[:alnum:]", "[:lower:]", "[:upper:]",
-        "[:space:]", "[:graph:]", "[:print:]", "[:cntrl:]",
+        "[:space:]", "[:graph:]", "[:print:]", "[:punct:]", "[:cntrl:]",
     ];
     ere.contains("[:") && CLS.iter().any(|c| ere.contains(c))
 }
@@ -2400,8 +3243,7 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
     let expanded = unescape_sed_regex(pat, posix && !ere);
     let e = if ere { expanded } else { checked_bre_to_ere(&expanded)? };
     if has_backref(&e) {
-        let mut br = BrParser::parse(&e, icase, multiline, false).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
-        br.c_locale = c_locale;
+        let br = BrParser::parse(&e, icase, multiline, false, c_locale).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
         return Ok(SedRegex::Backref(Arc::new(br)));
     }
     let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&e, true));
@@ -2424,7 +3266,7 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
     let fast = FastRegex::new_with_alts(r, icase, multiline, posix_alts, c_locale)
         .map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
     if !c_locale && has_unicode_posix_class(&e) {
-        if let Ok(br) = BrParser::parse(&e, icase, multiline, false) {
+        if let Ok(br) = BrParser::parse(&e, icase, multiline, false, c_locale) {
             return Ok(SedRegex::UnicodeCls(Arc::new(fast), Arc::new(br)));
         }
     }
@@ -2684,7 +3526,7 @@ fn decode_arg_escape(chars: &[char], i: &mut usize, delim: Option<char>) -> Resu
     Ok(decode_sed_char_escape(chars, i))
 }
 
-fn parse_repl(chars: &[char], pos: &mut usize, delim: char, posix: bool) -> Result<(Vec<SubstRepl>, Option<Vec<u8>>), String> {
+fn parse_repl(chars: &[char], pos: &mut usize, delim: char, posix: bool, c_locale: bool) -> Result<(Vec<SubstRepl>, Option<Vec<u8>>), String> {
     let end = sed_arg_end(chars, *pos, delim);
     let mut parts: Vec<SubstRepl> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -2735,7 +3577,7 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char, posix: bool) -> Resu
                     if !cur.is_empty() {
                         parts.push(SubstRepl::Lit(std::mem::take(&mut cur)));
                     }
-                    parts.push(SubstRepl::Case(n));
+                    parts.push(SubstRepl::Case(n, c_locale));
                     simple = false;
                 }
                 _ => {
@@ -2861,6 +3703,9 @@ fn skip_sep(chars: &[char], pos: &mut usize) {
 
 fn read_text_arg(chars: &[char], pos: &mut usize) -> Result<Option<Vec<u8>>, String> {
     skip_spaces(chars, pos);
+    if matches!(chars.get(*pos), None | Some('\n' | '\r')) {
+        return Err("expected \\ after 'a', 'c' or 'i'".into());
+    }
     let mut had_bs = false;
     let mut had_nl_after_bs = false;
     if *pos < chars.len() && chars[*pos] == '\\' {
@@ -3145,7 +3990,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                 let code = if *pos == begin { 0 } else {
                     chars[begin..*pos].iter().collect::<String>().parse::<i32>().map_err(|_| "invalid exit status")?
                 };
-                Action::Quit(code, cmd_ch == 'q')
+                Action::Quit(code & 0xff, cmd_ch == 'q')
             }
             'a' => Action::Append(read_text_arg(chars, pos)?),
             'i' => Action::Insert(read_text_arg(chars, pos)?),
@@ -3181,12 +4026,21 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                 *pos += 1;
                 let from = parse_delimited_plain(chars, pos, delim)?;
                 let to = parse_delimited_plain(chars, pos, delim)?;
-                let fc: Vec<char> = unescape_y(&from);
-                let tc: Vec<char> = unescape_y(&to);
+                let byte_mode = c_locale || crate::shell::has_raw_tunnel(&from) || crate::shell::has_raw_tunnel(&to);
+                let units = |s: &str| {
+                    let chars = unescape_y(s, byte_mode);
+                    if byte_mode {
+                        let decoded = chars.into_iter().collect::<String>();
+                        crate::shell::decode_raw_bytes(&decoded).iter().copied().map(char::from).collect()
+                    } else {
+                        chars
+                    }
+                };
+                let (fc, tc) = (units(&from), units(&to));
                 if fc.len() != tc.len() {
                     return Err("transform strings are not the same length".into());
                 }
-                Action::Trans(TransMap::new(fc.into_iter().zip(tc).collect()))
+                Action::Trans(TransMap::new(fc.into_iter().zip(tc).collect(), byte_mode))
             }
             's' => {
                 if *pos >= chars.len() {
@@ -3198,7 +4052,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                 }
                 *pos += 1;
                 let pat = parse_delimited(chars, pos, delim)?;
-                let (repl, simple_repl) = parse_repl(chars, pos, delim, posix)?;
+                let (repl, simple_repl) = parse_repl(chars, pos, delim, posix, c_locale)?;
                 let (mut global, mut print, mut exec, mut icase, mut multiline, mut nth) = (false, false, false, false, false, 0usize);
                 let mut print_before_exec = false;
                 let mut saw_num = false;
@@ -3269,7 +4123,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                     validate_subst_backrefs(&repl, &compiled)?;
                     Some(compiled)
                 };
-                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, print_before_exec, exec, wfile })
+                Action::Subst(SubstCmd { c_locale, re, repl, simple_repl, global, nth, print, print_before_exec, exec, wfile })
             }
             other => return Err(format!("unknown command: `{}'", other)),
         };
@@ -3289,7 +4143,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
     Ok(cmds)
 }
 
-fn unescape_y(s: &str) -> Vec<char> {
+fn unescape_y(s: &str, byte_mode: bool) -> Vec<char> {
     let mut out = Vec::new();
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -3297,12 +4151,15 @@ fn unescape_y(s: &str) -> Vec<char> {
         if cs[i] == '\\' && i + 1 < cs.len() {
             let mut j = i + 1;
             if let Some(b) = decode_sed_char_escape(&cs, &mut j) {
-                out.push(b as char);
+                out.push(if byte_mode && b >= 128 {
+                    char::from_u32(crate::shell::RAW_BYTE_BASE + b as u32).unwrap()
+                } else { b as char });
                 i = j;
             } else if cs[i + 1] == crate::shell::RAW_BYTE_ESC
                 && i + 2 < cs.len()
                 && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 2] as u32))
             {
+                out.push(crate::shell::RAW_BYTE_ESC);
                 out.push(cs[i + 2]);
                 i += 3;
             } else {
@@ -3313,6 +4170,7 @@ fn unescape_y(s: &str) -> Vec<char> {
             && i + 1 < cs.len()
             && (0x10FF7F..=0x10FFFF).contains(&(cs[i + 1] as u32))
         {
+            out.push(crate::shell::RAW_BYTE_ESC);
             out.push(cs[i + 1]);
             i += 2;
         } else {
@@ -3421,6 +4279,7 @@ fn advance_after_empty(hay: &[u8], pos: usize, is_utf8: bool) -> Option<usize> {
 
 #[derive(Clone, Copy, Default)]
 struct CaseState {
+    ascii: bool,
     next: u8,    // 0=none, 1=upper_next, 2=lower_next
     persist: u8, // 0=none, 1=upper_all, 2=lower_all
 }
@@ -3431,7 +4290,8 @@ impl CaseState {
         self.next == 0 && self.persist == 0
     }
     #[inline]
-    fn apply(&mut self, c: char) {
+    fn apply(&mut self, c: char, ascii: bool) {
+        self.ascii = ascii;
         match c {
             'u' => self.next = 1,
             'l' => self.next = 2,
@@ -3448,7 +4308,7 @@ fn push_styled_bytes(bytes: &[u8], state: &mut CaseState, out: &mut Vec<u8>) {
         out.extend_from_slice(bytes);
         return;
     }
-    if bytes.is_ascii() {
+    if state.ascii || bytes.is_ascii() {
         out.reserve(bytes.len());
         let mut slice = bytes;
         if state.next != 0 {
@@ -3528,7 +4388,7 @@ fn expand_subst_repl_slices(parts: &[SubstRepl], caps: &[Option<(usize, usize)>]
                     push_styled_bytes(&hay[*gs..*ge], &mut state, out);
                 }
             }
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -3566,7 +4426,7 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
     let mut out = Vec::new();
 
     // Fast path for `SedRegex::Fast` using reused CaptureLocations
-    let is_utf8 = pat.is_ascii() || std::str::from_utf8(pat).is_ok();
+    let is_utf8 = !cmd.c_locale && (pat.is_ascii() || std::str::from_utf8(pat).is_ok());
     if let SedRegex::Fast(ref fast) = re_ref {
         if !fast.has_posix_alts() {
         let re = fast.pick(pat);
@@ -3719,7 +4579,7 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
 }
 
 fn translate_bytes(pat: &[u8], tm: &TransMap) -> Vec<u8> {
-    if let Some(lut) = tm.ascii_lut {
+    if let Some(lut) = tm.byte_lut {
         let mut out = Vec::with_capacity(pat.len());
         out.extend(pat.iter().map(|&b| lut[b as usize]));
         return out;
@@ -3971,6 +4831,8 @@ enum Flow {
 #[derive(Default)]
 struct SedRun {
     posix: bool,
+    // POSIXLY_CORRECT changes N at EOF without disabling GNU syntax.
+    posixly_correct: bool,
     line_length: Option<usize>,
     // The file offsets and pending separators survive -s/-i file boundaries.
     wfiles: Vec<(String, BufWriter<File>, bool)>,
@@ -4225,7 +5087,7 @@ impl<'a> ExecState<'a> {
                     self.write_line(s.as_bytes(), true).map_err(sed_write_error)?;
                 }
                 Action::Filename => {
-                    let s = self.filename.as_bytes().to_vec();
+                    let s = crate::shell::decode_raw_bytes(&self.filename).into_owned();
                     self.write_line(&s, true).map_err(sed_write_error)?;
                 }
                 Action::Trans(map) => {
@@ -4265,7 +5127,7 @@ impl<'a> ExecState<'a> {
                             self.subst_made = false;
                         }
                         None => {
-                            if !self.quiet && !self.run.posix {
+                            if !self.quiet && !self.run.posix && !self.run.posixly_correct {
                                 let p = self.pat.clone();
                                 let hs = self.had_sep;
                                 self.write_line(&p, hs).map_err(sed_write_error)?;
@@ -4600,7 +5462,7 @@ fn write_repl_locs(
                     }
                 }
             }
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
     Ok(())
@@ -4628,7 +5490,7 @@ fn push_repl_locs(parts: &[SubstRepl], locs: &CaptureLocations, sb: &[u8], dst: 
                     }
                 }
             }
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -5267,7 +6129,7 @@ fn subst_single_class_cap_chunk(
                     }
                 }
                 SubstRepl::Group(_) => {}
-                SubstRepl::Case(c) => state.apply(*c),
+                SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
             }
         }
         write_pos = me;
@@ -5387,7 +6249,7 @@ fn subst_anchored_three_class_delim_rest_chunk(
     repl: &[SubstRepl],
     dst: &mut Vec<u8>,
 ) -> bool {
-    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(_)));
+    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(..)));
     let lut1_neg_d1 = is_neg_single_lut(lut1, d1);
     let lut2_neg_d2 = is_neg_single_lut(lut2, d2);
     let lut3_neg_td = tail_delim.is_some_and(|d3| is_neg_single_lut(lut3, d3));
@@ -5486,7 +6348,7 @@ fn subst_anchored_three_class_delim_rest_chunk(
                             if state.is_plain() { dst.extend_from_slice(g4); } else { push_styled_bytes(g4, &mut state, dst); }
                         }
                         SubstRepl::Group(_) => {}
-                        SubstRepl::Case(c) => state.apply(*c),
+                        SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
                     }
                 }
             }
@@ -5511,7 +6373,7 @@ fn subst_anchored_two_class_delim_rest_chunk(
     repl: &[SubstRepl],
     dst: &mut Vec<u8>,
 ) -> bool {
-    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(_)));
+    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(..)));
     let lut1_neg_mid = is_neg_single_lut(lut1, mid);
     let lut2_neg_td = tail_delim.is_some_and(|d2| is_neg_single_lut(lut2, d2));
     let mut changed = false;
@@ -5617,7 +6479,7 @@ fn subst_anchored_two_class_delim_rest_chunk(
                             }
                         }
                         SubstRepl::Group(_) => {}
-                        SubstRepl::Case(c) => state.apply(*c),
+                        SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
                     }
                 }
             }
@@ -5676,7 +6538,7 @@ fn push_repl_two_delim_known(
                 }
             }
             SubstRepl::Group(_) => {}
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -5828,7 +6690,7 @@ fn subst_two_class_delim_cap_chunk(
         return changed;
     }
 
-    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(_)));
+    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(..)));
     let mut write_pos = 0usize;
     let emit_match = |ms: usize, mp: usize, me: usize, dst: &mut Vec<u8>, changed: &mut bool, write_pos: &mut usize| {
         if !*changed {
@@ -6011,7 +6873,7 @@ fn push_repl_three_delim_known(
                 if state.is_plain() { dst.extend_from_slice(g3); } else { push_styled_bytes(g3, &mut state, dst); }
             }
             SubstRepl::Group(_) => {}
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -6029,7 +6891,7 @@ fn subst_three_class_delim_cap_chunk(
     global: bool,
     dst: &mut Vec<u8>,
 ) -> bool {
-    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(_)));
+    let plain_repl = !repl.iter().any(|p| matches!(p, SubstRepl::Case(..)));
     let mut changed = false;
     let mut write_pos = 0usize;
     let mut min_start = 0usize;
@@ -6174,7 +7036,7 @@ fn push_repl_two_delim_cap(
                 }
             }
             SubstRepl::Group(_) => {}
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -6207,7 +7069,7 @@ fn push_repl_fixed_cap(parts: &[SubstRepl], sb: &[u8], ms: usize, me: usize, pre
                 }
             }
             SubstRepl::Group(_) => {}
-            SubstRepl::Case(c) => state.apply(*c),
+            SubstRepl::Case(c, ascii) => state.apply(*c, *ascii),
         }
     }
 }
@@ -6271,7 +7133,7 @@ fn try_fast_trans(
         Action::Trans(tm) => tm,
         _ => return None,
     };
-    if let Some(lut) = tm.ascii_lut {
+    if let Some(lut) = tm.byte_lut {
         if lut[b'\n' as usize] != b'\n' {
             return None;
         }
@@ -6542,6 +7404,7 @@ fn parse_sed_ascii_class_plus(pat: &str, icase: bool) -> Option<Box<[bool; 256]>
 /// and single regex-addressed `/addr/s/pat/rep/[g]`.
 #[allow(clippy::too_many_arguments)]
 fn try_fast_subst(
+    c_locale: bool,
     cmds: &[Cmd],
     quiet: bool,
     sep: u8,
@@ -6636,7 +7499,7 @@ fn try_fast_subst(
                                 }
                             }
                             let next_pos = if ms == me {
-                                match advance_after_empty(line, me, is_utf8) {
+                                match advance_after_empty(line, me, is_utf8 && !c_locale) {
                                     Some(np) => np,
                                     None => break,
                                 }
@@ -7087,7 +7950,7 @@ fn try_fast_subst(
                                     }
                                 }
                                 let next_pos = if ms == me {
-                                    match advance_after_empty(sb, me, is_utf8) {
+                                    match advance_after_empty(sb, me, is_utf8 && !c_locale) {
                                         Some(np) => np,
                                         None => break,
                                     }
@@ -7732,7 +8595,7 @@ fn try_fast_subst(
                                                     let (s, e) = groups[*g];
                                                     dst.extend_from_slice(&line[s..e]);
                                                 }
-                                                SubstRepl::Case(_) => {}
+                                                SubstRepl::Case(..) => {}
                                             }
                                         }
                                         if match_end < line.len() {
@@ -7803,7 +8666,7 @@ fn try_fast_subst(
                                                 }
                                             }
                                             let next_pos = if ms == me {
-                                                match advance_after_empty(sb, me, is_utf8) {
+                                                match advance_after_empty(sb, me, is_utf8 && !c_locale) {
                                                     Some(np) => np,
                                                     None => break,
                                                 }
@@ -7913,7 +8776,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(sb, me, is_utf8) {
+                                        match advance_after_empty(sb, me, is_utf8 && !c_locale) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -7968,7 +8831,7 @@ fn try_fast_subst(
                                     }
                                 }
                                 let next_pos = if ms == me {
-                                    match advance_after_empty(sb, me, is_utf8) {
+                                    match advance_after_empty(sb, me, is_utf8 && !c_locale) {
                                         Some(np) => np,
                                         None => break,
                                     }
@@ -8600,7 +9463,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8) {
+                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -8654,7 +9517,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8) {
+                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -8714,7 +9577,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8) {
+                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -9391,7 +10254,7 @@ fn cmds_has_side_io(cmds: &[Cmd]) -> bool {
 pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
     let mut quiet = false;
     let mut ere = false;
-    let mut run = SedRun::default();
+    let mut run = SedRun { posixly_correct: std::env::var_os("POSIXLY_CORRECT").is_some(), ..SedRun::default() };
     let mut sep = b'\n';
     let mut scripts: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
@@ -9409,6 +10272,8 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
             i += 1;
             continue;
         }
+        let expanded = crate::fast::expand_option(a, LONG_OPTIONS);
+        let a = expanded.as_ref();
         if a == "--quiet" || a == "--silent" {
             quiet = true;
         } else if a == "--posix" {
@@ -9494,22 +10359,18 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
 }
 
 #[inline(never)]
-pub fn run_with_locale(args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 {
-    run_with_env(args, io, cwd, c_locale, None)
-}
-
-#[inline(never)]
 pub fn run_with_env(
     args: Vec<String>,
     io: &Io,
     cwd: PathBuf,
     c_locale: bool,
+    posixly_correct: bool,
     env_override: Option<Vec<(String, String)>>,
 ) -> i32 {
     let mut quiet = false;
     let mut ere = false;
     let mut separate = false;
-    let mut run = SedRun::default();
+    let mut run = SedRun { posixly_correct, ..SedRun::default() };
     let mut sep = b'\n';
     let mut in_place: Option<String> = None;
     let mut sandbox = false;
@@ -9530,6 +10391,8 @@ pub fn run_with_env(
             i += 1;
             continue;
         }
+        let expanded = crate::fast::expand_option(a, LONG_OPTIONS);
+        let a = expanded.as_ref();
         if a == "--quiet" || a == "--silent" {
             quiet = true;
         } else if a == "--posix" {
@@ -9726,7 +10589,7 @@ pub fn run_with_env(
                     }
                     Err(e) => {
                         io.errf(format_args!("sed: {}\n", sed_cant_read(std::path::Path::new(fname), &e)));
-                        exit_code = 2;
+                        return 4;
                     }
                 }
             } else {
@@ -9757,7 +10620,7 @@ pub fn run_with_env(
             // A range-print fast path can consume q without telling the outer
             // loop. Keep explicit quits on the interpreter for separate files.
             let fast = if run.unbuffered { None } else {
-                try_fast_subst(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
+                try_fast_subst(c_locale, &cmds, quiet, sep, &inputs, None, &mut out, io, true)
                     .or_else(|| try_fast_trans(&cmds, quiet, sep, &inputs, None, &mut out, io, true))
                     .or_else(|| if cmds.len() == 1 {
                         try_fast_range_print(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
@@ -9859,7 +10722,7 @@ pub fn run_with_env(
     let r = match if has_non_stdin_dev_fd || run.unbuffered || fast_inputs.iter().flatten().any(|p| path::invalid_prefix(p)) {
         None
     } else {
-        try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
+        try_fast_subst(c_locale, &cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
             .or_else(|| try_fast_trans(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
             .or_else(|| try_fast_range_print(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
             .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))

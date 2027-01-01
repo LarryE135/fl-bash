@@ -1,7 +1,7 @@
 //! Shell builtins (commands that run inside the shell process).
 use crate::ast::Assign;
 use crate::path;
-use crate::shell::{Flow, Io, Shell, Value, Var, R};
+use crate::shell::{CommandHash, Flow, Io, Shell, Value, Var, R};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ pub const BUILTINS: &str = ": true false echo printf cd pwd export unset local d
 pub fn is_special_builtin(name: &str) -> bool {
     matches!(
         name,
-        ":" | "." | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset"
+        ":" | "." | "source" | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset"
     )
 }
 
@@ -153,6 +153,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                     }
                     Err(_) => {
                         sh.err_kv2(io, "return", &(a), "numeric argument required");
+                        if sh.opts.posix && sh.cond_depth == 0 { return Err(Flow::Exit(2)); }
                         2
                     }
                 },
@@ -164,6 +165,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
             return Err(Flow::Return(code));
         }
         "break" | "continue" => {
+            if sh.opts.posix && sh.loop_depth == 0 { return Ok(0); }
             let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
             let n: usize = match args.first() {
                 None => 1,
@@ -201,7 +203,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 } else if first.starts_with('-') && first.len() > 1 {
                     let bad = first.chars().nth(1).unwrap_or('?');
                     sh.errf(io, format_args!("eval: -{}: invalid option", bad));
-                    return Ok(2);
+                    return if sh.opts.posix && sh.cond_depth == 0 { Err(Flow::Exit(2)) } else { Ok(2) };
                 }
             }
             let src = args.join(" ");
@@ -261,6 +263,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
         }
         "hash" => hash_builtin(sh, args, io),
         "disown" => {
+            reap_disowned(sh);
             let (mut all, mut running, mut keep) = (false, false, false);
             let mut specs = args;
             while let Some(a) = specs.first().filter(|a| a.starts_with('-') && *a != "-") {
@@ -307,6 +310,9 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                     if matches!(job.kind, crate::jobs::Kind::Child(_)) {
                         crate::proc::unregister(job.pid);
                     }
+                    if !matches!(job.kind, crate::jobs::Kind::Inherited) {
+                        sh.rare.get_or_insert_with(Default::default).disowned.list.push(job);
+                    }
                 }
             }
             st
@@ -349,7 +355,8 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 return Ok(1);
             }
             for a in args {
-                let res = crate::arith::eval_cmd(a, sh);
+                let expr = sh.expand_let_keys(a, io)?;
+                let res = crate::arith::eval_cmd(&expr, sh);
                 sh.flush_arith_warns(io);
                 match res {
                     Ok(x) => v = x,
@@ -386,8 +393,19 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
     })
 }
 
+// The Unix path adapter already returns a tunneled string. On Windows
+// it returns native Unicode, including any literal sentinel code points.
+fn listing_path(p: &Path) -> String {
+    let s = path::to_posix(p);
+    #[cfg(windows)]
+    if crate::shell::has_raw_tunnel(&s) {
+        return crate::shell::encode_raw_bytes(s.as_bytes());
+    }
+    s
+}
+
 fn fmt_dir_entry(sh: &Shell, d: &Path, long: bool) -> String {
-    let s = path::to_posix(d);
+    let s = listing_path(d);
     if !long {
         if let Some(h) = sh.get_str("HOME") {
             let h = h.trim_end_matches('/');
@@ -647,7 +665,7 @@ fn dirs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         } else {
             let _ = writeln!(out, "{}", disp);
         }
-        return write_stdout(sh, "dirs", io, out.as_bytes());
+        return write_stdout(sh, "dirs", io, &crate::shell::decode_raw_bytes(&out));
     }
     if per_line {
         use std::fmt::Write as _;
@@ -664,7 +682,7 @@ fn dirs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         out.push_str(&v.join(" "));
         out.push('\n');
     }
-    write_stdout(sh, "dirs", io, out.as_bytes())
+    write_stdout(sh, "dirs", io, &crate::shell::decode_raw_bytes(&out))
 }
 
 // ------------------------------------------------------------------ echo
@@ -988,10 +1006,16 @@ pub fn interpret_ansic_escapes(s: &str) -> String {
 /// Parse and apply a POSIX symbolic mode string (`[ugoa]*([+-=][rwxXstugo]*)+`, comma-separated).
 /// `empty_who_mask`: mask applied when `who` is omitted (e.g. `sh.umask` for `chmod`/`mkdir`, `0` for `umask`).
 pub fn apply_symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bool) -> Result<u32, String> {
+    symbolic_mode(cur, spec, empty_who_mask, is_dir, false)
+}
+
+// umask copies classes from the original permissions. chmod copies the running mode.
+fn symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bool, snapshot: bool) -> Result<u32, String> {
     if spec.is_empty() {
         return Err(format!("invalid mode: '{}'", spec));
     }
     let mut mode = cur;
+    let mut affected = 0;
     for clause in spec.split(',') {
         if clause.is_empty() {
             return Err(format!("invalid mode: '{}'", spec));
@@ -1034,24 +1058,17 @@ pub fn apply_symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bo
                         }
                     }
                     b's' => {
-                        if (who & 0o700) != 0 { special |= 0o4000; }
-                        if (who & 0o070) != 0 { special |= 0o2000; }
+                        if !who_explicit || (who & 0o700) != 0 { special |= 0o4000; }
+                        if !who_explicit || (who & 0o070) != 0 { special |= 0o2000; }
                     }
                     b't' => {
                         if !who_explicit || (who & 0o007) != 0 {
                             special |= 0o1000;
                         }
                     }
-                    b'u' => {
-                        let bits = (mode >> 6) & 7;
-                        perm |= (bits << 6) | (bits << 3) | bits;
-                    }
-                    b'g' => {
-                        let bits = (mode >> 3) & 7;
-                        perm |= (bits << 6) | (bits << 3) | bits;
-                    }
-                    b'o' => {
-                        let bits = mode & 7;
+                    src @ (b'u' | b'g' | b'o') => {
+                        let shift = match src { b'u' => 6, b'g' => 3, _ => 0 };
+                        let bits = ((if snapshot { cur } else { mode }) >> shift) & 7;
                         perm |= (bits << 6) | (bits << 3) | bits;
                     }
                     _ => return Err(format!("invalid mode: '{}'", spec)),
@@ -1059,6 +1076,7 @@ pub fn apply_symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bo
                 i += 1;
             }
             let masked = (perm & who) | special;
+            affected |= masked;
             match op {
                 b'+' => mode |= masked,
                 b'-' => mode &= !masked,
@@ -1072,11 +1090,18 @@ pub fn apply_symbolic_mode(cur: u32, spec: &str, empty_who_mask: u32, is_dir: bo
                         if (who & 0o007) != 0 { cs |= 0o1000; }
                         cs
                     };
-                    mode = (mode & !(who | clear_special)) | masked;
+                    let clear = if who_explicit { who } else { 0o777 };
+                    affected |= clear;
+                    mode = (mode & !(clear | clear_special)) | masked;
                 }
                 _ => unreachable!(),
             }
         }
+    }
+    // GNU mkdir creates sticky directories without group/other write
+    // unless the mode explicitly requests those bits or requires set-ID.
+    if is_dir && cur == 0o777 && mode & 0o7000 == 0o1000 && affected & mode & 0o022 == 0 {
+        mode &= !0o022;
     }
     Ok(mode)
 }
@@ -1148,17 +1173,17 @@ fn umask_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         }
     } else {
-        // Unlike chmod, bash's umask accepts only rwx after an operator.
+        // umask permits rwx and class copies, but no chmod-only special bits.
         for clause in spec.split(',') {
             if let Some(i) = clause.find(['+', '-', '=']) {
-                if let Some(c) = clause[i..].chars().find(|c| !"rwx+-=".contains(*c)) {
+                if let Some(c) = clause[i..].chars().find(|c| !"rwxugo+-=".contains(*c)) {
                     sh.errf(io, format_args!("umask: `{}': invalid symbolic mode character", c));
                     return 1;
                 }
             }
         }
         let cur_perm = (!sh.umask) & 0o777;
-        match apply_symbolic_mode(cur_perm, spec, 0, false) {
+        match symbolic_mode(cur_perm, spec, 0, false, true) {
             Ok(p) => (!p) & 0o777,
             Err(_) => {
                 sh.err_kv2(io, "umask", &(spec), "invalid symbolic mode or octal mask");
@@ -1478,21 +1503,28 @@ impl<'a> FastPrintfBuf<'a> {
     }
 }
 
-/// Zero-allocation, zero-TLS fast path for `printf -v VAR FMT args...` on plain ASCII formats and scalar vars.
-/// Returns `true` if handled completely (status 0), `false` to fall back to general `printf_builtin`.
-pub fn printf_v_fast(sh: &mut Shell, var: &str, fmt: &str, args: &[&str]) -> bool {
+pub(crate) fn printf_fast_target(sh: &Shell, var: &str) -> bool {
     if var.is_empty() || var.contains('[') || !crate::parser::is_name(var) {
         return false;
     }
     if var.len() >= 4
-        && matches!(var.as_bytes()[0], b'B' | b'F' | b'O' | b'P' | b'R' | b'S')
+        && matches!(var.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S')
         && matches!(
             var,
-            "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST"
+            "GLOBIGNORE" | "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "FUNCNEST"
         )
     {
         return false;
     }
+    !sh.has_nref && !crate::shell::is_temp_var(var) && sh.lookup_raw(var).is_none_or(|v| {
+        !v.readonly && !v.integer && v.case == 0 && matches!(v.val, Value::Str(_) | Value::Int(_))
+    })
+}
+
+/// Zero-allocation, zero-TLS fast path for `printf -v VAR FMT args...` on plain ASCII formats and scalar vars.
+/// Returns `true` if handled completely (status 0), `false` to fall back to general `printf_builtin`.
+pub fn printf_v_fast(sh: &mut Shell, var: &str, fmt: &str, args: &[&str]) -> bool {
+    if !printf_fast_target(sh, var) { return false; }
     let mut stack = [0u8; 256];
     let mut out = FastPrintfBuf::new(&mut stack);
     if !try_format_printf_fast_into(fmt, args, &mut out) {
@@ -1505,32 +1537,7 @@ pub fn printf_v_fast(sh: &mut Shell, var: &str, fmt: &str, args: &[&str]) -> boo
     let Ok(s_utf8) = std::str::from_utf8(bytes) else {
         return false;
     };
-    if !sh.has_nref {
-        let allexport = sh.opts.allexport;
-        if let Some(v) = sh.lookup_mut_raw(var) {
-            if !v.readonly && !v.integer && v.case == 0 {
-                match &mut v.val {
-                    Value::Str(dst) => {
-                        dst.clear();
-                        dst.push_str(s_utf8);
-                        v.unset = false;
-                        v.exported |= allexport;
-                        return true;
-                    }
-                    Value::Int(_) => {
-                        v.val = Value::Str(s_utf8.to_owned());
-                        v.unset = false;
-                        v.exported |= allexport;
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
-            return false;
-        }
-        return sh.set_var(var, s_utf8.to_owned()).is_ok();
-    }
-    false
+    sh.set_var_str(var, s_utf8).is_ok()
 }
 
 fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
@@ -1613,19 +1620,46 @@ fn printf_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
 
 #[cold]
 #[inline(never)]
-fn printf_is_comma_dec(sh: &Shell) -> bool {
+fn printf_numeric_locale(sh: &Shell) -> (bool, Option<(char, usize)>) {
     for k in ["LC_ALL", "LC_NUMERIC", "LANG"] {
         if let Some(v) = sh.lookup(k) {
             if !v.unset {
                 if let Value::Str(s) = &v.val {
                     if !s.is_empty() {
-                        return crate::applets::text::is_comma_decimal_locale(Some(s.as_str()));
+                        let comma = crate::applets::text::is_comma_decimal_locale(Some(s.as_str()));
+                        // The rightmost group has three digits. Some locales
+                        // use pairs for the remaining groups or a non-ASCII separator.
+                        let locale = s.split(['.', '@']).next().unwrap_or("").to_ascii_lowercase();
+                        let group = match locale.as_str() {
+                            "c" | "posix" | "pt_pt" | "el_gr" | "el_cy" | "sl_si" | "sr_rs" | "bg_bg" | "gl_es" => None,
+                            "de_ch" | "de_li" | "it_ch" | "it_li" => Some(('’', 3)),
+                            "en_in" | "bn_in" | "bn_bd" | "ml_in" | "ta_in" | "or_in" | "te_in" => Some((',', 2)),
+                            "fr_fr" | "fr_ca" | "fr_lu" | "ru_ru" | "pl_pl" | "cs_cz" | "sk_sk" | "uk_ua"
+                            | "fi_fi" | "sv_se" | "nb_no" | "lv_lv" | "et_ee" | "es_cr" => Some(('\u{202f}', 3)),
+                            _ => Some((if comma { '.' } else { ',' }, 3)),
+                        };
+                        return (comma, group);
                     }
                 }
             }
         }
     }
-    false
+    (false, None)
+}
+
+// Group the decimal integer part before adding field padding or the sign.
+fn group_decimal(number: &mut String, grouping: Option<(char, usize)>) {
+    let Some((sep, repeat)) = grouping else { return };
+    let n = number.bytes().take_while(u8::is_ascii_digit).count();
+    if n <= 3 { return; }
+    let mut out = String::with_capacity(number.len() + (1 + (n - 4) / repeat) * sep.len_utf8());
+    for (i, b) in number.bytes().take(n).enumerate() {
+        let remaining = n - i;
+        if i != 0 && remaining >= 3 && (remaining - 3) % repeat == 0 { out.push(sep); }
+        out.push(b as char);
+    }
+    out.push_str(&number[n..]);
+    *number = out;
 }
 
 #[cold]
@@ -2750,7 +2784,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
     }
     let f: Vec<char> = fmt.chars().collect();
     let mut c_locale: Option<bool> = None;
-    let mut comma_dec: Option<bool> = None;
+    let mut numeric_locale = None;
     let mut out: Vec<u8> = Vec::new();
     let mut ai = 0usize;
     let mut st = 0;
@@ -2981,6 +3015,9 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
             }
             let left = flags.contains('-');
             let zero = flags.contains('0') && !left;
+            let group = if flags.contains('\'') && "diufFgG".contains(conv) {
+                numeric_locale.get_or_insert_with(|| printf_numeric_locale(sh)).1
+            } else { None };
             let mut stop_after = false;
             let body: Vec<u8> = match conv {
                 'n' => {
@@ -3049,6 +3086,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     } else {
                         v.unsigned_abs().to_string()
                     };
+                    group_decimal(&mut digits, group);
                     if let Some(p) = prec {
                         if digits.len() < p {
                             let mut z = "0".repeat(p - digits.len());
@@ -3098,6 +3136,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                             _ => v.to_string(),
                         }
                     };
+                    group_decimal(&mut digits, group);
                     if let Some(p) = prec {
                         if digits.len() < p {
                             let mut z = "0".repeat(p - digits.len());
@@ -3137,7 +3176,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                 }
                 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
                     let raw_a = arg.unwrap_or("0");
-                    let is_comma = *comma_dec.get_or_insert_with(|| printf_is_comma_dec(sh));
+                    let is_comma = numeric_locale.get_or_insert_with(|| printf_numeric_locale(sh)).0;
                     let (v, ok) = parse_float_arg(raw_a, sh, &mut c_locale, is_comma, &mut errs);
                     if !ok {
                         st = 1;
@@ -3147,6 +3186,7 @@ fn format_printf_bytes(sh: &mut Shell, fmt: &str, args: &[String]) -> (Vec<u8>, 
                     if is_comma && v.is_finite() && s.contains('.') {
                         s = s.replace('.', ",");
                     }
+                    group_decimal(&mut s, group);
                     let sign = if is_neg {
                         "-"
                     } else if flags.contains('+') {
@@ -3381,6 +3421,10 @@ fn cd(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         Some(a) if a.as_str() == "-" => {
             use_cdpath = false;
             match sh.get_str("OLDPWD") {
+                Some(o) if o.is_empty() => {
+                    io.out("\n");
+                    return 0;
+                }
                 Some(o) => {
                     print = true;
                     o
@@ -3565,7 +3609,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 }
             }
         }
-        if !out.is_empty() && write_stdout(sh, cmd, io, out.as_bytes()) != 0 {
+        if !out.is_empty() && write_stdout(sh, cmd, io, &crate::shell::decode_raw_bytes(&out)) != 0 {
             st = 1;
         }
         return Ok(st);
@@ -3594,7 +3638,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     out.push('\n');
                 }
             }
-            return Ok(write_stdout(sh, cmd, io, out.as_bytes()));
+            return Ok(write_stdout(sh, cmd, io, &crate::shell::decode_raw_bytes(&out)));
         }
         // print variables
         for (k, v) in sorted_vars(sh) {
@@ -3609,7 +3653,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             }
             out.push('\n');
         }
-        return Ok(write_stdout(sh, cmd, io, out.as_bytes()));
+        return Ok(write_stdout(sh, cmd, io, &crate::shell::decode_raw_bytes(&out)));
     }
     let temp_env = if sh.temp_frame { sh.locals.pop() } else { None };
     let res: R<i32> = (|| {
@@ -3658,14 +3702,25 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         if flags_on.contains('p') || flags_off.contains('p') {
             let dynamic = match name.as_str() {
+                "SHELLOPTS" | "BASHOPTS" => sh.get_str(&name).map(|s| Var {
+                    readonly: true, exported: sh.lookup_raw(&name).is_some_and(|v| v.exported), ..Var::new(s)
+                }),
+                "BASH_ALIASES" => {
+                    let mut map = crate::shell::AMap::default();
+                    if let Some(r) = sh.rare.as_ref() {
+                        for (k, v) in &r.aliases { map.insert(k.clone(), v.clone()); }
+                    }
+                    Some(Var { val: Value::Assoc(map), ..Var::new(String::new()) })
+                }
                 "RANDOM" | "LINENO" | "SECONDS" if sh.is_set(&name) => sh.get_str(&name).map(|s| Var { integer: true, ..Var::new(s) }),
                 "FUNCNAME" => Some(Var { val: Value::Arr(sh.funcname_vec().into_iter().enumerate().collect()), unset: sh.func_depth == 0, ..Var::new(String::new()) }),
                 _ => None,
             };
-            match temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name)).or(dynamic.as_ref()) {
+            let stored = temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name));
+            match if matches!(name.as_str(), "SHELLOPTS" | "BASHOPTS" | "BASH_ALIASES") { dynamic.as_ref() } else { stored.or(dynamic.as_ref()) } {
                 Some(v) => {
                     let line = format!("{}\n", describe_var(&name, v));
-                    if write_stdout(sh, cmd, io, line.as_bytes()) != 0 {
+                    if write_stdout(sh, cmd, io, &crate::shell::decode_raw_bytes(&line)) != 0 {
                         st = 1;
                     }
                 }
@@ -3674,6 +3729,11 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     st = 1;
                 }
             }
+            continue;
+        }
+        if flags_on.contains('n') && flags_on.contains('i') && cmd != "export" {
+            sh.errf(io, format_args!("{}: {}: incompatible integer and nameref attributes", cmd, name));
+            st = 1;
             continue;
         }
         // Bash 5.3 still resolves a subscripted assignment through the visible
@@ -3730,28 +3790,29 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     st = 1;
                     continue;
                 }
-                let valid_tgt = if crate::parser::is_name(&target) {
-                    true
-                } else if let Some((base, rest)) = target.split_once('[') {
-                    crate::parser::is_name(base) && rest.ends_with(']') && rest.len() > 1
-                } else {
-                    false
-                };
-                if !valid_tgt {
+                if !crate::parser::is_nameref_target(&target) {
                     sh.errf(io, format_args!("{}: `{}': invalid variable name for name reference", cmd, target));
                     st = 1;
                     continue;
                 }
                 let base = target.split('[').next().unwrap_or(&target);
-                if base == name && !is_local {
+                if base == name && is_local {
+                    sh.errf(io, format_args!("{}: warning: {}: circular name reference", cmd, name));
+                } else if base == name {
                     sh.errf(io, format_args!("{}: {}: nameref variable self references not allowed", cmd, name));
                     st = 1;
                     continue;
                 }
             }
+            let c_locale = sh.shell_is_c_locale();
             let binding_opt = if global { sh.globals.get_mut(&name) } else { sh.lookup_mut_raw(&name) };
+            let mut case = binding_opt.as_ref().map_or(0, |v| v.case);
+            if flags_off.contains(case as char) { case = 0; }
+            if let Some(c) = flags_on.bytes().rfind(|c| matches!(c, b'u' | b'l' | b'c')) { case = c; }
+            let target = Var::apply_case(case, target, c_locale);
             if let Some(binding) = binding_opt {
                 binding.nref = true;
+                binding.case = case;
                 if assign.is_some() {
                     binding.val = Value::Str(target);
                     binding.unset = false;
@@ -3759,7 +3820,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 if export || unexport { binding.mark_export(!unexport); }
                 binding.readonly |= readonly;
             } else {
-                let mut v = Var { nref: true, unset: assign.is_none(), ..Var::new(target) };
+                let mut v = Var { nref: true, case, unset: assign.is_none(), ..Var::new(target) };
                 if export || unexport { v.mark_export(!unexport); }
                 v.readonly |= readonly;
                 sh.globals.insert(name.clone(), v);
@@ -3999,7 +4060,7 @@ fn describe_var(name: &str, v: &Var) -> String {
 // ------------------------------------------------------------------ set
 
 // Prefix '+' = default on, '-' = default off (packed into one &str to avoid static pointer/reloc tables).
-const SHOPT_MISC: &str = "-extglob +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath +globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation +progcomp_alias -restricted_shell";
+const SHOPT_MISC: &str = "-extglob +checkwinsize -histappend +extquote +progcomp +promptvars +sourcepath +globasciiranges +cmdhist +complete_fullquote +force_fignore +hostcomplete +interactive_comments +patsub_replacement -shift_verbose -assoc_expand_once -localvar_inherit -extdebug -gnu_errfmt -dirspell -cdspell -autocd -cdable_vars -checkhash -checkjobs -direxpand -execfail +globskipdots -huponexit -lithist -login_shell -mailwarn -no_empty_cmd_completion -noexpand_translation -progcomp_alias -restricted_shell";
 
 pub fn shopt_is_enabled(opts: &crate::shell::Opts, name: &str) -> bool {
     match name {
@@ -4023,11 +4084,11 @@ pub fn shopt_is_enabled(opts: &crate::shell::Opts, name: &str) -> bool {
     }
 }
 
-fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 26] {
+fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 27] {
     [
         ("allexport", sh.opts.allexport),
         ("braceexpand", !sh.opts.nobraceexpand),
-        ("emacs", false),
+        ("emacs", sh.opts.emacs),
         ("errexit", sh.opts.errexit),
         ("errtrace", sh.opts.errtrace),
         ("functrace", sh.opts.functrace),
@@ -4050,6 +4111,7 @@ fn set_opt_entries(sh: &Shell) -> [(&'static str, bool); 26] {
         ("posix", sh.opts.posix),
         ("privileged", false),
         ("verbose", sh.opts.verbose),
+        ("vi", sh.opts.vi),
         ("xtrace", sh.opts.xtrace),
     ]
 }
@@ -4095,7 +4157,7 @@ pub fn bashopts_string(sh: &Shell) -> String {
 }
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
-    const IGNORED: &str = "notify b vi emacs histexpand H history ignoreeof nolog keyword k onecmd t privileged p";
+    const IGNORED: &str = "notify b histexpand H history ignoreeof nolog keyword k onecmd t privileged p";
     match name {
         "verbose" | "v" => sh.opts.verbose = on,
         "hashall" | "h" => sh.opts.nohash = !on,
@@ -4113,9 +4175,27 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "allexport" | "a" => sh.opts.allexport = on,
         "noexec" | "n" => sh.opts.noexec = on,
         "braceexpand" | "B" => sh.opts.nobraceexpand = !on,
+        "emacs" => {
+            sh.opts.emacs = on;
+            if on { sh.opts.vi = false; }
+        }
+        "vi" => {
+            sh.opts.vi = on;
+            if on { sh.opts.emacs = false; }
+        }
         "posix" => {
             sh.opts.posix = on;
-            if on { sh.opts.inherit_errexit = true; }
+            sh.opts.expand_aliases = on;
+            if on {
+                sh.opts.inherit_errexit = true;
+                import_shopt(&mut sh.opts, "shift_verbose");
+                if !sh.is_set("POSIXLY_CORRECT") {
+                    let _ = sh.set_var("POSIXLY_CORRECT", "y".into());
+                }
+            } else {
+                sh.opts.misc_shopt.retain(|s| s != "shift_verbose");
+                let _ = sh.unset_var("POSIXLY_CORRECT");
+            }
         }
         _ if IGNORED.split(' ').any(|x| x == name) => {}
         _ => return false,
@@ -4364,8 +4444,27 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
 // --------------------------------------------------------------- source
 
 #[inline(never)]
-fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
-    let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+fn source(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
+    let mut search = None;
+    while let Some(opt) = args.first().filter(|s| s.starts_with('-') && *s != "-") {
+        args = &args[1..];
+        if opt == "--" { break; }
+        if let Some(path) = opt.strip_prefix("-p") {
+            if !path.is_empty() {
+                search = Some(path);
+                continue;
+            }
+            if let Some(path) = args.first() {
+                search = Some(path.as_str());
+                args = &args[1..];
+                continue;
+            }
+            sh.errmsg(io, "source: -p: option requires an argument");
+        } else {
+            sh.errf(io, format_args!("source: {}: invalid option", opt));
+        }
+        return if sh.opts.posix && sh.cond_depth == 0 { Err(Flow::Exit(2)) } else { Ok(2) };
+    }
     let file = match args.first() {
         Some(f) => f,
         None => {
@@ -4373,6 +4472,7 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
             return if sh.opts.posix { Err(Flow::Exit(2)) } else { Ok(2) };
         }
     };
+    let mut display = file.clone();
     let dev_fd = crate::shell::dev_std_fd(file);
     let src = if let Some(fd_num) = dev_fd {
         match io.get_fd(fd_num) {
@@ -4395,21 +4495,23 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
         let mut p = path::resolve(&sh.cwd, file);
         let file_dec = path::decode_path(file);
         let has_sep = file_dec.contains('/') || (path::IS_WIN && file_dec.contains('\\'));
-        if !has_sep && sh.opts.shopt_enabled("sourcepath") {
+        if !has_sep && (search.is_some() || sh.opts.shopt_enabled("sourcepath")) {
             let mut found = false;
-            let dirs = sh.get_str("PATH").map(|v| crate::shell::split_path_list(&v)).unwrap_or_default();
+            let dirs = search.map(crate::shell::split_path_list).or_else(|| sh.get_str("PATH").map(|v| crate::shell::split_path_list(&v))).unwrap_or_default();
             for d in dirs {
                 let dir_p = if d.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, &d) };
                 let c = path::join_raw(&dir_p, file);
                 if c.is_file() {
+                    let prefix = if d.is_empty() { ".".into() } else { path::to_posix(Path::new(&d)) };
+                    display = format!("{}/{}", prefix.trim_end_matches('/'), file);
                     p = c;
                     found = true;
                     break;
                 }
             }
-            if !found && sh.opts.posix {
+            if !found && (sh.opts.posix || search.is_some()) {
                 sh.err_kv(io, file, "file not found");
-                return Err(Flow::Exit(1));
+                return if sh.opts.posix { Err(Flow::Exit(1)) } else { Ok(1) };
             }
         }
         match std::fs::read(&p) {
@@ -4429,13 +4531,13 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     sh.source_depth += 1;
     sh.call_frames.push(crate::shell::CallFrame::Script {
         func: "source",
-        source: std::sync::Arc::from(file.as_str()),
+        source: std::sync::Arc::from(display.as_str()),
         call_line: sh.line,
     });
     let saved_debug = if !sh.opts.functrace { sh.traps.remove("DEBUG") } else { None };
     let generation = sh.trap_debug_gen;
     let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
-    let mut r = sh.run_source_incremental(src, io, true, false, Some(file));
+    let mut r = sh.run_source_incremental(src, io, true, false, Some(&display));
     if generation == sh.trap_debug_gen {
         if let Some(cmd) = saved_debug { sh.traps.insert("DEBUG".into(), cmd); }
     }
@@ -4449,8 +4551,10 @@ fn source(sh: &mut Shell, args: &[String], io: &mut Io) -> R<i32> {
     }
     sh.call_frames.pop();
     sh.source_depth -= 1;
-    let replaced = std::mem::replace(&mut sh.pos_replaced, prev_replaced);
+    // A dot command without arguments shares its final replacement flag
+    // with the caller. Only a new positional frame restores the saved flag.
     if let Some(s) = saved {
+        let replaced = std::mem::replace(&mut sh.pos_replaced, prev_replaced);
         if !replaced || sh.func_depth > 0 {
             sh.pos = s;
         }
@@ -4578,7 +4682,10 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
                 false
             }
         }
-        "-S" | "-b" | "-c" | "-u" | "-g" | "-k" | "-G" | "-N" => {
+        "-N" => p().metadata().is_ok_and(|m| {
+            matches!((m.modified(), m.accessed()), (Ok(written), Ok(read)) if written > read)
+        }),
+        "-S" | "-b" | "-c" | "-u" | "-g" | "-k" | "-G" => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -4594,7 +4701,7 @@ pub fn test_unary(sh: &Shell, io: &Io, op: &str, a: &str) -> bool {
                     "-g" => m.mode() & 0o2000 != 0,
                     "-k" => m.mode() & 0o1000 != 0,
                     "-G" => m.gid() == unsafe { libc::getegid() },
-                    _ => m.mtime() > m.atime(),
+                    _ => unreachable!(),
                 }
             }
             #[cfg(windows)]
@@ -5058,7 +5165,7 @@ impl Drop for Window {
 }
 
 /// How many bytes are waiting in pipe `f` (None: unknown).
-fn pipe_avail(f: &std::fs::File) -> Option<usize> {
+pub(crate) fn pipe_avail(f: &std::fs::File) -> Option<usize> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -7338,6 +7445,12 @@ fn format_func_entry(name: &str, entry: &crate::shell::FuncEntry) -> String {
 
 fn caller_builtin(sh: &Shell, args: &[String], io: &Io) -> i32 {
     let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+    if args.is_empty() && sh.func_depth == 0 && sh.source_depth == 0
+        && matches!(sh.call_frames.last(), Some(crate::shell::CallFrame::Script { func: "main", .. }))
+    {
+        io.out("0 NULL\n");
+        return 0;
+    }
     if sh.func_depth == 0 && sh.source_depth == 0 && !args.first().is_some_and(|a| a.starts_with('-')) {
         return 1;
     }
@@ -7457,7 +7570,7 @@ fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                     let path = if dir.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, &dir) };
                     if let Ok(entries) = std::fs::read_dir(path) {
                         for entry in entries.flatten() {
-                            let n = entry.file_name().to_string_lossy().into_owned();
+                            let n = crate::shell::encode_os_str(&entry.file_name(), false);
                             if !n.starts_with(filter) || !entry.path().is_file() { continue; }
                             #[cfg(unix)]
                             {
@@ -7479,7 +7592,7 @@ fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 let dir = if base.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, base) };
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
-                        let n = entry.file_name().to_string_lossy().into_owned();
+                        let n = crate::shell::encode_os_str(&entry.file_name(), false);
                         if n.starts_with('.') && !leaf.starts_with('.') { continue; }
                         if action == "directory" && !entry.path().is_dir() { continue; }
                         names.push(format!("{base}{n}"));
@@ -7519,8 +7632,8 @@ fn describe_cmd_ex(sh: &Shell, n: &str, skip_funcs: bool, check_aliases: bool, s
     }
     match sh.resolve_command_with_path(n, search) {
         crate::shell::Resolved::Applet => Some(("applet".into(), n.into())),
-        crate::shell::Resolved::Path(p) => Some(("file".into(), path::to_posix(&p))),
-        crate::shell::Resolved::SelfShell => std::env::current_exe().ok().map(|p| ("file".to_string(), path::to_posix(&p))),
+        crate::shell::Resolved::Path(p) => Some(("file".into(), listing_path(&p))),
+        crate::shell::Resolved::SelfShell => std::env::current_exe().ok().map(|p| ("file".to_string(), listing_path(&p))),
         crate::shell::Resolved::NotFound => None,
     }
 }
@@ -7579,7 +7692,7 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if let Some(p) = set_path {
         let tbl = &mut sh.rare.get_or_insert_with(Default::default).hash_tbl;
         for n in names {
-            tbl.insert(n.to_string(), p.to_string());
+            tbl.insert(n.to_string(), CommandHash { path: p.to_string(), explicit: true, hits: 0 });
         }
         return 0;
     }
@@ -7600,9 +7713,10 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if print_t {
         let multi = names.len() > 1;
         for n in names {
-            match sh.rare.as_deref().and_then(|r| r.hash_tbl.get(n)) {
-                Some(p) => {
-                    let ps = path::to_posix(Path::new(p));
+            match sh.rare.as_deref_mut().and_then(|r| r.hash_tbl.get_mut(n)) {
+                Some(entry) => {
+                    entry.hits += 1;
+                    let ps = path::native_to_posix_w(&entry.path, path::IS_WIN);
                     if multi {
                         io.outf(format_args!("{}\t{}\n", n, ps));
                     } else {
@@ -7619,10 +7733,10 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     if names.is_empty() {
         if !clear {
-            let mut entries: Vec<(String, String)> = sh
+            let mut entries: Vec<_> = sh
                 .rare
                 .as_deref()
-                .map(|r| r.hash_tbl.iter().map(|(k, v)| (k.clone(), path::to_posix(Path::new(v)))).collect())
+                .map(|r| r.hash_tbl.iter().map(|(k, e)| (k, path::native_to_posix_w(&e.path, path::IS_WIN), e.hits)).collect())
                 .unwrap_or_default();
             if entries.is_empty() {
                 if !list {
@@ -7630,11 +7744,12 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                 }
             } else {
                 crate::applets::sort_cold(&mut entries, |a, b| a.0.cmp(&b.0));
-                for (k, v) in entries {
+                if !list { io.out("hits\tcommand\n"); }
+                for (k, v, hits) in entries {
                     if list {
-                        io.outf(format_args!("builtin hash -p {} {}\n", v, k));
+                        io.outf(format_args!("builtin hash -p {} {}\n", crate::shell::quote_for_trace(&v), crate::shell::quote_for_trace(k)));
                     } else {
-                        io.outf(format_args!("{}\t{}\n", k, v));
+                        io.outf(format_args!("{:4}\t{}\n", hits, v));
                     }
                 }
             }
@@ -7646,7 +7761,9 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             continue;
         }
         if let Some(p) = sh.all_path_hits(n).into_iter().next() {
-            sh.rare.get_or_insert_with(Default::default).hash_tbl.insert(n.to_string(), p.to_string_lossy().into_owned());
+            sh.rare.get_or_insert_with(Default::default).hash_tbl.insert(n.to_string(), CommandHash {
+                path: crate::shell::encode_os_str(p.as_os_str(), false), explicit: true, hits: 0,
+            });
         } else if crate::applets::has(n) {
             // Built-in applet with no PATH executable (e.g. Windows without coreutils on PATH)
         } else {
@@ -7730,11 +7847,11 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
         if pforce {
             let mut hits: Vec<String> = if a.contains('/') || (path::IS_WIN && a.contains('\\')) {
                 match sh.resolve_command(a) {
-                    crate::shell::Resolved::Path(p) => vec![path::to_posix(&p)],
+                    crate::shell::Resolved::Path(p) => vec![listing_path(&p)],
                     _ => vec![],
                 }
             } else {
-                sh.all_path_hits(a).into_iter().map(|p| path::to_posix(&p)).collect()
+                sh.all_path_hits(a).into_iter().map(|p| listing_path(&p)).collect()
             };
             if hits.is_empty() {
                 st = 1;
@@ -7776,13 +7893,13 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
                     crate::shell::Resolved::Applet => all.push(("applet".into(), a.clone())),
                     crate::shell::Resolved::SelfShell => {
                         if let Ok(p) = std::env::current_exe() {
-                            all.push(("file".into(), path::to_posix(&p)));
+                            all.push(("file".into(), listing_path(&p)));
                         }
                     }
                     _ => {}
                 }
                 for p in sh.all_path_hits(a) {
-                    let p = path::to_posix(&p);
+                    let p = listing_path(&p);
                     let dup = all.iter().any(|(k, q)| {
                         k == "file" && if path::IS_WIN { q.eq_ignore_ascii_case(&p) } else { *q == p }
                     });
@@ -7814,7 +7931,7 @@ fn type_builtin(sh: &mut Shell, name: &str, args: &[String], io: &Io) -> i32 {
             Some((kind, p)) => emit(&mut out, a, &kind, &p, tflag, pflag, true),
         }
     }
-    if !out.is_empty() && write_stdout(sh, name, io, out.as_bytes()) != 0 {
+    if !out.is_empty() && write_stdout(sh, name, io, &crate::shell::decode_raw_bytes(&out)) != 0 {
         st = 1;
     }
     st
@@ -8029,11 +8146,15 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         } else {
             &sh.traps
         };
-        let mut v: Vec<(&String, &String)> = if p_args.is_empty() {
-            src_map.iter().collect()
-        } else {
-            src_map.iter().filter(|(k, _)| want.contains(k)).collect()
-        };
+        let requested = |name: &str| p_args.is_empty() || want.iter().any(|s| s == name);
+        let mut v: Vec<(&str, &str)> = src_map.iter().filter(|(k, _)| requested(k))
+            .map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        #[cfg(unix)]
+        for &(sig, name) in crate::jobs::SIGNALS {
+            if requested(name) && !src_map.contains_key(name) && crate::proc::was_inherited_ignored(sig) {
+                v.push((name, ""));
+            }
+        }
         crate::applets::sort_cold(&mut v, |a, b| trap_sort_key(a.0).cmp(&trap_sort_key(b.0)));
         let mut out = String::new();
         for (sig, cmd) in v {
@@ -8044,13 +8165,16 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
             let _ = writeln!(out, "trap -- '{}' {}", cmd.replace('\'', "'\\''"), trap_display(sig));
         }
-        if !out.is_empty() && write_stdout(sh, "trap", io, out.as_bytes()) != 0 {
+        if !out.is_empty() && write_stdout(sh, "trap", io, &crate::shell::decode_raw_bytes(&out)) != 0 {
             st = 1;
         }
         return st;
     }
     if !had_dd && args[0] == "-l" {
         return list_signals(io);
+    }
+    if !had_dd && args[0].starts_with('-') && args[0].len() > 1 {
+        return usage_opt(sh, io, "trap", args[0].chars().nth(1).unwrap());
     }
     if let Some(r) = sh.rare.as_deref_mut() {
         r.subshell_traps.clear();
@@ -8069,7 +8193,9 @@ fn trap(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         match trap_name(s) {
             Some(name) => {
                 #[cfg(unix)]
-                if crate::jobs::sig_num(&name).is_some_and(crate::proc::was_inherited_ignored) {
+                if crate::jobs::sig_num(&name).is_some_and(crate::proc::was_inherited_ignored)
+                    || name == "INT" && sh.rare.as_ref().is_some_and(|r| r.inherited_async_int)
+                {
                     continue;
                 }
                 if name == "DEBUG" && (action.is_some() || sh.traps.contains_key("DEBUG")) {
@@ -8212,8 +8338,24 @@ fn getopts(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     assign_var(sh, var_val, 0)
 }
 
+// Table::reap drops the handle and retains only the bounded PID/status
+// history. Keep this separate so bare wait never waits on detached jobs.
+fn reap_disowned(sh: &mut Shell) {
+    let Some(rare) = &mut sh.rare else { return };
+    let jobs = &mut rare.disowned;
+    let mut i = 0;
+    while i < jobs.list.len() {
+        if jobs.list[i].poll() {
+            jobs.reap(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[inline(never)]
 fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
+    reap_disowned(sh);
     crate::shell::flush_out();
     let (mut any, mut dest) = (false, None);
     while let Some((arg, rest)) = args.split_first() {
@@ -8327,7 +8469,26 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
         return Ok(0);
     } else {
         for id in args {
-            result = if let Some(i) = sh.jobs.find(id) {
+            // Only an explicit PID can address a disowned child.
+            let detached = id.parse::<u32>().ok().and_then(|pid| {
+                sh.rare.as_ref()?.disowned.list.iter().position(|job| job.pid == pid)
+            });
+            result = if let Some(i) = detached {
+                loop {
+                    if let Some(sig) = interrupted(sh) {
+                        sh.check_pending_signals(io)?;
+                        return Ok(128 + sig);
+                    }
+                    let jobs = &mut sh.rare.as_mut().unwrap().disowned;
+                    if jobs.list[i].poll() {
+                        let mut job = jobs.list.remove(i);
+                        let status = job.finish();
+                        sh.jobs.remember(job.pid, status);
+                        break Some((job.pid, status));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            } else if let Some(i) = sh.jobs.find(id) {
                 loop {
                     if let Some(sig) = interrupted(sh) {
                         sh.check_pending_signals(io)?;
@@ -8339,10 +8500,13 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             } else {
-                sh.jobs.completed(id)
+                sh.jobs.completed(id).or_else(|| sh.rare.as_ref()?.disowned.completed(id))
             };
             if let Some((pid, _)) = result {
-                if sh.opts.posix { sh.jobs.forget(pid); }
+                if sh.opts.posix {
+                    sh.jobs.forget(pid);
+                    if let Some(rare) = &mut sh.rare { rare.disowned.forget(pid); }
+                }
             } else if id.starts_with('%') {
                 sh.err_kv2(io, "wait", &(id), "no such job");
             } else if id.parse::<u32>().is_ok() {
@@ -8369,6 +8533,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
 }
 
 fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
+    reap_disowned(sh);
     let mut only_pid = false;
     let mut long = false;
     let mut running_only = false;
@@ -8435,9 +8600,9 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         let cmd = if finished { e.cmd.trim_end_matches(" &").to_string() } else { e.cmd.clone() };
         use std::fmt::Write as _;
         if long {
-            let _ = writeln!(out, "[{}]{} {:>5} {:<24}{}", e.num, mark, e.pid, state, cmd);
+            let _ = writeln!(out, "[{}]{} {:>5} {:<27}{}", e.num, mark, e.pid, state, cmd);
         } else {
-            let _ = writeln!(out, "[{}]{}  {:<24}{}", e.num, mark, state, cmd);
+            let _ = writeln!(out, "[{}]{}  {:<27}{}", e.num, mark, state, cmd);
         }
         if finished {
             done.push(i);
@@ -8472,19 +8637,22 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     let mut i = 0;
     let mut list = false;
     let mut targets = vec![];
+    let mut signal_set = false;
     while i < args.len() {
         let a = &args[i];
         if a == "--" {
             targets.extend(args[i + 1..].iter().cloned());
             break;
         }
-        if a == "-l" || a == "-L" {
+        if signal_set && a.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            targets.push(a.clone());
+        } else if a == "-l" || a == "-L" {
             list = true;
         } else if a == "-s" || a == "-n" {
             i += 1;
             let v = args.get(i).cloned().unwrap_or_default();
             match jobs::sig_num(&v) {
-                Some(n) => sig = n,
+                Some(n) => { sig = n; signal_set = true; }
                 None => {
                     sh.err_kv2(io, "kill", &(v), "invalid signal specification");
                     return 1;
@@ -8492,7 +8660,7 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             }
         } else if a.starts_with('-') && a.len() > 1 && !list {
             match jobs::sig_num(&a[1..]) {
-                Some(n) => sig = n,
+                Some(n) => { sig = n; signal_set = true; }
                 None => {
                     sh.err_kv2(io, "kill", &(&a[1..]), "invalid signal specification");
                     return 1;
@@ -8578,6 +8746,8 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             if sig == 0 {
                 continue;
             }
+            #[cfg(unix)]
+            if crate::proc::was_inherited_ignored(sig) { continue; }
             let name = jobs::sig_name(sig).unwrap_or("");
             match sh.traps.get(name).cloned() {
                 Some(cmd) if cmd.is_empty() => continue, // ignored

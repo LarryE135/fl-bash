@@ -73,7 +73,7 @@ fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -
             }
         }
         Some(s) => {
-            let t = s.trim();
+            let t = s.trim_matches(WHITESPACE);
             let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
             let octal_like = digits.len() > 1 && digits.starts_with('0');
             if t.is_empty() {
@@ -95,7 +95,7 @@ fn val_of(s: Option<String>, name: &str, env: &mut dyn ArithEnv, depth: usize) -
 enum E {
     Num(i64),
     Var(String, Option<Box<E>>),
-    Un(&'static str, Box<E>),
+    Un(Vec<&'static str>, Box<E>),
     /// operator, operands, and where bash's error pointer (`lasttp`) is after the right operand
     Bin(&'static str, Box<E>, Box<E>, u32),
     Assign(&'static str, String, Option<Box<E>>, Box<E>, u32),
@@ -212,8 +212,10 @@ fn digit_val(c: u8, base: i64) -> Option<i64> {
     })
 }
 
-fn is_ws(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+pub(crate) const WHITESPACE: [char; 3] = [' ', '\t', '\n'];
+
+pub(crate) fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n')
 }
 
 /// Tokens with their byte offsets. A bad token ends the list (bash stops reading there).
@@ -360,7 +362,7 @@ impl P {
     /// `[...]` after a name: the subscript as its own expression
     fn subscript(&mut self) -> PR<Option<Box<E>>> {
         if let Some(T::Sub(text)) = self.peek().cloned() {
-            if text.trim().is_empty() {
+            if text.trim_matches(WHITESPACE).is_empty() {
                 return self.err("bad array subscript");
             }
             self.bump()?;
@@ -467,14 +469,13 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> PR<E> {
-        if self.depth >= 256 {
-            return self.err("expression recursion level exceeded");
+        // Keep runs of signs flat through parsing, evaluation and drop.
+        let mut ops = Vec::new();
+        while let Some(T::Op(op @ ("+" | "-" | "!" | "~"))) = self.peek() {
+            ops.push(*op);
+            self.bump()?;
         }
-        match self.peek().cloned() {
-            Some(T::Op(o)) if matches!(o, "+" | "-" | "!" | "~") => {
-                self.bump()?;
-                Ok(E::Un(o, Box::new(self.nested(Self::unary)?)))
-            }
+        let operand = match self.peek().cloned() {
             Some(T::Op(o)) if o == "++" || o == "--" => {
                 self.bump()?;
                 match self.peek().cloned() {
@@ -487,7 +488,8 @@ impl P {
                 }
             }
             _ => self.postfix(),
-        }
+        }?;
+        Ok(if ops.is_empty() { operand } else { E::Un(ops, Box::new(operand)) })
     }
     fn postfix(&mut self) -> PR<E> {
         match self.peek().cloned() {
@@ -506,15 +508,37 @@ impl P {
                 Ok(E::Var(n, idx))
             }
             Some(T::Op("(")) => {
-                if self.depth >= 256 {
-                    return self.err("expression recursion level exceeded");
+                // Collapse redundant enclosing pairs only when their closing
+                // tokens are adjacent. ((a)+b) still needs two parse levels.
+                let mut pairs = 1;
+                if matches!(self.t.get(self.i + 1), Some(T::Op("("))) {
+                    let opens = self.t[self.i..].iter().take_while(|t| matches!(t, T::Op("("))).count();
+                    let mut depth = opens;
+                    let mut remaining = opens;
+                    let mut last_close = 0;
+                    for (j, token) in self.t.iter().enumerate().skip(self.i + opens) {
+                        match token {
+                            T::Op("(") => depth += 1,
+                            T::Op(")") => depth -= 1,
+                            _ => continue,
+                        }
+                        if depth < remaining {
+                            remaining = depth;
+                            pairs = if j == last_close + 1 { pairs + 1 } else { 1 };
+                            last_close = j;
+                            if depth == 0 { break; }
+                        }
+                    }
                 }
-                self.bump()?;
+                self.i += pairs;
+                self.check_bad()?;
                 let e = self.nested(Self::comma)?;
-                if !self.is_op(")") {
-                    return self.err("missing `)'");
+                for _ in 0..pairs {
+                    if !self.is_op(")") {
+                        return self.err("missing `)'");
+                    }
+                    self.bump()?;
                 }
-                self.bump()?;
                 Ok(e)
             }
             _ => self.err("arithmetic syntax error: operand expected"),
@@ -525,7 +549,7 @@ impl P {
 /// `EXPR: MSG (error token is "REST")` as bash prints it (leading blanks of EXPR dropped).
 fn fmt_err(src: &str, msg: &str, at: usize) -> String {
     let at = at.min(src.len());
-    format!("{}: {} (error token is \"{}\")", src.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r')), msg, &src[at..])
+    format!("{}: {} (error token is \"{}\")", src.trim_start_matches(WHITESPACE), msg, &src[at..])
 }
 
 /// An error message that bash prefixes with the command (`((: `, `let: `, `[[: `): the
@@ -600,7 +624,7 @@ fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) ->
     if depth >= 64 {
         return None;
     }
-    let mut s = src.trim();
+    let mut s = src.trim_matches(WHITESPACE);
     while let Some(rest) = s.strip_prefix('(') {
         let b = rest.as_bytes();
         let mut pd = 1usize;
@@ -622,7 +646,7 @@ fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) ->
             }
         }
         if saw_comma_at_1 {
-            s = rest.trim_start();
+            s = rest.trim_start_matches(WHITESPACE);
         } else {
             break;
         }
@@ -678,7 +702,7 @@ fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) ->
                 }
             }
             if let Some(ci) = close_at {
-                if !s[ci + 1..].trim().is_empty() {
+                if !s[ci + 1..].trim_matches(WHITESPACE).is_empty() {
                     let lhs = &s[1..ci];
                     return match compile(lhs) {
                         Ok(Some(c)) => eval_compiled_cmd(&c, lhs, env).err(),
@@ -740,7 +764,7 @@ fn try_eval_fast(src: &str, env: &mut dyn ArithEnv) -> Option<Result<i64, (Strin
     // Prefix ++NAME / --NAME
     if sb.len() >= 3 && ((sb[0] == b'+' && sb[1] == b'+') || (sb[0] == b'-' && sb[1] == b'-')) {
         let inc = sb[0] == b'+';
-        let rest = s[2..].trim_start_matches(|c: char| is_ws(c as u8));
+        let rest = s[2..].trim_start_matches(WHITESPACE);
         let rb = rest.as_bytes();
         if !rb.is_empty() && is_ident_start(rb[0]) && rb[1..].iter().all(|&c| is_ident_cont(c)) {
             if env.read_only() {
@@ -840,7 +864,7 @@ fn try_eval_fast(src: &str, env: &mut dyn ArithEnv) -> Option<Result<i64, (Strin
             }
             env.get_key_int_fast(arr_name, sub)?
         } else {
-            let sub_t = sub.trim();
+            let sub_t = sub.trim_matches(WHITESPACE);
             let idx = if let Some(n) = plain_int(sub_t) {
                 n
             } else if !sub_t.is_empty()
@@ -901,6 +925,15 @@ fn try_eval_fast(src: &str, env: &mut dyn ArithEnv) -> Option<Result<i64, (Strin
         _ => return None,
     };
     Some(Ok(out))
+}
+
+/// Speculative expansion must never recurse into a variable's contents or
+/// commit an assignment before the caller knows it can handle every argument.
+pub(crate) fn try_eval_pure(src: &str, env: &mut dyn ArithEnv) -> Option<i64> {
+    if src.contains(['=', '[']) || src.contains("++") || src.contains("--") {
+        return None;
+    }
+    try_eval_fast(src, env)?.ok()
 }
 
 fn eval_depth_cmd(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, (String, bool)> {
@@ -1016,14 +1049,17 @@ fn ev(e: &E, env: &mut dyn ArithEnv, d: usize) -> Result<i64, EvE> {
             };
             read_var(n, i, env, d)?
         }
-        E::Un(op, x) => {
-            let v = ev(x, env, d)?;
-            match *op {
-                "-" => v.wrapping_neg(),
-                "+" => v,
-                "!" => (v == 0) as i64,
-                _ => !v,
+        E::Un(ops, x) => {
+            let mut v = ev(x, env, d)?;
+            for op in ops.iter().rev() {
+                v = match *op {
+                    "-" => v.wrapping_neg(),
+                    "+" => v,
+                    "!" => (v == 0) as i64,
+                    _ => !v,
+                };
             }
+            v
         }
         E::Bin(op, a, b, at) => {
             if *op == "&&" {
@@ -1269,14 +1305,16 @@ fn compile_reg_expr(e: &E, vars: &mut Vec<String>, written: &mut u8, ops: &mut V
             ops.push(RegOp::Load(r));
         }
         E::Var(_, Some(_)) | E::SubSrc(_) => return None,
-        E::Un(op, x) => {
+        E::Un(unary, x) => {
             compile_reg_expr(x, vars, written, ops)?;
-            match *op {
-                "+" => {}
-                "-" => ops.push(RegOp::Neg),
-                "!" => ops.push(RegOp::Not),
-                "~" => ops.push(RegOp::BitNot),
-                _ => return None,
+            for op in unary.iter().rev() {
+                match *op {
+                    "+" => {}
+                    "-" => ops.push(RegOp::Neg),
+                    "!" => ops.push(RegOp::Not),
+                    "~" => ops.push(RegOp::BitNot),
+                    _ => return None,
+                }
             }
         }
         E::Bin("&&", a, b, _) => {

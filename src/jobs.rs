@@ -413,7 +413,14 @@ fn part_src(p: &WordPart, out: &mut String) {
         WordPart::DQ(v) => {
             out.push('"');
             for x in v {
-                part_src(x, out);
+                if let WordPart::SQ(text) = x {
+                    for c in text.chars() {
+                        if matches!(c, '"' | '\\' | '$' | '`') { out.push('\\'); }
+                        out.push(c);
+                    }
+                } else {
+                    part_src(x, out);
+                }
             }
             out.push('"');
         }

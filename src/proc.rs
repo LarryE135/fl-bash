@@ -443,8 +443,28 @@ static INHERITED_IGN: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static TRAPPED: AtomicU64 = AtomicU64::new(0);
 
+// Rust sets SIGPIPE to SIG_IGN before main. On Linux capture its original
+// disposition before the runtime starts, so a normal pipe remains trappable.
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".init_array"]
+static SAVE_SIGPIPE: extern "C" fn() = {
+    extern "C" fn save() {
+        // SAFETY: query only, before starting any threads or using the runtime.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                INHERITED_IGN.store(sig_bit(libc::SIGPIPE), Ordering::Relaxed);
+            }
+        }
+    }
+    save
+};
+
 #[cfg(unix)]
-pub(crate) fn was_inherited_ignored(sig: i32) -> bool {
+pub fn was_inherited_ignored(sig: i32) -> bool {
     (1..=64).contains(&sig) && INHERITED_IGN.load(Ordering::Acquire) & sig_bit(sig) != 0
 }
 
@@ -584,10 +604,12 @@ pub fn init() {
                 for fd in fds { if fd >= 0 { libc::close(fd); } }
             }
         }
-        let mut inherited = 0;
+        // Snapshot every disposition before installing any lifecycle handler.
+        // SIGPIPE is captured in SAVE_SIGPIPE before the Rust runtime ignores it;
+        // non-interactive shells ignore SIGINT on `&` jobs, and flash-sh still traps
+        // SIGINT so `kill -INT` tears down its process tree (locked by tests/process/run.sh).
+        let mut inherited = INHERITED_IGN.load(Ordering::Relaxed);
         for sig in 1..=64 {
-            // Rust startup sets SIGPIPE to SIG_IGN, and non-interactive shells ignore SIGINT on `&`
-            // jobs; flash-sh still traps SIGINT so `kill -INT` tears down its process tree.
             if sig == libc::SIGPIPE || sig == libc::SIGINT { continue; }
             let mut old: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN {
@@ -679,7 +701,9 @@ pub fn configure(_cmd: &mut Command) {
         if timeout.map_or_else(|| OWN_GROUPS.load(Ordering::Acquire), |(fg, _)| !fg) {
             _cmd.process_group(0);
         }
-        let mut ignored = IGNORED_SIGS.load(Ordering::Acquire);
+        // Command resets SIGPIPE before exec, even if the parent ignored it.
+        let mut ignored = IGNORED_SIGS.load(Ordering::Acquire)
+            | (INHERITED_IGN.load(Ordering::Acquire) & sig_bit(libc::SIGPIPE));
         let reset = timeout.map(|(_, sig)| sig)
             .filter(|&s| s > 0 && !matches!(s, libc::SIGKILL | libc::SIGSTOP));
         if let Some(sig) = reset { ignored &= !sig_bit(sig); }
@@ -987,13 +1011,28 @@ pub fn safe_duration(secs: f64) -> Option<std::time::Duration> {
     std::time::Duration::try_from_secs_f64(clamped).ok()
 }
 
+// One-shot confirmation for the parent. Never export it to the command environment.
+static TIMEOUT_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_timeout_token(token: Option<String>) {
+    *TIMEOUT_TOKEN.lock().unwrap() = token.filter(|s| {
+        (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+    });
+}
+
 pub fn start_timeout(secs: f64) {
     let Some(dur) = safe_duration(secs) else {
         return;
     };
+    let token = TIMEOUT_TOKEN.lock().unwrap().take();
     std::thread::spawn(move || {
         std::thread::sleep(dur);
-        kill_all_and_exit(124, Some(&format!("flash-sh: timed out after {}s, process tree killed", secs)));
+        let mut msg = format!("flash-sh: timed out after {}s, process tree killed", secs);
+        if let Some(token) = token {
+            msg.push_str("\n\x1eFLASH_SH_TIMEOUT_TOKEN:");
+            msg.push_str(&token);
+        }
+        kill_all_and_exit(124, Some(&msg));
     });
 }
 
@@ -1005,7 +1044,9 @@ pub fn init_applet_tree() {}
 pub fn applet_init() {
     #[cfg(unix)]
     unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        if !was_inherited_ignored(libc::SIGPIPE) {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
 }
 
@@ -1024,13 +1065,8 @@ pub fn status_code(st: std::process::ExitStatus) -> i32 {
     1
 }
 
-/// MSYS/Cygwin programs (Git Bash's sh, coreutils) killed by a signal report the exit code
-/// `signal << 8` to a native parent (TERM -> 3840, INT -> 512). Git Bash shows these as 128+n;
-/// so do we. Other codes are passed through.
+/// Bash exposes the low byte of a native Windows exit code. Multiples of 256
+/// are valid normal exits and cannot reliably identify an MSYS signal.
 pub fn win_signal_status(c: i32) -> i32 {
-    if cfg!(windows) && c > 255 && c & 0xff == 0 && (1..=64).contains(&(c >> 8)) {
-        128 + (c >> 8)
-    } else {
-        c
-    }
+    if cfg!(windows) { (c as u32 & 0xff) as i32 } else { c }
 }

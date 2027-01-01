@@ -195,15 +195,12 @@ pub fn err_arg_for(io: &crate::shell::Io, cmd: &str, val: &str, opt: &str) {
     io.errf(format_args!("{}: invalid argument '{}' for '{}'\n", cmd, val, opt));
 }
 
+pub(crate) fn locale_cat_from(cat: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["LC_ALL", cat, "LANG"].into_iter().find_map(|key| get(key).filter(|v| !v.is_empty()))
+}
+
 fn env_locale_cat(cat: &str) -> Option<String> {
-    for k in ["LC_ALL", cat, "LANG"] {
-        if let Ok(v) = std::env::var(k) {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    locale_cat_from(cat, |key| std::env::var(key).ok())
 }
 
 pub fn listing_ctx(c: bool, posix: bool, tz: Option<String>) -> Option<String> {
@@ -271,7 +268,9 @@ pub fn run(args: Vec<String>, extra_fds: Option<&str>) -> i32 {
     let rest = &args[1..];
     let extra = io.extra.is_some() || io.fds[3..].iter().any(Option::is_some);
     match name {
-        "sed" => sed::run_with_locale(rest.to_vec(), &io, cwd, tz.as_deref() == Some("C")),
+        "sed" => sed::run_with_env(
+            rest.to_vec(), &io, cwd, tz.as_deref() == Some("C"), std::env::var_os("POSIXLY_CORRECT").is_some(), None,
+        ),
         "awk" | "gawk" if extra => awk::run(rest.to_vec(), &io, cwd, tz.as_deref() == Some("C")),
         "awk" | "gawk" => awk::main(rest.to_vec()),
         "find" if extra => find::run_inproc_with_ctx(rest.to_vec(), &io, cwd, tz.as_deref()),

@@ -562,13 +562,18 @@ impl Checker {
             | "sha256sum" | "du" | "nproc" | "uname" | "whoami" | "id" | "cmp" | "diff"
             | "od" | "grep" | "egrep" | "fgrep" | "printenv" | "expand" | "expr"
             | "cygpath" | "type" | "shuf" => {}
-            "command" if args.first().is_some_and(|a| a.text == "-v") => {}
+            "command" if command_query(args) => {}
+            "env" if env_query(args) => {}
+            // xargs remains outside the allowlist for every spelling, including
+            // --max-lines (whose optional count is accepted only with '=').
             "base64" | "tr" | "fold" | "nl" | "cut" | "sort" | "date" | "jq" => {}
             "uniq" => return self.check_uniq(args),
             "find" => {
                 for a in args {
                     let t = a.text.as_str();
-                    if t == "-delete"
+                    if matches!(t, "-L" | "-H" | "-follow") {
+                        self.deny(format!("find option '{}' may follow links outside the workspace", t));
+                    } else if t == "-delete"
                         || t.starts_with("-exec")
                         || t.starts_with("-ok")
                         || t.starts_with("-fprint")
@@ -591,6 +596,7 @@ impl Checker {
         // itself be "--", or expand into more than one argument before dispatch.
         let takes_value = match head {
             "sort" => "kStTo",
+            "diff" => "DUCLIFWxXS",
             "shuf" => "nio",
             "cut" => "bcdf",
             "nl" => "bdfhilnsvw",
@@ -598,8 +604,10 @@ impl Checker {
             "awk" | "gawk" => "Fvef",
             "sed" => "efl",
             "jq" => "fL",
-            "date" => "dfrs",
+            "date" => "dfrsI",
             "grep" | "egrep" | "fgrep" => "ABCDdefm",
+            "ls" => "ITw",
+            "du" => "BdX",
             _ => "",
         };
         let mut values = 0;
@@ -622,10 +630,29 @@ impl Checker {
                 break;
             }
             let (flags, needs_arg) = short_flags(t, takes_value);
-            values = match (head, t) {
+            // date -I[FMT] only accepts an attached value. A following -s is still an option.
+            let needs_arg = needs_arg && !(head == "date" && flags.ends_with('I'));
+            let option = match head {
+                "diff" if !t.contains('=') => crate::fast::option_name(t, DIFF_OPTIONS),
+                "sort" if !t.contains('=') => crate::fast::option_name(t, SORT_OPTIONS),
+                "sed" if !t.contains('=') => crate::fast::option_name(t, crate::applets::sed::LONG_OPTIONS),
+                "awk" | "gawk" if !t.contains('=') => crate::fast::option_name(t, crate::applets::awk::LONG_OPTIONS),
+                _ => t,
+            };
+            values = match (head, option) {
+                ("grep" | "egrep" | "fgrep", "--regexp" | "--file" | "--after-context"
+                    | "--before-context" | "--context" | "--directories" | "--devices" | "--max-count"
+                    | "--exclude" | "--include" | "--exclude-dir" | "--exclude-from" | "--label" | "--group-separator")
+                | ("ls", "--ignore" | "--hide" | "--width" | "--tabsize" | "--block-size" | "--format" | "--sort" | "--time" | "--time-style")
+                | ("du", "--block-size" | "--max-depth" | "--exclude-from" | "--exclude" | "--threshold") => 1,
                 ("shuf", opt) if ["--head-count", "--input-range", "--random-source"]
                     .iter().any(|name| long_option_prefix(opt, name)) => 1,
-                ("sort", "--temporary-directory" | "--field-separator" | "--key" | "--batch-size"
+                ("diff", "--from-file" | "--to-file" | "--tabsize" | "--horizon-lines" | "--ifdef"
+                    | "--palette" | "--old-group-format" | "--new-group-format" | "--unchanged-group-format"
+                    | "--line-format" | "--new-line-format" | "--old-line-format" | "--unchanged-line-format"
+                    | "--changed-group-format" | "--label" | "--ignore-matching-lines" | "--show-function-line"
+                    | "--width" | "--exclude-from" | "--exclude" | "--starting-file")
+                | ("sort", "--temporary-directory" | "--field-separator" | "--key" | "--batch-size"
                     | "--buffer-size" | "--parallel" | "--random-source" | "--files0-from" | "--sort")
                 | ("awk" | "gawk", "--source" | "--field-separator" | "--assign")
                 | ("sed", "--expression" | "--line-length")
@@ -640,17 +667,36 @@ impl Checker {
                 ("jq", "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--argfile") => 2,
                 _ => usize::from(needs_arg),
             };
-            let name = long_name(t);
+            let name = if head == "sort" {
+                crate::fast::option_name(t, SORT_OPTIONS)
+            } else {
+                long_name(t)
+            };
             match head {
+                "wc" | "du" if long_option_prefix(name, "--files0-from") => {
+                    self.deny(format!("{} may read paths from an indirect file list", head));
+                }
+                "md5sum" | "sha256sum" if flags.contains('c') || long_option_prefix(name, "--check") => {
+                    self.deny(format!("{} may read paths from a checksum file", head));
+                }
+                "grep" | "egrep" | "fgrep" if flags.contains('R') || long_option_prefix(name, "--dereference-recursive") => {
+                    self.deny("recursive grep may follow links outside the workspace");
+                }
+                "ls" | "du" if flags.contains('L') || long_option_prefix(name, "--dereference") => {
+                    self.deny(format!("{} may follow links outside the workspace", head));
+                }
                 "shuf" if flags.contains('o') || long_option_prefix(name, "--output") => {
                     self.deny("shuf -o/--output writes to a file");
                 }
+                "diff" if flags.contains('r') || option == "--recursive" => {
+                    self.deny("recursive diff may follow links outside the workspace");
+                }
+                // Treat --fi conservatively even where field-separator also matches.
                 "sort" if flags.contains('o')
-                    || (name.len() >= 4 && ["--output", "--compress-program", "--files0-from"]
-                        .iter().any(|option| long_option_prefix(name, option))) => {
+                    || matches!(name, "--output" | "--compress-program" | "--files0-from" | "--fi") => {
                     self.deny(format!("sort option '{}' is not allowed in read-only mode", t));
                 }
-                "sort" if flags.contains('T') || (name.len() >= 4 && long_option_prefix(name, "--temporary-directory")) => {
+                "sort" if flags.contains('T') || name == "--temporary-directory" => {
                     // Preserve the existing -T -- operand boundary. The following --
                     // (if present) still terminates option processing.
                     if needs_arg && args.get(index + 1).is_some_and(|v| v.text == "--") {
@@ -658,7 +704,8 @@ impl Checker {
                     }
                     self.deny("sort temporary directory may receive writes");
                 }
-                "base64" | "tr" | "fold" | "nl" | "cut" if flags.contains('o') || name == "--output" => {
+                "base64" | "tr" | "fold" | "nl" | "cut" if flags.contains('o') || name == "--output"
+                    || (head == "base64" && long_option_prefix(name, "--output")) => {
                     self.deny(format!("{} output flag (-o/--output) is not allowed in read-only mode", head));
                 }
                 "jq" if flags.contains(['f', 'L']) || matches!(name,
@@ -727,26 +774,27 @@ impl Checker {
                 first_operand.get_or_insert(t);
                 continue;
             }
+            let name = crate::fast::option_name(t, crate::applets::sed::LONG_OPTIONS);
             let (flags, needs_arg) = short_flags(t, "efil");
-            if flags.contains('i') || long_name(t) == "--in-place" {
+            if flags.contains('i') || name == "--in-place" {
                 self.deny("sed -i/--in-place modifies files in place");
                 return;
             }
-            if flags.contains('f') || long_name(t) == "--file" {
+            if flags.contains('f') || name == "--file" {
                 self.deny("sed -f/--file cannot be statically audited");
                 return;
             }
-            if matches!(t, "--version" | "--help") {
+            if !t.contains('=') && matches!(name, "--version" | "--help") {
                 version = true;
                 continue;
             }
-            if matches!(t, "--quiet" | "--silent" | "--regexp-extended" | "--null-data"
+            if !t.contains('=') && matches!(name, "--quiet" | "--silent" | "--regexp-extended" | "--null-data"
                 | "--unbuffered" | "--separate" | "--posix" | "--follow-symlinks" | "--sandbox")
             {
                 continue;
             }
-            let (expression, value) = if matches!(long_name(t), "--expression" | "--line-length") {
-                (long_name(t) == "--expression", t.split_once('=').map(|(_, v)| v).or_else(|| it.next()))
+            let (expression, value) = if matches!(name, "--expression" | "--line-length") {
+                (name == "--expression", t.split_once('=').map(|(_, v)| v).or_else(|| it.next()))
             } else if !flags.is_empty() && flags.bytes().all(|b| b"nErzusel".contains(&b)) {
                 if !flags.ends_with(['e', 'l']) {
                     continue;
@@ -779,8 +827,9 @@ impl Checker {
     }
 
     fn check_awk(&mut self, args: &[WordInfo]) {
-        if matches!(args, [a] if matches!(a.text.as_str(), "--version" | "-V")) {
-            return;
+        if let [a] = args {
+            let arg = crate::fast::expand_option(&a.text, crate::applets::awk::LONG_OPTIONS);
+            if matches!(arg.as_ref(), "--version" | "--help" | "-V" | "-h") { return; }
         }
         let mut scripts: Vec<&str> = Vec::new();
         let mut saw_e = false;
@@ -796,45 +845,33 @@ impl Checker {
             }
             if !after_dd && t.starts_with('-') && t != "-" {
                 if t.starts_with("--") {
-                    if matches!(
-                        t,
-                        "--file" | "--exec" | "--include" | "--load" | "--profile" | "--pretty-print"
-                            | "--dump-variables" | "--source-file" | "--compat" | "--sandbox"
-                    ) || t.starts_with("--file=")
-                        || t.starts_with("--exec=")
-                        || t.starts_with("--include=")
-                        || t.starts_with("--load=")
-                        || t.starts_with("--profile=")
-                        || t.starts_with("--pretty-print=")
-                        || t.starts_with("--dump-variables=")
+                    let name = crate::fast::option_name(t, crate::applets::awk::LONG_OPTIONS);
+                    let value = t.split_once('=').map(|(_, v)| v);
+                    if matches!(name, "--file" | "--exec" | "--include" | "--load" | "--profile"
+                        | "--pretty-print" | "--dump-variables" | "--source-file" | "--compat")
                     {
                         self.deny(format!("awk option '{}' is not allowed in read-only mode", t));
                         return;
                     }
-                    if t == "--source" {
-                        saw_e = true;
-                        i += 1;
-                        match args.get(i) {
-                            Some(s) => scripts.push(&s.text),
-                            None => {
-                                self.deny("awk --source missing program argument");
-                                return;
-                            }
+                    if matches!(name, "--source" | "--field-separator" | "--assign") {
+                        let Some(value) = value.or_else(|| {
+                            i += 1;
+                            args.get(i).map(|a| a.text.as_str())
+                        }) else {
+                            self.deny(format!("awk option '{}' missing argument", t));
+                            return;
+                        };
+                        if name == "--source" {
+                            saw_e = true;
+                            scripts.push(value);
                         }
                         i += 1;
                         continue;
                     }
-                    if let Some(rest) = t.strip_prefix("--source=") {
-                        saw_e = true;
-                        scripts.push(rest);
-                        i += 1;
-                        continue;
-                    }
-                    if matches!(t, "--field-separator" | "--assign") {
-                        i += 2;
-                        continue;
-                    }
-                    if t.starts_with("--field-separator=") || t.starts_with("--assign=") || matches!(t, "--posix" | "--traditional" | "--characters-as-bytes" | "--re-interval") {
+                    if value.is_none() && matches!(name, "--posix" | "--traditional" | "--characters-as-bytes"
+                        | "--re-interval" | "--csv" | "--sandbox" | "--non-decimal-data" | "--use-lc-numeric"
+                        | "--lint" | "--lint-old" | "--optimize" | "--no-optimize")
+                    {
                         i += 1;
                         continue;
                     }
@@ -868,7 +905,7 @@ impl Checker {
                             }
                             break;
                         }
-                        b'b' | b'c' | b'r' | b'P' | b'S' | b't' => {}
+                        b'b' | b'c' | b'r' | b'P' | b'S' | b't' | b'k' | b'n' | b'N' => {}
                         c => {
                             self.deny(format!("awk option '-{}' is not allowed in read-only mode", c as char));
                             return;
@@ -915,7 +952,7 @@ impl Checker {
                 self.deny(format!("git global option '{}' can inject executable config/helpers", t));
                 return;
             }
-            if matches!(t, "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix") {
+            if t == "--super-prefix" {
                 i += 2;
                 continue;
             }
@@ -923,13 +960,9 @@ impl Checker {
                 t,
                 "--no-pager" | "--no-advice" | "-P" | "--literal-pathspecs"
                     | "--glob-pathspecs" | "--noglob-pathspecs" | "--icase-pathspecs"
-                    | "--no-optional-locks" | "--no-replace-objects" | "--bare"
+                    | "--no-optional-locks" | "--no-replace-objects"
                     | "--version" | "-v" | "--help" | "-h"
-            ) || t.starts_with("-C")
-                || t.starts_with("--git-dir=")
-                || t.starts_with("--work-tree=")
-                || t.starts_with("--namespace=")
-            {
+            ) {
                 i += 1;
                 continue;
             }
@@ -1393,6 +1426,9 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
             }
             let word = &src[start..i];
             control_keyword = matches!(word, "if" | "while" | "for");
+            if matches!(word, "ARGV" | "ARGC") {
+                return Some("awk ARGV/ARGC may change the input file list");
+            }
             if word == "system" {
                 return Some("awk system() executes shell commands");
             }
@@ -1472,6 +1508,85 @@ fn awk_script_danger(src: &str) -> Option<&'static str> {
     None
 }
 
+// Keep in sync with diff::LONG_OPTIONS, including ambiguous prefixes.
+const DIFF_OPTIONS: &[&str] = &[
+    "--binary", "--brief", "--color", "--context", "--ed", "--exclude", "--exclude-from",
+    "--expand-tabs", "--from-file", "--help", "--horizon-lines", "--ifdef", "--ignore-all-space",
+    "--ignore-blank-lines", "--ignore-case", "--ignore-file-name-case", "--ignore-matching-lines",
+    "--ignore-space-change", "--ignore-tab-expansion", "--ignore-trailing-space", "--initial-tab",
+    "--label", "--left-column", "--line-format", "--minimal", "--new-file", "--no-dereference",
+    "--no-ignore-file-name-case", "--normal", "--paginate", "--palette", "--rcs", "--recursive",
+    "--report-identical-files", "--show-c-function", "--show-function-line", "--side-by-side",
+    "--speed-large-files", "--starting-file", "--strip-trailing-cr", "--suppress-blank-empty",
+    "--suppress-common-lines", "--tabsize", "--text", "--to-file", "--unidirectional-new-file",
+    "--unified", "--version", "--width", "--old-group-format", "--new-group-format",
+    "--changed-group-format", "--unchanged-group-format", "--new-line-format", "--old-line-format",
+    "--unchanged-line-format",
+];
+
+// Keep in sync with text::sort_limit_with_ctx. Resolving against only the
+// unsafe subset would incorrectly reject safe abbreviations like --che.
+const SORT_OPTIONS: &[&str] = &[
+    "--reverse", "--numeric-sort", "--general-numeric-sort", "--human-numeric-sort",
+    "--month-sort", "--random-sort", "--version-sort", "--ignore-case",
+    "--ignore-leading-blanks", "--dictionary-order", "--ignore-nonprinting",
+    "--unique", "--stable", "--zero-terminated", "--merge", "--check", "--output",
+    "--key", "--field-separator", "--buffer-size", "--temporary-directory",
+    "--files0-from", "--parallel", "--sort", "--random-source", "--batch-size",
+    "--debug", "--compress-program", "--help", "--version",
+];
+
+fn command_query(args: &[WordInfo]) -> bool {
+    for (i, a) in args.iter().enumerate() {
+        if a.dynamic || a.has_unquoted_glob { return false; }
+        if a.text == "--" { return i + 1 == args.len(); }
+        let Some(flags) = a.text.strip_prefix('-') else { return false };
+        if flags.is_empty() || !flags.bytes().all(|b| b"pvV".contains(&b)) { return false; }
+        if flags.contains(['v', 'V']) { return true; }
+    }
+    true
+}
+
+fn env_query(args: &[WordInfo]) -> bool {
+    if args.iter().any(|a| a.dynamic || a.has_unquoted_glob) { return false; }
+    let mut options = true;
+    let mut it = args.iter().map(|a| a.text.as_str());
+    while let Some(arg) = it.next() {
+        if options && arg.starts_with('-') {
+            let unset = match arg {
+                "--" => { options = false; continue; }
+                "-" | "--ignore-environment" | "--null" => continue,
+                "--unset" => it.next(),
+                _ if arg.starts_with("--") => arg.strip_prefix("--unset="),
+                _ => {
+                    let rest = arg[1..].trim_start_matches(['i', '0']);
+                    if rest.is_empty() { continue; }
+                    if rest == "u" { it.next() } else { rest.strip_prefix('u') }
+                }
+            };
+            if !unset.is_some_and(crate::parser::is_name) { return false; }
+            continue;
+        }
+        options = false;
+        let Some((name, _)) = arg.split_once('=') else { return false };
+        if !crate::parser::is_name(name) { return false; }
+        let key = name.to_ascii_uppercase();
+        if matches!(key.as_str(), "SIMPLE_BACKUP_SUFFIX" | "PATH" | "PATHEXT" | "COMSPEC" | "IFS"
+            | "ENV" | "BASH_ENV" | "BASH_ALIASES" | "BASH_LOADABLES_PATH" | "SHELLOPTS" | "BASHOPTS"
+            | "PS4" | "PROMPT_COMMAND" | "CDPATH" | "GLOBIGNORE" | "HOME" | "USERPROFILE" | "TMPDIR"
+            | "TEMP" | "TMP" | "XDG_CONFIG_HOME" | "EDITOR" | "VISUAL" | "PAGER" | "MANPAGER" | "BROWSER"
+            | "LESSOPEN" | "LESSCLOSE" | "NODE_OPTIONS" | "NODE_PATH" | "NODE_REPL_EXTERNAL_MODULE"
+            | "RUSTC_WRAPPER" | "MAKEFLAGS" | "GNUMAKEFLAGS" | "GOFLAGS" | "DOTNET_STARTUP_HOOKS"
+            | "JAVA_TOOL_OPTIONS" | "_JAVA_OPTIONS")
+            || ["LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "GIT_", "NPM_CONFIG_", "SSH_",
+                "BASH_FUNC_", "CARGO_", "FLASH_SH_"].iter().any(|prefix| key.starts_with(prefix))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn long_option_prefix(name: &str, option: &str) -> bool {
     name.starts_with("--") && name.len() > 2 && option.starts_with(name)
 }
@@ -1494,7 +1609,7 @@ fn git_config_query(args: &[WordInfo]) -> bool {
             }
             "--list" => (0, 0),
             "--all" if arity == Some((1, 1)) => continue,
-            "--get-color" | "--get" | "--get-all" | "--get-regexp" => (1, 2),
+            "--get-color" | "--get-colorbool" | "--get" | "--get-all" | "--get-regexp" => (1, 2),
             "--get-urlmatch" => (2, 2),
             "--file" | "--blob" | "--type" | "--default" => {
                 if it.next().is_none() {
@@ -1503,7 +1618,7 @@ fn git_config_query(args: &[WordInfo]) -> bool {
                 continue;
             }
             "--local" | "--global" | "--system" | "--worktree" | "--includes" | "--no-includes"
-            | "--name-only" | "--show-origin" | "--show-scope" | "--null" | "--fixed-value"
+            | "--name-only" | "--show-names" | "--show-origin" | "--show-scope" | "--null" | "--fixed-value"
             | "--bool" | "--int" | "--bool-or-int" | "--path" | "--expiry-date" | "--no-type" => continue,
             _ if matches!(long_name(t), "--file" | "--blob" | "--type" | "--default") => continue,
             _ if t.starts_with("--") => return false,
@@ -1573,7 +1688,7 @@ fn git_subcommand_is_readonly(sub: &str, args: &[WordInfo]) -> bool {
                         return false;
                     }
                 } else if !a.text.starts_with("--ref=") {
-                    return matches!(a.text.as_str(), "list" | "show");
+                    return matches!(a.text.as_str(), "list" | "show" | "get-ref");
                 }
             }
             true

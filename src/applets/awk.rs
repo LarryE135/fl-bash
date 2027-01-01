@@ -4,7 +4,7 @@
 //! (see fast.rs) or as an applet process. Strings are UTF-8 and counted in characters
 //! (like gawk in a UTF-8 locale).
 use crate::shell::Io;
-use regex::Regex;
+use regex::bytes::Regex;
 use crate::shell::HashMap; // FxHash: variable and array lookups are the hot path (was SipHash)
 use std::io::{BufRead, Write};
 use std::rc::Rc;
@@ -349,6 +349,7 @@ enum Expr {
     Num(f64),
     Str(String),
     Ere(usize),
+    TypedEre(usize),
     Var(String, Slot),
     Field(Box<Expr>),
     Index(String, Vec<Expr>, Slot),
@@ -612,6 +613,9 @@ impl Parser {
                     }
                 };
                 let act = if self.is_op("{") { Some(self.block()?) } else { None };
+                if act.is_none() && !matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Op(";")) {
+                    return Err(format!("syntax error: expected rule terminator near {}", self.peek()));
+                }
                 prog.rules.push((pat, act));
             }
             self.skip_terms();
@@ -1277,6 +1281,10 @@ impl Parser {
             }
             Tok::Op("@") => {
                 let target = match self.next() {
+                    Tok::Ere(r) => {
+                        self.regexes.push(r);
+                        return Ok(Expr::TypedEre(self.regexes.len() - 1));
+                    }
                     Tok::FuncName(n) => Expr::Var(n, Slot::new()),
                     Tok::Name(n) => self.variable(n)?,
                     t => return Err(format!("syntax error: expected function variable after '@' near {}", t)),
@@ -1410,6 +1418,7 @@ enum Val {
     Num(f64),
     Str(Rc<String>),
     StrNum(Rc<String>, f64),
+    Regexp(Rc<String>),
     // Only array elements can contain a subarray. Scalar evaluation checks
     // the element before passing it to the normal conversion routines.
     Array(Arr),
@@ -1635,6 +1644,10 @@ fn push_case(out: &mut String, st: &str, lower: bool, c_locale: bool) {
 }
 
 fn fmt_num(n: f64, fmt: &str) -> String {
+    fmt_num_locale(n, fmt, false)
+}
+
+fn fmt_num_locale(n: f64, fmt: &str, comma: bool) -> String {
     if n.is_nan() {
         return if n.is_sign_negative() { "-nan".into() } else { "+nan".into() };
     }
@@ -1650,7 +1663,7 @@ fn fmt_num(n: f64, fmt: &str) -> String {
         }
         return format!("{:.0}", n);
     }
-    sprintf(fmt, &[Val::Num(n)], false, "%.6g").unwrap_or_else(|_| format!("{}", n))
+    sprintf(fmt, &[Val::Num(n)], false, comma, "%.6g").unwrap_or_else(|_| format!("{}", n))
 }
 
 // ===================================================================== sprintf
@@ -1889,9 +1902,9 @@ fn push_float_fixed_fast(
     true
 }
 
-fn sprintf(fmt: &str, args: &[Val], c_locale: bool, cf: &str) -> Result<String, String> {
+fn sprintf(fmt: &str, args: &[Val], c_locale: bool, comma: bool, cf: &str) -> Result<String, String> {
     let mut out = String::with_capacity(fmt.len() + 16);
-    sprintf_into(fmt, args, &mut out, c_locale, cf)?;
+    sprintf_into(fmt, args, &mut out, c_locale, comma, cf)?;
     Ok(out)
 }
 
@@ -1963,7 +1976,7 @@ fn printf_position(fb: &[u8], j: &mut usize) -> Result<Option<usize>, String> {
     pos.checked_sub(1).map(Some).ok_or_else(|| "fatal: argument index with `$' must be > 0".into())
 }
 
-fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, cf: &str) -> Result<(), String> {
+fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, comma: bool, cf: &str) -> Result<(), String> {
     let fb = fmt.as_bytes();
     let mut ai = 0usize;
     let mut positional = None;
@@ -2071,9 +2084,9 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, cf: &
                 let num_tmp;
                 let raw: &str = match v {
                     Val::Uninit | Val::Array(_) => "",
-                    Val::Str(s) | Val::StrNum(s, _) => s.as_str(),
+                    Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
                     Val::Num(n) => {
-                        num_tmp = fmt_num(*n, cf);
+                        num_tmp = fmt_num_locale(*n, cf, comma);
                         num_tmp.as_str()
                     }
                 };
@@ -2109,7 +2122,13 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, cf: &
             }
             'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
                 let v = num_of(next_arg(pos_arg)?);
+                let start = out.len();
                 push_float_formatted(out, v, conv, flags, width, prec);
+                if comma {
+                    if let Some(dot) = out[start..].find('.') {
+                        out.replace_range(start + dot..start + dot + 1, ",");
+                    }
+                }
             }
             'c' => {
                 let v = next_arg(pos_arg)?;
@@ -2148,6 +2167,7 @@ fn num_of(v: &Val) -> f64 {
     match v {
         Val::Uninit | Val::Array(_) => 0.0,
         Val::Num(n) | Val::StrNum(_, n) => *n,
+        Val::Regexp(_) => 0.0,
         Val::Str(s) => str_to_num(s),
     }
 }
@@ -2156,7 +2176,7 @@ fn str_of(v: &Val, convfmt: &str) -> String {
     match v {
         Val::Uninit | Val::Array(_) => String::new(),
         Val::Num(n) => fmt_num(*n, convfmt),
-        Val::Str(s) | Val::StrNum(s, _) => s.to_string(),
+        Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.to_string(),
     }
 }
 
@@ -2190,6 +2210,7 @@ fn truthy(v: &Val) -> bool {
         Val::Uninit | Val::Array(_) => false,
         Val::Num(n) => *n != 0.0,
         Val::StrNum(_, n) => *n != 0.0,
+        Val::Regexp(_) => true,
         Val::Str(s) => !s.is_empty(),
     }
 }
@@ -2378,7 +2399,80 @@ fn parse_awk_prefix_class_cap(src: &str, icase: bool) -> Option<AwkPrefixClassCa
     })
 }
 
+// Match original bytes in C mode and decode escaped Unicode scalars before
+// UTF-8 matching. Only re-encode pieces that are returned to awk.
+struct ReSubject<'a> {
+    text: &'a str,
+    bytes: std::borrow::Cow<'a, [u8]>,
+    byte_mode: bool,
+    // A pattern containing a literal non-UTF-8 byte must match its sentinel
+    // only when unescaped. These are the offsets of escaped partners.
+    escaped: Vec<usize>,
+}
+
+impl ReSubject<'_> {
+    fn piece(&self, range: impl std::slice::SliceIndex<[u8], Output = [u8]>
+        + std::slice::SliceIndex<str, Output = str>) -> std::borrow::Cow<'_, str> {
+        if self.byte_mode || matches!(self.bytes, std::borrow::Cow::Owned(_)) {
+            crate::shell::encode_raw_cow(&self.bytes[range])
+        } else {
+            std::borrow::Cow::Borrowed(&self.text[range])
+        }
+    }
+
+    fn next(&self, pos: usize) -> usize {
+        let mut next = pos + 1;
+        if !self.byte_mode {
+            while next < self.bytes.len() && self.bytes[next] & 0xc0 == 0x80 {
+                next += 1;
+            }
+        }
+        self.end(next)
+    }
+
+    fn end(&self, pos: usize) -> usize {
+        if self.escaped.binary_search(&pos).is_ok() { pos + 4 } else { pos }
+    }
+
+    fn find(&self, re: &AwkRegex, mut pos: usize) -> Option<(usize, usize)> {
+        loop {
+            let (start, end) = re.find_at_posix(&self.bytes, pos)?;
+            if self.end(start) == start {
+                return Some((start, self.end(end)));
+            }
+            pos = self.next(start);
+        }
+    }
+
+    fn captures(&self, re: &AwkRegex, mut pos: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        loop {
+            let mut groups = re.captures_at_posix_spans(&self.bytes, pos)?;
+            if self.escaped.is_empty() { return Some(groups); }
+            let start = groups[0]?.0;
+            if self.end(start) == start {
+                for (lo, hi) in groups.iter_mut().flatten() {
+                    *lo = self.end(*lo);
+                    *hi = self.end(*hi);
+                }
+                return Some(groups);
+            }
+            pos = self.next(start);
+        }
+    }
+
+    fn span(&self, lo: usize, hi: usize) -> (f64, f64) {
+        if self.byte_mode || self.text.is_ascii() {
+            ((lo + 1) as f64, (hi - lo) as f64)
+        } else {
+            let count = crate::shell::logical_char_count;
+            ((count(&self.piece(..lo)) + 1) as f64, count(&self.piece(lo..hi)) as f64)
+        }
+    }
+}
+
 struct AwkRegex {
+    c_locale: bool,
+    raw_pattern: bool,
     re: Regex,
     posix_alts: Option<(usize, Vec<(Regex, Vec<usize>)>)>,
     /// For each branch in `posix_alts`, optional `(first_byte, anchored_re)` used when a
@@ -2390,27 +2484,49 @@ struct AwkRegex {
     fixed_cap2: Option<(usize, Vec<u8>, usize)>,
     ascii_class_plus: Option<(Box<[bool; 256]>, bool)>,
     prefix_class_cap: Option<Box<AwkPrefixClassCap>>,
-    cap_locs: RefCell<Option<regex::CaptureLocations>>,
+    cap_locs: RefCell<Option<regex::bytes::CaptureLocations>>,
 }
 
 impl AwkRegex {
+    fn subject<'a>(&self, text: &'a str) -> ReSubject<'a> {
+        let byte_mode = self.c_locale && !text.is_ascii();
+        let mut escaped = Vec::new();
+        let bytes = if !byte_mode && self.raw_pattern && text.contains(crate::shell::RAW_BYTE_ESC) {
+            let mut chars = text.char_indices().peekable();
+            while let Some((_, c)) = chars.next() {
+                if c == crate::shell::RAW_BYTE_ESC {
+                    if let Some((pos, _)) = chars.next_if(|&(_, ch)| ch >= crate::shell::RAW_BYTE_ESC) {
+                        escaped.push(pos);
+                    }
+                }
+            }
+            std::borrow::Cow::Borrowed(text.as_bytes())
+        } else if byte_mode || text.contains(crate::shell::RAW_BYTE_ESC) {
+            crate::shell::decode_raw_bytes(text)
+        } else {
+            std::borrow::Cow::Borrowed(text.as_bytes())
+        };
+        ReSubject { text, bytes, byte_mode, escaped }
+    }
+
     #[inline]
     fn is_match(&self, s: &str) -> bool {
         if let Some(ref pcc) = self.prefix_class_cap {
             return pcc.find_at(s.as_bytes(), 0).is_some();
         }
-        self.re.is_match(s)
+        let input = self.subject(s);
+        if input.escaped.is_empty() { self.re.is_match(&input.bytes) } else { input.find(self, 0).is_some() }
     }
 
     #[inline]
     fn find_posix(&self, s: &str) -> Option<(usize, usize)> {
-        self.find_at_posix(s, 0)
+        self.find_at_posix(s.as_bytes(), 0)
     }
 
     #[inline]
-    fn find_at_posix(&self, s: &str, pos: usize) -> Option<(usize, usize)> {
+    fn find_at_posix(&self, s: &[u8], pos: usize) -> Option<(usize, usize)> {
         if let Some(ref pcc) = self.prefix_class_cap {
-            return pcc.find_at(s.as_bytes(), pos);
+            return pcc.find_at(s, pos);
         }
         let Some((_, ref alts)) = self.posix_alts else {
             return self.re.find_at(s, pos).map(|m| (m.start(), m.end()));
@@ -2422,7 +2538,7 @@ impl AwkRegex {
                 if cur.0 == pos {
                     if let Some((fb, ref are)) = anc.and_then(|v| v.get(idx)) {
                         if let Some(byte) = fb {
-                            if pos >= s.len() || s.as_bytes()[pos] != *byte {
+                            if pos >= s.len() || s[pos] != *byte {
                                 continue;
                             }
                         }
@@ -2452,11 +2568,11 @@ impl AwkRegex {
 
     #[inline]
     fn captures_posix_spans(&self, s: &str) -> Option<Vec<Option<(usize, usize)>>> {
-        self.captures_at_posix_spans(s, 0)
+        self.captures_at_posix_spans(s.as_bytes(), 0)
     }
 
     #[inline]
-    fn captures_at_posix_spans(&self, s: &str, pos: usize) -> Option<Vec<Option<(usize, usize)>>> {
+    fn captures_at_posix_spans(&self, s: &[u8], pos: usize) -> Option<Vec<Option<(usize, usize)>>> {
         let Some((total_caps, ref alts)) = self.posix_alts else {
             let mut locs = self.re.capture_locations();
             self.re.captures_read_at(&mut locs, s, pos)?;
@@ -2772,7 +2888,7 @@ fn awk_expand_num_escapes(src: &str) -> std::borrow::Cow<'_, str> {
 /// Convert an AWK/gawk ERE (already passed through `awk_expand_num_escapes`) into Rust `regex`
 /// syntax. Unlike POSIX `grep`, AWK interprets C/gawk escapes both outside and inside `[...]`
 /// (`\a \b \f \n \r \t \v`, `\]`, `\-`, `\^`, `\\`, `\/`) and never treats `[!a]` as negation.
-fn awk_ere_to_rust_inner(s: &str) -> Result<String, String> {
+fn awk_ere_to_rust_inner(s: &str, c_locale: bool) -> Result<String, String> {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::with_capacity(s.len());
     let mut i = 0usize;
@@ -2856,6 +2972,9 @@ fn awk_ere_to_rust_inner(s: &str) -> Result<String, String> {
                                 return Err(format!("invalid character class name: {}", inner));
                             }
                             cls.push_str(&format!("[:{}:]", inner));
+                            if !c_locale {
+                                cls.push_str(super::grep::unicode_class(&inner));
+                            }
                         } else {
                             cls.push_str(&regex::escape(&inner));
                         }
@@ -2906,18 +3025,33 @@ fn awk_ere_to_rust_inner(s: &str) -> Result<String, String> {
             }
         }
     }
+    if c_locale && !o.is_ascii() {
+        // Non-ASCII literals and ranges also consist of individual bytes.
+        use std::fmt::Write;
+        let mut bytes = String::with_capacity(o.len());
+        for &b in crate::shell::decode_raw_bytes(&o).iter() {
+            if b.is_ascii() { bytes.push(b as char); }
+            else { let _ = write!(bytes, r"\x{b:02x}"); }
+        }
+        return Ok(bytes);
+    }
+    if o.contains(crate::shell::RAW_BYTE_ESC) {
+        if let Ok(pattern) = String::from_utf8(crate::shell::decode_raw_bytes(&o).into_owned()) {
+            return Ok(pattern);
+        }
+    }
     Ok(o)
 }
 
-fn awk_ere_to_rust(src: &str) -> Result<String, String> {
+fn awk_ere_to_rust(src: &str, c_locale: bool) -> Result<String, String> {
     let pre = awk_expand_num_escapes(src);
-    awk_ere_to_rust_inner(&pre)
+    awk_ere_to_rust_inner(&pre, c_locale)
 }
 
-fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
+fn compile_awk_re(src: &str, icase: bool, c_locale: bool) -> Result<AwkRegex, String> {
     let pre = awk_expand_num_escapes(src);
-    let conv = awk_ere_to_rust_inner(&pre)?;
-    let re = regex::RegexBuilder::new(&conv)
+    let conv = awk_ere_to_rust_inner(&pre, c_locale)?;
+    let re = regex::bytes::RegexBuilder::new(&conv).unicode(!c_locale)
         .dot_matches_new_line(true).case_insensitive(icase)
         .build()
         .map_err(|e| format!("invalid regexp /{}/: {}", src, e.to_string().lines().last().unwrap_or("")))?;
@@ -2926,8 +3060,8 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
             let compiled: Option<Vec<(Regex, Vec<usize>)>> = alt_strs
                 .iter()
                 .map(|(a, map)| {
-                    let rpat = awk_ere_to_rust_inner(a).ok()?;
-                    let bre = regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()?;
+                    let rpat = awk_ere_to_rust_inner(a, c_locale).ok()?;
+                    let bre = regex::bytes::RegexBuilder::new(&rpat).unicode(!c_locale).dot_matches_new_line(true).case_insensitive(icase).build().ok()?;
                     if bre.captures_len() != map.len() {
                         return None;
                     }
@@ -2947,7 +3081,7 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
                             && !a.contains("\\y");
                         let are = if safe {
                             let rpat = format!(r"\A(?:{})", alts[alt_idx].0.as_str());
-                            regex::RegexBuilder::new(&rpat).dot_matches_new_line(true).case_insensitive(icase).build().ok()
+                            regex::bytes::RegexBuilder::new(&rpat).unicode(!c_locale).dot_matches_new_line(true).case_insensitive(icase).build().ok()
                         } else {
                             None
                         };
@@ -2985,7 +3119,8 @@ fn compile_awk_re(src: &str, icase: bool) -> Result<AwkRegex, String> {
     } else {
         None
     };
-    Ok(AwkRegex { re, posix_alts, anchored_alts, fixed_cap1, fixed_cap2, ascii_class_plus, prefix_class_cap, cap_locs: RefCell::new(None) })
+    let raw_pattern = !c_locale && crate::shell::has_raw_bytes(&pre);
+    Ok(AwkRegex { c_locale, raw_pattern, re, posix_alts, anchored_alts, fixed_cap1, fixed_cap2, ascii_class_plus, prefix_class_cap, cap_locs: RefCell::new(None) })
 }
 
 fn parse_csv_fpat(fpat: &str, icase: bool) -> Option<(u8, u8, bool)> {
@@ -3849,6 +3984,7 @@ impl OrdMap {
         }
         let rk: Rc<str> = Rc::from(k);
         let idx = self.entries.len();
+        let d = 0.0 + d; // An unset element starts at +0, even for a -0 delta.
         self.entries.push(Some((rk.clone(), Val::Num(d))));
         self.map.insert(rk, idx);
         (0.0, d)
@@ -4048,7 +4184,7 @@ fn append_val_in_place(v: &mut Val, parts: &[&str], cf: &str) {
                 s.push_str(p);
             }
         }
-        Val::StrNum(rc, _) => {
+        Val::StrNum(rc, _) | Val::Regexp(rc) => {
             let mut moved = Rc::clone(rc);
             *v = Val::Uninit; // drop old ref so strong_count can be 1
             let s = Rc::make_mut(&mut moved);
@@ -4088,7 +4224,7 @@ fn flatten_concat<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
 
 fn func_expr_pure(e: &Expr, f: &Func, prog: &Program, pure: &[bool]) -> bool {
     match e {
-        Expr::Num(_) | Expr::Str(_) | Expr::Ere(_) | Expr::Var(..) => true,
+        Expr::Num(_) | Expr::Str(_) | Expr::TypedEre(_) | Expr::Ere(_) | Expr::Var(..) => true,
         Expr::Field(a) | Expr::Group(a) | Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) => {
             func_expr_pure(a, f, prog, pure)
         }
@@ -4199,7 +4335,7 @@ fn compute_func_purity(prog: &Program) -> Vec<bool> {
 
 fn expr_can_mutate(e: &Expr, prog: &Program) -> bool {
     match e {
-        Expr::Num(_) | Expr::Str(_) | Expr::Ere(_) | Expr::Var(..) => false,
+        Expr::Num(_) | Expr::Str(_) | Expr::TypedEre(_) | Expr::Ere(_) | Expr::Var(..) => false,
         Expr::Field(a) | Expr::Group(a) | Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) => {
             expr_can_mutate(a, prog)
         }
@@ -4235,7 +4371,7 @@ fn expr_can_mutate(e: &Expr, prog: &Program) -> bool {
 fn val_as_str<'v>(v: &'v Val, cf: &str, tmp: &'v mut String) -> &'v str {
     match v {
         Val::Uninit | Val::Array(_) => "",
-        Val::Str(s) | Val::StrNum(s, _) => s.as_str(),
+        Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
         Val::Num(n) => {
             *tmp = fmt_num(*n, cf);
             tmp.as_str()
@@ -4566,6 +4702,7 @@ fn expr_is_pure_leaf(e: &Expr) -> bool {
 struct AwkInput {
     rd: AwkRd,
     pending: String,
+    pending_bytes: Option<Vec<u8>>,
     pos: usize,
     // When RS matches empty strings, gawk can consume less than the
     // distance searched. Reuse that search instead of rescanning the prefix.
@@ -4578,6 +4715,7 @@ impl AwkInput {
         Self {
             rd: AwkRd::File(std::io::BufReader::with_capacity(cap, AwkFile(f))),
             pending: String::new(),
+            pending_bytes: None,
             pos: 0,
             rs_gap: None,
             eof: false,
@@ -4587,6 +4725,7 @@ impl AwkInput {
         Self {
             rd: AwkRd::Mem(std::io::Cursor::new(bytes)),
             pending: String::new(),
+            pending_bytes: None,
             pos: 0,
             rs_gap: None,
             eof: false,
@@ -4629,8 +4768,9 @@ struct Interp<'a> {
     span_fs: Option<u8>,
     span_done: bool,
     c_locale: bool,
+    input: InputOptions,
     track_field_mode: bool,
-    field_mode: u8, // 0 = FS, 1 = FPAT, 2 = FIELDWIDTHS
+    field_mode: u8, // 0 = FS, 1 = FPAT, 2 = FIELDWIDTHS, 3 = CSV
     nf: usize,
     out: Option<AwkOut<'a>>,
     mem_stdin: Option<Vec<u8>>,
@@ -4701,11 +4841,12 @@ impl<'a> Interp<'a> {
     }
 
     fn select_field_mode(&mut self, mode: u8) {
+        let mode = if self.input.csv { 3 } else { mode };
         self.field_mode = mode;
         self.span_fs = None;
         if self.track_field_mode {
             if let Cell::Array(info) = &self.globals.vals[self.sp.procinfo] {
-                let name = match mode { 0 => "FS", 1 => "FPAT", _ => "FIELDWIDTHS" };
+                let name = match mode { 0 | 3 => "FS", 1 => "FPAT", _ => "FIELDWIDTHS" };
                 info.borrow_mut().set_str("FS", val_str_ref(name));
             }
         }
@@ -5024,7 +5165,7 @@ impl<'a> Interp<'a> {
         if let Some(r) = self.dyn_re.get(src, ic) {
             return Ok(r);
         }
-        let r = Rc::new(compile_awk_re(src, ic).map_err(Ctl::Err)?);
+        let r = Rc::new(compile_awk_re(src, ic, self.c_locale).map_err(Ctl::Err)?);
         self.dyn_re.insert(src, ic, r.clone());
         Ok(r)
     }
@@ -5047,7 +5188,7 @@ impl<'a> Interp<'a> {
         let htmp;
         let hay = match &x {
             Val::Uninit | Val::Array(_) => "",
-            Val::Str(s) | Val::StrNum(s, _) => s.as_str(),
+            Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
             Val::Num(n) => {
                 let cf = self.convfmt();
                 htmp = fmt_num(*n, &cf);
@@ -5058,7 +5199,7 @@ impl<'a> Interp<'a> {
         let ptmp;
         let pat = match &bv {
             Val::Uninit | Val::Array(_) => "",
-            Val::Str(s) | Val::StrNum(s, _) => s.as_str(),
+            Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
             Val::Num(n) => {
                 let cf = self.convfmt();
                 ptmp = fmt_num(*n, &cf);
@@ -5126,6 +5267,7 @@ impl<'a> Interp<'a> {
     #[cold]
     #[inline(never)]
     fn split_alt_mode(&mut self, rec: &str) -> Option<Vec<String>> {
+        if self.input.csv { return Some(csv_fields(rec)); }
         if self.field_mode == 1 {
             let fpat = self.sget_slot(self.sp.fpat);
             if rec.is_empty() {
@@ -5134,16 +5276,17 @@ impl<'a> Interp<'a> {
             let Ok(r) = self.regex(&fpat) else {
                 return Some(vec![rec.to_string()]);
             };
+            let input = r.subject(rec);
             let mut out = Vec::new();
             let mut pos = 0usize;
-            while pos <= rec.len() {
-                match r.find_at_posix(rec, pos) {
+            while pos <= input.bytes.len() {
+                match input.find(&r, pos) {
                     Some((ms, me)) => {
-                        out.push(rec[ms..me].to_string());
+                        out.push(input.piece(ms..me).into_owned());
                         if me > ms {
                             pos = me;
-                        } else if pos < rec.len() {
-                            pos += rec[pos..].chars().next().map_or(1, char::len_utf8);
+                        } else if pos < input.bytes.len() {
+                            pos = input.next(pos);
                         } else {
                             break;
                         }
@@ -5345,7 +5488,7 @@ impl<'a> Interp<'a> {
             };
             if fpat.is_empty() {
                 // Every boundary of a nonempty record matches, including both ends.
-                let len = if self.c_locale { rec.len() } else { rec.chars().count() };
+                let len = if self.c_locale { crate::shell::decode_raw_bytes(&rec).len() } else { crate::shell::logical_char_count(&rec) };
                 self.nf = if len == 0 { 0 } else { len + 1 };
                 self.fields.truncate(1);
                 self.fields.resize_with(self.nf + 1, String::new);
@@ -5412,20 +5555,21 @@ impl<'a> Interp<'a> {
                             let mut pos = 0usize;
                             let mut prev_nonempty = false;
                             let mut last_end = 0usize;
-                            while pos <= rec.len() {
-                                match r.find_at_posix(&rec, pos) {
+                            let input = r.subject(&rec);
+                            while pos <= input.bytes.len() {
+                                match input.find(&r, pos) {
                                     Some((ms, me)) => {
                                         if ms == me && prev_nonempty && ms == last_end {
                                             prev_nonempty = false;
-                                            if pos < rec.len() {
-                                                pos += rec[pos..].chars().next().map_or(1, char::len_utf8);
+                                            if pos < input.bytes.len() {
+                                                pos = input.next(pos);
                                                 continue;
                                             } else {
                                                 break;
                                             }
                                         }
                                         n += 1;
-                                        let part = &rec[ms..me];
+                                        let part = &input.piece(ms..me);
                                         if n < fields.len() {
                                             let f = &mut fields[n];
                                             f.clear();
@@ -5437,8 +5581,8 @@ impl<'a> Interp<'a> {
                                         last_end = me;
                                         if me > ms {
                                             pos = me;
-                                        } else if pos < rec.len() {
-                                            pos += rec[pos..].chars().next().map_or(1, char::len_utf8);
+                                        } else if pos < input.bytes.len() {
+                                            pos = input.next(pos);
                                         } else {
                                             break;
                                         }
@@ -5480,8 +5624,9 @@ impl<'a> Interp<'a> {
                 let specs = &self.fw_cache.as_ref().unwrap().1;
                 let fields = &mut self.fields;
                 let mut n = 0usize;
-                if rec.is_ascii() {
-                    let len = rec.len();
+                if self.c_locale || rec.is_ascii() {
+                    let bytes = crate::shell::decode_raw_bytes(&rec);
+                    let len = bytes.len();
                     let mut pos = 0usize;
                     for &(skip, width) in specs {
                         if pos >= len { break; }
@@ -5492,13 +5637,13 @@ impl<'a> Interp<'a> {
                             Some(w) => pos.saturating_add(w).min(len),
                         };
                         n += 1;
-                        let part = &rec[pos..end];
+                        let part = crate::shell::encode_raw_cow(&bytes[pos..end]);
                         if n < fields.len() {
                             let f = &mut fields[n];
                             f.clear();
-                            f.push_str(part);
+                            f.push_str(&part);
                         } else {
-                            fields.push(part.to_string());
+                            fields.push(part.into_owned());
                         }
                         pos = end;
                         if width.is_none() {
@@ -5691,21 +5836,18 @@ impl<'a> Interp<'a> {
                         let fields = &mut self.fields;
                         let mut last = 0usize;
                         let mut pos = 0usize;
-                        while pos < rec.len() {
-                            let hit = if r.posix_alts.is_some() {
-                                r.find_at_posix(&rec, pos)
-                            } else {
-                                r.re.find_at(&rec, pos).map(|m| (m.start(), m.end()))
-                            };
+                        let input = r.subject(&rec);
+                        while pos < input.bytes.len() {
+                            let hit = input.find(&r, pos);
                             let Some((ms, me)) = hit else {
                                 break;
                             };
                             if ms == me {
-                                pos = next_char_boundary(&rec, me);
+                                pos = input.next(me);
                                 continue;
                             }
                             n += 1;
-                            let part = &rec[last..ms];
+                            let part = &input.piece(last..ms);
                             if n < fields.len() {
                                 let f = &mut fields[n];
                                 f.clear();
@@ -5717,7 +5859,7 @@ impl<'a> Interp<'a> {
                             pos = me;
                         }
                         n += 1;
-                        let part = &rec[last..];
+                        let part = &input.piece(last..);
                         if n < fields.len() {
                             let f = &mut fields[n];
                             f.clear();
@@ -5750,28 +5892,25 @@ impl<'a> Interp<'a> {
         let mut parts = Vec::new();
         let mut last = 0usize;
         let mut pos = 0usize;
-        while pos < s.len() {
-            let hit = if r.posix_alts.is_some() {
-                r.find_at_posix(s, pos)
-            } else {
-                r.re.find_at(s, pos).map(|m| (m.start(), m.end()))
-            };
+        let input = r.subject(s);
+        while pos < input.bytes.len() {
+            let hit = input.find(r, pos);
             let Some((ms, me)) = hit else {
                 break;
             };
             // POSIX/gawk: zero-length regex matches never split a non-empty FS regex.
             if ms == me {
-                pos = next_char_boundary(s, me);
+                pos = input.next(me);
                 continue;
             }
-            parts.push(s[last..ms].to_string());
+            parts.push(input.piece(last..ms).into_owned());
             if let Some(ref mut sev) = seps {
-                sev.push((parts.len(), s[ms..me].to_string()));
+                sev.push((parts.len(), input.piece(ms..me).into_owned()));
             }
             last = me;
             pos = me;
         }
-        parts.push(s[last..].to_string());
+        parts.push(input.piece(last..).into_owned());
         parts
     }
 
@@ -5863,11 +6002,30 @@ impl<'a> Interp<'a> {
     }
 
     fn get_field(&mut self, i: usize) -> Val {
-        if i == 0 {
+        let non_decimal = self.input.non_decimal;
+        let comma = self.input.comma_decimal;
+        let s = if i == 0 {
             self.ensure_record();
-            return strnum(&self.fields[0]);
+            self.fields[0].as_str()
+        } else { self.field_str(i) };
+        if comma && s.contains([',', '.']) {
+            if !s.contains('.') {
+                if let Some(n) = looks_numeric(&s.replace(',', ".")) {
+                    return Val::StrNum(Rc::new(s.to_string()), n);
+                }
+            }
+            return val_str_ref(s);
         }
-        let s = self.field_str(i);
+        if non_decimal {
+            let trimmed = s.trim_ascii();
+            let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+            let hex = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X"));
+            if hex.is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (s.starts_with('0') && looks_numeric(s).is_some())
+            {
+                return Val::StrNum(Rc::new(s.to_string()), non_decimal_number(s));
+            }
+        }
         if s.is_empty() {
             // gawk: a field past NF (or empty) is the null string, compared as a string
             // (`$9 == 0` is false, `$9 == ""` and `$9 < 1` are true)
@@ -6027,7 +6185,20 @@ impl<'a> Interp<'a> {
     // ---------------------------------------------------------------- lvalues
 
     fn array_path(&mut self, name: &str, groups: &[Vec<Expr>], create: bool) -> EResult<Arr> {
-        let mut a = self.get_array(name)?;
+        // The first SYMTAB subscript names a global array, even when the
+        // name is computed (for example, via a string escape).
+        let (mut a, groups) = match (name, groups.split_first()) {
+            ("SYMTAB", Some((first, rest))) => {
+                let key = self.subscript(first)?;
+                let array = match self.globals.get(&key) {
+                    Some(Cell::Array(a) | Cell::Scalar(Val::Array(a))) => a.clone(),
+                    Some(Cell::Scalar(_)) => return Err(Ctl::Err(format!("attempt to use scalar {} as an array", key))),
+                    _ => return Err(Ctl::Err(format!("no such array in SYMTAB: {}", key))),
+                };
+                (array, rest)
+            }
+            _ => (self.get_array(name)?, groups),
+        };
         for group in groups {
             let key = self.subscript(group)?;
             let v = a.borrow().get_val(&key);
@@ -6163,7 +6334,7 @@ impl<'a> Interp<'a> {
             let v = self.eval(&idx[0])?;
             match &v {
                 Val::Uninit | Val::Array(_) => {}
-                Val::Str(s) | Val::StrNum(s, _) => out.push_str(s),
+                Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => out.push_str(s),
                 Val::Num(n) => {
                     let cf = self.convfmt();
                     out.push_str(&fmt_num(*n, &cf));
@@ -6413,7 +6584,7 @@ impl<'a> Interp<'a> {
             Expr::Var(n, slot) if n != "NF" => {
                 let raw = self.resolve_slot(n, slot);
                 match self.cell_at(raw) {
-                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => {
+                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s)) => {
                         let rc = Rc::clone(s);
                         Ok(f(&rc))
                     }
@@ -6461,7 +6632,13 @@ impl<'a> Interp<'a> {
             Expr::Field(fe) => {
                 if let Expr::Num(k) = **fe {
                     if k >= 0.0 {
-                        return Ok(str_to_num(self.field_str(k as usize)));
+                        if self.input.comma_decimal {
+                            let field = self.field_str(k as usize);
+                            let prefix = field.split_once('.').map_or(field, |(before, _)| before);
+                            return Ok(str_to_num(&prefix.replace(',', ".")));
+                        }
+                        let parse = if self.input.non_decimal { non_decimal_number } else { str_to_num };
+                        return Ok(parse(self.field_str(k as usize)));
                     }
                 }
                 Ok(num_of(&self.eval(e)?))
@@ -6732,6 +6909,7 @@ impl<'a> Interp<'a> {
 
     #[inline]
     fn try_cmp_field(&mut self, op: &str, a: &Expr, b: &Expr) -> Option<bool> {
+        if self.input.non_decimal { return None; }
         let cmp_ord = |op: &str, ord: std::cmp::Ordering| -> bool {
             use std::cmp::Ordering::*;
             match op {
@@ -6826,6 +7004,7 @@ impl<'a> Interp<'a> {
         Ok(match e {
             Expr::Num(n) => Val::Num(*n),
             Expr::Str(s) => val_str_ref(s),
+            Expr::TypedEre(i) => Val::Regexp(Rc::new(self.prog.regexes[*i].clone())),
             Expr::Ere(i) => Val::Num(self.ere_matches_record(*i)? as i32 as f64),
             Expr::Var(n, slot) => self.get_var_at(n, slot)?,
             Expr::Field(i) => {
@@ -7051,11 +7230,11 @@ impl<'a> Interp<'a> {
                     let mut s = String::with_capacity(lit.len() + 20);
                     s.push_str(lit);
                     match &y {
-                        Val::Str(ys) | Val::StrNum(ys, _) => s.push_str(ys),
+                        Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
                         Val::Uninit | Val::Array(_) => {}
                         Val::Num(n) => {
                             let cf = self.convfmt();
-                            push_num_fast(&mut s, *n, &cf);
+                            push_num_fast(&mut s, *n, &cf, self.input.comma_decimal);
                         }
                     }
                     return Ok(val_str(s));
@@ -7067,18 +7246,21 @@ impl<'a> Interp<'a> {
                     if Rc::strong_count(rc) == 1 {
                         let s = Rc::make_mut(rc);
                         match &y {
-                            Val::Str(ys) | Val::StrNum(ys, _) => s.push_str(ys),
+                            Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
                             Val::Uninit | Val::Array(_) => {}
-                            Val::Num(n) => push_num_fast(s, *n, &cf),
+                            Val::Num(n) => push_num_fast(s, *n, &cf, self.input.comma_decimal),
                         }
                         return Ok(x);
                     }
                 }
-                let mut s = str_of(&x, &cf);
+                let mut s = match &x {
+                    Val::Num(n) => fmt_num_locale(*n, &cf, self.input.comma_decimal),
+                    _ => str_of(&x, &cf),
+                };
                 match &y {
-                    Val::Str(ys) | Val::StrNum(ys, _) => s.push_str(ys),
+                    Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
                     Val::Uninit | Val::Array(_) => {}
-                    Val::Num(n) => push_num_fast(&mut s, *n, &cf),
+                    Val::Num(n) => push_num_fast(&mut s, *n, &cf, self.input.comma_decimal),
                 }
                 val_str(s)
             }
@@ -7465,7 +7647,7 @@ impl<'a> Interp<'a> {
                     let raw = self.resolve_slot(n, slot);
                     match self.cell_at(raw) {
                         Cell::Array(a) | Cell::Scalar(Val::Array(a)) => return Ok(Val::Num(a.borrow().len() as f64)),
-                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => {
+                        Cell::Scalar(Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s)) => {
                             return Ok(Val::Num(char_len(s) as f64));
                         }
                         Cell::Untyped | Cell::Scalar(Val::Uninit) => return Ok(Val::Num(0.0)),
@@ -7582,6 +7764,18 @@ impl<'a> Interp<'a> {
                     return Ok(Val::Num(0.0));
                 }
                 let ic = self.icase();
+                if self.c_locale {
+                    let hay = self.with_expr_str(&args[0], |s| crate::shell::decode_raw_bytes(s).into_owned())?;
+                    let found = self.with_expr_str(&args[1], |s| {
+                        let needle = crate::shell::decode_raw_bytes(s);
+                        if ic && !needle.is_empty() {
+                            hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(&needle))
+                        } else {
+                            memchr::memmem::find(&hay, &needle)
+                        }
+                    })?;
+                    return Ok(Val::Num(found.map_or(0, |p| p + 1) as f64));
+                }
                 if !ic {
                     if let Expr::Str(needle) = &args[1] {
                         let nb = needle.as_bytes();
@@ -7676,6 +7870,16 @@ impl<'a> Interp<'a> {
                     Some(_) => return Err(Ctl::Err("split: fourth argument is not an array".into())),
                     None => None,
                 };
+                if self.input.csv && args.len() == 2 {
+                    let parts = csv_fields(&s!(0));
+                    let a = self.array_arg(array)?;
+                    let mut m = a.borrow_mut();
+                    m.clear();
+                    for (i, part) in parts.iter().enumerate() {
+                        m.set_rc(num_key_rc(i + 1), strnum(part));
+                    }
+                    return Ok(Val::Num(parts.len() as f64));
+                }
                 // Fast path: 2-, 3-, or 4-arg split (single-byte, " " w/o seps, ASCII char-class LUT, or regex).
                 // Populates OrdMap directly in place via prepare_seq/put_seq_part/finish_seq without Vec<String>.
                 {
@@ -7845,29 +8049,26 @@ impl<'a> Interp<'a> {
                                 } else {
                                     let mut last = 0usize;
                                     let mut pos = 0usize;
-                                    while pos < st.len() {
-                                        let hit = if r.posix_alts.is_some() {
-                                            r.find_at_posix(st, pos)
-                                        } else {
-                                            r.re.find_at(st, pos).map(|mat| (mat.start(), mat.end()))
-                                        };
+                                    let input = r.subject(st);
+                                    while pos < input.bytes.len() {
+                                        let hit = input.find(&r, pos);
                                         let Some((ms, me)) = hit else {
                                             break;
                                         };
                                         if ms == me {
-                                            pos = next_char_boundary(st, me);
+                                            pos = input.next(me);
                                             continue;
                                         }
-                                        m.put_seq_part(cnt, prev_seq, &st[last..ms]);
+                                        m.put_seq_part(cnt, prev_seq, &input.piece(last..ms));
                                         cnt += 1;
                                         if let Some((ref mut sm, prev_s)) = sm_opt {
-                                            sm.put_seq_str(scnt, prev_s, &st[ms..me]);
+                                            sm.put_seq_str(scnt, prev_s, &input.piece(ms..me));
                                             scnt += 1;
                                         }
                                         last = me;
                                         pos = me;
                                     }
-                                    m.put_seq_part(cnt, prev_seq, &st[last..]);
+                                    m.put_seq_part(cnt, prev_seq, &input.piece(last..));
                                     cnt += 1;
                                 }
                                 m.finish_seq(cnt, prev_seq);
@@ -8010,27 +8211,28 @@ impl<'a> Interp<'a> {
                     } else {
                         let mut pos = 0usize;
                         let mut last_end = 0usize;
-                        while pos <= st.len() {
-                            match re.find_at_posix(st, pos) {
+                        let input = re.subject(st);
+                        while pos <= input.bytes.len() {
+                            match input.find(&re, pos) {
                                 Some((ms, me)) => {
                                     if ms == me && cnt > 0 && ms == last_end {
-                                        let next = next_char_boundary(st, ms);
-                                        if next > st.len() {
+                                        let next = input.next(ms);
+                                        if next > input.bytes.len() {
                                             break;
                                         }
                                         pos = next;
                                         continue;
                                     }
                                     if let Some((ref mut sm, prev_s)) = sm_opt {
-                                        sm.put_seq0_str(cnt, prev_s, &st[last_end..ms]);
+                                        sm.put_seq0_str(cnt, prev_s, &input.piece(last_end..ms));
                                     }
-                                    m.put_seq_part(cnt, prev_seq, &st[ms..me]);
+                                    m.put_seq_part(cnt, prev_seq, &input.piece(ms..me));
                                     cnt += 1;
                                     last_end = me;
                                     pos = if me > ms {
                                         me
-                                    } else if pos < st.len() {
-                                        next_char_boundary(st, pos)
+                                    } else if pos < input.bytes.len() {
+                                        input.next(pos)
                                     } else {
                                         break;
                                     };
@@ -8039,7 +8241,7 @@ impl<'a> Interp<'a> {
                             }
                         }
                         if let Some((mut sm, prev_s)) = sm_opt {
-                            sm.put_seq0_str(cnt, prev_s, &st[last_end..]);
+                            sm.put_seq0_str(cnt, prev_s, &input.piece(last_end..));
                             sm.finish_seq0(cnt + 1, prev_s);
                         }
                     }
@@ -8051,24 +8253,25 @@ impl<'a> Interp<'a> {
                 if !st.is_empty() {
                     let mut pos = 0usize;
                     let mut last_end = 0usize;
-                    while pos <= st.len() {
-                        match re.find_at_posix(st, pos) {
+                    let input = re.subject(st);
+                    while pos <= input.bytes.len() {
+                        match input.find(&re, pos) {
                             Some((ms, me)) => {
                                 if ms == me && !parts.is_empty() && ms == last_end {
-                                    let next = next_char_boundary(st, ms);
-                                    if next > st.len() {
+                                    let next = input.next(ms);
+                                    if next > input.bytes.len() {
                                         break;
                                     }
                                     pos = next;
                                     continue;
                                 }
-                                seps.push((parts.len(), st[last_end..ms].to_string()));
-                                parts.push(st[ms..me].to_string());
+                                seps.push((parts.len(), input.piece(last_end..ms).into_owned()));
+                                parts.push(input.piece(ms..me).into_owned());
                                 last_end = me;
                                 pos = if me > ms {
                                     me
-                                } else if pos < st.len() {
-                                    next_char_boundary(st, pos)
+                                } else if pos < input.bytes.len() {
+                                    input.next(pos)
                                 } else {
                                     break;
                                 };
@@ -8076,7 +8279,7 @@ impl<'a> Interp<'a> {
                             None => break,
                         }
                     }
-                    seps.push((parts.len(), st[last_end..].to_string()));
+                    seps.push((parts.len(), input.piece(last_end..).into_owned()));
                 }
                 {
                     let mut m = a.borrow_mut();
@@ -8105,17 +8308,30 @@ impl<'a> Interp<'a> {
                             Cell::Scalar(Val::Uninit) => "unassigned",
                             Cell::Scalar(Val::Num(_)) => "number",
                             Cell::Scalar(Val::StrNum(..)) => "strnum",
+                            Cell::Scalar(Val::Regexp(_)) => "regexp",
                             Cell::Scalar(Val::Str(_)) => "string",
                         }
                     }
-                    Some(e) => match if let Expr::ArrayItem(path) = e { self.array_item(path)? } else { self.eval(e)? } {
-                        Val::Array(_) => "array",
-                        Val::Uninit if matches!(e, Expr::Index(..) | Expr::ArrayItem(_)) => "untyped",
-                        Val::Num(_) => "number",
-                        Val::StrNum(..) => "strnum",
-                        Val::Str(_) => "string",
-                        Val::Uninit => "unassigned",
-                    },
+                    Some(e) => {
+                        let value = match e {
+                            Expr::ArrayItem(path) => self.array_item(path)?,
+                            Expr::Field(index) => {
+                                let n = self.eval_num(index)?;
+                                if n < 0.0 { return Err(Ctl::Err(format!("attempt to access field {}", n))); }
+                                if n as usize > self.count_nf() { Val::Uninit } else { self.get_field(n as usize) }
+                            }
+                            _ => self.eval(e)?,
+                        };
+                        match value {
+                            Val::Array(_) => "array",
+                            Val::Uninit if matches!(e, Expr::Index(..) | Expr::ArrayItem(_)) => "untyped",
+                            Val::Num(_) => "number",
+                            Val::StrNum(..) => "strnum",
+                            Val::Regexp(_) => "regexp",
+                            Val::Str(_) => "string",
+                            Val::Uninit => "unassigned",
+                        }
+                    }
                 };
                 val_str_ref(kind)
             }
@@ -8189,9 +8405,9 @@ impl<'a> Interp<'a> {
                     None => Val::Uninit,
                 };
                 match v {
-                    Val::Num(n) => Val::Num(n),
-                    Val::Uninit | Val::Array(_) => Val::Num(0.0),
-                    Val::Str(s) | Val::StrNum(s, _) => Val::Num(awk_strtonum(&s)),
+                    Val::Num(n) | Val::StrNum(_, n) => Val::Num(n),
+                    Val::Uninit | Val::Array(_) | Val::Regexp(_) => Val::Num(0.0),
+                    Val::Str(s) => Val::Num(awk_strtonum(&s)),
                 }
             }
             "asort" | "asorti" => {
@@ -8299,6 +8515,8 @@ impl<'a> Interp<'a> {
                 Val::Num(n as f64)
             }
             "match" => {
+                let c_locale = self.c_locale;
+                let units = crate::shell::logical_char_count;
                 let Some(pat_expr) = args.get(1) else {
                     return Err(Ctl::Err("match: missing regexp".into()));
                 };
@@ -8311,7 +8529,7 @@ impl<'a> Interp<'a> {
                     (args.first(), pat_expr, args.get(2))
                 {
                     if let Expr::Num(kf) = **fe {
-                        if kf >= 0.0 {
+                        if !c_locale && kf >= 0.0 && !self.field_str(kf as usize).contains(crate::shell::RAW_BYTE_ESC) {
                             let ki = kf as usize;
                             let re = self.reg_at(*re_idx)?;
                             let arr = match args.get(2) {
@@ -8331,17 +8549,17 @@ impl<'a> Interp<'a> {
                                     let hit_span = if let Some(ref pcc) = re.prefix_class_cap {
                                         pcc.find_at(st.as_bytes(), 0)
                                     } else {
-                                        re.re.find(st).map(|h| (h.start(), h.end()))
+                                        re.re.find(st.as_bytes()).map(|h| (h.start(), h.end()))
                                     };
                                     if let Some((ms, me)) = hit_span {
                                         let (c1s, c1e) = (ms + pre, me - suf);
                                         let (gs0, gl0, gs1, gl1) = if is_ascii {
                                             ((ms + 1) as f64, (me - ms) as f64, (c1s + 1) as f64, (c1e - c1s) as f64)
                                         } else {
-                                            let c0 = st[..ms].chars().count();
-                                            let l0 = st[ms..me].chars().count();
-                                            let c1 = c0 + st[ms..c1s].chars().count();
-                                            let l1 = st[c1s..c1e].chars().count();
+                                            let c0 = units(&st[..ms]);
+                                            let l0 = units(&st[ms..me]);
+                                            let c1 = c0 + units(&st[ms..c1s]);
+                                            let l1 = units(&st[c1s..c1e]);
                                             ((c0 + 1) as f64, l0 as f64, (c1 + 1) as f64, l1 as f64)
                                         };
                                         if subsep_opt.is_none() {
@@ -8364,7 +8582,7 @@ impl<'a> Interp<'a> {
                                         (0.0, -1.0)
                                     }
                                 } else if let Some((pre, ref delim, suf)) = re.fixed_cap2 {
-                                    if let Some(hit) = re.re.find(st) {
+                                    if let Some(hit) = re.re.find(st.as_bytes()) {
                                         let (ms, me) = (hit.start(), hit.end());
                                         let c1s = ms + pre;
                                         let c2e = me - suf;
@@ -8387,12 +8605,12 @@ impl<'a> Interp<'a> {
                                                 (c2e - c2s) as f64,
                                             )
                                         } else {
-                                            let c0 = st[..ms].chars().count();
-                                            let l0 = st[ms..me].chars().count();
-                                            let c1 = c0 + st[ms..c1s].chars().count();
-                                            let l1 = st[c1s..c1e].chars().count();
-                                            let c2 = c1 + l1 + st[c1e..c2s].chars().count();
-                                            let l2 = st[c2s..c2e].chars().count();
+                                            let c0 = units(&st[..ms]);
+                                            let l0 = units(&st[ms..me]);
+                                            let c1 = c0 + units(&st[ms..c1s]);
+                                            let l1 = units(&st[c1s..c1e]);
+                                            let c2 = c1 + l1 + units(&st[c1e..c2s]);
+                                            let l2 = units(&st[c2s..c2e]);
                                             ((c0 + 1) as f64, l0 as f64, (c1 + 1) as f64, l1 as f64, (c2 + 1) as f64, l2 as f64)
                                         };
                                         if subsep_opt.is_none() {
@@ -8424,9 +8642,9 @@ impl<'a> Interp<'a> {
                                 } else if re.posix_alts.is_none() {
                                     // Pure-DFA pre-find: skips PikeVM entirely on non-matching lines and starts
                                     // captures directly at the leftmost match offset on hits.
-                                    if let Some(hit) = re.re.find(st) {
+                                    if let Some(hit) = re.re.find(st.as_bytes()) {
                                         let mut locs = re.cap_locs.borrow_mut().take().unwrap_or_else(|| re.re.capture_locations());
-                                        let cap_hit = re.re.captures_read_at(&mut locs, st, hit.start());
+                                        let cap_hit = re.re.captures_read_at(&mut locs, st.as_bytes(), hit.start());
                                         let res = if cap_hit.is_some() {
                                             let ng = locs.len();
                                             let mut all_some = subsep_opt.is_none();
@@ -8445,7 +8663,7 @@ impl<'a> Interp<'a> {
                                                     let (gs, gl) = if is_ascii {
                                                         ((bs + 1) as f64, (be - bs) as f64)
                                                     } else {
-                                                        ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                                        ((units(&st[..bs]) + 1) as f64, units(&st[bs..be]) as f64)
                                                     };
                                                     groups[i] = (&st[bs..be], gs, gl);
                                                 }
@@ -8459,7 +8677,7 @@ impl<'a> Interp<'a> {
                                                         let (gs, gl) = if is_ascii {
                                                             ((bs + 1) as f64, (be - bs) as f64)
                                                         } else {
-                                                            ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                                            ((units(&st[..bs]) + 1) as f64, units(&st[bs..be]) as f64)
                                                         };
                                                         if i == 0 {
                                                             full = (gs, gl);
@@ -8502,7 +8720,7 @@ impl<'a> Interp<'a> {
                                                 let (gs, gl) = if is_ascii {
                                                     ((s0 + 1) as f64, (e0 - s0) as f64)
                                                 } else {
-                                                    ((st[..s0].chars().count() + 1) as f64, txt.chars().count() as f64)
+                                                    ((units(&st[..s0]) + 1) as f64, units(txt) as f64)
                                                 };
                                                 if i == 0 {
                                                     full = (gs, gl);
@@ -8533,7 +8751,7 @@ impl<'a> Interp<'a> {
                                         if is_ascii {
                                             ((ms + 1) as f64, (me - ms) as f64)
                                         } else {
-                                            ((st[..ms].chars().count() + 1) as f64, st[ms..me].chars().count() as f64)
+                                            ((units(&st[..ms]) + 1) as f64, units(&st[ms..me]) as f64)
                                         }
                                     }
                                     None => (0.0, -1.0),
@@ -8546,6 +8764,33 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let st = s!(0);
+                if c_locale || st.contains(crate::shell::RAW_BYTE_ESC) {
+                    let re = self.re_of(pat_expr)?;
+                    let input = re.subject(&st);
+                    let hit = if let Some(e @ (Expr::Var(..) | Expr::ArrayItem(_))) = args.get(2) {
+                        let arr = self.array_arg(e)?;
+                        let mut m = arr.borrow_mut();
+                        m.clear_for_match();
+                        let sep = self.sget_slot(self.sp.subsep);
+                        input.captures(&re, 0).map(|groups| {
+                            for (i, span) in groups.iter().enumerate() {
+                                if let Some((lo, hi)) = *span {
+                                    let (start, len) = input.span(lo, hi);
+                                    m.set(i.to_string(), strnum(&input.piece(lo..hi)));
+                                    m.set(format!("{i}{sep}start"), Val::Num(start));
+                                    m.set(format!("{i}{sep}length"), Val::Num(len));
+                                }
+                            }
+                            groups[0].unwrap()
+                        })
+                    } else {
+                        input.find(&re, 0)
+                    };
+                    let (start, len) = hit.map_or((0.0, -1.0), |(s, e)| input.span(s, e));
+                    self.globals.vals[self.sp.rstart] = Cell::Scalar(Val::Num(start));
+                    self.globals.vals[self.sp.rlength] = Cell::Scalar(Val::Num(len));
+                    return Ok(Val::Num(start));
+                }
                 let simple_span = if !matches!(pat_expr, Expr::Ere(_)) {
                     let pv = self.eval(pat_expr)?;
                     let mut ptmp = String::new();
@@ -8567,7 +8812,7 @@ impl<'a> Interp<'a> {
                                 let (gs, gl) = if is_ascii {
                                     ((bs + 1) as f64, (be - bs) as f64)
                                 } else {
-                                    ((st[..bs].chars().count() + 1) as f64, st[bs..be].chars().count() as f64)
+                                    ((units(&st[..bs]) + 1) as f64, units(&st[bs..be]) as f64)
                                 };
                                 (gs, gl, Some(&st[bs..be]))
                             }
@@ -8610,7 +8855,7 @@ impl<'a> Interp<'a> {
                                         let (gs, gl) = if is_ascii {
                                             ((s0 + 1) as f64, (e0 - s0) as f64)
                                         } else {
-                                            ((st[..s0].chars().count() + 1) as f64, txt.chars().count() as f64)
+                                            ((units(&st[..s0]) + 1) as f64, units(txt) as f64)
                                         };
                                         if i == 0 {
                                             full = (gs, gl);
@@ -8640,7 +8885,7 @@ impl<'a> Interp<'a> {
                                     if is_ascii {
                                         ((ms + 1) as f64, (me - ms) as f64)
                                     } else {
-                                        ((st[..ms].chars().count() + 1) as f64, st[ms..me].chars().count() as f64)
+                                        ((units(&st[..ms]) + 1) as f64, units(&st[ms..me]) as f64)
                                     }
                                 }
                                 None => (0.0, -1.0),
@@ -8662,9 +8907,9 @@ impl<'a> Interp<'a> {
                             let v = self.eval(&args[1])?;
                             return Ok(match v {
                                 Val::Str(_) => v,
-                                Val::StrNum(s, _) => Val::Str(s),
+                                Val::StrNum(s, _) | Val::Regexp(s) => Val::Str(s),
                                 Val::Uninit | Val::Array(_) => val_str_ref(""),
-                                Val::Num(n) => val_str(fmt_num(n, &cf)),
+                                Val::Num(n) => val_str(fmt_num_locale(n, &cf, self.input.comma_decimal)),
                             });
                         }
                     }
@@ -8698,7 +8943,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
-                let s_res = sprintf(f, &vals, self.c_locale, &cf);
+                let s_res = sprintf(f, &vals, self.c_locale, self.input.comma_decimal, &cf);
                 vals.clear();
                 self.fmt_args = vals;
                 val_str(s_res.map_err(Ctl::Err)?)
@@ -8733,6 +8978,7 @@ impl<'a> Interp<'a> {
                 Val::Num(old)
             }
             "system" => {
+                if self.input.sandbox { return Err(Ctl::Err("system() not allowed in sandbox mode".into())); }
                 let cmd = s!(0);
                 self.flush_outputs()?;
                 let st = match self.shell_cmd(&cmd).and_then(|mut c| {
@@ -8935,6 +9181,9 @@ impl<'a> Interp<'a> {
     }
 
     fn getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, is_cmd: bool) -> EResult<Val> {
+        if self.input.sandbox && (src.is_some() || is_cmd) {
+            return Err(Ctl::Err("redirection not allowed in sandbox mode".into()));
+        }
         // The redirect expression precedes target evaluation. Resolve the
         // destination before opening/reading, even on EOF or a failed open.
         let key_owned;
@@ -9020,7 +9269,7 @@ impl<'a> Interp<'a> {
                     Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.is_empty() => Some(None),
                     _ => None,
                 };
-                if let Some(rs_mode) = rs_fast {
+                if let Some(rs_mode) = rs_fast.filter(|_| !self.input.csv) {
                     let has_pending = match &self.ins[idx].1 {
                         InStream::File(inp) | InStream::Cmd(_, inp) => inp.pos < inp.pending.len(),
                     };
@@ -9146,7 +9395,9 @@ impl<'a> Interp<'a> {
                 let inp = match &mut self.ins[idx].1 {
                     InStream::File(r) | InStream::Cmd(_, r) => r,
                 };
-                match read_record_stream(inp, &rs, rs_re.as_ref()) {
+                let record = if self.input.csv { read_csv_record(inp) }
+                    else { read_record_stream(inp, &rs, rs_re.as_ref()) };
+                match record {
                     Err(e) => return self.getline_error(e),
                     Ok(Some((rec, rt))) => {
                         self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
@@ -9322,11 +9573,11 @@ impl<'a> Interp<'a> {
                                         let eval_res: EResult<Val> = (|| {
                                             let kb = self.eval(cb)?;
                                             match &kb {
-                                                Val::Str(ys) | Val::StrNum(ys, _) => key_buf.push_str(ys),
+                                                Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => key_buf.push_str(ys),
                                                 Val::Uninit | Val::Array(_) => {}
                                                 Val::Num(num) => {
                                                     let cf = self.convfmt();
-                                                    push_num_fast(&mut key_buf, *num, &cf);
+                                                    push_num_fast(&mut key_buf, *num, &cf, self.input.comma_decimal);
                                                 }
                                             }
                                             self.eval(rhs)
@@ -9479,7 +9730,7 @@ impl<'a> Interp<'a> {
                             }
                         }
                     }
-                    let s_res = sprintf_into(f, &vals, &mut buf, self.c_locale, &cf);
+                    let s_res = sprintf_into(f, &vals, &mut buf, self.c_locale, self.input.comma_decimal, &cf);
                     vals.clear();
                     self.fmt_args = vals;
                     s_res.map_err(Ctl::Err)?;
@@ -9726,7 +9977,7 @@ impl<'a> Interp<'a> {
                     Some(e) => num_of(&self.eval(e)?) as i32,
                     None => self.exiting.unwrap_or(0),
                 };
-                return Err(Ctl::Exit(code));
+                return Err(Ctl::Exit(code & 0xff));
             }
             Stmt::Return(e) => {
                 let v = match e {
@@ -9814,7 +10065,7 @@ impl<'a> Interp<'a> {
             }
             return Ok(());
         }
-        let pure_args = !args.iter().any(|a| expr_can_mutate(a, self.prog));
+        let pure_args = !self.input.comma_decimal && !args.iter().any(|a| expr_can_mutate(a, self.prog));
         let mut buf = std::mem::take(&mut self.fmt_buf);
         buf.clear();
         let res: EResult<()> = (|| {
@@ -10026,7 +10277,7 @@ impl<'a> Interp<'a> {
                 for a in args {
                     let v = self.eval(a)?;
                     parts.push(match v {
-                        Val::Num(n) => fmt_num(n, &ofmt),
+                        Val::Num(n) => fmt_num_locale(n, &ofmt, self.input.comma_decimal),
                         other => str_of(&other, &ofmt),
                     });
                 }
@@ -10099,7 +10350,7 @@ impl<'a> Interp<'a> {
                     Cell::Array(_) | Cell::Scalar(Val::Array(_)) => {
                         return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
                     }
-                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => out.push_str(s),
+                    Cell::Scalar(Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s)) => out.push_str(s),
                     Cell::Scalar(Val::Num(x)) => {
                         let x = *x;
                         out.push_str(&fmt_num(x, num_fmt));
@@ -10220,6 +10471,7 @@ impl<'a> Interp<'a> {
     /// Fast path for `printf`/`sprintf` with simple `%%`, `%s`, `%[-+ #0]*[0-9]*(\.[0-9]*)?[diuxXofF]`
     /// specifiers: evaluates arguments directly into `out` without allocating `Vec<Val>`.
     fn try_printf_simple(&mut self, fmt: &str, args: &[Expr], out: &mut String) -> EResult<bool> {
+        if self.input.comma_decimal { return Ok(false); }
         let cache_hit = self.fmt_cache.as_ref().is_some_and(|(cf, _)| cf == fmt);
         if !cache_hit {
             let compiled = compile_printf_simple(fmt);
@@ -10457,6 +10709,9 @@ impl<'a> Interp<'a> {
     }
 
     fn emit(&mut self, dest: Option<&(&'static str, Expr)>, s: &str, ors: &str) -> EResult<()> {
+        if self.input.sandbox && dest.is_some() {
+            return Err(Ctl::Err("redirection not allowed in sandbox mode".into()));
+        }
         match dest {
             None => {
                 if self.write_out_pair(s, ors).is_err() {
@@ -10675,7 +10930,7 @@ impl<'a> Interp<'a> {
                 Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) if s.is_empty() => Some(None),
                 _ => None,
             };
-            if let Some(rs_mode) = rs_fast {
+            if let Some(rs_mode) = rs_fast.filter(|_| !self.input.csv) {
                 let has_pending = {
                     let inp = self.cur.as_ref().unwrap();
                     inp.pos < inp.pending.len()
@@ -10783,7 +11038,9 @@ impl<'a> Interp<'a> {
                 None
             };
             let inp = self.cur.as_mut().unwrap();
-            match read_record_stream(inp, &rs, rs_re.as_ref()) {
+            let record = if self.input.csv { read_csv_record(inp) }
+                else { read_record_stream(inp, &rs, rs_re.as_ref()) };
+            match record {
                 Ok(Some((r, rt))) => {
                     self.globals.vals[self.sp.rt] = Cell::Scalar(val_str(rt));
                     return Ok(MainRecord::Row(r));
@@ -11489,7 +11746,7 @@ impl<'a> Interp<'a> {
                     FastCond::NrRange(range.0, range.1, range.2, range.3)
                 }
                 _ => {
-                    let (ki, re, neg) = parse_field_regex_cond(pe, &prog.regexes)?;
+                    let (ki, re, neg) = parse_field_regex_cond(pe, &prog.regexes, c_locale)?;
                     if ki > max_k { max_k = ki; }
                     FastCond::FieldRegex(ki, re, neg)
                 }
@@ -13588,7 +13845,7 @@ impl<'a> Interp<'a> {
         }
         let fs_byte = fs_str.as_bytes()[0];
         let cf = self.convfmt();
-        let Some(cond) = parse_fast_rule_cond(&prog.rules[0].0, &prog.regexes, &cf) else {
+        let Some(cond) = parse_fast_rule_cond(&prog.rules[0].0, &prog.regexes, &cf, self.c_locale) else {
             return Ok(false);
         };
         let cond_k = cond.cond_k();
@@ -14068,7 +14325,7 @@ impl<'a> Interp<'a> {
         }
         let fs_byte = fs_str.as_bytes()[0];
         let convfmt = self.convfmt();
-        let Some(cond) = parse_fast_rule_cond(&prog.rules[0].0, &prog.regexes, &convfmt) else {
+        let Some(cond) = parse_fast_rule_cond(&prog.rules[0].0, &prog.regexes, &convfmt, self.c_locale) else {
             return Ok(false);
         };
         let cond_k = cond.cond_k();
@@ -14289,14 +14546,14 @@ impl<'a> Interp<'a> {
                     AggVal::Const(c) => {
                         match &mut accs[si] {
                             GrpSlot::Num(v) => *v += c,
-                            slot => *slot = GrpSlot::Num(c),
+                            slot => *slot = GrpSlot::Num(0.0 + c),
                         }
                     }
                     AggVal::Field(vk, sign) => {
                         let delta = sign * fast_parse_num(get_f(vk));
                         match &mut accs[si] {
                             GrpSlot::Num(v) => *v += delta,
-                            slot => *slot = GrpSlot::Num(delta),
+                            slot => *slot = GrpSlot::Num(0.0 + delta),
                         }
                     }
                     AggVal::MinMaxField(vk, is_max) => {
@@ -14528,7 +14785,8 @@ impl<'a> Interp<'a> {
                 Err(_) => {}
             }
         }
-        if !exited && self.outs.is_empty() && self.ins.is_empty() {
+        let simple_input = !self.input.csv && !self.input.non_decimal && !self.input.comma_decimal;
+        if !exited && simple_input && self.outs.is_empty() && self.ins.is_empty() {
             if let Some(fc) = self.try_fast_sub_print() {
                 return fc;
             }
@@ -14544,7 +14802,7 @@ impl<'a> Interp<'a> {
         }
         let mut fast_agg_done = false;
         // Both aggregate loops count from zero and publish both counters to END.
-        let can_aggregate = !exited && cell_num(&self.globals.vals[self.sp.nr]) == 0.0
+        let can_aggregate = !exited && simple_input && cell_num(&self.globals.vals[self.sp.nr]) == 0.0
             && cell_num(&self.globals.vals[self.sp.fnr]) == 0.0;
         if can_aggregate {
             match self.try_fast_scalar_agg() {
@@ -14561,7 +14819,7 @@ impl<'a> Interp<'a> {
             }
         }
         if !exited && !fast_agg_done && (!prog.rules.is_empty() || !prog.end.is_empty() || !prog.beginfile.is_empty() || !prog.endfile.is_empty()) {
-            let chunk_filter: Option<(memchr::memmem::Finder<'_>, &[u8], u8)> = if prog.rules.len() == 1
+            let chunk_filter: Option<(memchr::memmem::Finder<'_>, &[u8], u8)> = if simple_input && prog.rules.len() == 1
                 && prog.beginfile.is_empty()
                 && prog.endfile.is_empty()
                 && !stmts_use_record(&prog.end)
@@ -14806,7 +15064,7 @@ fn stmt_uses_record(s: &Stmt) -> bool {
 
 fn expr_uses_record(e: &Expr) -> bool {
     match e {
-        Expr::Num(_) | Expr::Str(_) => false,
+        Expr::Num(_) | Expr::Str(_) | Expr::TypedEre(_) => false,
         Expr::Ere(_) | Expr::Field(_) | Expr::Call(..) | Expr::IndirectCall(..) | Expr::Getline(..) => true,
         Expr::Var(n, _) => matches!(n.as_str(), "NF" | "RT" | "RSTART" | "RLENGTH"),
         Expr::ArrayItem(a) => a.groups.iter().flatten().any(expr_uses_record),
@@ -14838,11 +15096,11 @@ enum FastFieldRe<'a> {
     Prefix(&'a [u8]),
     Suffix(&'a [u8]),
     Contains(memchr::memmem::Finder<'static>),
-    BytesRe(regex::bytes::Regex),
+    BytesRe(regex::bytes::Regex, bool),
 }
 
 impl<'a> FastFieldRe<'a> {
-    fn compile(pat_str: &'a str) -> Option<Self> {
+    fn compile(pat_str: &'a str, c_locale: bool) -> Option<Self> {
         if pat_str.is_ascii() && !pat_str.contains('\n') && !pat_str.contains('\r') {
             if let Some(sr) = crate::applets::grep::parse_simple_re(pat_str) {
                 use crate::applets::grep::SimpleRe;
@@ -14856,15 +15114,15 @@ impl<'a> FastFieldRe<'a> {
                 });
             }
         }
-        let conv = awk_ere_to_rust(pat_str).ok()?;
+        let conv = awk_ere_to_rust(pat_str, c_locale).ok()?;
         if crate::shell::has_raw_tunnel(&conv) || conv.contains("(?") {
             return None;
         }
         let bre = regex::bytes::RegexBuilder::new(&conv)
-            .unicode(true)
+            .unicode(!c_locale)
             .build()
             .ok()?;
-        Some(FastFieldRe::BytesRe(bre))
+        Some(FastFieldRe::BytesRe(bre, c_locale))
     }
 
     #[inline(always)]
@@ -14874,8 +15132,8 @@ impl<'a> FastFieldRe<'a> {
             FastFieldRe::Prefix(lit) => fb.starts_with(lit),
             FastFieldRe::Suffix(lit) => fb.ends_with(lit),
             FastFieldRe::Contains(finder) => finder.find(fb).is_some(),
-            FastFieldRe::BytesRe(bre) => {
-                if fb.is_ascii() {
+            FastFieldRe::BytesRe(bre, c_locale) => {
+                if *c_locale || fb.is_ascii() {
                     bre.is_match(fb)
                 } else if let Ok(s) = std::str::from_utf8(fb) {
                     if !crate::shell::has_raw_tunnel(s) {
@@ -14920,6 +15178,7 @@ fn parse_num_lit(e: &Expr) -> Option<f64> {
 fn parse_field_regex_cond<'a>(
     e: &'a Expr,
     regexes: &'a [String],
+    c_locale: bool,
 ) -> Option<(usize, FastFieldRe<'a>, bool)> {
     let mut cur = unwrap_grp(e);
     let mut neg = false;
@@ -14929,7 +15188,7 @@ fn parse_field_regex_cond<'a>(
     }
     match cur {
         Expr::Ere(ei) => {
-            let re = FastFieldRe::compile(regexes[*ei].as_str())?;
+            let re = FastFieldRe::compile(regexes[*ei].as_str(), c_locale)?;
             Some((0, re, neg))
         }
         Expr::Match(mneg, lhs, rhs) => {
@@ -14953,7 +15212,7 @@ fn parse_field_regex_cond<'a>(
                 Expr::Str(s) => s.as_str(),
                 _ => return None,
             };
-            let re = FastFieldRe::compile(pat_str)?;
+            let re = FastFieldRe::compile(pat_str, c_locale)?;
             Some((ki, re, neg ^ *mneg))
         }
         _ => None,
@@ -15045,6 +15304,7 @@ fn parse_fast_rule_cond<'a>(
     pat: &'a Pattern,
     regexes: &'a [String],
     convfmt: &str,
+    c_locale: bool,
 ) -> Option<FastRuleCond<'a>> {
     let parse_cmp_field = |e: &Expr| -> Option<usize> {
         let Expr::Field(fe) = unwrap_grp(e) else { return None };
@@ -15103,7 +15363,7 @@ fn parse_fast_rule_cond<'a>(
                 }
             }
             _ => {
-                let (ki, re, neg) = parse_field_regex_cond(pe, regexes)?;
+                let (ki, re, neg) = parse_field_regex_cond(pe, regexes, c_locale)?;
                 Some(FastRuleCond::FieldRegex(ki, re, neg))
             }
         },
@@ -15412,8 +15672,57 @@ fn bytes_to_string(buf: Vec<u8>) -> String {
     crate::shell::encode_raw_vec(buf)
 }
 
+fn csv_fields(rec: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    if !rec.is_empty() {
+        let mut field = String::new();
+        let mut quoted = false;
+        let mut chars = rec.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if quoted && chars.peek() == Some(&'"') => { field.push('"'); chars.next(); }
+                '"' if quoted || field.is_empty() => quoted = !quoted,
+                ',' if !quoted => fields.push(std::mem::take(&mut field)),
+                _ => field.push(c),
+            }
+        }
+        fields.push(field);
+    }
+    fields
+}
+
+// CSV records may cross physical lines. Doubled quotes remain in $0.
+fn read_csv_record(inp: &mut AwkInput) -> std::io::Result<Option<(String, String)>> {
+    let mut buf = Vec::new();
+    let mut quoted = false;
+    loop {
+        let mut i = buf.len();
+        if inp.rd.read_until(b'\n', &mut buf)? == 0 {
+            return Ok((!buf.is_empty()).then(|| (bytes_to_string(buf), String::new())));
+        }
+        if buf.ends_with(b"\r\n") { buf.remove(buf.len() - 2); }
+        while i < buf.len() {
+            if buf[i] == b'"' {
+                if quoted && buf.get(i + 1) == Some(&b'"') { i += 1; }
+                else if quoted || i == 0 || buf[i - 1] == b',' { quoted = !quoted; }
+            }
+            i += 1;
+        }
+        if !quoted {
+            let rt = if buf.last() == Some(&b'\n') { buf.pop(); "\n" } else { "" };
+            return Ok(Some((bytes_to_string(buf), rt.into())));
+        }
+    }
+}
+
 fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Rc<AwkRegex>>) -> std::io::Result<Option<(String, String)>> {
     let gap = inp.rs_gap.take();
+    if rs.len() <= 1 {
+        if let Some(raw) = inp.pending_bytes.take() {
+            inp.pending = bytes_to_awk_str(&raw[inp.pos..]);
+            inp.pos = 0;
+        }
+    }
     // Drain any buffered remainder from an earlier regex-RS read first if RS changed mid-stream.
     if inp.pos < inp.pending.len() && rs.len() <= 1 {
         let slice = &inp.pending[inp.pos..];
@@ -15512,15 +15821,42 @@ fn read_record_stream(inp: &mut AwkInput, rs: &str, rs_re: Option<&Rc<AwkRegex>>
             }
         }
     }
+    // A byte-mode RS may end inside a UTF-8 scalar. Keep the cursor in
+    // byte units, preserving partial characters as tunneled bytes.
+    if inp.pos == inp.pending.len() { return Ok(None); }
+    if re.c_locale && (inp.pending_bytes.is_some() || !inp.pending.is_ascii()) {
+        let raw = inp.pending_bytes.get_or_insert_with(|| crate::shell::decode_raw_bytes(&inp.pending).into_owned());
+        let mut search = inp.pos;
+        while search < raw.len() {
+            let Some((ms, me)) = re.find_at_posix(raw, search) else { break };
+            if ms < me {
+                let record = bytes_to_awk_str(&raw[inp.pos..ms]);
+                let rt = bytes_to_awk_str(&raw[ms..me]);
+                if me == raw.len() {
+                    inp.pending_bytes = None;
+                    inp.pending.clear();
+                    inp.pos = 0;
+                } else {
+                    inp.pos = me;
+                }
+                return Ok(Some((record, rt)));
+            }
+            search = me + 1;
+        }
+        let rest = bytes_to_awk_str(&raw[inp.pos..]);
+        inp.pending_bytes = None;
+        inp.pending.clear();
+        inp.pos = 0;
+        return Ok((!rest.is_empty()).then_some((rest, String::new())));
+    }
     // Search in the original string so ^ only matches at the file start.
     let s = &inp.pending;
-    if inp.pos == s.len() { return Ok(None); }
     let (start, mut search) = match gap {
         Some((prev, start, search)) if Rc::ptr_eq(&prev, re) => (start, search),
         _ => (inp.pos, inp.pos),
     };
     while search < s.len() {
-        let Some((ms, me)) = re.find_at_posix(s, search) else { break; };
+        let Some((ms, me)) = re.find_at_posix(s.as_bytes(), search) else { break; };
         if ms < me {
             // gawk measures record length from the retry position after
             // a zero-width match, but advances from the record start.
@@ -15781,7 +16117,42 @@ fn substitute_simple_into(
     Some(n)
 }
 
+// In byte mode even a single dot can cut through a multibyte character.
+// Work with raw offsets throughout, including numeric gensub captures.
+fn substitute_bytes(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: Option<usize>, out: &mut String) -> usize {
+    let input = re.subject(src);
+    let (mut last, mut pos, mut count) = (0, 0, 0);
+    let mut skip_empty = None;
+    out.clear();
+    while pos <= input.bytes.len() {
+        let Some(groups) = input.captures(re, pos) else { break };
+        let (s, e) = groups[0].unwrap();
+        pos = if e == s { input.next(e) } else { e };
+        if s == e && skip_empty == Some(s) { continue; }
+        skip_empty = (s != e).then_some(e);
+        count += 1;
+        if !global && nth.is_some_and(|n| n != count) { continue; }
+        out.push_str(&input.piece(last..s));
+        if nth.is_some() {
+            expand_gensub(out, repl, |out, group| {
+                if let Some(Some((a, b))) = groups.get(group) {
+                    out.push_str(&input.piece(*a..*b));
+                }
+            });
+        } else {
+            push_awk_repl(out, repl, &input.piece(s..e));
+        }
+        last = e;
+        if !global { break; }
+    }
+    out.push_str(&input.piece(last..));
+    count
+}
+
 fn substitute_into(re: &AwkRegex, src: &str, repl: &str, global: bool, icase: bool, out: &mut String) -> usize {
+    if (re.c_locale && !src.is_ascii()) || src.contains(crate::shell::RAW_BYTE_ESC) {
+        return substitute_bytes(re, src, repl, global, None, out);
+    }
     let plain_repl = !repl.as_bytes().iter().any(|&b| b == b'&' || b == b'\\');
     if let Some((ref lut, neg)) = re.ascii_class_plus {
         if !neg || !icase || src.is_ascii() {
@@ -15853,28 +16224,7 @@ fn substitute_into(re: &AwkRegex, src: &str, repl: &str, global: bool, icase: bo
         out.push_str(&src[last..]);
         return n;
     }
-    // Keep the regex's byte offsets, but skip starts inside escaped pairs
-    // and let a match ending on the escape (e.g. dot) consume its partner.
-    let mut halves = Vec::new();
-    if src.contains(crate::shell::RAW_BYTE_ESC) {
-        let mut chars = src.char_indices().peekable();
-        while let Some((_, ch)) = chars.next() {
-            if ch == crate::shell::RAW_BYTE_ESC {
-                if let Some((p, _)) = chars.next_if(|&(_, c)| c >= crate::shell::RAW_BYTE_ESC) {
-                    halves.push(p);
-                }
-            }
-        }
-    }
-    let find = |mut pos| loop {
-        let (s, e) = re.find_at_posix(src, pos)?;
-        if halves.binary_search(&s).is_ok() {
-            pos = next_char_boundary(src, s);
-            continue;
-        }
-        let end = if halves.binary_search(&e).is_ok() { next_char_boundary(src, e) } else { e };
-        break Some((s, end));
-    };
+    let find = |pos| re.find_at_posix(src.as_bytes(), pos);
     let Some((m0s, m0e)) = find(0) else {
         return 0;
     };
@@ -15946,6 +16296,14 @@ fn push_gensub_repl(
     out: &mut String, repl: &str, src: &str,
     capture: impl Fn(usize) -> Option<(usize, usize)>,
 ) {
+    expand_gensub(out, repl, |out, group| {
+        if let Some((s, e)) = capture(group) {
+            out.push_str(&src[s..e]);
+        }
+    });
+}
+
+fn expand_gensub(out: &mut String, repl: &str, append: impl Fn(&mut String, usize)) {
     let mut rest = repl;
     while let Some(i) = memchr::memchr2(b'&', b'\\', rest.as_bytes()) {
         out.push_str(&rest[..i]);
@@ -15965,9 +16323,7 @@ fn push_gensub_repl(
         } else {
             0
         };
-        if let Some((s, e)) = capture(group) {
-            out.push_str(&src[s..e]);
-        }
+        append(out, group);
     }
     out.push_str(rest);
 }
@@ -15999,6 +16355,10 @@ fn push_gensub_repl_fixed1(out: &mut String, repl: &str, src: &str, ms: usize, m
 }
 
 fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize, out: &mut String) {
+    if (re.c_locale && !src.is_ascii()) || src.contains(crate::shell::RAW_BYTE_ESC) {
+        substitute_bytes(re, src, repl, global, Some(nth), out);
+        return;
+    }
     // Regex-free SIMD fast path for `PREFIX(CLASS+)SUFFIX` (e.g. `ID-([0-9]+)`): uses
     // `memmem::Finder` + 256-byte ASCII class LUT, bypassing the regex DFA completely.
     if let Some(ref pcc) = re.prefix_class_cap {
@@ -16040,7 +16400,7 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
             let mut prev_nonempty = false;
             let mut matched_any = false;
             while pos <= src.len() {
-                let Some(m) = re.re.find_at(src, pos) else {
+                let Some(m) = re.re.find_at(src.as_bytes(), pos) else {
                     break;
                 };
                 let (ms, me) = (m.start(), m.end());
@@ -16100,7 +16460,7 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
         let mut prev_nonempty = false;
         let mut matched_any = false;
         while pos <= src.len() {
-            let Some(m) = re.re.captures_read_at(&mut locs, src, pos) else {
+            let Some(m) = re.re.captures_read_at(&mut locs, src.as_bytes(), pos) else {
                 break;
             };
             let (ms, me) = (m.start(), m.end());
@@ -16158,7 +16518,7 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
     let mut prev_nonempty = false;
     let mut matched_any = false;
     while pos <= src.len() {
-        let Some(caps) = re.captures_at_posix_spans(src, pos) else {
+        let Some(caps) = re.captures_at_posix_spans(src.as_bytes(), pos) else {
             break;
         };
         let (ms, me) = caps[0].unwrap();
@@ -16211,6 +16571,18 @@ fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usi
 
 /// gawk `strtonum`: leading `0x`/`0X` hex or `0[0-7]+` octal (only when starting directly at `0`),
 /// otherwise standard awk decimal `str_to_num`.
+// Signed octal-looking fields remain decimal in gawk.
+fn non_decimal_number(s: &str) -> f64 {
+    let trimmed = s.trim_ascii_start();
+    let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if digits.starts_with("0x") || digits.starts_with("0X") {
+        let n = awk_strtonum(digits);
+        if trimmed.starts_with('-') { -n } else { n }
+    } else {
+        awk_strtonum(s)
+    }
+}
+
 fn awk_strtonum(s: &str) -> f64 {
     let b = s.as_bytes();
     if b.first() == Some(&b'0') && b.len() >= 2 {
@@ -16287,7 +16659,7 @@ fn cmp_awk_type_val(a: &Val, b: &Val, cf: &str, ic: bool) -> std::cmp::Ordering 
 }
 
 #[inline]
-fn push_num_fast(out: &mut String, n: f64, cf: &str) {
+fn push_num_fast(out: &mut String, n: f64, cf: &str, comma: bool) {
     if n == 0.0 {
         out.push('0');
         return;
@@ -16306,7 +16678,7 @@ fn push_num_fast(out: &mut String, n: f64, cf: &str) {
         out.push_str(s);
         return;
     }
-    out.push_str(&fmt_num(n, cf));
+    out.push_str(&fmt_num_locale(n, cf, comma));
 }
 
 fn sort_awk_vals(items: &mut [Val], how: &str, cf: &str, ic: bool) {
@@ -16559,7 +16931,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
             }
             assigns.push((k.to_string(), v.to_string()));
         } else if a.starts_with('-') && a.len() > 1 {
-            if a == "--posix" || a == "--traditional" {
+            if a == "--traditional" {
                 // accepted
             } else {
                 return None;
@@ -16574,7 +16946,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
     if i < args.len() {
         return None;
     }
-    if src.contains("ENVIRON")
+    if src.contains("ENVIRON") || src.contains("SYMTAB")
         || src.contains("system")
         || src.contains("getline")
         || src.contains("strftime") || src.contains("mktime")
@@ -16591,7 +16963,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
     let prog = p.program().ok()?;
     let mut regs = Vec::with_capacity(prog.regexes.len());
     for r in &prog.regexes {
-        regs.push(Rc::new(compile_awk_re(r, false).ok()?));
+        regs.push(Rc::new(compile_awk_re(r, false, c_locale).ok()?));
     }
     let mut it = Interp {
         prog: &prog,
@@ -16609,6 +16981,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         span_fs: None,
         span_done: false,
         c_locale,
+        input: InputOptions::default(),
         track_field_mode: src.contains("PROCINFO"),
         field_mode: 0,
         nf: 0,
@@ -16688,6 +17061,24 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
     Some((out_bytes, st))
 }
 
+// Include the other gawk names when testing uniqueness, even for options
+// such as --profile which this implementation deliberately does not run.
+pub(crate) const LONG_OPTIONS: &[&str] = &[
+    "--assign", "--bignum", "--characters-as-bytes", "--copyright", "--csv", "--debug",
+    "--dump-variables", "--exec", "--field-separator", "--file", "--gen-pot", "--help",
+    "--include", "--lint", "--lint-old", "--load", "--non-decimal-data", "--no-optimize",
+    "--optimize", "--posix", "--pretty-print", "--profile", "--re-interval", "--sandbox",
+    "--source", "--trace", "--traditional", "--use-lc-numeric", "--version",
+];
+
+#[derive(Default, Clone, Copy)]
+struct InputOptions {
+    csv: bool,
+    non_decimal: bool,
+    comma_decimal: bool,
+    sandbox: bool,
+}
+
 /// `awk [-F fs] [-v var=val]... [-f progfile | 'prog'] [file|var=val]...`
 pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, c_locale: bool) -> i32 {
     run_with_env(args, io, cwd, None, c_locale)
@@ -16696,9 +17087,12 @@ pub fn run(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, c_locale: bool) 
 pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool) -> i32 {
     let mut assigns: Vec<(String, String)> = vec![];
     let mut progfiles: Vec<String> = vec![];
+    let mut input = InputOptions::default();
+    let mut c_locale = c_locale;
     let mut i = 0;
     while i < args.len() {
-        let a = &args[i];
+        let expanded = crate::fast::expand_option(&args[i], LONG_OPTIONS);
+        let a = expanded.as_ref();
         if a == "--" {
             i += 1;
             break;
@@ -16707,10 +17101,32 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
             io.out("flash-sh awk (POSIX awk subset + common gawk extensions)\n");
             return 0;
         }
-        if a == "--posix" || a == "--traditional" {
-            i += 1;
-            continue;
-        }
+        let flag = match a {
+            "--help" | "-h" => {
+                io.out("Usage: awk [-F fs] [-v var=value] [-N] [--csv] [--sandbox] [-f file | -e program | program] [file ...]\n");
+                return 0;
+            }
+            "--characters-as-bytes" | "-b" => { c_locale = true; true },
+            "--csv" | "-k" => { input.csv = true; true },
+            "--non-decimal-data" | "-n" => { input.non_decimal = true; true },
+            "--sandbox" | "-S" => { input.sandbox = true; true },
+            "-N" | "--use-lc-numeric" | "--posix" => {
+                let locale = if let Some(env) = &env_override {
+                    super::locale_cat_from("LC_NUMERIC", |key| {
+                        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+                    })
+                } else {
+                    super::env_locale_cat("LC_NUMERIC")
+                };
+                input.comma_decimal = super::text::is_comma_decimal_locale(locale.as_deref());
+                true
+            }
+            "--traditional" | "--re-interval" |
+            "--lint" | "--lint-old" | "--optimize" | "--no-optimize" |
+            "--lint=fatal" | "--lint=invalid" | "--lint=no-ext" => true,
+            _ => false,
+        };
+        if flag { i += 1; continue; }
         if !a.starts_with('-') || a == "-" {
             break;
         }
@@ -16812,7 +17228,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
     // stack before constructing its thread-local Rc values, including when
     // awk itself is invoked from a small pipeline worker stack.
     let has_functions = toks.iter().any(|t| matches!(t, Tok::Kw("function" | "func")));
-    let execute = move || execute_program(toks, &src, files, assigns, io, cwd, env_override, c_locale);
+    let execute = move || execute_program(toks, &src, files, assigns, io, cwd, env_override, c_locale, input);
     if !has_functions {
         return execute();
     }
@@ -16831,7 +17247,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
 #[allow(clippy::too_many_arguments)]
 fn execute_program(
     toks: Vec<Tok>, src: &str, files: Vec<String>, assigns: Vec<(String, String)>,
-    io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool,
+    io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool, input: InputOptions,
 ) -> i32 {
     let mut p = Parser { t: toks, ..Parser::default() };
     let prog = match p.program() {
@@ -16843,7 +17259,7 @@ fn execute_program(
     };
     let mut regs = vec![];
     for r in &prog.regexes {
-        match compile_awk_re(r, false) {
+        match compile_awk_re(r, false, c_locale) {
             Ok(x) => regs.push(Rc::new(x)),
             Err(e) => {
                 io.errf(format_args!("awk: {}\n", e));
@@ -16871,8 +17287,9 @@ fn execute_program(
         span_fs: None,
         span_done: false,
         c_locale,
+        input,
         track_field_mode: src.contains("PROCINFO"),
-        field_mode: 0,
+        field_mode: if input.csv { 3 } else { 0 },
         nf: 0,
         out,
         mem_stdin: None,
@@ -16913,7 +17330,7 @@ fn execute_program(
     }
     g.insert("RLENGTH".into(), Cell::Scalar(Val::Num(-1.0)));
     let env: Arr = Rc::new(RefCell::new(OrdMap::default()));
-    let need_env = src.contains("ENVIRON")
+    let need_env = src.contains("ENVIRON") || src.contains("SYMTAB")
         || assigns.iter().any(|(k, _)| k == "ENVIRON")
         || (it.env_override.is_some() && (src.contains("strftime") || src.contains("mktime")));
     it.environ_loaded = need_env;
@@ -16963,6 +17380,11 @@ fn execute_program(
     if let Err(Ctl::Err(e)) = it.apply_assignments(assigns) {
         it.err(&e);
         return 2;
+    }
+    if input.csv {
+        if let Cell::Array(info) = &it.globals.vals[it.sp.procinfo] {
+            info.borrow_mut().set_str("CSV", Val::Num(1.0));
+        }
     }
     let status = it.run();
     if matches!(it.out, Some(AwkOut::Closed { attempted: true })) {

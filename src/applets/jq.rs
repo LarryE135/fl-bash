@@ -1466,8 +1466,55 @@ impl<'a> Parser<'a> {
         }
         self.i = i;
     }
-    fn line(&self) -> usize {
-        1 + self.s[..self.i.min(self.s.len())].iter().filter(|&&b| b == b'\n').count()
+    // All projections leave i at the offending token. jq reports the byte
+    // that completed that token, including a delimiter when one was read.
+    #[cold]
+    fn diagnostic(&self, mut msg: String, line: usize, column: usize) -> String {
+        let mut end = self.i.min(self.s.len());
+        let token = self.s.get(end).copied();
+        if msg.starts_with("Unfinished string") {
+            end = self.s.len();
+        } else if msg == "Exceeds depth limit for parsing" {
+            // The opening bracket has already been consumed.
+        } else if token.is_none() {
+            msg = "Unfinished JSON term at EOF".into();
+        } else {
+            let prev = self.s[..end].iter().rev().find(|b| !b.is_ascii_whitespace());
+            match token.unwrap() {
+                b']' if prev == Some(&b',') && msg == "Invalid literal" => msg = "Expected another array element".into(),
+                b'}' if prev == Some(&b',') && msg == "Object keys must be strings" => msg = "Expected another key-value pair".into(),
+                b'}' if msg == "Objects must consist of key:value pairs" => {}
+                b']' => msg = "Unmatched ']'".into(),
+                b'}' => msg = "Unmatched '}'".into(),
+                b',' => msg = "Expected value before ','".into(),
+                b':' => msg = "Expected string key before ':'".into(),
+                b'"' | b'[' | b'{' => {}
+                ch if matches!(msg.as_str(), "Invalid literal" | "Invalid numeric literal" | "Object keys must be strings"
+                    | "Objects must consist of key:value pairs" | "Expected separator between values") => {
+                    let start = end;
+                    while !self.is_token_end(end) { end += 1; }
+                    let literal = &self.s[start..end];
+                    if matches!(msg.as_str(), "Invalid literal" | "Invalid numeric literal" | "Object keys must be strings") {
+                        if msg != "Object keys must be strings" || !(matches!(literal, b"true" | b"false" | b"null") || ch.is_ascii_digit()) {
+                            msg = if matches!(ch, b't' | b'f') || literal.starts_with(b"nu") {
+                                "Invalid literal".into()
+                            } else {
+                                "Invalid numeric literal".into()
+                            };
+                            if end == self.s.len() { msg.push_str(" at EOF"); }
+                        }
+                    } else {
+                        msg = "Expected separator between values".into();
+                    }
+                }
+                _ => {}
+            }
+            end = (end + 1).min(self.s.len());
+        }
+        let prefix = &self.s[..end];
+        let line = line + memchr::memchr_iter(b'\n', prefix).count();
+        let column = memchr::memrchr(b'\n', prefix).map_or(column + end, |i| end - i - 1);
+        format!("jq: parse error: {msg} at line {line}, column {column}\n")
     }
     fn err<T>(&self, msg: &str) -> Result<T, String> {
         Err(msg.to_string())
@@ -7196,7 +7243,7 @@ fn select_stream<T>(
 
 #[derive(Debug, Clone)]
 struct ObjBindEntry {
-    key: String,
+    key: F,
     bind_key_var: Option<String>,
     pat: BindPat,
 }
@@ -7206,9 +7253,31 @@ enum BindPat {
     Var(String),
     Arr(Vec<BindPat>),
     Obj(Vec<ObjBindEntry>),
+    Alternatives(Vec<BindPat>),
 }
 
 impl BindPat {
+    fn uses_input(&self) -> bool {
+        match self {
+            Self::Var(_) => false,
+            Self::Arr(ps) | Self::Alternatives(ps) => ps.iter().any(Self::uses_input),
+            Self::Obj(es) => es.iter().any(|e| jq_uses_input(&e.key) || e.pat.uses_input()),
+        }
+    }
+    fn names(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Var(n) => out.push(n.clone()),
+            Self::Arr(ps) | Self::Alternatives(ps) => {
+                for p in ps { p.names(out); }
+            }
+            Self::Obj(entries) => {
+                for e in entries {
+                    out.extend(e.bind_key_var.iter().cloned());
+                    e.pat.names(out);
+                }
+            }
+        }
+    }
     fn as_simple_var(&self) -> Option<&str> {
         match self {
             BindPat::Var(s) => Some(s.as_str()),
@@ -7218,7 +7287,7 @@ impl BindPat {
     fn binds_var(&self, name: &str) -> bool {
         match self {
             BindPat::Var(s) => s == name,
-            BindPat::Arr(ps) => ps.iter().any(|p| p.binds_var(name)),
+            BindPat::Arr(ps) | BindPat::Alternatives(ps) => ps.iter().any(|p| p.binds_var(name)),
             BindPat::Obj(es) => es.iter().any(|e| {
                 e.bind_key_var.as_deref() == Some(name) || e.pat.binds_var(name)
             }),
@@ -7226,8 +7295,18 @@ impl BindPat {
     }
 }
 
+#[derive(Debug)]
+struct ValueFunction {
+    globals: Rc<Vec<(String, J)>>,
+    name: String,
+    params: Vec<String>,
+    body: F,
+    uses_input: bool,
+}
+
 #[derive(Debug, Clone)]
 enum F {
+    Invoke(Rc<ValueFunction>, Vec<F>),
     Identity,
     /// `..`: recursive descent
     Recurse,
@@ -7288,6 +7367,7 @@ enum Tok {
     Interp(Vec<StrPartTok>),
     Ident(String),
     Var(String),
+    Location(usize),
     Op(&'static str),
 }
 
@@ -7303,6 +7383,7 @@ impl std::fmt::Display for Tok {
             Tok::Interp(_) => f.write_str("\"...\\(...)...\""),
             Tok::Ident(s) => write!(f, "'{}'", s),
             Tok::Var(s) => write!(f, "'${}'", s),
+            Tok::Location(_) => f.write_str("$__loc__"),
             Tok::Op(o) => write!(f, "'{}'", o),
         }
     }
@@ -7324,7 +7405,7 @@ fn unsupported<T>(what: &str) -> Result<T, String> {
     Err(unsupported_err(what))
 }
 
-fn lex(src: &str) -> Result<Vec<Tok>, String> {
+fn lex(src: &str, first_line: usize) -> Result<Vec<Tok>, String> {
     let cs: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out = vec![];
@@ -7481,7 +7562,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                                 return Err("syntax error: unterminated string interpolation".into());
                             }
                             let inner: String = cs[expr_start..j].iter().collect();
-                            let inner_toks = lex(&inner)?;
+                            let line = first_line + cs[..expr_start].iter().filter(|&&ch| ch == '\n').count();
+                            let inner_toks = lex(&inner, line)?;
                             pv.push(StrPartTok::Expr(inner_toks));
                             j += 1; // move past ')'
                             continue;
@@ -7513,7 +7595,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             if j == i + 1 {
                 return Err("syntax error: `$` without a name".into());
             }
-            out.push(Tok::Var(cs[i + 1..j].iter().collect()));
+            let name: String = cs[i + 1..j].iter().collect();
+            if name == "__loc__" {
+                out.push(Tok::Location(first_line + cs[..i].iter().filter(|&&ch| ch == '\n').count()));
+            } else {
+                out.push(Tok::Var(name));
+            }
             i = j;
             continue;
         }
@@ -7545,7 +7632,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let rest: String = cs[i..(i + 3).min(cs.len())].iter().collect();
         match OPS.iter().find(|o| rest.starts_with(**o)) {
             Some(o) => {
-                if matches!(*o, "@" | "?//") {
+                if *o == "@" {
                     return Err(unsupported_tok(o));
                 }
                 out.push(Tok::Op(o));
@@ -7558,6 +7645,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 }
 
 struct P {
+    scope: Vec<String>,
+    functions: Vec<Rc<ValueFunction>>,
     t: Vec<Tok>,
     i: usize,
     /// how many terms (parentheses, arrays, objects ...) are open around the current one
@@ -7565,6 +7654,27 @@ struct P {
 }
 
 impl P {
+    fn variable(&self, name: String) -> Result<F, String> {
+        if matches!(name.as_str(), "ENV" | "ARGS") || self.scope.contains(&name) {
+            Ok(F::Var(name))
+        } else {
+            Err(format!("${name} is not defined"))
+        }
+    }
+
+    fn bound_body(&mut self, pat: &BindPat) -> Result<F, String> {
+        if self.depth >= MAX_FILTER_DEPTH {
+            return Err("syntax error: filter nested too deeply".into());
+        }
+        let mark = self.scope.len();
+        pat.names(&mut self.scope);
+        self.depth += 1;
+        let body = self.pipe()?;
+        self.depth -= 1;
+        self.scope.truncate(mark);
+        Ok(body)
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.t.get(self.i)
     }
@@ -7609,7 +7719,9 @@ impl P {
                     _ => return Err("syntax error: expected $label after `label`".into()),
                 };
                 self.expect("|")?;
-                let body = self.pipe()?;
+                // Labels occupy a separate namespace from value variables.
+                let lname = format!("*{lname}");
+                let body = self.bound_body(&BindPat::Var(lname.clone()))?;
                 let lbl = F::Label(lname, Box::new(body));
                 if parts.is_empty() {
                     return Ok(lbl);
@@ -7617,16 +7729,7 @@ impl P {
                 parts.push(lbl);
                 break;
             }
-            let l = self.comma()?;
-            if self.is_ident("as") {
-                self.i += 1;
-                let pat = self.bind_pat()?;
-                self.expect("|")?;
-                let body = self.pipe()?;
-                parts.push(F::Bind(Box::new((l, pat, body))));
-                break;
-            }
-            parts.push(l);
+            parts.push(self.comma()?);
             if self.is_op("|") {
                 self.i += 1;
                 continue;
@@ -7640,16 +7743,32 @@ impl P {
         Ok(f)
     }
     fn comma(&mut self) -> Result<F, String> {
-        let l = self.alt()?;
+        let l = self.binding()?;
         if !self.is_op(",") {
             return Ok(l);
         }
         let mut items = vec![l];
         while self.is_op(",") {
             self.i += 1;
-            items.push(self.alt()?);
+            items.push(self.binding()?);
         }
         Ok(F::Comma(items))
+    }
+    // The source includes assignments and //, but stops at a comma or pipe.
+    // The bound variable remains in scope throughout the entire right side.
+    fn binding(&mut self) -> Result<F, String> {
+        let source = self.alt()?;
+        if self.is_ident("as") {
+            self.i += 1;
+            let pat = self.patterns()?;
+            self.expect("|")?;
+            let body = self.bound_body(&pat)?;
+            Ok(F::Bind(Box::new((source, pat, body))))
+        } else if self.is_op("?//") {
+            unsupported("?//")
+        } else {
+            Ok(source)
+        }
     }
     fn alt(&mut self) -> Result<F, String> {
         // right-associative, read in a loop (a long `a // b // c ...` must not recurse)
@@ -7830,7 +7949,7 @@ impl P {
         self.depth -= 1;
         r
     }
-    fn parse_interp(&self, parts: Vec<StrPartTok>) -> Result<F, String> {
+    fn parse_interp(&self, parts: Vec<StrPartTok>, format: Option<&'static str>) -> Result<F, String> {
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             match p {
@@ -7839,12 +7958,18 @@ impl P {
                     if toks.is_empty() {
                         return Err("syntax error: empty string interpolation".into());
                     }
-                    let mut sub = P { t: toks, i: 0, depth: self.depth + 1 };
+                    let mut sub = P {
+                        t: toks, i: 0, depth: self.depth + 1,
+                        scope: self.scope.clone(), functions: self.functions.clone(),
+                    };
                     let f = sub.pipe()?;
                     if sub.peek().is_some() {
                         return Err(format!("syntax error: unexpected {}", sub.peek().unwrap()));
                     }
-                    out.push(StrPart::Expr(f));
+                    out.push(StrPart::Expr(match format {
+                        Some(fm) => F::Pipe(Box::new(f), Box::new(F::Format(fm))),
+                        None => f,
+                    }));
                 }
             }
         }
@@ -7861,7 +7986,7 @@ impl P {
                     F::Index(Box::new(F::Identity), Box::new(F::Lit(J::Str(s.into()))), false)
                 } else if let Some(Tok::Interp(parts)) = self.peek().cloned() {
                     self.i += 1;
-                    let ke = self.parse_interp(parts)?;
+                    let ke = self.parse_interp(parts, None)?;
                     F::Index(Box::new(F::Identity), Box::new(ke), false)
                 } else {
                     F::Identity
@@ -7870,9 +7995,6 @@ impl P {
             Tok::Recurse => F::Recurse,
             Tok::Field(name) => F::Index(Box::new(F::Identity), Box::new(F::Lit(J::Str(name.into()))), false),
             Tok::Format(name) => {
-                if matches!(self.peek(), Some(Tok::Str(_) | Tok::Interp(_))) {
-                    return unsupported(&format!("@{} string interpolation", name));
-                }
                 let fm = match name.as_str() {
                     "csv" => "csv",
                     "tsv" => "tsv",
@@ -7886,12 +8008,24 @@ impl P {
                     "base64d" => "base64d",
                     _ => return unsupported(&format!("@{}", name)),
                 };
-                F::Format(fm)
+                match self.peek() {
+                    Some(Tok::Str(_)) => self.term()?,
+                    Some(Tok::Interp(parts)) => {
+                        let parts = parts.clone();
+                        self.i += 1;
+                        self.parse_interp(parts, Some(fm))?
+                    }
+                    _ => F::Format(fm),
+                }
             }
             Tok::Num(v, raw) => F::Lit(J::Num(v, Some(canonical_literal(&raw).into()))),
             Tok::Str(s) => F::Lit(J::Str(s.into())),
-            Tok::Interp(parts) => self.parse_interp(parts)?,
-            Tok::Var(v) => F::Var(v),
+            Tok::Interp(parts) => self.parse_interp(parts, None)?,
+            Tok::Var(v) => self.variable(v)?,
+            Tok::Location(line) => F::Lit(J::Obj(Rc::new(JObj::from_vec(vec![
+                ("file".into(), J::Str("<top-level>".into())),
+                ("line".into(), J::num(line as f64)),
+            ])))),
             Tok::Op("(") => {
                 let e = self.pipe()?;
                 self.expect(")")?;
@@ -7922,14 +8056,14 @@ impl P {
                             }
                             Some(Tok::Interp(parts)) => {
                                 self.i += 1;
-                                (self.parse_interp(parts)?, false)
+                                (self.parse_interp(parts, None)?, false)
                             }
                             Some(Tok::Var(v)) => {
                                 self.i += 1;
                                 if self.is_op(":") {
                                     return unsupported("`$name: value` object keys");
                                 }
-                                items.push((F::Lit(J::Str(v.as_str().into())), F::Var(v)));
+                                items.push((F::Lit(J::Str(v.as_str().into())), self.variable(v)?));
                                 if self.is_op(",") {
                                     self.i += 1;
                                     continue;
@@ -7964,6 +8098,19 @@ impl P {
                 self.expect("}")?;
                 F::Object(items)
             }
+            Tok::Ident(name) if self.is_op("(") && self.functions.iter().any(|def| def.name == name) => {
+                self.expect("(")?;
+                let mut args = vec![self.pipe()?];
+                while self.is_op(";") {
+                    self.i += 1;
+                    args.push(self.pipe()?);
+                }
+                self.expect(")")?;
+                let def = self.functions.iter().rev()
+                    .find(|def| def.name == name && def.params.len() == args.len())
+                    .ok_or_else(|| format!("{name}/{} is not defined", args.len()))?;
+                F::Invoke(def.clone(), args)
+            }
             Tok::Ident(name) => match name.as_str() {
                 "true" => F::Lit(J::Bool(true)),
                 "false" => F::Lit(J::Bool(false)),
@@ -7994,23 +8141,28 @@ impl P {
                     acc
                 }
                 "reduce" => {
-                    let expr = self.comma()?;
+                    let expr = self.assign()?;
                     self.expect_ident("as")?;
-                    let pat = self.bind_pat()?;
+                    let pat = self.patterns()?;
                     self.expect("(")?;
                     let init = self.pipe()?;
                     self.expect(";")?;
+                    let mark = self.scope.len();
+                    pat.names(&mut self.scope);
                     let upd = self.pipe()?;
                     self.expect(")")?;
+                    self.scope.truncate(mark);
                     F::Reduce(Box::new((expr, pat, init, upd)))
                 }
                 "foreach" => {
-                    let expr = self.comma()?;
+                    let expr = self.assign()?;
                     self.expect_ident("as")?;
-                    let pat = self.bind_pat()?;
+                    let pat = self.patterns()?;
                     self.expect("(")?;
                     let init = self.pipe()?;
                     self.expect(";")?;
+                    let mark = self.scope.len();
+                    pat.names(&mut self.scope);
                     let upd = self.pipe()?;
                     let ext = if self.is_op(";") {
                         self.i += 1;
@@ -8019,6 +8171,7 @@ impl P {
                         None
                     };
                     self.expect(")")?;
+                    self.scope.truncate(mark);
                     F::Foreach(Box::new((expr, pat, init, upd, ext)))
                 }
                 "break" => {
@@ -8029,7 +8182,10 @@ impl P {
                         }
                         _ => return Err("syntax error: expected $label after `break`".into()),
                     };
-                    F::Break(lname)
+                    if !self.scope.contains(&format!("*{lname}")) {
+                        return Err(format!("$*label-{lname} is not defined"));
+                    }
+                    F::Break(format!("*{lname}"))
                 }
                 "try" => {
                     let body = self.alt()?;
@@ -8135,8 +8291,8 @@ impl P {
                         cargs.push(self.pipe()?);
                     }
                     self.expect(")")?;
-                    if !(3..=4).contains(&cargs.len()) {
-                        return Err("syntax error: `JOIN` expects 3 or 4 arguments".into());
+                    if !(2..=4).contains(&cargs.len()) {
+                        return Err("syntax error: `JOIN` expects 2, 3 or 4 arguments".into());
                     }
                     F::Call("JOIN", cargs)
                 }
@@ -8166,7 +8322,26 @@ impl P {
             Tok::Op(o) => return Err(format!("syntax error: unexpected `{}`", o)),
         })
     }
+    fn patterns(&mut self) -> Result<BindPat, String> {
+        let first = self.bind_pat()?;
+        if !self.is_op("?//") { return Ok(first); }
+        let mut pats = vec![first];
+        while self.is_op("?//") {
+            self.i += 1;
+            pats.push(self.bind_pat()?);
+        }
+        Ok(BindPat::Alternatives(pats))
+    }
     fn bind_pat(&mut self) -> Result<BindPat, String> {
+        if self.depth >= MAX_FILTER_DEPTH {
+            return Err("syntax error: filter nested too deeply".into());
+        }
+        self.depth += 1;
+        let result = self.bind_pat_inner();
+        self.depth -= 1;
+        result
+    }
+    fn bind_pat_inner(&mut self) -> Result<BindPat, String> {
         match self.peek().cloned() {
             Some(Tok::Var(vn)) => {
                 self.i += 1;
@@ -8200,13 +8375,13 @@ impl P {
                                     self.i += 1;
                                     let sub = self.bind_pat()?;
                                     entries.push(ObjBindEntry {
-                                        key: vn.clone(),
+                                        key: F::Lit(J::Str(vn.as_str().into())),
                                         bind_key_var: Some(vn),
                                         pat: sub,
                                     });
                                 } else {
                                     entries.push(ObjBindEntry {
-                                        key: vn.clone(),
+                                        key: F::Lit(J::Str(vn.as_str().into())),
                                         bind_key_var: None,
                                         pat: BindPat::Var(vn),
                                     });
@@ -8216,7 +8391,15 @@ impl P {
                                 self.i += 1;
                                 self.expect(":")?;
                                 let sub = self.bind_pat()?;
-                                entries.push(ObjBindEntry { key: k, bind_key_var: None, pat: sub });
+                                entries.push(ObjBindEntry { key: F::Lit(J::Str(k.into())), bind_key_var: None, pat: sub });
+                            }
+                            Some(Tok::Op("(")) => {
+                                self.i += 1;
+                                let key = self.pipe()?;
+                                self.expect(")")?;
+                                self.expect(":")?;
+                                let pat = self.bind_pat()?;
+                                entries.push(ObjBindEntry { key, bind_key_var: None, pat });
                             }
                             _ => return unsupported("destructuring `as` pattern"),
                         }
@@ -8275,15 +8458,50 @@ fn o_static(s: &str) -> &'static str {
     ALL.iter().find(|x| **x == s).copied().unwrap_or("?")
 }
 
+#[cfg(test)]
 fn compile(src: &str) -> Result<F, String> {
-    let toks = lex(src)?;
+    compile_with_vars(src, &[])
+}
+
+fn compile_with_vars(src: &str, vars: &[(String, J)]) -> Result<F, String> {
+    let toks = lex(src, 1)?;
     if toks.len() > MAX_FILTER_TOKENS {
         return Err(format!("syntax error: filter too long (more than {} tokens)", MAX_FILTER_TOKENS));
     }
     if toks.is_empty() {
-        return Ok(F::Identity);
+        return Err(r#"Top-level program not given (try ".")"#.into());
     }
-    let mut p = P { t: toks, i: 0, depth: 0 };
+    let mut p = P {
+        t: toks, i: 0, depth: 0,
+        scope: vars.iter().map(|(name, _)| name.clone()).collect(),
+        functions: Vec::new(),
+    };
+    // Only nonrecursive top-level definitions with value parameters are supported.
+    let mut globals = None;
+    while p.is_ident("def") {
+        p.i += 1;
+        let Some(Tok::Ident(name)) = p.peek().cloned() else { return unsupported("def") };
+        p.i += 1;
+        if !p.is_op("(") { return unsupported("def"); }
+        let mark = p.scope.len();
+        loop {
+            p.i += 1;
+            let Some(Tok::Var(param)) = p.peek().cloned() else { return unsupported("def") };
+            p.scope.push(param);
+            p.i += 1;
+            if !p.is_op(";") { break; }
+        }
+        p.expect(")")?;
+        p.expect(":")?;
+        let body = p.pipe()?;
+        p.expect(";")?;
+        let params = p.scope.split_off(mark);
+        let uses_input = jq_uses_input(&body);
+        p.functions.push(Rc::new(ValueFunction {
+            globals: globals.get_or_insert_with(|| Rc::new(vars.to_vec())).clone(),
+            name, params, body, uses_input,
+        }));
+    }
     let f = p.pipe()?;
     if p.i < p.t.len() {
         return Err(format!("syntax error: unexpected {}", p.t[p.i]));
@@ -8297,7 +8515,7 @@ struct Env {
     vars: Vec<(String, J)>,
     env_vars: Option<Rc<Vec<(String, String)>>>,
     stderr_fd: Option<std::sync::Arc<std::fs::File>>,
-    inputs: Option<Rc<std::cell::RefCell<std::collections::VecDeque<J>>>>,
+    inputs: Option<Rc<std::cell::RefCell<InputCursor>>>,
 }
 
 impl Env {
@@ -9214,63 +9432,110 @@ fn set_env_var(env: &mut Env, name: &str, val: J) {
     }
 }
 
-fn bind_pat_into(pat: &BindPat, val: &J, env: &mut Env) -> Result<(), JE> {
+// A computed key is a filter. Continue with the remaining entries and
+// the body for each result, without collecting the key stream first.
+fn bind_pattern(pat: &BindPat, val: &J, mut env: Env, out: &mut dyn FnMut(Env) -> R) -> R {
+    fn array(ps: &[BindPat], vals: &[J], mut env: Env, out: &mut dyn FnMut(Env) -> R) -> R {
+        for (i, pat) in ps.iter().enumerate() {
+            let elem = vals.get(i).unwrap_or(J_NULL);
+            if let BindPat::Var(name) = pat {
+                set_env_var(&mut env, name, elem.clone());
+            } else {
+                return bind_pattern(pat, elem, env, &mut |next| {
+                    array(&ps[i + 1..], vals.get(i + 1..).unwrap_or_default(), next, out)
+                });
+            }
+        }
+        out(env)
+    }
+    fn object(es: &[ObjBindEntry], val: &J, mut env: Env, out: &mut dyn FnMut(Env) -> R) -> R {
+        for (i, e) in es.iter().enumerate() {
+            let F::Lit(J::Str(key)) = &e.key else {
+                return eval(&e.key, val, &env, &mut |key| {
+                    let J::Str(key) = &key else { return Err("Object keys must be strings".to_string().into()) };
+                    let elem = val.get(key).unwrap_or(J_NULL);
+                    bind_pattern(&e.pat, elem, env.child(), &mut |next| object(&es[i + 1..], val, next, out))
+                });
+            };
+            let elem = val.get(key).unwrap_or(J_NULL);
+            if let Some(name) = &e.bind_key_var { set_env_var(&mut env, name, elem.clone()); }
+            if let BindPat::Var(name) = &e.pat {
+                set_env_var(&mut env, name, elem.clone());
+            } else {
+                return bind_pattern(&e.pat, elem, env, &mut |next| object(&es[i + 1..], val, next, out));
+            }
+        }
+        out(env)
+    }
     match pat {
         BindPat::Var(n) => {
-            set_env_var(env, n, val.clone());
-            Ok(())
+            set_env_var(&mut env, n, val.clone());
+            out(env)
+        }
+        BindPat::Alternatives(pats) => {
+            let mut names = Vec::new();
+            pat.names(&mut names);
+            for name in names { set_env_var(&mut env, &name, J::Null); }
+            for (i, alternative) in pats.iter().enumerate() {
+                let mut matched = false;
+                let result = bind_pattern(alternative, val, env.child(), &mut |next| {
+                    matched = true;
+                    out(next)
+                });
+                if matched || result.is_ok() || i + 1 == pats.len() { return result; }
+            }
+            unreachable!()
         }
         BindPat::Arr(ps) => match val {
-            J::Arr(a) => {
-                for (idx, sub) in ps.iter().enumerate() {
-                    let elem = a.get(idx).unwrap_or(J_NULL);
-                    bind_pat_into(sub, elem, env)?;
-                }
-                Ok(())
-            }
-            J::Null => {
-                for sub in ps {
-                    bind_pat_into(sub, &J::Null, env)?;
-                }
-                Ok(())
-            }
+            J::Arr(a) => array(ps, a, env, out),
+            J::Null => array(ps, &[], env, out),
             _ => Err(format!("Cannot index {} with number", val.kind()).into()),
         },
-        BindPat::Obj(entries) => match val {
-            J::Obj(_) => {
-                for e in entries {
-                    let elem = val.get(&e.key).unwrap_or(J_NULL);
-                    if let Some(kv) = &e.bind_key_var {
-                        set_env_var(env, kv, elem.clone());
-                    }
-                    bind_pat_into(&e.pat, elem, env)?;
-                }
-                Ok(())
-            }
-            J::Null => {
-                for e in entries {
-                    if let Some(kv) = &e.bind_key_var {
-                        set_env_var(env, kv, J::Null);
-                    }
-                    bind_pat_into(&e.pat, &J::Null, env)?;
-                }
-                Ok(())
-            }
+        BindPat::Obj(es) => match val {
+            J::Obj(_) | J::Null => object(es, val, env, out),
             _ => Err(format!("Cannot index {} with string", val.kind()).into()),
         },
     }
 }
 
+// A missing slice bound acts like null. Stream each start, then each end,
+// before evaluating the target, both for ordinary values and for paths.
+fn eval_slice_bounds(
+    start: Option<&F>, end: Option<&F>, v: &J, env: &Env,
+    out: &mut dyn FnMut(&J, &J) -> R,
+) -> R {
+    fn bound(f: Option<&F>, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
+        match f {
+            Some(f) => eval(f, v, env, out),
+            None => out(J::Null),
+        }
+    }
+    bound(start, v, env, &mut |sv| bound(end, v, env, &mut |ev| out(&sv, &ev)))
+}
+
 fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
     match f {
+        F::Invoke(def, args) => {
+            fn apply(def: &ValueFunction, args: &[F], v: &J, env: &Env, local: &mut Env, out: &mut dyn FnMut(J) -> R) -> R {
+                let Some((arg, rest)) = args.split_first() else {
+                    return eval(&def.body, v, local, out);
+                };
+                let param = &def.params[def.params.len() - args.len()];
+                eval(arg, v, env, &mut |value| {
+                    set_env_var(local, param, value);
+                    apply(def, rest, v, env, local, out)
+                })
+            }
+            let mut local = env.child();
+            local.vars = (*def.globals).clone();
+            apply(def, args, v, env, &mut local, out)
+        }
         F::Identity => out(v.clone()),
         F::Recurse => eval_recurse(v, 0, out),
         F::Bind(bx) => {
             let (expr, pat, body) = &**bx;
             eval(expr, v, env, &mut |bv| {
-                let mut child = env.child();
-                bind_pat_into(pat, &bv, &mut child)?;
-                eval(body, v, &child, out)
+                bind_pattern(pat, &bv, env.child(), &mut |child| eval(body, v, &child, out))
             })
         }
         F::Reduce(bx) => {
@@ -9292,18 +9557,21 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     }
                 });
                 eval(expr, v, env, &mut |item| {
+                    let mut update = |child: &Env| {
+                        let mut next_acc: Option<J> = None;
+                        eval(upd, &acc, child, &mut |u| {
+                            next_acc = Some(u);
+                            Ok(())
+                        })?;
+                        acc = next_acc.unwrap_or(J::Null);
+                        Ok(())
+                    };
                     if let Some(slot_idx) = simple_slot {
                         child.vars[slot_idx].1 = item;
+                        update(&child)
                     } else {
-                        bind_pat_into(pat, &item, &mut child)?;
+                        bind_pattern(pat, &item, env.child(), &mut |next| update(&next))
                     }
-                    let mut next_acc: Option<J> = None;
-                    eval(upd, &acc, &child, &mut |u| {
-                        next_acc = Some(u);
-                        Ok(())
-                    })?;
-                    acc = next_acc.unwrap_or(J::Null);
-                    Ok(())
                 })?;
                 out(acc)
             })
@@ -9322,21 +9590,25 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     }
                 });
                 eval(expr, v, env, &mut |bv| {
+                    let mut update = |child: &Env| {
+                        // No callback from an empty update leaves null for the next iteration.
+                        let prev = std::mem::replace(&mut acc, J::Null);
+                        eval(upd, &prev, child, &mut |nv| {
+                            acc = nv;
+                            if let Some(ex) = ext {
+                                eval(ex, &acc, child, out)?;
+                            } else {
+                                out(acc.clone())?;
+                            }
+                            Ok(())
+                        })
+                    };
                     if let Some(slot_idx) = simple_slot {
                         child.vars[slot_idx].1 = bv;
+                        update(&child)
                     } else {
-                        bind_pat_into(pat, &bv, &mut child)?;
+                        bind_pattern(pat, &bv, env.child(), &mut |next| update(&next))
                     }
-                    let prev = acc.clone();
-                    eval(upd, &prev, &child, &mut |nv| {
-                        acc = nv;
-                        if let Some(ex) = ext {
-                            eval(ex, &acc, &child, out)?;
-                        } else {
-                            out(acc.clone())?;
-                        }
-                        Ok(())
-                    })
                 })
             })
         }
@@ -9386,15 +9658,13 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                             buf.truncate(mark);
                             return r;
                         }
-                        let vals = collect(e, v, env)?;
                         let mark = buf.len();
-                        for val in &vals {
+                        eval(e, v, env, &mut |val| {
+                            push_j_tostring(buf, &val);
+                            let result = emit_interp(parts, idx + 1, v, env, buf, out);
                             buf.truncate(mark);
-                            push_j_tostring(buf, val);
-                            emit_interp(parts, idx + 1, v, env, buf, out)?;
-                        }
-                        buf.truncate(mark);
-                        Ok(())
+                            result
+                        })
                     }
                 }
             }
@@ -9406,46 +9676,20 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             None if n == "ENV" => out(env.env_obj()),
             None => Err(format!("${} is not defined", n).into()),
         },
-        F::Index(t, k, opt) => {
-            if let F::Lit(kv) = &**k {
-                return eval(t, v, env, &mut |tv| match index(&tv, kv) {
+        F::Index(t, k, opt) => eval(k, v, env, &mut |kv| {
+            eval(t, v, env, &mut |tv| match index(&tv, &kv) {
+                Ok(val) => out(val),
+                Err(_) if *opt => Ok(()),
+                Err(e) => Err(e.into()),
+            })
+        }),
+        F::Slice(t, sf, ef, opt) => {
+            eval_slice_bounds(sf.as_deref(), ef.as_deref(), v, env, &mut |sv, ev| {
+                eval(t, v, env, &mut |tv| match slice_one(&tv, sv, ev) {
                     Ok(val) => out(val),
                     Err(_) if *opt => Ok(()),
                     Err(e) => Err(e.into()),
-                });
-            }
-            let ks = collect(k, v, env)?;
-            eval(t, v, env, &mut |tv| {
-                for kv in &ks {
-                    match index(&tv, kv) {
-                        Ok(val) => out(val)?,
-                        Err(_) if *opt => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(())
-            })
-        }
-        F::Slice(t, sf, ef, opt) => {
-            let starts = match sf {
-                Some(f) => collect(f, v, env)?,
-                None => vec![J::Null],
-            };
-            let ends = match ef {
-                Some(f) => collect(f, v, env)?,
-                None => vec![J::Null],
-            };
-            eval(t, v, env, &mut |tv| {
-                for sv in &starts {
-                    for ev in &ends {
-                        match slice_one(&tv, sv, ev) {
-                            Ok(val) => out(val)?,
-                            Err(_) if *opt => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                }
-                Ok(())
+                })
             })
         }
         F::If(cond, th, el) => eval(cond, v, env, &mut |cv| {
@@ -9581,16 +9825,10 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             }
             Ok(())
         }
-        F::Bin(o, a, b) => {
-            let rs = collect(b, v, env)?;
-            let ls = collect(a, v, env)?;
-            for r in &rs {
-                for l in &ls {
-                    out(eval_binary(o, l, r)?)?;
-                }
-            }
-            Ok(())
-        }
+        // jq evaluates the left filter once per right-hand result.
+        F::Bin(o, a, b) => eval(b, v, env, &mut |r| {
+            eval(a, v, env, &mut |l| out(eval_binary(o, &l, &r)?))
+        }),
         F::And(a, b) => eval(a, v, env, &mut |l| {
             if !l.truthy() {
                 return out(J::Bool(false));
@@ -9604,21 +9842,15 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             eval(b, v, env, &mut |r| out(J::Bool(r.truthy())))
         }),
         F::Alt(a, b) => {
-            let mut good = vec![];
+            let mut yielded_truthy = false;
             eval(a, v, env, &mut |x| {
                 if x.truthy() {
-                    good.push(x);
-                }
-                Ok(())
-            })?;
-            if good.is_empty() {
-                eval(b, v, env, out)
-            } else {
-                for x in good {
+                    yielded_truthy = true;
                     out(x)?;
                 }
                 Ok(())
-            }
+            })?;
+            if yielded_truthy { Ok(()) } else { eval(b, v, env, out) }
         }
         F::Neg(e) => eval(e, v, env, &mut |x| match &x {
             J::Num(n, lit) => {
@@ -10781,6 +11013,17 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 }
                 out(J::Obj(Rc::new(map)))
             }
+            "JOIN" if args.len() == 2 => eval(&args[0], v, env, &mut |idx| {
+                // JOIN/2 collects the pairs, while JOIN/3 and JOIN/4 stream them.
+                let mut pairs = Vec::new();
+                eval(&F::Iterate(Box::new(F::Identity), false), v, env, &mut |item| {
+                    eval(&args[1], &item, env, &mut |key| {
+                        pairs.push(J::Arr(Rc::new(vec![item.clone(), index(&idx, &key)?])));
+                        Ok(())
+                    })
+                })?;
+                out(J::Arr(Rc::new(pairs)))
+            }),
             "JOIN" => {
                 let idxs = collect(&args[0], v, env)?;
                 let idx_obj = idxs.into_iter().last().unwrap_or(J::Null);
@@ -10839,7 +11082,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 out(v.clone())
             }
             "input" => {
-                let next = env.inputs.as_ref().and_then(|q| q.borrow_mut().pop_front());
+                let next = match &env.inputs { Some(q) => q.borrow_mut().next_value()?, None => None };
                 match next {
                     Some(jv) => out(jv),
                     None => Err("break".to_string().into()),
@@ -10848,7 +11091,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
             "inputs" => {
                 if let Some(q) = &env.inputs {
                     loop {
-                        let next = q.borrow_mut().pop_front();
+                        let next = q.borrow_mut().next_value()?;
                         match next {
                             Some(jv) => out(jv)?,
                             None => break,
@@ -10872,7 +11115,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     "has/1", "hypot/2", "implode/0", "in/1", "IN/1", "IN/2", "INDEX/1", "INDEX/2",
                     "index/1", "indices/1", "infinite/0", "input/0", "inputs/0", "inside/1", "isempty/1",
                     "isfinite/0", "isinfinite/0", "isnan/0", "isnormal/0", "iterables/0",
-                    "JOIN/3", "JOIN/4", "join/1", "keys/0", "keys_unsorted/0", "last/0", "last/1", "leaf_paths/0",
+                    "JOIN/2", "JOIN/3", "JOIN/4", "join/1", "keys/0", "keys_unsorted/0", "last/0", "last/1", "leaf_paths/0",
                     "length/0", "limit/2", "log/0", "log10/0", "log2/0", "ltrim/0", "ltrimstr/1",
                     "map/1", "map_values/1", "match/1", "match/2", "max/0", "max_by/1", "min/0", "min_by/1", "mktime/0",
                     "nan/0", "normals/0", "not/0", "now/0", "nth/1", "nth/2", "nulls/0", "numbers/0", "objects/0",
@@ -10962,10 +11205,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 J::Arr(a) => out(J::num(jq_tm_to_epoch(a)?)),
                 _ => Err("mktime requires parsed datetime inputs".to_string().into()),
             },
-            "todate" | "todateiso8601" => match v {
-                J::Num(n, _) if n.is_finite() => out(J::Str(jq_format_iso8601(*n).into())),
-                _ => Err(format!("{} requires a numeric input", name).into()),
-            },
+            "todate" | "todateiso8601" => out(jq_format_date(v, "%Y-%m-%dT%H:%M:%SZ")?),
             "fromdate" | "fromdateiso8601" => match v {
                 J::Str(s) => out(J::num(jq_parse_iso8601(s)?)),
                 _ => Err(format!("{} requires a string input", name).into()),
@@ -10974,12 +11214,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                 let J::Str(fmt) = &fv else {
                     return Err("strftime/1 requires a string format".to_string().into());
                 };
-                let tm = match v {
-                    J::Num(n, _) if n.is_finite() => jq_epoch_to_tm_arr(*n),
-                    J::Arr(a) => jq_jarr_to_tm(a)?,
-                    _ => return Err("strftime/1 requires parsed datetime inputs".to_string().into()),
-                };
-                out(J::Str(jq_strftime(&fmt, &tm).into()))
+                out(jq_format_date(v, fmt)?)
             }),
             "strptime" => eval(&args[0], v, env, &mut |fv| {
                 let J::Str(fmt) = &fv else {
@@ -11013,6 +11248,7 @@ fn eval_inner(f: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
                     other => {
                         let mut buf = String::new();
                         dump(&mut buf, other, None, 0, false);
+                        buf.push('\n');
                         buf
                     }
                 };
@@ -11503,6 +11739,7 @@ fn jq_fromstream(stream: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R
 
 fn jq_uses_input(f: &F) -> bool {
     match f {
+        F::Invoke(def, args) => def.uses_input || args.iter().any(jq_uses_input),
         F::Call("input" | "inputs", a) if a.is_empty() => true,
         F::Call(_, args) => args.iter().any(jq_uses_input),
         F::Pipe(a, b) | F::Bin(_, a, b) | F::And(a, b) | F::Or(a, b) | F::Alt(a, b) | F::Update(_, a, b) => {
@@ -11515,10 +11752,11 @@ fn jq_uses_input(f: &F) -> bool {
         F::Iterate(a, _) | F::Try(a) | F::Neg(a) | F::Label(_, a) => jq_uses_input(a),
         F::TryCatch(a, b) => jq_uses_input(a) || b.as_deref().is_some_and(jq_uses_input),
         F::If(c, t, e) => jq_uses_input(c) || jq_uses_input(t) || jq_uses_input(e),
-        F::Bind(bx) => jq_uses_input(&bx.0) || jq_uses_input(&bx.2),
-        F::Reduce(bx) => jq_uses_input(&bx.0) || jq_uses_input(&bx.2) || jq_uses_input(&bx.3),
+        F::Bind(bx) => jq_uses_input(&bx.0) || bx.1.uses_input() || jq_uses_input(&bx.2),
+        F::Reduce(bx) => jq_uses_input(&bx.0) || bx.1.uses_input() || jq_uses_input(&bx.2) || jq_uses_input(&bx.3),
         F::Foreach(bx) => {
             jq_uses_input(&bx.0)
+                || bx.1.uses_input()
                 || jq_uses_input(&bx.2)
                 || jq_uses_input(&bx.3)
                 || bx.4.as_ref().is_some_and(jq_uses_input)
@@ -11653,9 +11891,13 @@ fn jq_tm_to_epoch(a: &[J]) -> Result<f64, JE> {
     Ok(i64::try_from(total).map_err(|_| "mktime date out of range".to_string())? as f64)
 }
 
-fn jq_format_iso8601(secs: f64) -> String {
-    let tm = jq_epoch_to_tm_arr(secs);
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm[0], tm[1] + 1, tm[2], tm[3], tm[4], tm[5])
+fn jq_format_date(v: &J, fmt: &str) -> Result<J, JE> {
+    let tm = match v {
+        J::Num(n, _) if n.is_finite() => jq_epoch_to_tm_arr(*n),
+        J::Arr(a) => jq_jarr_to_tm(a)?,
+        _ => return Err("strftime/1 requires parsed datetime inputs".to_string().into()),
+    };
+    Ok(J::Str(jq_strftime(fmt, &tm).into()))
 }
 
 fn jq_parse_iso8601(s: &str) -> Result<f64, JE> {
@@ -11673,20 +11915,7 @@ fn jq_parse_iso8601(s: &str) -> Result<f64, JE> {
     ) else {
         return Err(format!("date \"{}\" does not match format \"%Y-%m-%dT%H:%M:%SZ\"", s).into());
     };
-    let mut rest = &b[19..];
-    let mut frac = 0.0f64;
-    if rest.first() == Some(&b'.') {
-        rest = &rest[1..];
-        let mut k = 0usize;
-        while k < rest.len() && rest[k].is_ascii_digit() { k += 1; }
-        if k == 0 {
-            return Err(format!("date \"{}\" does not match format \"%Y-%m-%dT%H:%M:%SZ\"", s).into());
-        }
-        if let Ok(fs) = std::str::from_utf8(&rest[..k]) {
-            frac = format!("0.{}", fs).parse::<f64>().unwrap_or(0.0);
-        }
-        rest = &rest[k..];
-    }
+    let rest = &b[19..];
     if rest != b"Z" && rest != b"z" {
         return Err(format!("date \"{}\" does not match format \"%Y-%m-%dT%H:%M:%SZ\"", s).into());
     }
@@ -11694,7 +11923,7 @@ fn jq_parse_iso8601(s: &str) -> Result<f64, JE> {
         return Err(format!("date \"{}\" out of range", s).into());
     }
     let days = jq_days_from_civil(y, m as u32, d as u32);
-    Ok((days * 86400 + h * 3600 + mi * 60 + se) as f64 + frac)
+    Ok((days * 86400 + h * 3600 + mi * 60 + se) as f64)
 }
 
 const WDAY_S: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -11715,6 +11944,30 @@ fn jq_strftime(fmt: &str, tm: &[i64; 8]) -> String {
             match bs[i] {
                 b'%' => out.push('%'),
                 b'Y' => out.push_str(&format!("{:04}", tm[0])),
+                b'y' => out.push_str(&format!("{:02}", tm[0].rem_euclid(100))),
+                b'C' => out.push_str(&format!("{:02}", tm[0].div_euclid(100))),
+                b'G' | b'g' | b'V' => {
+                    // The Thursday of an ISO week determines its year and week number.
+                    let days = jq_days_from_civil(tm[0], (tm[1] + 1).clamp(1, 12) as u32, tm[2].clamp(1, 31) as u32);
+                    let thursday = days + 3 - (days + 3).rem_euclid(7);
+                    let year = jq_civil_from_days(thursday).0;
+                    match bs[i] {
+                        b'G' => out.push_str(&format!("{year:04}")),
+                        b'g' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                        _ => out.push_str(&format!("{:02}", 1 + (thursday - jq_days_from_civil(year, 1, 1)) / 7)),
+                    }
+                }
+                b'U' | b'W' => {
+                    let first = i64::from(bs[i] == b'W');
+                    let weekday = (tm[6] - first).rem_euclid(7);
+                    out.push_str(&format!("{:02}", (tm[7] + 7 - weekday).div_euclid(7)));
+                }
+                b'D' => out.push_str(&format!("{:02}/{:02}/{:02}", tm[1] + 1, tm[2], tm[0].rem_euclid(100))),
+                b'R' => out.push_str(&format!("{:02}:{:02}", tm[3], tm[4])),
+                // Match the Windows jq 1.7.1 locale used by this applet.
+                b'r' => out.push_str(&format!("{}:{:02}:{:02}", tm[3], tm[4], tm[5])),
+                b'k' => out.push_str(&format!("{:2}", tm[3])),
+                b'l' => out.push_str(&format!("{:2}", (tm[3] - 1).rem_euclid(12) + 1)),
                 b'm' => out.push_str(&format!("{:02}", tm[1] + 1)),
                 b'd' => out.push_str(&format!("{:02}", tm[2])),
                 b'e' => out.push_str(&format!("{:2}", tm[2])),
@@ -11981,7 +12234,7 @@ fn apply_str_update(cur: &J, op: StrUpdateOp<'_>) -> Result<J, String> {
 }
 
 // Only patterns requiring assertions, backreferences or longest-match selection
-// enter this interpreter. Ordinary patterns use regex's native iterators.
+// enter this interpreter. Ordinary patterns use regex's native search.
 mod backtrack {
     use super::JE;
     use std::rc::Rc;
@@ -12393,23 +12646,47 @@ mod backtrack {
         ) -> super::R {
             let mut budget = Budget { steps: 2_000_000, pending: 0 };
             let empty = Rc::new(vec![None; self.names.len()]);
-            let mut start = 0;
+            let mut from = 0;
+            // With "l", Oniguruma selects the longest match anywhere in the
+            // remaining input. Ties keep the earliest start. A later search
+            // cannot beat the previous maximum, so stop once it is reached.
+            let mut max_len = text.len();
             loop {
-                if let Some((end, mut groups)) = self.run(text, &self.body, start, None, empty.clone(), nonempty, &mut budget)? {
-                    Rc::make_mut(&mut groups)[0] = Some((start, end));
-                    emit(&groups)?;
-                    if !global { break; }
-                    if end > start {
-                        start = end;
-                        continue;
+                let mut best = None;
+                let mut best_len = 0;
+                let mut start = from;
+                loop {
+                    if let Some((end, groups)) = self.run(
+                        text, &self.body, start, None, empty.clone(), nonempty, &mut budget,
+                    )? {
+                        if best.is_none() || end - start > best_len {
+                            best = Some((start, end, groups));
+                            best_len = end - start;
+                        }
+                        if !self.longest || best_len == max_len { break; }
                     }
+                    let Some(ch) = text[start..].chars().next() else { break };
+                    start += ch.len_utf8();
+                    if best.is_some() && text.len() - start <= best_len { break; }
                 }
-                let Some(ch) = text[start..].chars().next() else { break };
-                start += ch.len_utf8();
+                let Some((start, end, mut groups)) = best else { break };
+                Rc::make_mut(&mut groups)[0] = Some((start, end));
+                emit(&groups)?;
+                if !global { break; }
+                let Some(next) = super::next_regex_start(text, start, end) else { break };
+                from = next;
+                max_len = best_len;
             }
             Ok(())
         }
     }
+}
+
+// A nonempty match can be followed by an empty one at its end. Only
+// advance past a character after an empty match, stopping at end of input.
+fn next_regex_start(text: &str, start: usize, end: usize) -> Option<usize> {
+    if start != end { return Some(end); }
+    text[end..].chars().next().map(|ch| end + ch.len_utf8())
 }
 
 enum JqRegex {
@@ -12469,17 +12746,23 @@ impl JqRegex {
         mut emit: impl FnMut(JqCaptures<'_, 's>) -> R,
     ) -> R {
         match self {
-            Self::Fast(rx) if !captures => {
-                for m in rx.find_iter(text).filter(|m| !skip_empty || !m.is_empty()) {
-                    emit(JqCaptures::Single(m))?;
-                    if !global { break; }
-                }
-                Ok(())
-            }
             Self::Fast(rx) => {
-                for c in rx.captures_iter(text).filter(|c| !skip_empty || !c.get(0).unwrap().is_empty()) {
-                    emit(JqCaptures::Fast(c))?;
-                    if !global { break; }
+                let mut from = 0;
+                loop {
+                    let caps = if captures {
+                        let Some(c) = rx.captures_at(text, from) else { break };
+                        JqCaptures::Fast(c)
+                    } else {
+                        let Some(m) = rx.find_at(text, from) else { break };
+                        JqCaptures::Single(m)
+                    };
+                    let m = caps.get(0).unwrap();
+                    if !skip_empty || !m.as_str().is_empty() {
+                        emit(caps)?;
+                        if !global { break; }
+                    }
+                    let Some(next) = next_regex_start(text, m.start(), m.end()) else { break };
+                    from = next;
                 }
                 Ok(())
             }
@@ -12563,6 +12846,11 @@ fn jq_match_obj(s: &str, rx: &JqRegex, caps: &JqCaptures<'_, '_>) -> J {
     for gi in 1..rx.captures_len() {
         let mut co = JObj::with_capacity(4);
         match caps.get(gi) {
+            Some(m) if m.as_str().is_empty() => {
+                co.insert(Rc::from("offset"), J::num(jq_byte_to_char_offset(s, m.start()) as f64));
+                co.insert(Rc::from("string"), J::Str("".into()));
+                co.insert(Rc::from("length"), J::num(0.0));
+            }
             Some(m) => {
                 let off = jq_byte_to_char_offset(s, m.start());
                 let clen = if s.is_ascii() { m.end() - m.start() } else { m.as_str().chars().count() };
@@ -12572,8 +12860,8 @@ fn jq_match_obj(s: &str, rx: &JqRegex, caps: &JqCaptures<'_, '_>) -> J {
             }
             None => {
                 co.insert(Rc::from("offset"), J::num(-1.0));
-                co.insert(Rc::from("length"), J::num(0.0));
                 co.insert(Rc::from("string"), J::Null);
+                co.insert(Rc::from("length"), J::num(0.0));
             }
         }
         let nm = names.get(gi).copied().flatten().map_or(J::Null, |n| J::Str(n.into()));
@@ -12952,6 +13240,166 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: PathBuf, env_override: Opti
     run_core(&args, io, cwd, env_override, None, None)
 }
 
+// The driver and the input/inputs filters consume the same cursor. Never
+// hold its RefMut while evaluating a filter (it may ask for the next value).
+#[derive(Default)]
+struct InputCursor {
+    queued: std::collections::VecDeque<(J, usize)>,
+    end: usize,
+    live: Option<LiveInput>,
+}
+
+impl InputCursor {
+    fn next_value(&mut self) -> Result<Option<J>, JE> {
+        if let Some(stream) = &mut self.live {
+            return stream.next_value();
+        }
+        Ok(self.queued.pop_front().map(|(v, end)| {
+            self.end = end;
+            v
+        }))
+    }
+}
+
+struct LiveInput {
+    files: std::collections::VecDeque<(String, crate::shell::Fd, bool)>,
+    raw: bool,
+    data: Vec<u8>,
+    pos: usize,
+    line: usize,
+    column: usize,
+    first: bool,
+}
+
+impl LiveInput {
+    fn new(raw: bool) -> Self {
+        Self {
+            files: Default::default(), raw, data: Vec::new(), pos: 0,
+            line: 1, column: 0, first: true,
+        }
+    }
+
+    fn location(&self) -> String {
+        let name = self.files.front().map_or("<stdin>", |f| &f.0);
+        let line = self.line - usize::from(self.column == 0 || !self.data[self.pos..].contains(&b'\n'));
+        format!("{name}:{line}")
+    }
+
+    fn read_more(&mut self) -> Result<bool, JE> {
+        self.data.drain(..self.pos);
+        self.pos = 0;
+        let mut buf = [0; 8192];
+        while let Some((name, file, _)) = self.files.front() {
+            match (&**file).read(&mut buf) {
+                Ok(0) if self.files.len() > 1 => {
+                    self.files.pop_front();
+                    self.line = 1;
+                    self.column = 0;
+                }
+                Ok(n) => {
+                    self.data.extend_from_slice(&buf[..n]);
+                    return Ok(n != 0);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(JE {
+                    msg: format!("jq: {name}: {}\n", crate::shell::io_err_text(&e)),
+                    pass: JQ_HALT_PASS, val: Some(J::num(2.0)),
+                }),
+            }
+        }
+        Ok(false)
+    }
+
+    fn advance(&mut self, len: usize) {
+        let bytes = &self.data[self.pos..self.pos + len];
+        if let Some(last) = memchr::memrchr(b'\n', bytes) {
+            self.line += memchr::memchr_iter(b'\n', bytes).count();
+            self.column = len - last - 1;
+        } else {
+            self.column += len;
+        }
+        self.pos += len;
+    }
+
+    // Frame just one value, even when a read ends in the middle of a UTF-8
+    // sequence, escape, number or nested container. Leave JSON validation to
+    // Parser, and never wait for a following newline after a string or object.
+    fn next_value(&mut self) -> Result<Option<J>, JE> {
+        let mut scan = 0;
+        let mut closes = Vec::new();
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut scalar = false;
+        let mut eof = false;
+        loop {
+            let bytes = &self.data[self.pos..];
+            if self.raw {
+                let nl = memchr::memchr(b'\n', &bytes[scan..]).map(|n| scan + n);
+                if nl.is_some() || eof {
+                    if bytes.is_empty() { return Ok(None); }
+                    let end = nl.unwrap_or(bytes.len());
+                    let strip = self.files.front().is_some_and(|f| f.2);
+                    let line = &bytes[..raw_line_end(bytes, 0, end, strip)];
+                    let value = J::Str(String::from_utf8_lossy(line).into());
+                    self.advance(end + usize::from(nl.is_some()));
+                    return Ok(Some(value));
+                }
+                scan = bytes.len();
+            } else if self.first && !eof && bytes.len() < 3 && b"\xef\xbb\xbf".starts_with(bytes) {
+                // A BOM can itself span reads.
+            } else {
+                if self.first {
+                    self.first = false;
+                    if bytes.starts_with(b"\xef\xbb\xbf") { self.pos += 3; continue; }
+                }
+                if scan == 0 {
+                    let ws = bytes.iter().take_while(|&&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
+                    if ws != 0 { self.advance(ws); continue; }
+                    if bytes.is_empty() && eof { return Ok(None); }
+                }
+                let mut ready = eof;
+                while scan < bytes.len() {
+                    let b = bytes[scan];
+                    if scalar && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}' | b':' | b'"' | b'[' | b'{') {
+                        ready = true;
+                        break;
+                    }
+                    scan += 1;
+                    if quoted {
+                        if escaped { escaped = false; }
+                        else if b == b'\\' { escaped = true; }
+                        else if b == b'"' { quoted = false; }
+                    } else {
+                        match b {
+                            b'"' => quoted = true,
+                            b'{' => closes.push(b'}'),
+                            b'[' => closes.push(b']'),
+                            b']' | b'}' if closes.pop() != Some(b) => { ready = true; break; }
+                            b']' | b'}' | b',' | b':' => {}
+                            _ if scan == 1 => scalar = true,
+                            _ => {}
+                        }
+                    }
+                    if closes.len() > MAX_PARSE_DEPTH || (closes.is_empty() && !quoted && !scalar) {
+                        ready = true;
+                        break;
+                    }
+                }
+                if ready {
+                    let mut p = Parser::new(&bytes[..(scan + usize::from(scalar && scan < bytes.len()))]);
+                    let value = p.value(0).map_err(|e| JE {
+                        msg: p.diagnostic(e, self.line, self.column),
+                        pass: JQ_HALT_PASS, val: Some(J::num(5.0)),
+                    })?;
+                    self.advance(p.i);
+                    return Ok(Some(value));
+                }
+            }
+            eof = !self.read_more()?;
+        }
+    }
+}
+
 fn fd_data(io: &Io, fd: usize) -> Result<Vec<u8>, i32> {
     let mut data = Vec::new();
     if let Some(mut h) = io.get_fd(fd).map(AsRef::as_ref) {
@@ -12980,6 +13428,10 @@ fn raw_line_end(bytes: &[u8], start: usize, end: usize, strip_cr: bool) -> usize
     }
 }
 
+fn jq_option(arg: &str) -> bool {
+    matches!(arg.as_bytes(), [b'-', b'-' | b'a'..=b'z' | b'A'..=b'Z', ..])
+}
+
 /// Zero-pipe / zero-thread in-memory `jq` for stdin-only `$(echo/printf ... | jq ...)` pipelines.
 /// Returns `None` if files, `--rawfile`, `--slurpfile`, or `ENV` appear (caller falls back to `run`).
 pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
@@ -12990,7 +13442,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: PathBuf) -> Optio
     while i < args.len() {
         let a = args[i].as_str();
         i += 1;
-        if opts_done || !a.starts_with('-') || a == "-" {
+        if opts_done || !jq_option(a) {
             if !filter_seen {
                 if a.contains("ENV") {
                     return None;
@@ -13014,15 +13466,57 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: PathBuf) -> Optio
             _ => {}
         }
     }
-    if !filter_seen {
-        return None;
-    }
     let mut out_bytes = Vec::new();
     let st = run_core(args, io, cwd, None, Some(input), Some(&mut out_bytes));
     Some((out_bytes, st))
 }
 
+// Deep filters can exceed the pipeline worker stack before the logical
+// evaluation depth guard trips. Keep parsing, evaluation and Rc/AST teardown
+// together on the larger stack, including filters read from files.
 fn run_core(
+    args: &[String], io: &Io, cwd: PathBuf, env_override: Option<Vec<(String, String)>>,
+    mem_in: Option<&[u8]>, mem_out: Option<&mut Vec<u8>>,
+) -> i32 {
+    let large = args.iter().any(|s| s.len() >= 128 || s == "--from-file"
+        || (s.starts_with('-') && !s.starts_with("--") && s.contains('f')));
+    let execute = move || run_program(args, io, cwd, env_override, mem_in, mem_out);
+    if !large { return execute(); }
+    // Pipe buffering and broken-pipe status are thread-local. Flush both
+    // sides of the handoff and propagate write failures to the calling stage.
+    crate::shell::flush_out();
+    let ctl = crate::jobs::current();
+    #[cfg(windows)]
+    let tmp = crate::path::temp_override();
+    let execute = move || {
+        crate::jobs::set_current(ctl);
+        #[cfg(windows)]
+        let _tmp = crate::path::bind_temp(tmp);
+        let status = execute();
+        crate::shell::flush_out();
+        (status, crate::shell::PIPE_BROKEN.with(|b| b.get()))
+    };
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn_scoped(scope, execute) {
+            Ok(worker) => {
+                let (status, broken) = worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                if broken { crate::shell::PIPE_BROKEN.with(|b| b.set(true)); }
+                status
+            }
+            Err(e) => {
+                io.errf(format_args!("jq: cannot start evaluator: {}\n", e));
+                5
+            }
+        }
+    })
+}
+
+// Decode shell argv only. Filter files and JSON input already contain real bytes.
+fn jq_arg(s: &str) -> String {
+    String::from_utf8_lossy(&crate::shell::decode_raw_bytes(s)).into_owned()
+}
+
+fn run_program(
     args: &[String],
     io: &Io,
     cwd: PathBuf,
@@ -13030,7 +13524,6 @@ fn run_core(
     mem_in: Option<&[u8]>,
     mut mem_out: Option<&mut Vec<u8>>,
 ) -> i32 {
-    let errw = |s: &str| io.write(2, s.as_bytes());
     let mut o = Opts {
         raw: false,
         raw0: false,
@@ -13045,6 +13538,9 @@ fn run_core(
         ascii_output: false,
         unbuffered: false,
     };
+    // Keep the historical clustered -ra spelling for raw top-level strings.
+    // Separate flags and -ar use jq 1.7's quoted ASCII output.
+    let mut clustered_raw_ascii = false;
     let mut vars: Vec<(String, J)> = vec![];
     let mut named_args = JObj::default();
     let mut plain_args = rustc_hash::FxHashSet::default();
@@ -13070,9 +13566,9 @@ fn run_core(
     while i < args.len() {
         let a = &args[i];
         i += 1;
-        if opts_done || !a.starts_with('-') || a == "-" {
+        if opts_done || !jq_option(a) {
             if filter.is_none() {
-                filter = Some(a.clone());
+                filter = Some(jq_arg(a));
             } else {
                 files.push(a.clone());
             }
@@ -13083,7 +13579,7 @@ fn run_core(
             "--args" | "--jsonargs" => {
                 let is_json = a == "--jsonargs";
                 while i < args.len() {
-                    let arg = &args[i];
+                    let arg = &jq_arg(&args[i]);
                     i += 1;
                     if !opts_done && arg == "--" {
                         opts_done = true;
@@ -13092,7 +13588,7 @@ fn run_core(
                     if filter.is_none() {
                         filter = Some(arg.clone());
                     } else if is_json {
-                        let mut p = Parser::new(arg.as_bytes());
+                        let mut p = Parser::new(arg.strip_prefix('\u{feff}').unwrap_or(arg).as_bytes());
                         match p.value(0).and_then(|v| {
                             p.ws();
                             if p.i < p.s.len() { Err("trailing data".into()) } else { Ok(v) }
@@ -13118,7 +13614,6 @@ fn run_core(
             "--join-output" => {
                 o.raw = true;
                 o.join = true;
-                o.raw0 = false;
             }
             "--compact-output" => o.compact = true,
             "--exit-status" => o.exit_status = true,
@@ -13126,7 +13621,10 @@ fn run_core(
             "--slurp" => o.slurp = true,
             "--raw-input" => o.raw_input = true,
             "--sort-keys" => o.sort_keys = true,
-            "--ascii-output" => o.ascii_output = true,
+            "--ascii-output" => {
+                o.ascii_output = true;
+                clustered_raw_ascii = false;
+            }
             "--monochrome-output" => {}
             "--unbuffered" => o.unbuffered = true,
             "--from-file" => {
@@ -13158,8 +13656,12 @@ fn run_core(
                 };
                 filter = Some(String::from_utf8_lossy(&data).into_owned());
             }
-            "--tab" => o.indent = Some(INDENT_TAB),
+            "--tab" => {
+                o.compact = false;
+                o.indent = Some(INDENT_TAB);
+            }
             "--indent" => {
+                o.compact = false;
                 if i >= args.len() {
                     io.err("jq: --indent takes one parameter\n");
                     return 2;
@@ -13227,13 +13729,13 @@ fn run_core(
                     io.errf(format_args!("jq: {} takes two parameters (e.g. {} varname value)\n", a, a));
                     return 2;
                 }
-                let name = args[i].clone();
-                let val = &args[i + 1];
+                let name = jq_arg(&args[i]);
+                let val = &jq_arg(&args[i + 1]);
                 i += 2;
                 let j = if a == "--arg" {
                     J::Str(val.as_str().into())
                 } else {
-                    let mut p = Parser::new(val.as_bytes());
+                    let mut p = Parser::new(val.strip_prefix('\u{feff}').unwrap_or(val).as_bytes());
                     match p.value(0).and_then(|v| {
                         p.ws();
                         if p.i < p.s.len() {
@@ -13258,7 +13760,6 @@ fn run_core(
                         'j' => {
                             o.raw = true;
                             o.join = true;
-                            o.raw0 = false;
                         }
                         'c' => o.compact = true,
                         'e' => o.exit_status = true,
@@ -13266,7 +13767,10 @@ fn run_core(
                         's' => o.slurp = true,
                         'R' => o.raw_input = true,
                         'S' => o.sort_keys = true,
-                        'a' => o.ascii_output = true,
+                        'a' => {
+                            o.ascii_output = true;
+                            clustered_raw_ascii = s[..1 + byte_idx].ends_with('r');
+                        }
                         'M' => {}
                         'f' => {
                             let rest = &s[1 + byte_idx + 1..];
@@ -13317,11 +13821,14 @@ fn run_core(
             }
         }
     }
-    let Some(filter) = filter else {
-        errw("Usage:\tjq [OPTIONS] FILTER [FILES...]\n");
-        return 2;
-    };
-    let prog = match compile(&filter) {
+    let filter = filter.unwrap_or_else(|| ".".into());
+    if !vars.iter().any(|(k, _)| k == "ARGS") {
+        let mut aobj = JObj::with_capacity(2);
+        aobj.insert(Rc::from("positional"), J::Arr(Rc::new(pos_args)));
+        aobj.insert(Rc::from("named"), J::Obj(Rc::new(named_args)));
+        vars.push(("ARGS".into(), J::Obj(Rc::new(aobj))));
+    }
+    let prog = match compile_with_vars(&filter, &vars) {
         Ok(p) => p,
         Err(e) => {
             if e.starts_with("unsupported") {
@@ -13332,17 +13839,14 @@ fn run_core(
             return 3;
         }
     };
-    if !vars.iter().any(|(k, _)| k == "ARGS") {
-        let mut aobj = JObj::with_capacity(2);
-        aobj.insert(Rc::from("positional"), J::Arr(Rc::new(pos_args)));
-        aobj.insert(Rc::from("named"), J::Obj(Rc::new(named_args)));
-        vars.push(("ARGS".into(), J::Obj(Rc::new(aobj))));
-    }
+    let uses_input = jq_uses_input(&prog) && (!o.slurp || o.null_input);
+    let live = o.unbuffered && mem_in.is_none() && !o.slurp && (!o.null_input || uses_input);
+    let cursor = (uses_input || live).then(|| Rc::new(std::cell::RefCell::new(InputCursor::default())));
     let env = Env {
         vars,
         env_vars: env_override.map(Rc::new),
         stderr_fd: io.fds[2].clone(),
-        inputs: None,
+        inputs: cursor.clone(),
     };
     let mut out = if let Some(mi) = mem_in {
         String::with_capacity(mi.len().clamp(64, 64 * 1024))
@@ -14131,7 +14635,7 @@ fn run_core(
         } else {
             None
         };
-    let fast_prog: FastProg<'_> = if o.raw0 || o.ascii_output {
+    let fast_prog: FastProg<'_> = if o.raw0 || o.ascii_output || o.unbuffered || uses_input {
         FastProg::None
     } else if matches!(prog, F::Identity) {
         FastProg::Identity
@@ -15292,16 +15796,16 @@ fn run_core(
         None
     };
     let indent = if o.compact { None } else { o.indent };
+    let raw_strings = o.raw && (!o.ascii_output || (clustered_raw_ascii && !o.join && !o.raw0));
     let emit_val = |r: &J, out: &mut String| -> Result<(), JE> {
-        if o.raw0 {
-            if let J::Str(s) = r {
-                if s.as_bytes().contains(&0) {
-                    return Err(JE::from(
-                        "Cannot dump a string containing NUL with --raw-output0 option".to_string(),
-                    ));
+        match r {
+            J::Str(s) if raw_strings => {
+                if o.raw0 && s.as_bytes().contains(&0) {
+                    return Err("Cannot dump a string containing NUL with --raw-output0 option".to_string().into());
                 }
                 out.push_str(s);
-            } else {
+            }
+            _ => {
                 let mark = out.len();
                 dump(out, r, indent, 0, o.sort_keys);
                 if o.ascii_output && !out[mark..].is_ascii() {
@@ -15309,22 +15813,11 @@ fn run_core(
                     append_json_ascii(out, &raw_json);
                 }
             }
+        }
+        if o.raw0 {
             out.push('\0');
-        } else {
-            match (r, o.raw) {
-                (J::Str(s), true) => out.push_str(s),
-                _ => {
-                    let mark = out.len();
-                    dump(out, r, indent, 0, o.sort_keys);
-                    if o.ascii_output && !out[mark..].is_ascii() {
-                        let raw_json = out.split_off(mark);
-                        append_json_ascii(out, &raw_json);
-                    }
-                }
-            }
-            if !o.join {
-                out.push('\n');
-            }
+        } else if !o.join {
+            out.push('\n');
         }
         Ok(())
     };
@@ -16050,7 +16543,6 @@ fn run_core(
         }
     };
     let mut parse_failed = false;
-    let uses_input = jq_uses_input(&prog) && !o.slurp;
     if files.is_empty() {
         files.push("-".into());
     }
@@ -16058,9 +16550,34 @@ fn run_core(
     // A single in-memory pipe stays borrowed. Repeated '-' reads the same fd to EOF.
     let mut input = std::borrow::Cow::Borrowed(&[][..]);
     let mut mem_stdin = mem_in;
-    let mut name = "<stdin>";
+    let mut sources = Vec::new();
     let mut strip_cr = false;
-    if uses_input || !o.null_input {
+    if live {
+        let mut stream = LiveInput::new(o.raw_input);
+        for f in &files {
+            let fd = input_fd(f);
+            let file = if let Some(fd) = fd {
+                let Some(file) = io.get_fd(fd) else {
+                    io.errf(format_args!("jq: /dev/fd/{fd}: Bad file descriptor\n"));
+                    open_err = true;
+                    continue;
+                };
+                file.clone()
+            } else {
+                match std::fs::File::open(crate::path::resolve(&cwd, f)) {
+                    Ok(file) => std::sync::Arc::new(file),
+                    Err(e) => {
+                        io.errf(format_args!("jq: error: Could not open file {}: {}\n", f, crate::shell::io_err_text(&e)));
+                        open_err = true;
+                        continue;
+                    }
+                }
+            };
+            let name = if f == "-" { "<stdin>".into() } else { f.clone() };
+            stream.files.push_back((name, file, cfg!(windows) && fd.is_none()));
+        }
+        cursor.as_ref().unwrap().borrow_mut().live = Some(stream);
+    } else if uses_input || !o.null_input {
         for f in &files {
             let fd = input_fd(f);
             let mut chunk = if let Some(fd) = fd {
@@ -16082,7 +16599,8 @@ fn run_core(
                     }
                 }
             };
-            name = if f == "-" { "<stdin>" } else { f.as_str() };
+            let name = if f == "-" { "<stdin>" } else { f.as_str() };
+            sources.push((input.len(), name));
             if cfg!(windows) && fd.is_none() && o.raw_input && !o.slurp {
                 if files.len() == 1 {
                     strip_cr = true;
@@ -16112,15 +16630,37 @@ fn run_core(
         }
     }
     let data: &[u8] = &input;
-    if uses_input {
+    // Locations are rarely needed. Count each line at most once even if
+    // every record fails, without scanning successful input a second time.
+    let progress = std::cell::Cell::new((0, 0));
+    let location = |end: usize| {
+        let end = end.min(data.len());
+        let file = sources.partition_point(|&(start, _)| start < end).saturating_sub(1);
+        let (start, name) = sources.get(file).copied().unwrap_or((0, "<stdin>"));
+        let limit = sources.get(file + 1).map_or(data.len(), |&(st, _)| st);
+        let (mut pos, mut lines) = progress.get();
+        if pos < start || pos > end { (pos, lines) = (start, 0); }
+        lines += memchr::memchr_iter(b'\n', &data[pos..end]).count();
+        progress.set((end, lines));
+        // jq counts completed input lines, including the newline terminating
+        // this record's line, but excluding an unterminated final line.
+        if memchr::memchr(b'\n', &data[end..limit]).is_some() { lines += 1; }
+        format!("{name}:{lines}")
+    };
+    let slurp_loc = || location(data.len());
+    if let Some(cursor) = &cursor {
         let mut q = std::collections::VecDeque::new();
-        if o.raw_input {
+        if o.raw_input && o.slurp {
+            q.push_back((J::Str(String::from_utf8_lossy(data).into()), data.len()));
+        } else if o.raw_input {
+            let mut offset = 0;
             for record in String::from_utf8_lossy(data).split_inclusive('\n') {
                 let end = record.len() - usize::from(record.ends_with('\n'));
                 let line = &record[..raw_line_end(record.as_bytes(), 0, end, strip_cr)];
-                q.push_back(J::Str(line.into()));
+                q.push_back((J::Str(line.into()), offset + end));
+                offset += record.len();
             }
-        } else {
+        } else if !live {
             let mut p = Parser::new(data);
             if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 p.i = 3;
@@ -16131,55 +16671,49 @@ fn run_core(
                     break;
                 }
                 match p.value(0) {
-                    Ok(v) => q.push_back(v),
+                    Ok(v) => q.push_back((v, p.i)),
                     Err(e) => {
                         errw_flush(io, is_mem_out, &mut out);
-                        let line = p.line();
-                        let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                        errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                        io.err(&p.diagnostic(e, 1, 0));
                         parse_failed = true;
                         break;
                     }
                 }
             }
         }
+        if o.slurp && !o.raw_input {
+            let values = q.drain(..).map(|(v, _)| v).collect();
+            q.push_back((J::Arr(Rc::new(values)), data.len()));
+        }
+        cursor.borrow_mut().queued = q;
+        let current_location = || {
+            let input = cursor.borrow();
+            match &input.live {
+                Some(stream) => stream.location(),
+                None if input.end == 0 && !o.slurp => "<unknown>".into(),
+                None => location(input.end),
+            }
+        };
         if !parse_failed {
-            let mut first_val = if o.null_input { Some(J::Null) } else { q.pop_front() };
-            let mut env_inp = env.child();
-            env_inp.inputs = Some(Rc::new(std::cell::RefCell::new(q)));
-            while let Some(fv) = first_val {
-                let r = eval(&prog, &fv, &env_inp, &mut |r| {
-                    emit_val(&r, &mut out)?;
-                    last = Some(r.truthy());
-                    if !is_mem_out && (o.unbuffered || out.len() > 64 * 1024) {
-                        if !io.write(1, out.as_bytes()) {
-                            return Err(JE { msg: String::new(), pass: u32::MAX, val: None });
-                        }
-                        out.clear();
-                        if o.unbuffered {
-                            crate::shell::flush_out();
-                        }
-                    }
-                    Ok(())
-                });
-                match finish_eval(r) {
-                    Ok(()) => last_err = false,
-                    Err(e) if e.pass == u32::MAX => broken = true,
-                    Err(e) if e.pass == JQ_HALT_PASS => {
-                        if !e.msg.is_empty() {
+            loop {
+                let v = if o.null_input {
+                    J::Null
+                } else {
+                    match cursor.borrow_mut().next_value() {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(e) => {
                             errw_flush(io, is_mem_out, &mut out);
-                            io.write(2, e.msg.as_bytes());
+                            io.err(&e.msg);
+                            return match e.val { Some(J::Num(n, _)) => n as i32, _ => 5 };
                         }
-                        halt_code = Some(match e.val { Some(J::Num(n, _)) => n as i32, _ => 0 });
                     }
-                    Err(e) => {
-                        errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <stdin>): {}\n", e.msg));
-                        last_err = true;
-                    }
+                };
+                if !run_one(v, &current_location, &mut out, RunMode::Normal).0 {
+                    broken = true;
+                    break;
                 }
-                if o.null_input || broken || halt_code.is_some() { break; }
-                first_val = env_inp.inputs.as_ref().unwrap().borrow_mut().pop_front();
+                if o.null_input { break; }
             }
         }
     } else if o.null_input {
@@ -16302,7 +16836,6 @@ fn run_core(
         let mut sf_scratch = String::new();
         let mut sf_runtime_err: Option<String> = None;
         'files: {
-            let loc_fn = || format!("{}:{}", name, memchr::memchr_iter(b'\n', data).count());
             if o.raw_input {
                 let text = String::from_utf8_lossy(data);
                 if o.slurp {
@@ -16323,6 +16856,7 @@ fn run_core(
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
                         let line_end = raw_line_end(bytes, pos, end, strip_cr);
+                        let loc_fn = || location(end);
                         let lb = &bytes[pos..line_end];
                         let n_parts: usize;
                         if plan.needs_all {
@@ -16535,6 +17069,7 @@ fn run_core(
                     while pos < bytes.len() {
                         let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |r| pos + r);
                         let line_end = raw_line_end(bytes, pos, end, strip_cr);
+                        let loc_fn = || location(end);
                         let v = J::Str(s[pos..line_end].into());
                         if !run_one(v, &loc_fn, &mut out, RunMode::Normal).0 {
                             broken = true;
@@ -16571,9 +17106,7 @@ fn run_core(
                     SlurpFast::Count => {
                         if let Err(e) = p.skip_value(0) {
                             errw_flush(io, is_mem_out, &mut out);
-                            let line = p.line();
-                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                            io.err(&p.diagnostic(e, 1, 0));
                             parse_failed = true;
                             break 'files;
                         }
@@ -16584,9 +17117,7 @@ fn run_core(
                         let rec_start = p.i;
                         if let Err(e) = p.skip_value(0) {
                             errw_flush(io, is_mem_out, &mut out);
-                            let line = p.line();
-                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                            io.err(&p.diagnostic(e, 1, 0));
                             parse_failed = true;
                             break 'files;
                         }
@@ -16620,9 +17151,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -16637,9 +17166,7 @@ fn run_core(
                                     Ok(m) => m,
                                     Err(e) => {
                                         errw_flush(io, is_mem_out, &mut out);
-                                        let line = p.line();
-                                        let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                        errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                        io.err(&p.diagnostic(e, 1, 0));
                                         parse_failed = true;
                                         break 'files;
                                     }
@@ -16707,9 +17234,7 @@ fn run_core(
                                         }
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            let line = p.line();
-                                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -16767,9 +17292,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -16813,9 +17336,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -16873,9 +17394,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -16958,9 +17477,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -17028,9 +17545,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -17071,9 +17586,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -17092,9 +17605,7 @@ fn run_core(
                                 Ok(None) => {}
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    let line = p.line();
-                                    let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                    errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17116,9 +17627,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -17136,14 +17645,14 @@ fn run_core(
                                     } else {
                                         put_str(&mut out, &sf_scratch);
                                     }
-                                    if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                    if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                         broken = true;
                                         break 'files;
                                     }
                                     continue;
                                 }
                                 Ok(Some(r)) => {
-                                    if !run_one(r, &loc_fn, &mut out, RunMode::Extracted).0 {
+                                    if !run_one(r, &|| location(p.i), &mut out, RunMode::Extracted).0 {
                                         broken = true;
                                         break 'files;
                                     }
@@ -17151,7 +17660,7 @@ fn run_core(
                                 }
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17165,30 +17674,30 @@ fn run_core(
                                     } else {
                                         put_str(&mut out, &sf_scratch);
                                     }
-                                    if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                    if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                         broken = true;
                                         break 'files;
                                     }
                                     continue;
                                 }
                                 Ok(NestedOut::Val(r)) => {
-                                    if !run_one(r, &loc_fn, &mut out, RunMode::Extracted).0 {
+                                    if !run_one(r, &|| location(p.i), &mut out, RunMode::Extracted).0 {
                                         broken = true;
                                         break 'files;
                                     }
                                     continue;
                                 }
                                 Ok(NestedOut::Suppress) => {
-                                    let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                    let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                     continue;
                                 }
                                 Ok(NestedOut::RuntimeErr(msg)) => {
-                                    let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                    let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                     continue;
                                 }
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17198,8 +17707,8 @@ fn run_core(
                             match p.extract_to_entries_interp_raw(te_parts, o.raw, o.join, &mut sf_scratch, &mut out) {
                                 Ok(Some(last_t)) => {
                                     let ok = match last_t {
-                                        Some(t) => run_one(J::Bool(t), &loc_fn, &mut out, RunMode::RawMulti).0,
-                                        None => run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped).0,
+                                        Some(t) => run_one(J::Bool(t), &|| location(p.i), &mut out, RunMode::RawMulti).0,
+                                        None => run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped).0,
                                     };
                                     if !ok {
                                         broken = true;
@@ -17210,7 +17719,7 @@ fn run_core(
                                 Ok(None) => {}
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17226,8 +17735,8 @@ fn run_core(
                             ) {
                                 Ok(Some(last_t)) => {
                                     let ok = match last_t {
-                                        Some(t) => run_one(J::Bool(t), &loc_fn, &mut out, RunMode::RawMulti).0,
-                                        None => run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped).0,
+                                        Some(t) => run_one(J::Bool(t), &|| location(p.i), &mut out, RunMode::RawMulti).0,
+                                        None => run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped).0,
                                     };
                                     if !ok {
                                         broken = true;
@@ -17238,7 +17747,7 @@ fn run_core(
                                 Ok(None) => {}
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17247,7 +17756,7 @@ fn run_core(
                         if let FastProg::FieldJoin(ks, _opt, sep) = fast_prog {
                             match p.extract_field_join_raw(ks.as_bytes(), sep, o.raw, &mut sf_scratch, &mut out) {
                                 Ok(PatchOutcome::Done) => {
-                                    if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                    if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                         broken = true;
                                         break 'files;
                                     }
@@ -17256,7 +17765,7 @@ fn run_core(
                                 Ok(PatchOutcome::Fallback) | Ok(PatchOutcome::Skipped) | Ok(PatchOutcome::RuntimeErr(_)) => {}
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17266,7 +17775,7 @@ fn run_core(
                             match p.extract_field_len_raw(ks.as_bytes()) {
                                 Ok(Some(len)) => {
                                     let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", len));
-                                    if !run_one(J::Bool(true), &loc_fn, &mut out, RunMode::RawEmitted).0 {
+                                    if !run_one(J::Bool(true), &|| location(p.i), &mut out, RunMode::RawEmitted).0 {
                                         broken = true;
                                         break 'files;
                                     }
@@ -17275,9 +17784,7 @@ fn run_core(
                                 Ok(None) => {}
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    let line = p.line();
-                                    let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                    errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17340,7 +17847,7 @@ fn run_core(
                                             newline(&mut out, indent, 0);
                                             out.push(']');
                                         }
-                                        if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                        if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                             broken = true;
                                             break 'files;
                                         }
@@ -17354,7 +17861,7 @@ fn run_core(
                                 }
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17366,24 +17873,24 @@ fn run_core(
                                 if let Some(plan) = &field_plan {
                                     match p.extract_row_fmt_raw(plan, rfields.len(), is_csv, pr, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::Skipped) => {
-                                            let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                            let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                            let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                            let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17397,24 +17904,24 @@ fn run_core(
                                     if pred_opt.is_none() || pr.is_some() {
                                         match p.extract_str_interp_raw(iparts, plan, pr, &mut out) {
                                             Ok(PatchOutcome::Done) => {
-                                                if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                                if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                     broken = true;
                                                     break 'files;
                                                 }
                                                 continue;
                                             }
                                             Ok(PatchOutcome::Skipped) => {
-                                                let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                                let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                                 continue;
                                             }
                                             Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                                let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                                let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                                 continue;
                                             }
                                             Ok(PatchOutcome::Fallback) => {}
                                             Err(e) => {
                                                 errw_flush(io, is_mem_out, &mut out);
-                                                io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                                io.err(&p.diagnostic(e, 1, 0));
                                                 parse_failed = true;
                                                 break 'files;
                                             }
@@ -17428,20 +17935,20 @@ fn run_core(
                                 FastProg::ToEntries => {
                                     match p.extract_to_entries_compact(&mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                            let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                            let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) | Ok(PatchOutcome::Skipped) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17453,24 +17960,24 @@ fn run_core(
                                         if pred_opt.is_none() || pr.is_some() {
                                             match p.extract_obj_proj_raw(fields, plan, pr, &mut out) {
                                                 Ok(PatchOutcome::Done) => {
-                                                    if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                                    if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                         broken = true;
                                                         break 'files;
                                                     }
                                                     continue;
                                                 }
                                                 Ok(PatchOutcome::Skipped) => {
-                                                    let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                                    let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                                     continue;
                                                 }
                                                 Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                                    let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                                    let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                                     continue;
                                                 }
                                                 Ok(PatchOutcome::Fallback) => {}
                                                 Err(e) => {
                                                     errw_flush(io, is_mem_out, &mut out);
-                                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                                    io.err(&p.diagnostic(e, 1, 0));
                                                     parse_failed = true;
                                                     break 'files;
                                                 }
@@ -17481,20 +17988,20 @@ fn run_core(
                                 FastProg::MapValuesNum(op, k, lhs_is_lit) => {
                                     match p.patch_map_values_num_raw(op, *k, *lhs_is_lit, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                            let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                            let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) | Ok(PatchOutcome::Skipped) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17509,24 +18016,24 @@ fn run_core(
                                 if pred_opt.is_none() || pr.is_some() {
                                     match p.extract_arr_proj_compact(keys, len_only, ops, lits, pr, &mut key_spans, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::Skipped) => {
-                                            let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                            let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                            let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                            let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17539,14 +18046,14 @@ fn run_core(
                                 let compact_target = if indent.is_none() { Some(&mut out) } else { None };
                                 match p.extract_top_keys_compact(sorted, false, compact_target, &mut key_spans) {
                                     Ok(None) => {
-                                        if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                        if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                             broken = true;
                                             break 'files;
                                         }
                                         continue;
                                     }
                                     Ok(Some(r)) => {
-                                        if !run_one(r, &loc_fn, &mut out, RunMode::Extracted).0 {
+                                        if !run_one(r, &|| location(p.i), &mut out, RunMode::Extracted).0 {
                                             broken = true;
                                             break 'files;
                                         }
@@ -17554,7 +18061,7 @@ fn run_core(
                                     }
                                     Err(e) => {
                                         errw_flush(io, is_mem_out, &mut out);
-                                        io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                        io.err(&p.diagnostic(e, 1, 0));
                                         parse_failed = true;
                                         break 'files;
                                     }
@@ -17563,7 +18070,7 @@ fn run_core(
                             FastProg::TopLen => {
                                 match p.extract_top_keys_compact(false, true, None, &mut key_spans) {
                                     Ok(Some(r)) => {
-                                        if !run_one(r, &loc_fn, &mut out, RunMode::Extracted).0 {
+                                        if !run_one(r, &|| location(p.i), &mut out, RunMode::Extracted).0 {
                                             broken = true;
                                             break 'files;
                                         }
@@ -17572,7 +18079,7 @@ fn run_core(
                                     Ok(None) => unreachable!(),
                                     Err(e) => {
                                         errw_flush(io, is_mem_out, &mut out);
-                                        io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                        io.err(&p.diagnostic(e, 1, 0));
                                         parse_failed = true;
                                         break 'files;
                                     }
@@ -17585,22 +18092,20 @@ fn run_core(
                                 if let Some(ref pr) = fast_eq_pred {
                                     match p.extract_select_only_compact(pr, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::Skipped) => {
-                                            let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                            let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) | Ok(PatchOutcome::RuntimeErr(_)) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            let line = p.line();
-                                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17612,26 +18117,24 @@ fn run_core(
                                 if pred_opt.is_none() || pr.is_some() {
                                     match p.patch_top_object(&patch_touched, patch_touched_mask, steps, pr, &mut patch_slots, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::Skipped) => {
-                                            let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                            let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(msg)) => {
-                                            let _ = run_one(J::Str(msg.into()), &loc_fn, &mut out, RunMode::PatchErr);
+                                            let _ = run_one(J::Str(msg.into()), &|| location(p.i), &mut out, RunMode::PatchErr);
                                             continue;
                                         }
                                         Ok(PatchOutcome::Fallback) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            let line = p.line();
-                                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17642,22 +18145,20 @@ fn run_core(
                                 if pred_opt.is_none() || pr.is_some() {
                                     match p.patch_top_object_del(&patch_touched, patch_touched_mask, pr, &mut patch_slots, &mut out) {
                                         Ok(PatchOutcome::Done) => {
-                                            if !run_one(J::Null, &loc_fn, &mut out, RunMode::Patched).0 {
+                                            if !run_one(J::Null, &|| location(p.i), &mut out, RunMode::Patched).0 {
                                                 broken = true;
                                                 break 'files;
                                             }
                                             continue;
                                         }
                                         Ok(PatchOutcome::Skipped) => {
-                                            let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                            let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                             continue;
                                         }
                                         Ok(PatchOutcome::RuntimeErr(_)) | Ok(PatchOutcome::Fallback) => {}
                                         Err(e) => {
                                             errw_flush(io, is_mem_out, &mut out);
-                                            let line = p.line();
-                                            let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                            errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                            io.err(&p.diagnostic(e, 1, 0));
                                             parse_failed = true;
                                             break 'files;
                                         }
@@ -17672,14 +18173,14 @@ fn run_core(
                                         let out_mark = out.len();
                                         match p.extract_select_field_raw(ks.as_bytes(), eq_pred, o.raw, &mut out) {
                                             Ok(Some(Some(truthy))) => {
-                                                if !run_one(J::Bool(truthy), &loc_fn, &mut out, RunMode::RawEmitted).0 {
+                                                if !run_one(J::Bool(truthy), &|| location(p.i), &mut out, RunMode::RawEmitted).0 {
                                                     broken = true;
                                                     break 'files;
                                                 }
                                                 continue;
                                             }
                                             Ok(Some(None)) => {
-                                                let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                                let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                                 continue;
                                             }
                                             Ok(None) => {
@@ -17688,7 +18189,7 @@ fn run_core(
                                             Err(e) => {
                                                 out.truncate(out_mark);
                                                 errw_flush(io, is_mem_out, &mut out);
-                                                io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                                io.err(&p.diagnostic(e, 1, 0));
                                                 parse_failed = true;
                                                 break 'files;
                                             }
@@ -17697,7 +18198,7 @@ fn run_core(
                                 }
                                 match p.extract_top_fields_eq(wanted, eq_pred) {
                                     Ok(ExtractEqRes::Matched(rc)) => {
-                                        let (ok, rec) = run_one(J::Obj(rc), &loc_fn, &mut out, RunMode::PreFiltered);
+                                        let (ok, rec) = run_one(J::Obj(rc), &|| location(p.i), &mut out, RunMode::PreFiltered);
                                         if let Some(jo) = rec {
                                             p.recycle_obj(jo);
                                         }
@@ -17708,7 +18209,7 @@ fn run_core(
                                         continue;
                                     }
                                     Ok(ExtractEqRes::Fallback(rc)) => {
-                                        let (ok, rec) = run_one(J::Obj(rc), &loc_fn, &mut out, RunMode::Normal);
+                                        let (ok, rec) = run_one(J::Obj(rc), &|| location(p.i), &mut out, RunMode::Normal);
                                         if let Some(jo) = rec {
                                             p.recycle_obj(jo);
                                         }
@@ -17719,12 +18220,12 @@ fn run_core(
                                         continue;
                                     }
                                     Ok(ExtractEqRes::Skipped) => {
-                                        let _ = run_one(J::Null, &loc_fn, &mut out, RunMode::Skipped);
+                                        let _ = run_one(J::Null, &|| location(p.i), &mut out, RunMode::Skipped);
                                         continue;
                                     }
                                     Err(e) => {
                                         errw_flush(io, is_mem_out, &mut out);
-                                        io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                        io.err(&p.diagnostic(e, 1, 0));
                                         parse_failed = true;
                                         break 'files;
                                     }
@@ -17732,7 +18233,7 @@ fn run_core(
                             }
                             match p.extract_top_fields(wanted) {
                                 Ok(rc) => {
-                                    let (ok, rec) = run_one(J::Obj(rc), &loc_fn, &mut out, RunMode::Normal);
+                                    let (ok, rec) = run_one(J::Obj(rc), &|| location(p.i), &mut out, RunMode::Normal);
                                     if let Some(jo) = rec {
                                         p.recycle_obj(jo);
                                     }
@@ -17744,7 +18245,7 @@ fn run_core(
                                 }
                                 Err(e) => {
                                     errw_flush(io, is_mem_out, &mut out);
-                                    io.errf(format_args!("jq: parse error: {} at line {}\n", e, p.line()));
+                                    io.err(&p.diagnostic(e, 1, 0));
                                     parse_failed = true;
                                     break 'files;
                                 }
@@ -17758,9 +18259,7 @@ fn run_core(
                             }
                             Err(e) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                let line = p.line();
-                                let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                                errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                                io.err(&p.diagnostic(e, 1, 0));
                                 parse_failed = true;
                                 break 'files;
                             }
@@ -17772,7 +18271,7 @@ fn run_core(
                         if o.slurp {
                             all.push(v);
                         } else {
-                            let (ok, rec) = run_one(v, &loc_fn, &mut out, RunMode::Normal);
+                            let (ok, rec) = run_one(v, &|| location(p.i), &mut out, RunMode::Normal);
                             if let Some(jo) = rec {
                                 p.recycle_obj(jo);
                             }
@@ -17784,9 +18283,7 @@ fn run_core(
                     }
                     Err(e) => {
                         errw_flush(io, is_mem_out, &mut out);
-                        let line = p.line();
-                        let col = p.i - p.s[..p.i.min(p.s.len())].iter().rposition(|&b| b == b'\n').map_or(0, |x| x + 1);
-                        errw(&format!("jq: parse error: {} at line {}, column {}\n", e, line, col));
+                        io.err(&p.diagnostic(e, 1, 0));
                         parse_failed = true;
                         break 'files;
                     }
@@ -17798,7 +18295,7 @@ fn run_core(
                 SlurpFast::MapFieldAdd { .. } => {
                     if let Some(msg) = sf_runtime_err.or(sf_add_err) {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let res = sf_sum;
@@ -17816,7 +18313,7 @@ fn run_core(
                 SlurpFast::MapFieldUnique { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let mut uniq: Vec<J> =
@@ -17843,7 +18340,7 @@ fn run_core(
                 SlurpFast::MapFieldUniqueLen { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let count = sf_gb_str.len() + sf_ub_num.len() + sf_gb_other.len();
@@ -17859,7 +18356,7 @@ fn run_core(
                 SlurpFast::UniqueByField { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let mut ordered_ridxs: Vec<usize> = Vec::with_capacity(sf_ub_spans.len());
@@ -17935,7 +18432,7 @@ fn run_core(
                 SlurpFast::SortByFieldSlice { reverse_out, .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         sf_topk.sort_by(|a, b| cmp_key_vecs(a.0.as_slice(), b.0.as_slice()).then_with(|| a.1.cmp(&b.1)));
@@ -17962,7 +18459,7 @@ fn run_core(
                     let body = *body;
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else if aggs.is_empty() {
                         let mut groups: Vec<(J, usize)> = Vec::with_capacity(sf_gb_str.len() + sf_gb_other.len());
@@ -17981,7 +18478,7 @@ fn run_core(
                         }
                         if let Some(msg) = body_err {
                             errw_flush(io, is_mem_out, &mut out);
-                            io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                            io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                             last_err = true;
                         } else {
                             let res = J::Arr(Rc::new(mapped));
@@ -18013,7 +18510,7 @@ fn run_core(
                         }
                         if let Some(msg) = body_err {
                             errw_flush(io, is_mem_out, &mut out);
-                            io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                            io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                             last_err = true;
                         } else {
                             let res = J::Arr(Rc::new(mapped));
@@ -18029,7 +18526,7 @@ fn run_core(
                 SlurpFast::MapFieldAvg { .. } => {
                     if let Some(msg) = sf_runtime_err.or(sf_add_err) {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         match arith("/", &sf_sum, &J::num(sf_add_count as f64)) {
@@ -18046,7 +18543,7 @@ fn run_core(
                             }
                             Err(msg) => {
                                 errw_flush(io, is_mem_out, &mut out);
-                                io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                                io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                                 last_err = true;
                             }
                         }
@@ -18055,7 +18552,7 @@ fn run_core(
                 SlurpFast::MinMaxByField { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let res = match sf_mm_best {
@@ -18076,7 +18573,7 @@ fn run_core(
                 SlurpFast::MapFieldMinMax { .. } => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let res = sf_mm_best.and_then(|(v, _)| v).unwrap_or(J::Null);
@@ -18094,7 +18591,7 @@ fn run_core(
                 SlurpFast::Count | SlurpFast::SelectCount(_, _) => {
                     if let Some(msg) = sf_runtime_err {
                         errw_flush(io, is_mem_out, &mut out);
-                        io.errf(format_args!("jq: error (at <unknown>): {}\n", msg));
+                        io.errf(format_args!("jq: error (at {}): {}\n", slurp_loc(), msg));
                         last_err = true;
                     } else {
                         let res = J::num(sf_sel_count as f64);
@@ -18133,7 +18630,7 @@ fn run_core(
                     } else {
                         J::Arr(Rc::new(all))
                     };
-                    broken = !run_one(v, &|| "<unknown>".to_string(), &mut out, RunMode::Normal).0;
+                    broken = !run_one(v, &slurp_loc, &mut out, RunMode::Normal).0;
                 }
             }
         }
@@ -18314,66 +18811,47 @@ fn paths_recurse(v: &J, cur: &Path, depth: usize, out: &mut dyn FnMut(Path, J) -
 fn paths_inner(f: &F, v: &J, cur: &Path, env: &Env, out: &mut dyn FnMut(Path, J) -> R) -> R {
     match f {
         F::Identity => out(cur.clone(), v.clone()),
-        F::Index(t, k, opt) => {
-            let ks = collect(k, v, env)?;
-            paths(t, v, cur, env, &mut |p, tv| {
-                for kv in &ks {
-                    match index(&tv, kv) {
-                        Ok(x) => {
-                            let mut q = p.clone();
-                            let key = match (&tv, kv) {
-                                (J::Arr(a), J::Num(n, _)) if n.is_finite() => {
-                                    let i = n.floor();
-                                    // Preserve out-of-bounds negatives so getpath/delpaths
-                                    // cannot wrap them a second time into a valid index.
-                                    if i < 0.0 && -i <= a.len() as f64 {
-                                        J::num(a.len() as f64 + i)
-                                    } else {
-                                        J::num(i)
-                                    }
-                                }
-                                _ => kv.clone(),
-                            };
-                            q.push(PathSeg::Key(key));
-                            out(q, x)?;
+        F::Index(t, k, opt) => eval(k, v, env, &mut |kv| {
+            paths(t, v, cur, env, &mut |mut p, tv| {
+                let x = match index(&tv, &kv) {
+                    Ok(x) => x,
+                    Err(_) if *opt => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                let key = match (&tv, &kv) {
+                    (J::Arr(a), J::Num(n, _)) if n.is_finite() => {
+                        let i = n.floor();
+                        // Preserve out-of-bounds negatives so getpath/delpaths
+                        // cannot wrap them a second time into a valid index.
+                        if i < 0.0 && -i <= a.len() as f64 {
+                            J::num(a.len() as f64 + i)
+                        } else {
+                            J::num(i)
                         }
-                        Err(_) if *opt => {}
-                        Err(e) => return Err(e.into()),
                     }
-                }
-                Ok(())
+                    _ => kv.clone(),
+                };
+                p.push(PathSeg::Key(key));
+                out(p, x)
             })
-        }
+        }),
         F::Slice(t, start, end, opt) => {
-            let starts = match start {
-                Some(s) => collect(s, v, env)?,
-                None => vec![J::Null],
-            };
-            let ends = match end {
-                Some(e) => collect(e, v, env)?,
-                None => vec![J::Null],
-            };
-            paths(t, v, cur, env, &mut |p, tv| {
-                for sv in &starts {
-                    for ev in &ends {
-                        match slice_one(&tv, sv, ev) {
-                            Ok(value) => {
-                                let mut q = p.clone();
-                                q.push(if let J::Arr(a) = &tv {
-                                    let lo = slice_bound(sv, a.len(), false)?;
-                                    let hi = slice_bound(ev, a.len(), true)?;
-                                    PathSeg::Slice(J::num(lo as f64), J::num(hi as f64))
-                                } else {
-                                    PathSeg::Slice(sv.clone(), ev.clone())
-                                });
-                                out(q, value)?;
-                            }
-                            Err(_) if *opt => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                }
-                Ok(())
+            eval_slice_bounds(start.as_deref(), end.as_deref(), v, env, &mut |sv, ev| {
+                paths(t, v, cur, env, &mut |mut p, tv| {
+                    let value = match slice_one(&tv, sv, ev) {
+                        Ok(value) => value,
+                        Err(_) if *opt => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                    };
+                    p.push(if let J::Arr(a) = &tv {
+                        let lo = slice_bound(sv, a.len(), false)?;
+                        let hi = slice_bound(ev, a.len(), true)?;
+                        PathSeg::Slice(J::num(lo as f64), J::num(hi as f64))
+                    } else {
+                        PathSeg::Slice(sv.clone(), ev.clone())
+                    });
+                    out(p, value)
+                })
             })
         }
         F::Iterate(t, opt) => paths(t, v, cur, env, &mut |p, tv| {
@@ -18402,9 +18880,7 @@ fn paths_inner(f: &F, v: &J, cur: &Path, env: &Env, out: &mut dyn FnMut(Path, J)
         F::Bind(bx) => {
             let (expr, pat, body) = &**bx;
             eval(expr, v, env, &mut |bv| {
-                let mut child = env.child();
-                bind_pat_into(pat, &bv, &mut child)?;
-                paths(body, v, cur, &child, out)
+                bind_pattern(pat, &bv, env.child(), &mut |child| paths(body, v, cur, &child, out))
             })
         }
         F::Try(e) | F::TryCatch(e, _) => {
@@ -18713,7 +19189,7 @@ fn setpath_owned(mut v: J, p: &[PathSeg], new: J) -> Result<J, JE> {
 /// on the original input) and set each path to `$x` / `getpath op $x` / `getpath // $x`.
 fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) -> R) -> R {
     // Fast path for single-field updates like `.score += 1`, `.x = 0`, `.extra = .cat`, `.a //= "d"`:
-    // skips all_paths Vec<Path>, collect(rhs) Vec<J>, and double key lookup.
+    // skips all_paths Vec<Path> and double key lookup.
     if o != "|=" {
         if let F::Index(t, k, false) = lhs {
             if matches!(**t, F::Identity) {
@@ -18757,8 +19233,8 @@ fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) ->
             }
         }
     }
-    let ps = all_paths(lhs, v, env)?;
     if o == "|=" {
+        let ps = all_paths(lhs, v, env)?;
         let mut cur = v.clone();
         let mut gone = vec![];
         for p in ps {
@@ -18773,10 +19249,9 @@ fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) ->
         }
         return out(cur);
     }
-    let xs = collect(rhs, v, env)?;
-    for x in xs {
+    eval(rhs, v, env, &mut |x| {
         let mut cur = v.clone();
-        for p in &ps {
+        for p in &all_paths(lhs, v, env)? {
             let new = match o {
                 "=" => x.clone(),
                 "//=" => {
@@ -18794,7 +19269,6 @@ fn update(o: &str, lhs: &F, rhs: &F, v: &J, env: &Env, out: &mut dyn FnMut(J) ->
             };
             cur = setpath_owned(cur, p, new)?;
         }
-        out(cur)?;
-    }
-    Ok(())
+        out(cur)
+    })
 }

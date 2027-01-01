@@ -7,26 +7,8 @@ use crate::shell::{Io, Shell};
 use std::time::{Duration, Instant};
 
 fn parse_duration(s: &str) -> Option<f64> {
-    let (num, mul) = match s.chars().last()? {
-        's' => (&s[..s.len() - 1], 1.0),
-        'm' => (&s[..s.len() - 1], 60.0),
-        'h' => (&s[..s.len() - 1], 3600.0),
-        'd' => (&s[..s.len() - 1], 86400.0),
-        _ => (s, 1.0),
-    };
-    let v: f64 = num.parse().ok()?;
-    let total = v * mul;
-    if v < 0.0 || v.is_nan() {
-        return None;
-    }
+    let total = crate::applets::sys_ops::parse_sleep_arg(s)?;
     Some(if total.is_infinite() { 0.0 } else { total })
-}
-
-fn parse_signal(s: &str) -> Option<i32> {
-    if s.eq_ignore_ascii_case("EXIT") || s.eq_ignore_ascii_case("SIGEXIT") {
-        return None;
-    }
-    crate::jobs::sig_num(s)
 }
 
 fn signal_name(sig: i32) -> String {
@@ -59,7 +41,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                 foreground = true;
             } else if a == "--signal" {
                 i += 1;
-                match argv.get(i).and_then(|v| parse_signal(v)) {
+                match argv.get(i).and_then(|v| crate::jobs::sig_num(v)) {
                     Some(s) => sig = s,
                     None => {
                         err("invalid signal");
@@ -67,7 +49,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                     }
                 }
             } else if let Some(v) = a.strip_prefix("--signal=") {
-                match parse_signal(v) {
+                match crate::jobs::sig_num(v) {
                     Some(s) => sig = s,
                     None => {
                         err("invalid signal");
@@ -108,7 +90,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                             i += 1;
                             argv.get(i).map(String::as_str)
                         };
-                        match val.and_then(parse_signal) {
+                        match val.and_then(crate::jobs::sig_num) {
                             Some(s) => sig = s,
                             None => {
                                 err("invalid signal");

@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const LONG_OPTIONS: &[&str] = &[
+    "--arg-file", "--delimiter", "--eof", "--exit", "--help", "--interactive", "--max-args",
+    "--max-chars", "--max-lines", "--max-procs", "--no-run-if-empty", "--null", "--open-tty",
+    "--process-slot-var", "--replace", "--show-limits", "--verbose", "--version",
+];
+
 fn split_default(s: &str, eof: Option<&str>) -> Result<(Vec<String>, bool), (char, Vec<String>)> {
     let mut out = vec![];
     let mut cur = String::new();
@@ -64,7 +70,7 @@ fn logical_lines(mut input: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if input.is_empty() { return None; }
         for (i, _) in input.match_indices('\n') {
-            let line = input[..i].strip_suffix('\r').unwrap_or(&input[..i]);
+            let line = &input[..i];
             if line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
                 input = &input[i + 1..];
                 return Some(line);
@@ -139,7 +145,7 @@ fn unescape_replace_line(line: &str) -> Result<String, char> {
     Ok(out)
 }
 
-fn parse_delim_val(v: &str) -> Result<char, ()> {
+fn parse_delim_val(v: &str) -> Result<u8, ()> {
     if v.is_empty() {
         return Err(());
     }
@@ -154,23 +160,29 @@ fn parse_delim_val(v: &str) -> Result<char, ()> {
             Some('t') => '\t',
             Some('v') => '\x0b',
             Some('\\') => '\\',
-            Some('x') if (1..=2).contains(&chars.as_str().len()) && chars.as_str().bytes().all(|b| b.is_ascii_hexdigit()) =>
-                return u8::from_str_radix(chars.as_str(), 16).map(char::from).map_err(|_| ()),
-            Some('0'..='7') if rest.len() <= 3 =>
-                return u8::from_str_radix(rest, 8).map(char::from).map_err(|_| ()),
+            Some('x') if chars.as_str().is_empty() => '\0',
+            Some('x') if chars.as_str().bytes().all(|b| b.is_ascii_hexdigit()) =>
+                return u8::from_str_radix(chars.as_str(), 16).map_err(|_| ()),
+            Some('0'..='7') =>
+                return u8::from_str_radix(rest, 8).map_err(|_| ()),
             None => '\\',
             _ => return Err(()),
         };
         if chars.next().is_some() { return Err(()); }
-        Ok(ch)
+        Ok(ch as u8)
     } else {
-        let mut chars = v.chars();
-        let ch = chars.next().ok_or(())?;
-        if chars.next().is_some() {
-            return Err(());
+        match crate::shell::decode_raw_bytes(v).as_ref() {
+            [byte] => Ok(*byte),
+            _ => Err(()),
         }
-        Ok(ch)
     }
+}
+
+// Split before encoding so even a delimiter inside a UTF-8 sequence is a byte.
+fn delimited_records(raw: &[u8], delim: u8) -> impl Iterator<Item = String> + '_ {
+    raw.split_inclusive(move |&b| b == delim).map(move |record| {
+        crate::shell::encode_raw_bytes(record.strip_suffix(&[delim]).unwrap_or(record))
+    })
 }
 
 /// Conservative UTF-16 code-unit cost of one argument as encoded by Windows `CreateProcessW`
@@ -263,6 +275,8 @@ pub(crate) fn inproc_command(args: &[String]) -> Option<&str> {
             break;
         }
         if a.starts_with("--") {
+            let expanded = crate::fast::expand_option(a, LONG_OPTIONS);
+            let a = expanded.as_ref();
             if a == "--null" || a == "--no-run-if-empty" || a == "--verbose" || a == "--eof" || a == "--exit" || a == "--show-limits" {
                 // no argument
             } else if a == "--max-lines" || a.starts_with("--max-lines=") {
@@ -270,7 +284,8 @@ pub(crate) fn inproc_command(args: &[String]) -> Option<&str> {
             } else if a == "--replace" {
                 repl = Some("{}");
             } else if let Some(v) = a.strip_prefix("--replace=") {
-                repl = Some(if v.is_empty() { "{}" } else { v });
+                // Borrow the inline value from argv, even for an expanded name.
+                repl = Some(if v.is_empty() { "{}" } else { args[i].split_once('=')?.1 });
             } else if a == "--arg-file" || a.starts_with("--arg-file=") {
                 if long_takes_next(a, "--arg-file") { i += 1; }
             } else if a == "--delimiter" || a.starts_with("--delimiter=") {
@@ -370,7 +385,7 @@ pub(crate) fn inproc_command(args: &[String]) -> Option<&str> {
     eligible.then_some(cmd0)
 }
 
-fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
+fn try_run_cmd_inproc(argv: &[String], io: &crate::shell::Io) -> Option<i32> {
     if argv.is_empty() || !crate::fast::enabled() {
         return None;
     }
@@ -382,7 +397,7 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
         ":" | "true" => return Some(0),
         "false" => return Some(1),
         "echo" => {
-            let r = crate::builtins::echo_direct(&argv[1..], &crate::shell::Io::from_std());
+            let r = crate::builtins::echo_direct(&argv[1..], io);
             crate::shell::flush_out();
             return Some(r);
         }
@@ -402,8 +417,7 @@ fn try_run_cmd_inproc(argv: &[String]) -> Option<i32> {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let tz = crate::applets::env_applet_ctx(context_name(argv));
-    let io = crate::shell::Io::from_std();
-    let res = crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), &io);
+    let res = crate::fast::try_run_stateless(argv, &cwd, tz.as_deref(), io);
     if res.is_some() {
         crate::shell::flush_out();
     }
@@ -421,14 +435,17 @@ fn child_exit(code: i32) -> i32 {
 /// Launch a real command directly. Only shell builtins and exported
 /// functions need a wrapper. This distinguishes failure to start a program
 /// from a successful launch followed by exit 126 or 127.
-fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
-    if slot.is_none() {
-        if let Some(code) = try_run_cmd_inproc(argv) {
+fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>, io: &crate::shell::Io, cwd: Option<&Path>) -> i32 {
+    // run_batch_inproc has already tried the stateless path with the shell's
+    // streams and directory. Only standalone xargs can use process defaults.
+    if cwd.is_none() && slot.is_none() {
+        if let Some(code) = try_run_cmd_inproc(argv, io) {
             return child_exit(code);
         }
     }
     let Some(name) = argv.first() else { return 0 };
-    let sh = crate::shell::Shell::new("xargs", vec![]);
+    let mut sh = crate::shell::Shell::new("xargs", vec![]);
+    if let Some(cwd) = cwd { sh.cwd = cwd.to_path_buf(); }
     let cmd = if sh.is_builtin_enabled(name) || sh.funcs.contains_key(name) {
         let mut args = vec!["bash".into(), "-c".into(), "\"$@\"".into(), "flash-sh".into()];
         args.extend_from_slice(argv);
@@ -439,14 +456,14 @@ fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
     let mut cmd = match cmd {
         Ok(cmd) => cmd,
         Err((code, msg)) => {
-            eprintln!("xargs: {}", msg);
+            io.errf(format_args!("xargs: {}\n", msg));
             return code;
         }
     };
     if let Some((name, index)) = slot {
         cmd.env(name, index.to_string());
     }
-    match crate::proc::status(&mut cmd) {
+    match crate::proc::status_with_io(&mut cmd, io) {
         Ok(s) => {
             #[cfg(unix)]
             {
@@ -471,7 +488,7 @@ fn run_cmd_xargs(argv: &[String], slot: Option<(&str, usize)>) -> i32 {
             child_exit(crate::proc::status_code(s))
         }
         Err(e) => {
-            eprintln!("xargs: {}: {}", name, crate::shell::io_err_text(&e));
+            io.errf(format_args!("xargs: {}: {}\n", name, crate::shell::io_err_text(&e)));
             if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
         }
     }
@@ -493,7 +510,7 @@ fn run_batch_inproc(argv: &[String], cwd: &Path, child_io: &crate::shell::Io, ct
     }
     let r = crate::fast::try_run_stateless(argv, cwd, ctx, child_io)
         .map(child_exit)
-        .unwrap_or_else(|| run_cmd_xargs(argv, None));
+        .unwrap_or_else(|| run_cmd_xargs(argv, None, child_io, Some(cwd)));
     crate::shell::flush_out();
     r
 }
@@ -520,7 +537,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
         }
     };
     let mut i = 0;
-    let mut delim: Option<char> = None;
+    let mut delim: Option<u8> = None;
     let mut maxn: Option<usize> = None;
     let mut maxl: Option<usize> = None;
     let mut maxs: Option<usize> = None;
@@ -534,7 +551,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
     let mut exit_on_size = false;
     let mut show_limits = false;
     while i < args.len() && args[i].starts_with('-') && args[i].len() > 1 {
-        let a = args[i].clone();
+        let a = crate::fast::expand_option(&args[i], LONG_OPTIONS);
         let long_val = |i: &mut usize, name: &str| -> Option<String> {
             if let Some(rest) = a.strip_prefix(name) {
                 if let Some(v) = rest.strip_prefix('=') {
@@ -559,7 +576,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             } else if a == "--show-limits" {
                 show_limits = true;
             } else if a == "--null" {
-                delim = Some('\0');
+                delim = Some(0);
             } else if a == "--arg-file" || a.starts_with("--arg-file=") {
                 let Some(v) = long_val(&mut i, "--arg-file") else { req_arg("--arg-file"); return 1; };
                 arg_file = Some(v);
@@ -648,7 +665,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                 }
             };
             match c {
-                '0' => delim = Some('\0'),
+                '0' => delim = Some(0),
                 'r' => noempty = true,
                 't' => trace = true,
                 'x' => exit_on_size = true,
@@ -745,10 +762,6 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
         }
         i += 1;
     }
-    if repl.as_deref() == Some("") {
-        write_err("xargs: command too long");
-        return 1;
-    }
     let (os_byte_max, os_win_max) = os_arg_limits();
     let limit = maxs.map_or(os_byte_max, |m| m.min(os_byte_max));
     if show_limits {
@@ -761,11 +774,14 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
     if cmd.is_empty() {
         cmd.push("echo".into());
     }
-    let is_arg_stdin = matches!(arg_file.as_deref(), Some("/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
-    let raw = if let Some(path_s) = arg_file.as_deref().filter(|_| !is_arg_stdin) {
+    // -a - uses the default input stream. An explicit file (even /dev/stdin)
+    // leaves the child's standard input connected to the caller.
+    let arg_file = arg_file.as_deref().filter(|&name| name != "-");
+    let is_arg_stdin = matches!(arg_file, Some("/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
+    let raw = if let Some(path_s) = arg_file.filter(|_| !is_arg_stdin) {
         let p = match inproc {
             Some((_, cwd)) => crate::path::resolve(cwd, path_s),
-            None => crate::path::to_native(path_s).into(),
+            None => crate::path::resolve(&std::env::current_dir().unwrap_or_default(), path_s),
         };
         let read = match crate::shell::dev_std_fd(path_s) {
             Some(fd) if cfg!(windows) || fd <= 2 || io.get_fd(fd).is_some() => {
@@ -795,23 +811,26 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
         }
         buf
     };
-    let child_io: Option<(crate::shell::Io, &Path)> = inproc.map(|(io, cwd)| {
-        let mut cio = io.clone();
-        if arg_file.is_none() || is_arg_stdin {
-            let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
-            cio.fds[0] = std::fs::File::open(null_path).ok().map(Arc::new);
-        }
-        (cio, cwd)
-    });
-    let input = crate::shell::encode_raw_vec(raw);
+    let mut child_io = io.clone();
+    if arg_file.is_none() {
+        let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        child_io.fds[0] = match std::fs::File::open(null_path) {
+            Ok(file) => Some(Arc::new(file)),
+            Err(e) => {
+                write_err(&format!("xargs: {}: {}", null_path, crate::shell::io_err_text(&e)));
+                return 1;
+            }
+        };
+    }
+    let input = crate::shell::encode_raw_cow(if delim.is_none() { &raw } else { &[] });
 
     let mut st = 0;
     let mut queued: Vec<Vec<String>> = Vec::new();
     let parallel = maxp != 1;
     let exec_argv = |argv: &[String], index: usize| -> i32 {
-        let code = match &child_io {
-            Some((cio, cwd)) => run_batch_inproc(argv, cwd, cio, ctx),
-            None => run_cmd_xargs(argv, slot_var.as_deref().map(|name| (name, index))),
+        let code = match cwd {
+            Some(cwd) => run_batch_inproc(argv, cwd, &child_io, ctx),
+            None => run_cmd_xargs(argv, slot_var.as_deref().map(|name| (name, index)), &child_io, None),
         };
         match code {
             0 | 126 | 127 => code,
@@ -908,14 +927,20 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
         if let Some(n) = s.find('\0') { s.truncate(n); }
     };
     if let Some(r) = repl {
-        if let Some(d) = delim {
-            let mut parts: Vec<&str> = input.split(d).collect();
-            if parts.last().is_some_and(|s| s.is_empty()) {
-                parts.pop();
+        if r.is_empty() {
+            if raw.is_empty() || (delim.is_none() && input.trim_matches([' ', '\t', '\n']).is_empty()) {
+                return 0;
             }
-            for line in parts {
+            write_err("xargs: command too long");
+            return 1;
+        }
+        let substitute = |line: &str| -> Vec<String> {
+            std::iter::once(cmd[0].clone()).chain(cmd[1..].iter().map(|arg| arg.replace(&r, line))).collect()
+        };
+        if let Some(d) = delim {
+            for line in delimited_records(&raw, d) {
                 let line = line.split('\0').next().unwrap();
-                let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, line)).collect();
+                let argv = substitute(line);
                 let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
                 if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
                     finish(std::mem::take(&mut queued), &mut st);
@@ -929,8 +954,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             return finish(queued, &mut st);
         }
         for raw_line in logical_lines(&input) {
-            let raw_line = raw_line.trim_end_matches('\r');
-            let trimmed = raw_line.trim_start_matches([' ', '\t', '\x0b', '\x0c']);
+            let trimmed = raw_line.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
             if trimmed.is_empty() {
                 continue;
             }
@@ -943,7 +967,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             };
             truncate_nul(&mut unescaped);
             if eof_str.as_deref() == Some(&unescaped) { break; }
-            let argv: Vec<String> = cmd.iter().map(|c| c.replace(&r, &unescaped)).collect();
+            let argv = substitute(&unescaped);
             let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
             if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
                 finish(std::mem::take(&mut queued), &mut st);
@@ -967,11 +991,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
         Some(d) => {
             // A delimited record is one logical line, including empty records.
             maxn = maxn.or(maxl);
-            let mut v: Vec<String> = input.split(d).map(|s| s.to_string()).collect();
-            if v.last().map_or(false, |s| s.is_empty()) {
-                v.pop();
-            }
-            v
+            delimited_records(&raw, d).collect()
         }
         None => {
             if let Some(l) = maxl {
@@ -980,8 +1000,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                 let mut lines: Vec<String> = Vec::new();
                 let mut cur_ln = String::new();
                 let mut continuing = false;
-                for raw_ln in logical_lines(&input) {
-                    let ln = raw_ln.trim_end_matches('\r');
+                for ln in logical_lines(&input) {
                     if ln.trim_matches([' ', '\t']).is_empty() { continue; }
                     if continuing {
                         cur_ln.push(' ');
