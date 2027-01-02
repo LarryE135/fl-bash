@@ -14,6 +14,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SIGPIPE: i32 = 141;
 
+#[cfg(unix)]
+struct IgnoreSigpipe(libc::sighandler_t);
+
+#[cfg(unix)]
+impl IgnoreSigpipe {
+    fn new() -> Self {
+        Self(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IgnoreSigpipe {
+    fn drop(&mut self) {
+        if self.0 != libc::SIG_ERR {
+            unsafe { libc::signal(libc::SIGPIPE, self.0); }
+        }
+    }
+}
+
 fn is_dev_stdin(p: &str) -> bool {
     matches!(p, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
@@ -8082,6 +8101,8 @@ pub fn tee(args: &[String], io: &Io, cwd: &Path) -> i32 {
         st = 1;
     }
     let mut alive_count = (stdout_alive as usize) + outs.len();
+    #[cfg(unix)]
+    let _sigpipe = (mode != TeeErr::Default).then(IgnoreSigpipe::new);
     let mut buf = [0u8; 8192];
     let handle_err = |name: &str, e: &std::io::Error, alive: &mut bool, alive_count: &mut usize, st: &mut i32| -> Option<i32> {
         let pipe = is_broken(e);
@@ -10955,6 +10976,8 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         }
         Ok(SplitPart::file(f))
     };
+    #[cfg(unix)]
+    let _sigpipe = filter.is_some().then(IgnoreSigpipe::new);
     let mut cur_name = String::new();
 
     if let Some(cm) = chunks_mode {

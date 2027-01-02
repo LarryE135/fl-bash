@@ -491,3 +491,37 @@ fn native_argument_converts_a_relative_tail_of_a_posix_list() {
         w.check("./show.cmd '/c/q:D:/r'", "/c/q:D:/r\r\n");
     });
 }
+
+#[test]
+fn split_filter_and_tee_nopipe_survive_closed_pipes() {
+    both(|w| {
+        let out = w.run("printf '%200000s' x | split --filter='exit 7'", 7);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("FILE=xaa"),
+            "child={} {out:?}",
+            w.child
+        );
+        w.check(
+            "printf 'line1\\n%200000s\\n' x | split --filter='head -n 1'",
+            "line1\n",
+        );
+        w.check(
+            "printf 'a\\n' | split --filter='set -o pipefail; yes | head -n 1 >/dev/null; echo \"${PIPESTATUS[*]}\"'",
+            "141 0\n",
+        );
+        w.check(
+            "printf '%200000s\\n' x | tee -p tee_p.out | head -n 0; echo \"${PIPESTATUS[*]}:$(wc -c < tee_p.out)\"",
+            "0 0 0:200001\n",
+        );
+        let warn = w.run(
+            "printf '%200000s\\n' x | tee --output-error=warn tee_w.out | head -n 0; echo \"${PIPESTATUS[*]}:$(wc -c < tee_w.out)\"",
+            0,
+        );
+        assert_eq!(warn.stdout, b"0 1 0:200001\n", "child={} {warn:?}", w.child);
+        assert!(
+            String::from_utf8_lossy(&warn.stderr).contains("tee: standard output:"),
+            "child={} {warn:?}",
+            w.child
+        );
+    });
+}
