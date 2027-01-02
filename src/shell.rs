@@ -2930,8 +2930,14 @@ impl Shell {
                 // A plain nameref may evaluate a subscript such as a[n++].
                 allow_params && (!self.has_nref || !self.is_nameref(&pe.name))
                     && !matches!(pe.name.as_str(), "RANDOM" | "BASH_SUBSHELL" | "BASHPID")
-                    && matches!(pe.op, ParamOp::Plain | ParamOp::Length)
                     && matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star)
+                    && match &pe.op {
+                        ParamOp::Plain | ParamOp::Length => true,
+                        // Keep the native PID for ${x:-word} only when the fallback
+                        // is itself safe to expand, even if x currently has a value.
+                        ParamOp::Default(_, word) => self.pure_word_parts(&word.parts, allow_params),
+                        _ => false,
+                    }
             }
             WordPart::CmdSub(_) | WordPart::ProcSub(_, _) | WordPart::Arith(_) => false,
         })

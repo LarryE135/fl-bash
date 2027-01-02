@@ -458,6 +458,7 @@ echo "$n""#;
 fn pipeline_nameref_subscripts_run_once_in_the_stage() {
     for cmd in [
         r#"f "$r" | cat"#,
+        r#"f "${1:-$r}" | cat"#,
         r#"f "$r" 2>errors | cat"#,
         r#"bash -c 'echo new >"$1"' _ "$r" | cat"#,
     ] {
@@ -500,6 +501,23 @@ bash -c 'echo $$ > "$1"' _ "$file" & p=$!; wait "$p" || exit 90
 bash -c 'echo $$' > pid & p=$!; wait "$p" || exit 92
 [[ $(<pid) == "$p" ]]"#;
     Work::new().check_env(&["--timeout", "5", "-c", script], &[("FLASH_SH_SELF_SH", "1")], 0, "");
+}
+
+#[test]
+fn background_pure_defaults_keep_native_pid_without_eager_side_effects() {
+    let script = r#"set -u
+unset missing
+for x in value ''; do
+    bash -c 'echo $$; echo "$1"' _ "${x:-${missing:-fallback}}" > "${missing:-pid}" & p=$!
+    wait "$p" || exit 90
+    { read -r actual; read -r arg; } < pid
+    [[ $actual == "$p" && $arg == "${x:-fallback}" ]] || exit 91
+done
+n=0
+bash -c 'echo "$1"' _ "${missing:-$((n++))}" & p=$!
+wait "$p" || exit 92
+echo "$n""#;
+    Work::new().check_env(&["--timeout", "5", "-c", script], &[("FLASH_SH_SELF_SH", "1")], 0, "0\n0\n");
 }
 
 #[cfg(windows)]
