@@ -455,6 +455,30 @@ echo "$n""#;
 }
 
 #[test]
+fn pipeline_nameref_subscripts_run_once_in_the_stage() {
+    for cmd in [
+        r#"f "$r" | cat"#,
+        r#"f "$r" 2>errors | cat"#,
+        r#"bash -c 'echo new >"$1"' _ "$r" | cat"#,
+    ] {
+        let w = Work::new();
+        w.write("two", "keep\n");
+        let script = format!(r#"n=0; a=(one two); declare -n r='a[n++]'
+f() {{ echo new >"$1"; }}
+set -o pipefail
+{cmd}
+echo "rc=$? n=$n""#);
+        w.check_env(&["--timeout", "5", "-c", &script], &[("FLASH_SH_SELF_SH", "1")], 0, "rc=0 n=0\n");
+        assert_eq!(fs::read(w.0.join("two")).unwrap(), b"keep\n", "{cmd}");
+        assert_eq!(fs::read(w.0.join("one")).unwrap(), b"new\n", "{cmd}");
+    }
+    let script = r#"n=0; a=(one two); declare -n r='a[n++]'
+printf 'one\ntwo\n' | grep "$r"
+echo "rc=$? n=$n""#;
+    Work::new().check(&["--timeout", "5", "-c", script], 0, "one\nrc=0 n=0\n");
+}
+
+#[test]
 fn background_expansion_errors_do_not_replay_substitutions_or_diagnostics() {
     let w = Work::new();
     let script = r#"unset x
@@ -488,6 +512,71 @@ fn background_spawn_fallback_does_not_reopen_redirects() {
     let script = r#"set -C; ./bad.exe > out & wait "$!""#;
     w.check(&["--timeout", "5", "-c", script], 126, "");
     assert!(w.0.join("out").is_file());
+}
+
+#[test]
+fn output_substitution_arguments_have_independent_wait_status() {
+    let w = Work::new();
+    let script = r#"sleep 0.03 & earlier=$!
+tee >(cat >copy; exit 7) <<<data >/dev/null || exit 90
+p=$!; [[ -n $p && $p != "$earlier" ]] || exit 91
+wait "$p"; echo consumer=$?
+wait "$earlier"; echo earlier=$?
+wait "$p"; echo again=$?"#;
+    w.check(&["--timeout", "5", "-c", script], 0, "consumer=7\nearlier=0\nagain=7\n");
+    assert_eq!(fs::read(w.0.join("copy")).unwrap(), b"data\n");
+
+    let script = r#"set -- >(exit 3) "$!" >(trap 'exit 9' EXIT; exit 4)
+[[ -n $2 && $2 != "$!" ]] || exit 93
+wait -np found "$2"; rc=$?
+[[ $rc == 3 && $found == "$2" ]] || exit 94
+wait "$!""#;
+    w.check(&["--timeout", "5", "-c", script], 9, "");
+    let script = r#"(exit 6) & earlier=$!
+: >(exit 7) >(exit 0)
+p=$!; wait "$p" || exit 92
+wait "$earlier""#;
+    w.check(&["--timeout", "5", "-c", script], 6, "");
+}
+
+#[test]
+fn job_specs_skip_open_process_substitutions_in_both_orders() {
+    for (start, spec) in [
+        ("exec 3> >(cat; exit 7); c=$!; sleep 0.03 & j=$!", "%1"),
+        ("sleep 0.03 & j=$!; exec 3> >(cat; exit 7); c=$!", "%+"),
+    ] {
+        let script = format!(r#"{start}
+wait {spec} || exit 90
+echo done >&3; exec 3>&-
+wait "$c"; echo consumer=$?
+wait "$j"; echo job=$?"#);
+        Work::new().check(&["--timeout", "5", "-c", &script], 0, "done\nconsumer=7\njob=0\n");
+    }
+}
+
+#[test]
+fn jobs_display_and_select_only_visible_jobs() {
+    let script = r#"sleep 0.03 & a=$!
+exec 3> >(cat; exit 7); c=$!
+(exit 6) & b=$!
+exec 4> >(cat; exit 8); d=$!
+for spec in %1 %- %sleep %?leep; do
+    [[ $(jobs -p "$spec") == "$a" ]] || exit 90
+done
+for spec in %2 %+ %% %; do
+    [[ $(jobs -p "$spec") == "$b" ]] || exit 91
+done
+for spec in %0 %3 '%>' '%?(' "$c"; do
+    jobs -p "$spec" 2>/dev/null && exit 92
+done
+jobs | cut -c1-4
+wait -np who %- || exit 93
+[[ $who == "$a" ]] || exit 94
+wait %+; echo job=$?
+wait '%>' 2>/dev/null; echo hidden=$?
+exec 4>&-; wait "$d"; echo second=$?
+exec 3>&-; wait "$c"; echo first=$?"#;
+    Work::new().check(&["--timeout", "5", "-c", script], 0, "[1]-\n[2]+\njob=6\nhidden=127\nsecond=8\nfirst=7\n");
 }
 
 #[test]

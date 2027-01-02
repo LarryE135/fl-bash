@@ -29,6 +29,28 @@ impl Work {
         out
     }
 
+    #[cfg(windows)]
+    fn standby(&self, cwd: &str, script: &str, env: &[(&str, &str)]) -> Output {
+        use std::io::Write;
+        use std::process::Stdio;
+        fn field(buf: &mut Vec<u8>, value: &str) {
+            buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            buf.extend_from_slice(value.as_bytes());
+        }
+        let mut frame = b"FSH1".to_vec();
+        frame.extend_from_slice(&5000u64.to_le_bytes());
+        field(&mut frame, cwd);
+        field(&mut frame, script);
+        frame.extend_from_slice(&(env.len() as u32).to_le_bytes());
+        for (key, value) in env {
+            field(&mut frame, key);
+            field(&mut frame, value);
+        }
+        let mut child = self.shell().arg("--standby").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&frame).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn check(&self, script: &str, expected: &str) {
         let out = self.run(script, 0);
         assert!(out.stderr.is_empty(), "{script}: {out:?}");
@@ -254,13 +276,44 @@ fn scoped_temp_roots_and_unset_parent_environment() {
 
 #[cfg(windows)]
 #[test]
-fn standby_resolves_verbatim_and_frame_temp_directories() {
-    use std::io::Write;
-    use std::process::Stdio;
-    fn field(buf: &mut Vec<u8>, value: &str) {
-        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        buf.extend_from_slice(value.as_bytes());
+fn scoped_temp_paths_cover_background_and_group_redirects() {
+    let w = Work::new();
+    fs::create_dir(w.0.join("sub")).unwrap();
+    fs::write(w.0.join("read.cmd"), "@type \"%~1\"\r\n").unwrap();
+    fs::write(w.0.join("input"), b"data\n").unwrap();
+    let root = w.0.to_str().unwrap();
+    let system = std::env::var("SystemRoot").unwrap();
+    let env = [("TMP", root), ("TEMP", root), ("TMPDIR", root), ("SystemRoot", system.as_str())];
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        let script = format!(r#"set -e
+export {key}="$PWD/sub"
+cat </tmp/probe
+cat </tmp/probe & wait "$!"
+./read.cmd /tmp/probe & wait "$!"
+cat input >/tmp/probe & wait "$!"
+(echo group) >>/tmp/probe & wait "$!"
+echo pipeline | (cat) >>/tmp/probe
+cat /tmp/probe & wait "$!""#);
+        for standby in [false, true] {
+            fs::write(w.0.join("probe"), b"root\0keep\r\n").unwrap();
+            fs::write(w.0.join("sub/probe"), b"sub\n").unwrap();
+            let out = if standby {
+                w.standby(root, &script, &env)
+            } else {
+                w.shell().envs(env).args(["--timeout", "5", "-c", &script]).output().unwrap()
+            };
+            assert!(out.status.success() && out.stderr.is_empty(), "{key} {standby}: {out:?}");
+            assert_eq!(fs::read(w.0.join("probe")).unwrap(), b"root\0keep\r\n", "{key} {standby}");
+            assert_eq!(fs::read(w.0.join("sub/probe")).unwrap(), b"data\ngroup\npipeline\n", "{key} {standby}");
+            let prefix = if standby { "FSHR" } else { "" };
+            assert_eq!(out.stdout, format!("{prefix}sub\nsub\nsub\ndata\ngroup\npipeline\n").as_bytes(), "{key} {standby}");
+        }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn standby_resolves_verbatim_and_frame_temp_directories() {
     let w = Work::new();
     let path = w.0.to_string_lossy();
     let verbatim = PathBuf::from(format!(r"\\?\{path}\sib. "));
@@ -269,16 +322,7 @@ fn standby_resolves_verbatim_and_frame_temp_directories() {
     fs::write(verbatim.join("marker"), "exact").unwrap();
     fs::write(w.0.join("sib/marker"), "plain").unwrap();
     for (cwd, expected) in [(format!(r"{path}\sib. "), "exact"), ("/tmp/sib".to_owned(), "plain")] {
-        let mut frame = b"FSH1".to_vec();
-        frame.extend_from_slice(&0u64.to_le_bytes());
-        field(&mut frame, &cwd);
-        field(&mut frame, "cat marker");
-        frame.extend_from_slice(&1u32.to_le_bytes());
-        field(&mut frame, "TMPDIR");
-        field(&mut frame, &path);
-        let mut child = w.shell().arg("--standby").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(&frame).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = w.standby(&cwd, "cat marker", &[("TMPDIR", &path)]);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(out.stdout, format!("FSHR{expected}").as_bytes(), "{out:?}");
     }

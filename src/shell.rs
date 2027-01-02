@@ -613,7 +613,12 @@ fn dup_std(n: i32) -> Option<File> {
 // consumes its closure even when the OS refuses the larger stack.
 fn spawn_shell_worker(f: impl FnOnce() -> i32 + Send + 'static) -> std::thread::JoinHandle<i32> {
     let task = Arc::new(Mutex::new(Some(f)));
+    // A child may open a group's redirects before entering run_stage_inner.
+    #[cfg(windows)]
+    let tmp = path::temp_override();
     let worker = move || {
+        #[cfg(windows)]
+        let _tmp = path::bind_temp(tmp);
         let run = task.lock().unwrap().take().unwrap();
         run()
     };
@@ -2631,6 +2636,9 @@ impl Shell {
         let text = crate::jobs::andor_src(ao) + " &";
         let mut io2 = io.clone();
         let mut sub = self.subshell_clone();
+        // Preparation, redirects and native argv conversion all use the job's /tmp.
+        #[cfg(windows)]
+        let _tmp = path::shell_temp(&sub, &[]);
         let prepared = sub.prepare_bg_process(ao, &mut io2);
         if let Ok(Some(argv)) = &prepared {
             let child = sub.build_command(argv, &[]).ok().and_then(|mut cmd| {
@@ -2687,7 +2695,7 @@ impl Shell {
             crate::shell::flush_out();
             sub.finish_procsub_jobs(&mut io2);
             // the job is a subshell: `>(cmd)` it still holds (an `exec >(…)`) end with it
-            crate::shell::run_outsubs_since(0, true);
+            sub.run_outsubs_since(0, true);
             crate::builtins::settle_read_window();
             crate::shell::flush_out();
             st
@@ -2717,7 +2725,7 @@ impl Shell {
         };
         // Decide before expanding anything. Even a plain parameter can
         // evaluate an arithmetic subscript through a nameref.
-        let pure = |w: &Word| Self::pure_word_parts(&w.parts, |name| !self.has_nref || !self.is_nameref(name));
+        let pure = |w: &Word| self.pure_word_parts(&w.parts, true);
         if !sc.decl_assigns.is_empty() || !sc.assigns.is_empty() || sc.words.is_empty()
             || !sc.words.iter().all(pure)
             || sc.redirs.iter().any(|r| r.fd_var.is_some() || r.heredoc.is_some()
@@ -2911,15 +2919,16 @@ impl Shell {
     /// True if a `Word` can be expanded without mutating shell state, running commands, or
     /// triggering `nounset` errors. Used to skip `subshell_clone()` for pure applet pipeline stages.
     fn is_pure_pipeline_word(&self, w: &Word) -> bool {
-        Self::pure_word_parts(&w.parts, |_| !self.opts.nounset)
+        self.pure_word_parts(&w.parts, !self.opts.nounset)
     }
 
-    fn pure_word_parts(parts: &[WordPart], allow_param: impl Fn(&str) -> bool + Copy) -> bool {
+    fn pure_word_parts(&self, parts: &[WordPart], allow_params: bool) -> bool {
         parts.iter().all(|p| match p {
             WordPart::Lit(_) | WordPart::SQ(_) | WordPart::ExtQuote(..) | WordPart::Tilde(_) => true,
-            WordPart::DQ(parts) => Self::pure_word_parts(parts, allow_param),
+            WordPart::DQ(parts) => self.pure_word_parts(parts, allow_params),
             WordPart::Param(pe) => {
-                allow_param(&pe.name)
+                // A plain nameref may evaluate a subscript such as a[n++].
+                allow_params && (!self.has_nref || !self.is_nameref(&pe.name))
                     && !matches!(pe.name.as_str(), "RANDOM" | "BASH_SUBSHELL" | "BASHPID")
                     && matches!(pe.op, ParamOp::Plain | ParamOp::Length)
                     && matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star)
@@ -3321,13 +3330,9 @@ impl Shell {
                     let cwd = self.cwd.clone();
                     let ctl = crate::jobs::current();
                     let um = self.umask;
-                    #[cfg(windows)]
-                    let tmp = path::temp_override();
                     handles.push(StageWait::Thread(spawn_shell_worker(move || {
                         crate::jobs::set_current(ctl);
                         let _um = crate::umask::scope(um);
-                        #[cfg(windows)]
-                        let _tmp = path::bind_temp(tmp);
                         let st = crate::fast::try_run_stateless(&argv, &cwd, tz.as_deref(), &io2).unwrap_or(1);
                         crate::shell::flush_out();
                         drop(io2);
@@ -3380,7 +3385,7 @@ impl Shell {
                 crate::shell::flush_out();
                 sub.finish_procsub_jobs(&mut io2);
                 // and so do the `>(cmd)` it still has (an `exec >(…)` in it)
-                crate::shell::run_outsubs_since(0, true);
+                sub.run_outsubs_since(0, true);
                 crate::builtins::settle_read_window();
                 crate::shell::flush_out();
                 drop(io2);
@@ -3493,7 +3498,7 @@ impl Shell {
                         }
                     }
                 } else {
-                    run_outsubs_since(mark, false);
+                    self.run_outsubs_since(mark, false);
                     self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 }
                 res
@@ -3550,7 +3555,7 @@ impl Shell {
                     Err(e) => self.redir_errmsg(io, e),
                 };
                 // a subshell's own `exec >(…)` ends with it
-                run_outsubs_since(mark, true);
+                sub.run_outsubs_since(mark, true);
                 self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 res
             }
@@ -3582,7 +3587,7 @@ impl Shell {
                     }
                 }
                 self.restore_temp_redirs(redir_mark, io);
-                run_outsubs_since(mark, false);
+                self.run_outsubs_since(mark, false);
                 self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 r
             }
@@ -4970,7 +4975,7 @@ impl Shell {
                     let pipe_outsub_mark = self.rare.as_deref().map_or(0, |r| r.pipe_outsubs.len());
                     self.line = sc.line;
                     let r = self.run_simple_inner(sc, io);
-                    run_outsubs_since(mark, false);
+                    self.run_outsubs_since(mark, false);
                     self.reap_pipe_outsubs_since(pipe_outsub_mark);
                     match r {
                         Ok(s) => {
@@ -8187,7 +8192,7 @@ impl Shell {
             let st = sub.run_exit_trap(&mut io_w).unwrap_or(st);
             flush_out();
             sub.finish_procsub_jobs(&mut io_w);
-            run_outsubs_since(mark, true);
+            sub.run_outsubs_since(mark, true);
             flush_out();
             drop(io_w);
             drop(sub);
@@ -8351,7 +8356,7 @@ impl Shell {
                         let st = sub.run_exit_trap(&mut io_c).unwrap_or(st);
                         flush_out();
                         sub.finish_procsub_jobs(&mut io_c);
-                        run_outsubs_since(mark, true);
+                        sub.run_outsubs_since(mark, true);
                         flush_out();
                         drop(io_c);
                         drop(sub);
@@ -10253,40 +10258,35 @@ pub fn outsub_mark() -> u64 {
     OUTSUB_SEQ.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn run_outsub(o: OutSub) {
-    let OutSub { path, prog, mut sh, io, .. } = o;
-    if let Ok(f) = File::open(&path) {
-        let mut io2 = io.clone();
-        io2.fds[0] = Some(Arc::new(f));
-        let _um = crate::umask::scope(sh.umask);
-        sh.status = match sh.run_program(&prog, &mut io2) {
-            Ok(n) | Err(Flow::Exit(n) | Flow::Return(n) | Flow::CmdAbort(n)) => n,
-            _ => 1,
-        };
-        sh.run_exit_trap(&mut io2);
-        flush_out();
-        sh.finish_procsub_jobs(&mut io2);
-    }
-    // `io` (and with it any pipe write end the consumer writes to) is dropped here, so a reader
-    // downstream (`| wc`, `$(…)`) sees end of file
+fn run_outsub(o: OutSub) -> i32 {
+    let OutSub { path, prog, mut sh, mut io, .. } = o;
+    let Ok(f) = File::open(&path) else { return 1 };
+    io.fds[0] = Some(Arc::new(f));
+    let _um = crate::umask::scope(sh.umask);
+    sh.status = match sh.run_program(&prog, &mut io) {
+        Ok(n) | Err(Flow::Exit(n) | Flow::Return(n) | Flow::CmdAbort(n) | Flow::ArithAbort(n) | Flow::IntArith(n)) => n,
+        _ => 1,
+    };
+    let st = sh.run_exit_trap(&mut io).unwrap_or(sh.status);
+    flush_out();
+    sh.finish_procsub_jobs(&mut io);
+    st
 }
 
-/// Run the `>(cmd)` consumers this thread registered since `mark` (the writer is done with
-/// their files). `with_persistent` also runs those kept by a bare `exec`: used when a subshell,
-/// a pipeline stage or a command substitution ends, as its `exec` redirections end with it.
-/// Before 1.0.3 they all ran only when flash-sh exited, while still holding the Io they were
-/// expanded in: `x=$(echo hi > >(cat))` and `echo x | tee >(cat) | cat` waited for ever.
-#[inline]
-pub fn run_outsubs_since(mark: u64, with_persistent: bool) {
-    if OUTSUB_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+impl Shell {
+    /// Run the `>(cmd)` consumers once their writer is done. At subshell exit also
+    /// drain persistent `exec` redirects so downstream readers can see EOF.
+    #[inline]
+    pub fn run_outsubs_since(&mut self, mark: u64, with_persistent: bool) {
+        if OUTSUB_PENDING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            run_outsubs_since_slow(mark, with_persistent, &mut self.jobs);
+        }
     }
-    run_outsubs_since_slow(mark, with_persistent);
 }
 
 #[cold]
 #[inline(never)]
-fn run_outsubs_since_slow(mark: u64, with_persistent: bool) {
+fn run_outsubs_since_slow(mark: u64, with_persistent: bool, jobs: &mut crate::jobs::Table) {
     let me = std::thread::current().id();
     let mine: Vec<OutSub> = {
         let mut v = OUTSUBS.lock().unwrap();
@@ -10304,7 +10304,9 @@ fn run_outsubs_since_slow(mark: u64, with_persistent: bool) {
         mine
     };
     for o in mine {
-        run_outsub(o);
+        // Like file-backed <(...), a finished consumer needs only a saved
+        // PID and status. It never occupies a visible job number.
+        jobs.remember(o.sh.bashpid, run_outsub(o));
     }
 }
 
