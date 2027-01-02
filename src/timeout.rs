@@ -15,8 +15,40 @@ fn signal_name(sig: i32) -> String {
     crate::jobs::sig_name(sig).map(str::to_string).unwrap_or_else(|| sig.to_string())
 }
 
+fn quote(sh: &Shell, temps: &[(String, String)], s: &str) -> String {
+    let locale = crate::applets::locale_cat_from("LC_CTYPE", |k| sh.get_exported(k, temps));
+    let (open, close) = if locale.is_some() && !crate::applets::text::is_c_locale_val(locale.as_deref()) {
+        ('‘', '’')
+    } else {
+        ('\'', '\'')
+    };
+    let mut out = String::from(open);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if c == close || c == '\\' { out.push('\\'); }
+                out.push(c);
+            }
+        }
+    }
+    out.push(close);
+    out
+}
+
 pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io) -> i32 {
     let err = |m: &str| io.err(&format!("timeout: {}\n", m));
+    let bad_signal = |value: Option<&str>, long: bool| {
+        match value {
+            Some(s) => err(&format!("{}: invalid signal", quote(sh, temps, s))),
+            None if long => err("option '--signal' requires an argument"),
+            None => err("option requires an argument -- 's'"),
+        }
+        io.err("Try 'timeout --help' for more information.\n");
+        125
+    };
     let mut sig = 15;
     let mut kill_after: Option<f64> = None;
     let mut preserve = false;
@@ -39,23 +71,15 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                 verbose = true;
             } else if a == "--foreground" {
                 foreground = true;
-            } else if a == "--signal" {
-                i += 1;
-                match argv.get(i).and_then(|v| crate::jobs::sig_num(v)) {
-                    Some(s) => sig = s,
-                    None => {
-                        err("invalid signal");
-                        return 125;
-                    }
-                }
-            } else if let Some(v) = a.strip_prefix("--signal=") {
-                match crate::jobs::sig_num(v) {
-                    Some(s) => sig = s,
-                    None => {
-                        err("invalid signal");
-                        return 125;
-                    }
-                }
+            } else if a == "--signal" || a.starts_with("--signal=") {
+                let value = if a == "--signal" {
+                    i += 1;
+                    argv.get(i).map(String::as_str)
+                } else {
+                    a.strip_prefix("--signal=")
+                };
+                let Some(s) = value.and_then(crate::jobs::sig_num) else { return bad_signal(value, true); };
+                sig = s;
             } else if a == "--kill-after" {
                 i += 1;
                 match argv.get(i).and_then(|v| parse_duration(v)) {
@@ -90,13 +114,8 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
                             i += 1;
                             argv.get(i).map(String::as_str)
                         };
-                        match val.and_then(crate::jobs::sig_num) {
-                            Some(s) => sig = s,
-                            None => {
-                                err("invalid signal");
-                                return 125;
-                            }
-                        }
+                        let Some(s) = val.and_then(crate::jobs::sig_num) else { return bad_signal(val, false); };
+                        sig = s;
                         break;
                     }
                     'k' => {
@@ -181,7 +200,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         if dur > 0.0 && !timed_out && deadline.map_or(false, |dl| now >= dl) {
             timed_out = true;
             if verbose {
-                io.err(&format!("timeout: sending signal {} to command '{}'\n", signal_name(sig), cmd_name));
+                io.errf(format_args!("timeout: sending signal {} to command {}\n", signal_name(sig), quote(sh, temps, &cmd_name)));
             }
             if sig == 9 {
                 killed_with_sig9 = true;
@@ -192,7 +211,7 @@ pub fn run(sh: &mut Shell, argv: &[String], temps: &[(String, String)], io: &Io)
         if let Some(kd) = kill_deadline {
             if now >= kd {
                 if verbose {
-                    io.err(&format!("timeout: sending signal KILL to command '{}'\n", cmd_name));
+                    io.errf(format_args!("timeout: sending signal KILL to command {}\n", quote(sh, temps, &cmd_name)));
                 }
                 killed_with_sig9 = true;
                 crate::proc::signal(&child, 9);

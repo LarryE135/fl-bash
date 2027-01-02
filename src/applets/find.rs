@@ -64,7 +64,7 @@ enum E {
     Executable,
     Empty,
     Print(Option<usize>, bool /*0*/),
-    Printf(Option<usize>, String),
+    Printf(Option<usize>, String, bool /* numeric size padding */),
     Ls(Option<usize>),
     Delete,
     Exec { id: usize, cmd: Vec<String>, plus: bool, confirm: bool, in_dir: bool },
@@ -162,8 +162,7 @@ fn allocated_blocks(native: &Path, m: &std::fs::Metadata) -> u64 {
                     )
                 };
                 if ok != 0 {
-                    let alloc = info.AllocationSize.max(0) as u64;
-                    return alloc.div_ceil(512);
+                    return super::fs_ops::win_allocated_bytes(info.AllocationSize) / 512;
                 }
             }
         }
@@ -252,7 +251,7 @@ fn expr_needs_meta(e: &E) -> bool {
         E::Comma(v) | E::And(v) | E::Or(v) => v.iter().any(expr_needs_meta),
         E::Not(a) => expr_needs_meta(a),
         E::Size(..) | E::Time(..) | E::Newer(..) | E::Perm(..) | E::Readable | E::Writable | E::Executable | E::Empty | E::Ls(_) => true,
-        E::Printf(_, fmt) => printf_needs_meta(fmt),
+        E::Printf(_, fmt, _) => printf_needs_meta(fmt),
         _ => false,
     }
 }
@@ -651,7 +650,6 @@ fn check_execdir_path(action: &str) -> Result<(), String> {
 }
 
 struct Parser<'a> {
-    io: &'a crate::shell::Io,
     a: &'a [String],
     i: usize,
     cwd: &'a Path,
@@ -916,8 +914,8 @@ impl<'a> Parser<'a> {
                 } else { None };
                 if t.ends_with("printf") {
                     let fmt = self.arg(&t)?;
-                    validate_find_printf(&fmt, self.io)?;
-                    E::Printf(file, fmt)
+                    let numeric_size = validate_find_printf(&fmt)?;
+                    E::Printf(file, fmt, numeric_size)
                 } else if t.ends_with("ls") {
                     E::Ls(file)
                 } else {
@@ -1065,7 +1063,7 @@ fn run_common<'a>(args: Vec<String>, out_fd: &'a std::fs::File, io: &'a crate::s
         paths.push(".".into());
     }
     let rest = &args[i..];
-    let mut p = Parser { io, a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, explicit_depth: false, has_prune: false, has_owner: false, has_delete: false, has_action: false, daystart: false, outputs: vec![], follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
+    let mut p = Parser { a: rest, i: 0, cwd, tz: tz.as_deref(), maxdepth: None, mindepth: 0, depth_first: false, explicit_depth: false, has_prune: false, has_owner: false, has_delete: false, has_action: false, daystart: false, outputs: vec![], follow, xdev: false, regextype: RegexType::Emacs, c_locale, depth: 0 };
     let mut expr = if rest.is_empty() {
         E::True
     } else {
@@ -1294,15 +1292,13 @@ fn visit(
 }
 
 fn printf_basename(disp: &str) -> &str {
-    // GNU find %f uses gnulib last_component: keep trailing slashes on non-root names (e.g. "tree/" -> "tree/").
+    // GNU find %f retains exactly one trailing slash if present.
     let trimmed = disp.trim_end_matches('/');
     if trimmed.is_empty() {
         return "/";
     }
-    match trimmed.rfind('/') {
-        Some(pos) => &disp[pos + 1..],
-        None => disp,
-    }
+    let start = trimmed.rfind('/').map_or(0, |pos| pos + 1);
+    &disp[start..(trimmed.len() + 1).min(disp.len())]
 }
 
 fn basename(disp: &str) -> String {
@@ -1555,8 +1551,8 @@ fn eval(e: &E, root: &str, disp: &str, native: &Path, depth: usize, info: &mut E
             }
             (true, false)
         }
-        E::Printf(file, fmt) => {
-            let bytes = find_printf(fmt, root, disp, native, depth, info, ctx);
+        E::Printf(file, fmt, numeric_size) => {
+            let bytes = find_printf(fmt, *numeric_size, root, disp, native, depth, info, ctx);
             if let Err(e) = ctx.output(*file).write_all(&bytes) {
                 ctx.output_failed(e);
                 return (false, false);
@@ -1852,14 +1848,18 @@ fn parse_find_printf_spec(cs: &[char], pct_idx: usize) -> Result<FindFmtSpec, St
         Some(sub)
     } else { None };
     let known = match sub {
-        Some(c) => "@+ABCDFGHIMPRSTUVWXYZabcdeghjklmnpqrstuwxyz".contains(c),
+        // On Linux strftime passes unknown conversions through literally.
+        Some(c) => cfg!(target_os = "linux") || "%@+ABCDFGHIMPRSTUVWXYZabcdeghjklmnpqrstuwxyz".contains(c),
         None => "pfPHhsdyYmMnlkbugUGtaci%DFS".contains(dir),
     };
     Ok(FindFmtSpec { left, zero, plus, alt, space, width, prec, dir, sub, known, next_idx: j })
 }
 
 fn push_find_formatted(out: &mut Vec<u8>, raw: &str, num_kind: u8, sp: &FindFmtSpec) {
-    if num_kind > 0 {
+    // GNU truncates these metadata fields as strings. Keep zero-flag
+    // padding for formats without precision, including standalone %010s.
+    let string_precision = sp.prec.is_some() && matches!(sp.dir, 'n' | 'i' | 'b' | 'k' | 's');
+    if num_kind > 0 && !string_precision {
         let signed = num_kind == 2;
         let (neg, mag) = match raw.strip_prefix('-') {
             Some(r) => (true, r),
@@ -1895,8 +1895,11 @@ fn push_find_formatted(out: &mut Vec<u8>, raw: &str, num_kind: u8, sp: &FindFmtS
     }
 }
 
-fn validate_find_printf(fmt: &str, _io: &crate::shell::Io) -> Result<(), String> {
+// Decide %s padding once per format, before traversal. Legacy mixed
+// fields use string widths. Git Bash also zero-pads repeated size fields.
+fn validate_find_printf(fmt: &str) -> Result<bool, String> {
     let cs: Vec<char> = fmt.chars().collect();
+    let (mut numeric_size, mut seen_size) = (true, false);
     let mut i = 0;
     while i < cs.len() {
         if cs[i] == '\\' && i + 1 < cs.len() {
@@ -1909,18 +1912,24 @@ fn validate_find_printf(fmt: &str, _io: &crate::shell::Io) -> Result<(), String>
             }
             let sp = parse_find_printf_spec(&cs, i)?;
             if !sp.known {
+                // MSYS find reports a failed time conversion this way.
+                if cfg!(windows) && sp.sub.is_some() { return Err("memory exhausted".into()); }
                 let text: String = cs[i..sp.next_idx].iter().collect();
                 return Err(format!("unsupported -printf directive `{}'", text));
+            }
+            if sp.dir != '%' {
+                numeric_size &= sp.dir == 's' && (!seen_size || cfg!(windows));
+                seen_size |= sp.dir == 's';
             }
             i = sp.next_idx;
             continue;
         }
         i += 1;
     }
-    Ok(())
+    Ok(numeric_size)
 }
 
-fn find_printf(fmt: &str, root: &str, disp: &str, native: &Path, depth: usize, info: &mut EntryMeta, ctx: &Ctx<'_>) -> Vec<u8> {
+fn find_printf(fmt: &str, numeric_size: bool, root: &str, disp: &str, native: &Path, depth: usize, info: &mut EntryMeta, ctx: &Ctx<'_>) -> Vec<u8> {
     let cs: Vec<char> = fmt.chars().collect();
     let mut o: Vec<u8> = Vec::with_capacity(fmt.len() + 32);
     let mut i = 0;
@@ -2008,9 +2017,7 @@ fn find_printf(fmt: &str, root: &str, disp: &str, native: &Path, depth: usize, i
                     }
                     's' => {
                         let len = info.meta(native, depth, ctx).map(|m| m.len()).unwrap_or(0);
-                        // Preserve string-width semantics in legacy composite formats.
-                        let numeric = sp.zero && fmt.bytes().filter(|&b| b == b'%').nth(1).is_none();
-                        (len.to_string(), u8::from(numeric))
+                        (len.to_string(), u8::from(sp.zero && numeric_size))
                     }
                     'Y' => {
                         let ty = match std::fs::metadata(native) {

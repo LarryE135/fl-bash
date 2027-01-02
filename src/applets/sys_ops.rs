@@ -80,6 +80,8 @@ enum DstRule {
     Us, // 02:00 local time; dates changed in 2007
     Eu, // last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC
     Au, // 1st Sun Oct 02:00 local std -> 1st Sun Apr 03:00 local dst
+    LordHowe,
+    Chatham,
     Nz, // last Sun Sep 02:00 local std -> 1st Sun Apr 03:00 local dst
 }
 
@@ -114,6 +116,42 @@ fn is_dst_at(unix_secs: i64, std_off: i64, rule: DstRule) -> bool {
             let end = i128::from(last_weekday_of_month(y, 10, 0)) * 86400 + 3600;
             i128::from(unix_secs) >= start && i128::from(unix_secs) < end
         }
+        DstRule::LordHowe if unix_secs < 1_199_145_600 => {
+            // IANA Australia/Lord_Howe DST boundaries through 2007, starting in standard time.
+            const CHANGES: &[i64] = &[
+                372785400, 384273000, 404839800, 415722600, 436289400, 447172200, 467739000, 478621800,
+                499188600, 511282800, 530033400, 542732400, 562087800, 574786800, 594142200, 606236400,
+                625591800, 636476400, 657041400, 667926000, 688491000, 699375600, 719940600, 731430000,
+                751995000, 762879600, 783444600, 794329200, 814894200, 828198000, 846343800, 859647600,
+                877793400, 891097200, 909243000, 922546800, 941297400, 953996400, 967303800, 985446000,
+                1004196600, 1017500400, 1035646200, 1048950000, 1067095800, 1080399600, 1099150200, 1111849200,
+                1130599800, 1143903600, 1162049400, 1174748400, 1193499000,
+            ];
+            CHANGES.partition_point(|&t| t <= unix_secs) % 2 == 1
+        }
+        DstRule::LordHowe => {
+            // 02:00 standard in October, 02:00 daylight in April.
+            let local = i128::from(unix_secs) + i128::from(std_off);
+            local >= i128::from(nth_weekday_of_month(y, 10, 1, 0)) * 86400 + 7200
+                || local < i128::from(nth_weekday_of_month(y, 4, 1, 0)) * 86400 + 5400
+        }
+        DstRule::Chatham if unix_secs < 1_199_145_600 => {
+            // IANA Pacific/Chatham DST boundaries through 2007, starting in standard time.
+            const CHANGES: &[i64] = &[
+                152632800, 162309600, 183477600, 194968800, 215532000, 226418400, 246981600, 257868000,
+                278431200, 289317600, 309880800, 320767200, 341330400, 352216800, 372780000, 384271200,
+                404834400, 415720800, 436284000, 447170400, 467733600, 478620000, 499183200, 510069600,
+                530632800, 541519200, 562082400, 573573600, 594136800, 605023200, 623772000, 637682400,
+                655221600, 669132000, 686671200, 700581600, 718120800, 732636000, 749570400, 764085600,
+                781020000, 795535200, 812469600, 826984800, 844524000, 858434400, 875973600, 889884000,
+                907423200, 921938400, 938872800, 953388000, 970322400, 984837600, 1002376800, 1016287200,
+                1033826400, 1047736800, 1065276000, 1079791200, 1096725600, 1111240800, 1128175200, 1142690400,
+                1159624800, 1174140000, 1191074400,
+            ];
+            CHANGES.partition_point(|&t| t <= unix_secs) % 2 == 1
+        }
+        // Modern Chatham changes at the same UTC instant as Auckland.
+        DstRule::Chatham => is_dst_at(unix_secs, 12 * 3600, DstRule::Nz),
         DstRule::Au => {
             let start = i128::from(nth_weekday_of_month(y, 10, 1, 0)) * 86400 + 2 * 3600 - i128::from(std_off);
             let end = i128::from(nth_weekday_of_month(y, 4, 1, 0)) * 86400 + 3 * 3600 - (i128::from(std_off) + 3600);
@@ -278,6 +316,8 @@ fn lookup_iana_builtin(name: &str, unix_secs: i64) -> Option<(i64, String)> {
         (&["Europe/Lisbon", "Portugal", "Atlantic/Canary", "WET"], 0, "WET", "WEST", DstRule::Eu),
         (&["Europe/Paris", "Europe/Berlin", "Europe/Rome", "Europe/Madrid", "Europe/Amsterdam", "Europe/Brussels", "Europe/Vienna", "Europe/Zurich", "Europe/Stockholm", "Europe/Oslo", "Europe/Copenhagen", "Europe/Warsaw", "Europe/Prague", "Europe/Budapest", "Europe/Belgrade", "CET"], 60, "CET", "CEST", DstRule::Eu),
         (&["Europe/Athens", "Europe/Helsinki", "Europe/Bucharest", "Europe/Sofia", "Europe/Kyiv", "Europe/Kiev", "Europe/Riga", "Europe/Tallinn", "Europe/Vilnius", "EET"], 120, "EET", "EEST", DstRule::Eu),
+        (&["Australia/Lord_Howe", "Australia/LHI"], 630, "+1030", "+11", DstRule::LordHowe),
+        (&["Pacific/Chatham", "NZ-CHAT"], 765, "+1245", "+1345", DstRule::Chatham),
         (&["Australia/Sydney", "Australia/Melbourne", "Australia/Hobart", "Australia/Canberra", "Australia/NSW"], 600, "AEST", "AEDT", DstRule::Au),
         (&["Australia/Brisbane", "Australia/Queensland", "AEST"], 600, "AEST", "AEST", DstRule::None),
         (&["Australia/Adelaide", "Australia/South"], 570, "ACST", "ACDT", DstRule::Au),
@@ -299,8 +339,20 @@ fn lookup_iana_builtin(name: &str, unix_secs: i64) -> Option<(i64, String)> {
     for &(names, std_min, std_abbr, dst_abbr, rule) in ZONES {
         if names.iter().any(|&z| z.eq_ignore_ascii_case(name)) {
             let std_off = (std_min as i64) * 60;
+            // Historical base offsets before the current rules took effect.
+            match rule {
+                DstRule::LordHowe if unix_secs < -2_364_114_980 => return Some((38180, "LMT".into())),
+                DstRule::LordHowe if unix_secs < 352_216_800 => return Some((36000, "AEST".into())),
+                DstRule::Chatham if unix_secs < -3_192_437_628 => return Some((44028, "LMT".into())),
+                DstRule::Chatham if unix_secs < -757_426_500 => return Some((44100, "+1215".into())),
+                _ => {}
+            }
             if is_dst_at(unix_secs, std_off, rule) {
-                return Some((std_off + 3600, dst_abbr.into()));
+                if matches!(rule, DstRule::LordHowe) && unix_secs < 499_188_600 {
+                    return Some((41400, "+1130".into()));
+                }
+                let shift = if matches!(rule, DstRule::LordHowe) { 1800 } else { 3600 };
+                return Some((std_off + shift, dst_abbr.into()));
             }
             return Some((std_off, std_abbr.into()));
         }
@@ -844,12 +896,13 @@ fn parse_time_toks(toks: &[String], idx: usize) -> Option<(i64, i64, i64, u32, O
             return Some((adjust_12h(h, is_pm)?, 0, 0, 0, None, 2));
         }
     }
-    // A bare hour is a time unless it quantifies a relative unit.
-    if tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_digit())
+    // Bare H, HH, HMM or HHMM unless it quantifies a relative unit.
+    if tok.len() <= 4 && tok.bytes().all(|b| b.is_ascii_digit())
         && !toks.get(idx + 1).is_some_and(|t| is_rel_unit(t))
     {
-        let h = tok.parse::<i64>().ok()?;
-        return (h < 24).then_some((h, 0, 0, 0, None, 1));
+        let n = tok.parse::<i64>().ok()?;
+        let (h, m) = if tok.len() > 2 { (n / 100, n % 100) } else { (n, 0) };
+        return (h < 24 && m < 60).then_some((h, m, 0, 0, None, 1));
     }
     // Case 3: standard 24-hour `HH:MM[:SS][.frac][Z|±HH[:]MM]`
     parse_time_tok(tok).map(|(h, m, s, ns, eo)| (h, m, s, ns, eo, 1))
@@ -1225,7 +1278,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             if !apply_unit(if ago { -1 } else { 1 }, &low, &mut add_years, &mut add_months, &mut add_days, &mut add_secs) {
                 return Err(bad_date());
             }
-            idx += 1 + usize::from(ago);
+            idx += 1 + usize::from(ago || toks.get(idx + 1).is_some_and(|t| t.eq_ignore_ascii_case("hence")));
             continue;
         }
         let ordinal = match low.as_str() {
@@ -1274,7 +1327,7 @@ pub(crate) fn parse_date_with_base(spec: &str, tz_fixed: Option<i64>, tz_env: Op
             let mut consumed = num_idx + 2;
             let ago = toks.get(consumed).is_some_and(|t| t.eq_ignore_ascii_case("ago"));
             let sign = if ago { -sign } else { sign };
-            consumed += usize::from(ago);
+            consumed += usize::from(ago || toks.get(consumed).is_some_and(|t| t.eq_ignore_ascii_case("hence")));
             let token = &toks[num_idx];
             // After a clock, a signed zone leaves a relative unit of one.
             // Preserve the established relative interpretation of negative
@@ -1394,7 +1447,7 @@ fn push_date_num(out: &mut String, val: i64, def_width: usize, explicit_width: O
     let p = match pad {
         Some('-') => None,
         Some('_') => Some(' '),
-        Some('0') => Some('0'),
+        Some('0' | '+') => Some('0'),
         _ => Some(default_pad),
     };
     let _ = match p {
@@ -1438,7 +1491,7 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
         let mut pad: Option<char> = None;
         let mut upper = false;
         let mut swap_case = false;
-        while i < cs.len() && matches!(cs[i], '-' | '_' | '0' | '^' | '#') {
+        while i < cs.len() && matches!(cs[i], '-' | '_' | '0' | '^' | '#' | '+') {
             match cs[i] {
                 '^' => upper = true,
                 '#' => swap_case = true,
@@ -1455,7 +1508,14 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             }
             explicit_width = Some(w.min(1024));
         }
-        if matches!(cs.get(i), Some('E' | 'O')) { i += 1; }
+        if let Some(modifier @ ('E' | 'O')) = cs.get(i).copied() {
+            let valid = if modifier == 'E' {
+                "%cnpqrstuxyzCPRTXYZ"
+            } else {
+                "%bdeghjklmnpqrstuwyzBCGHIMNPRSTUVWZ"
+            };
+            if cs.get(i + 1).is_some_and(|&c| valid.contains(c)) { i += 1; }
+        }
         if i >= cs.len() {
             for &ch in &cs[spec_start..] {
                 out.push(ch);
@@ -1467,6 +1527,18 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             '%' => out.push('%'),
             'n' => out.push('\n'),
             't' => out.push('\t'),
+            'Y' | 'G' | 'C' | 'F' if pad == Some('+') => {
+                use std::fmt::Write;
+                let year = if cs[i] == 'G' { iso_y } else { y };
+                let century = cs[i] == 'C';
+                let default = if century { 2 } else { 4 };
+                let width = if cs[i] == 'F' { explicit_width.unwrap_or(10).saturating_sub(6) }
+                    else { explicit_width.unwrap_or(default) };
+                let value = if century { year.unsigned_abs() / 100 } else { year.unsigned_abs() };
+                let sign = if year < 0 { "-" } else if width > default || year > 9999 { "+" } else { "" };
+                let _ = write!(out, "{sign}{value:0w$}", w = width.saturating_sub(sign.len()));
+                if cs[i] == 'F' { let _ = write!(out, "-{m:02}-{d:02}"); }
+            }
             'Y' => push_date_num(&mut out, y, 4, explicit_width, pad, '0'),
             'y' => push_date_num(&mut out, (y.unsigned_abs() % 100) as i64, 2, explicit_width, pad, '0'),
             'G' => push_date_num(&mut out, iso_y, 4, explicit_width, pad, '0'),
@@ -1498,13 +1570,14 @@ pub(crate) fn format_date(fmt: &str, unix_secs: i64, nanos: u32, off: i64, tz_na
             'N' => {
                 let mut full = String::with_capacity(9);
                 push_date_num(&mut full, nanos as i64, 9, None, None, '0');
-                match explicit_width {
-                    Some(w) if w > 0 && w < 9 => out.push_str(&full[..w]),
-                    Some(w) if w > 9 => {
-                        out.push_str(&full);
-                        for _ in 9..w { out.push('0'); }
-                    }
-                    _ => out.push_str(&full),
+                let width = explicit_width.unwrap_or(9);
+                full.truncate(width);
+                if matches!(pad, Some('-' | '_')) {
+                    full.truncate(full.trim_end_matches('0').len().max(1));
+                }
+                out.push_str(&full);
+                if pad != Some('-') {
+                    out.extend(std::iter::repeat_n(if pad == Some('_') { ' ' } else { '0' }, width - full.len()));
                 }
             }
             's' => push_date_num(&mut out, unix_secs, 1, explicit_width, pad, if explicit_width.is_some() || pad.is_some() { '0' } else { '-' }),

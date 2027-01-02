@@ -686,11 +686,18 @@ pub(crate) fn spawn_timeout(
     result
 }
 
-/// Prepare a command so we can kill its whole tree later.
-pub fn configure(_cmd: &mut Command) {
+/// The watchdog owns EXIT_LOCK from publication until process exit. A
+/// foreground wait can return before it has reaped the rest of the tree.
+#[inline]
+pub(crate) fn check_shutdown() {
     if SHUTTING_DOWN.load(Ordering::Acquire) {
         let _wait = EXIT_LOCK.lock();
     }
+}
+
+/// Prepare a command so we can kill its whole tree later.
+pub fn configure(_cmd: &mut Command) {
+    check_shutdown();
     ensure_job();
     #[cfg(unix)]
     start_sig_thread();
@@ -941,8 +948,8 @@ pub(crate) fn finish(code: i32) -> ! {
 pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
     use std::io::Write;
     use std::time::{Duration, Instant};
-    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let _guard = EXIT_LOCK.lock();
+    SHUTTING_DOWN.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_millis(100);
     #[cfg(windows)]
     unsafe {
@@ -969,6 +976,10 @@ pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
     }
     #[cfg(unix)]
     unsafe {
+        // A nested shell may start another process group. Adopt its children
+        // before killing their parents, without changing normal job semantics.
+        #[cfg(target_os = "linux")]
+        let subreaper = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0;
         let own = OWN_GROUPS.load(Ordering::Acquire);
         let mut pids = CHILDREN.lock().unwrap().clone();
         pids.retain(|&pid| pid > 1 && pid <= i32::MAX as u32);
@@ -977,6 +988,26 @@ pub fn kill_all_and_exit(code: i32, msg: Option<&str>) -> ! {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
             libc::kill(pid as i32, libc::SIGKILL);
+        }
+        #[cfg(target_os = "linux")]
+        if subreaper {
+            // Linux reparents orphans to our thread group leader. Recheck
+            // after every generation, including children in a new session.
+            let children = format!("/proc/self/task/{}/children", std::process::id());
+            while Instant::now() < deadline {
+                match libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) {
+                    -1 => break,
+                    0 => {
+                        if let Ok(list) = std::fs::read_to_string(&children) {
+                            for pid in list.split_whitespace().filter_map(|p| p.parse::<i32>().ok()) {
+                                if pid > 1 { libc::kill(pid, libc::SIGKILL); }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    _ => continue,
+                }
+            }
         }
         while !pids.is_empty() && Instant::now() < deadline {
             pids.retain(|&pid| {

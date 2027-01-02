@@ -797,6 +797,11 @@ pub(super) fn unicode_class(name: &str) -> &'static str {
 }
 
 pub(crate) fn ere_to_rust_locale(s: &str, c_locale: bool) -> String {
+    translate_ere(s, c_locale, false)
+}
+
+/// REG_NEWLINE (sed M) also excludes LF from negated bracket expressions.
+pub(super) fn translate_ere(s: &str, c_locale: bool, reg_newline: bool) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::new();
     let mut i = 0;
@@ -823,6 +828,13 @@ pub(crate) fn ere_to_rust_locale(s: &str, c_locale: bool) -> String {
                 if j < c.len() && c[j] == '^' {
                     cls.push('^');
                     j += 1;
+                    if reg_newline {
+                        cls.push_str(r"\n");
+                        // A leading hyphen must remain literal after the insertion.
+                        if c.get(j) == Some(&'-') {
+                            cls.push('\\');
+                        }
+                    }
                 }
                 if j < c.len() && c[j] == ']' {
                     cls.push_str("\\]");
@@ -1476,11 +1488,9 @@ impl MultiLit {
 
 struct GrepRegex {
     utf8: Regex,
-    src: String,
     bytes_only: bool,
     word: bool,
     line_match: bool,
-    bytes: std::sync::OnceLock<Option<Regex>>,
     utf8_ml: Option<Regex>,
     lit: Option<memchr::memmem::Finder<'static>>,
     multi_lit: Option<MultiLit>,
@@ -1490,6 +1500,8 @@ struct GrepRegex {
     whole_buf_ok: bool,
     whole_only_ok: bool,
     posix_alts: Option<Vec<Regex>>,
+    malformed_word: std::sync::OnceLock<Vec<Regex>>,
+    malformed_boundary: Option<Vec<super::sed::BackrefRegex>>,
     fixed_word: Option<FixedWordFallback>,
     backref: Option<Vec<crate::applets::sed::BackrefRegex>>,
     /// Top-level PCRE `prefix\Ksuffix` fast path: fixed byte length of plain-literal `prefix`.
@@ -1927,11 +1939,18 @@ impl GrepRegex {
             .unicode(!bytes_only)
             .build()?;
         let bs = src.as_bytes();
+        let has_escape = bs.contains(&b'\\');
         let can_ml = !src.is_empty()
             && !utf8.is_match(b"")
-            // A range can include LF even if the whole expression needs
-            // surrounding literals, so testing the regex on LF isn't enough.
-            && !src.split('[').skip(1).any(|s| s.split(']').next().unwrap().contains('-'))
+            // A range can include LF even when the expression as a whole
+            // cannot match a lone LF. Simple printable ranges cannot span
+            // records. Keep escaped, nested and more complex ranges local.
+            && src.split('[').skip(1).all(|s| {
+                let class = s.split(']').next().unwrap().as_bytes();
+                !class.contains(&b'-') || (!has_escape && matches!(class,
+                    [lo, b'-', hi] if lo.is_ascii_alphanumeric() && hi.is_ascii_alphanumeric()
+                ))
+            })
             && !bs.contains(&b'\r')
             && !bs.windows(2).enumerate().any(|(idx, w)| match w {
                 b"(?" => bs.get(idx + 2) != Some(&b':'),
@@ -1965,11 +1984,9 @@ impl GrepRegex {
         };
         Ok(Self {
             utf8,
-            src,
             bytes_only,
             word,
             line_match: false,
-            bytes: std::sync::OnceLock::new(),
             utf8_ml,
             lit,
             multi_lit,
@@ -1979,6 +1996,8 @@ impl GrepRegex {
             whole_buf_ok,
             whole_only_ok,
             posix_alts,
+            malformed_word: Default::default(),
+            malformed_boundary: None,
             fixed_word,
             backref: None,
             reset_k_prefix_len: None,
@@ -1991,11 +2010,9 @@ impl GrepRegex {
         let whole_only_ok = whole_buf_ok && !line_match;
         Self {
             utf8,
-            src: String::new(),
             bytes_only: false,
             word,
             line_match,
-            bytes: std::sync::OnceLock::new(),
             utf8_ml: None,
             lit: None,
             multi_lit: None,
@@ -2005,6 +2022,8 @@ impl GrepRegex {
             whole_buf_ok,
             whole_only_ok,
             posix_alts: None,
+            malformed_word: Default::default(),
+            malformed_boundary: None,
             fixed_word: None,
             backref: Some(brs),
             reset_k_prefix_len: None,
@@ -2047,23 +2066,39 @@ impl GrepRegex {
         }
         spans
     }
-    #[inline]
-    fn pick(&self, line: &[u8]) -> &Regex {
-        if self.bytes_only || line.is_ascii() || std::str::from_utf8(line).is_ok() {
-            &self.utf8
-        } else {
-            self.bytes
-                .get_or_init(|| {
-                    regex::bytes::RegexBuilder::new(&self.src)
-                        .multi_line(false)
-                        .unicode(false)
-                        .build()
-                        .ok()
-                })
-                .as_ref()
-                .unwrap_or(&self.utf8)
+    fn malformed_word_regexes(&self, line: &[u8]) -> &[Regex] {
+        if !self.word || self.bytes_only || !self.utf8.as_str().ends_with(r"\b{end-half}")
+            || std::str::from_utf8(line).is_ok()
+        {
+            return &[];
         }
+        // A Unicode half-boundary fails before an invalid byte. Relax only
+        // grep's trailing -w assertion, leaving dots and classes in Unicode
+        // mode. The word checks below still inspect both neighboring chars.
+        self.malformed_word.get_or_init(|| {
+            let patterns = self.posix_alts.as_deref().unwrap_or_else(|| std::slice::from_ref(&self.utf8));
+            patterns.iter().map(|re| {
+                let Some(body) = re.as_str().strip_suffix(r"\b{end-half}") else { return re.clone() };
+                Regex::new(&format!(r"{body}(?-u:\b{{end-half}})")).unwrap_or_else(|_| re.clone())
+            }).collect()
+        })
     }
+
+    fn find_word_at<'a>(
+        re: &Regex, relaxed: Option<&Regex>, line: &'a [u8], pos: usize,
+    ) -> Option<regex::bytes::Match<'a>> {
+        let Some(relaxed) = relaxed else { return re.find_at(line, pos) };
+        let m = relaxed.find_at(line, pos)?;
+        // Before a valid non-ASCII word, a greedy expression may need to
+        // give back punctuation. Retry the Unicode assertion at this start.
+        if is_word_after(line, m.end(), false) {
+            if let Some(shorter) = re.find_at(line, m.start()).filter(|u| u.start() == m.start()) {
+                return Some(shorter);
+            }
+        }
+        Some(m)
+    }
+
     fn has_word_match(&self, line: &[u8]) -> bool {
         if let Some(ref f) = self.lit {
             let needle = f.needle();
@@ -2082,11 +2117,12 @@ impl GrepRegex {
         if let Some(ref ml) = self.multi_lit {
             return ml.find(line, 0, true, self.bytes_only).is_some();
         }
+        let relaxed = self.malformed_word_regexes(line);
         if let Some(ref alts) = self.posix_alts {
-            for alt in alts {
+            for (i, alt) in alts.iter().enumerate() {
                 let mut pos = 0usize;
                 while pos <= line.len() {
-                    let Some(m) = alt.find_at(line, pos) else { break };
+                    let Some(m) = Self::find_word_at(alt, relaxed.get(i), line, pos) else { break };
                     if !is_word_before(line, m.start(), self.bytes_only) && !is_word_after(line, m.end(), self.bytes_only) {
                         return true;
                     }
@@ -2095,10 +2131,9 @@ impl GrepRegex {
             }
             return false;
         }
-        let re = self.pick(line);
         let mut pos = 0usize;
         while pos <= line.len() {
-            let Some(m) = re.find_at(line, pos) else { return false };
+            let Some(m) = Self::find_word_at(&self.utf8, relaxed.first(), line, pos) else { return false };
             let (s, e) = (m.start(), m.end());
             if !is_word_before(line, s, self.bytes_only) {
                 if !is_word_after(line, e, self.bytes_only) {
@@ -2114,19 +2149,27 @@ impl GrepRegex {
         }
         false
     }
+    #[inline]
+    fn record_vm(&self, line: &[u8]) -> Option<&[super::sed::BackrefRegex]> {
+        self.backref.as_deref().or_else(|| {
+            self.malformed_boundary.as_deref().filter(|_| std::str::from_utf8(line).is_err())
+        })
+    }
+
     fn find_spans(&self, line: &[u8]) -> Vec<(usize, usize)> {
-        if let Some(ref brs) = self.backref {
+        if let Some(brs) = self.record_vm(line) {
             return self.find_backref_spans(brs, line);
         }
+        let relaxed = self.malformed_word_regexes(line);
         if let Some(ref alts) = self.posix_alts {
             let mut spans = Vec::new();
             let mut pos = 0usize;
             while pos <= line.len() {
                 let mut best: Option<(usize, usize)> = None;
-                for alt in alts {
+                for (i, alt) in alts.iter().enumerate() {
                     let mut p = pos;
                     while p <= line.len() {
-                        let Some(m) = alt.find_at(line, p) else { break };
+                        let Some(m) = Self::find_word_at(alt, relaxed.get(i), line, p) else { break };
                         let (s, e) = (m.start(), m.end());
                         if self.word && (is_word_before(line, s, self.bytes_only) || is_word_after(line, e, self.bytes_only)) {
                             p = next_char_pos(line, s);
@@ -2148,7 +2191,7 @@ impl GrepRegex {
             }
             return spans;
         }
-        let re = self.pick(line);
+        let re = &self.utf8;
         if let Some(kpre) = self.reset_k_prefix_len {
             return re.find_iter(line).map(|m| (m.start().saturating_add(kpre).min(m.end()), m.end())).collect();
         }
@@ -2171,7 +2214,7 @@ impl GrepRegex {
         let mut spans = Vec::new();
         let mut pos = 0usize;
         while pos <= line.len() {
-            let Some(m) = re.find_at(line, pos) else { break };
+            let Some(m) = Self::find_word_at(&self.utf8, relaxed.first(), line, pos) else { break };
             let (s, e) = (m.start(), m.end());
             if !is_word_before(line, s, self.bytes_only) {
                 if !is_word_after(line, e, self.bytes_only) {
@@ -2193,7 +2236,7 @@ impl GrepRegex {
     }
     #[inline]
     fn is_match_ascii(&self, line: &[u8], ascii_hint: bool) -> bool {
-        if let Some(ref brs) = self.backref {
+        if let Some(brs) = self.record_vm(line) {
             return self.is_backref_match(brs, line);
         }
         if ascii_hint {
@@ -2210,11 +2253,7 @@ impl GrepRegex {
         if let Some(ref ml) = self.multi_lit {
             return ml.find(line, 0, false, self.bytes_only).is_some();
         }
-        if self.bytes_only || ascii_hint {
-            self.utf8.is_match(line)
-        } else {
-            self.pick(line).is_match(line)
-        }
+        self.utf8.is_match(line)
     }
     #[inline]
     fn find_whole(&self, buf: &[u8], pos: usize, strip_cr: bool) -> Option<(usize, usize)> {
@@ -2887,7 +2926,7 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
     } else if use_backref {
         let mut brs = Vec::with_capacity(pat_lines.len());
         for p in &pat_lines {
-            match crate::applets::sed::BackrefRegex::compile_ere(p, o.icase, c_locale, o.mode == 'P') {
+            match super::sed::BackrefRegex::compile_grep_ere(p, o.icase, c_locale, o.mode == 'P') {
                 Ok(br) => brs.push(br),
                 Err(e) => {
                     eprintln!("grep: {}", e);
@@ -2941,7 +2980,10 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
         if first { src.push_str(r"\b\B"); }
         if o.line { src.push_str(")$"); }
         if word_end { src.push_str(r")\b{end-half}"); }
-        let bytes_only = c_locale || !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
+        // rewrite_raw_tunnel_in_regex scopes byte mode to the raw atoms.
+        // A wildcard in another branch must still consume a whole character.
+        let bytes_only = c_locale
+            || !o.icase && !o.word && (o.mode == 'F' || (src.is_ascii()
             && !src.contains('.') && !src.contains("[^") && !src.contains('\\') && !src.contains("[:")));
         let is_plain_lit = |p: &str| {
             !p.is_empty()
@@ -3095,7 +3137,17 @@ fn run_inner(args: Vec<String>, io: &crate::shell::Io, c_locale: bool, mem: Opti
             None
         };
         match GrepRegex::new(src, bytes_only, o.word, lit, multi_lit, icase_lit, exact_lit, all_fixed_no_nl, allow_whole, posix_alts, fixed_word) {
-            Ok(r) => {
+            Ok(mut r) => {
+                // The Unicode DFA rejects assertions next to invalid UTF-8.
+                // Use GNU's per-byte classification only for affected records.
+                if !c_locale && matches!(o.mode, 'G' | 'E')
+                    && pat_lines.iter().any(|p| super::sed::has_word_boundary(p))
+                {
+                    r.malformed_boundary = pat_lines.iter().map(|p| {
+                        super::sed::BackrefRegex::compile_grep_ere(p, o.icase, false, false).ok()
+                    }).collect();
+                    r.line_match = o.line;
+                }
                 let arc = std::sync::Arc::new(r);
                 if let Some(k) = cache_key {
                     GREP_RE_CACHE.with(|c| {
@@ -3713,8 +3765,14 @@ fn scan_regular_file(
 }
 
 fn read_capacity(o: &Opts) -> usize {
-    // A match can finish the command before a later locked range is reached.
-    if cfg!(windows) && (o.quiet || o.list || o.list_non || o.max.is_some()) { 64 * 1024 } else { 256 * 1024 }
+    if cfg!(windows) && (o.quiet || o.list || o.list_non) {
+        64 * 1024
+    } else if cfg!(windows) && o.max.is_some() {
+        // Git Bash probes the first 128 KiB before printing a limited match.
+        128 * 1024
+    } else {
+        256 * 1024
+    }
 }
 
 fn is_broken(e: &std::io::Error) -> bool {
@@ -3727,38 +3785,17 @@ enum LineAct {
     Return(bool),
 }
 
-// A read can end in the middle of a valid UTF-8 character. Keep only that
-// incomplete suffix and validate its continuation before scanning the next chunk.
-#[derive(Default)]
-struct Utf8Probe {
-    tail: Vec<u8>,
-}
-
-impl Utf8Probe {
-    fn invalid(&mut self, mut buf: &[u8]) -> bool {
-        while !self.tail.is_empty() {
-            let Some((&b, rest)) = buf.split_first() else { return false };
-            self.tail.push(b);
-            buf = rest;
-            match std::str::from_utf8(&self.tail) {
-                Ok(_) => self.tail.clear(),
-                Err(e) if e.error_len().is_some() => return true,
-                _ => {}
-            }
-        }
-        match std::str::from_utf8(buf) {
-            Ok(_) => false,
-            Err(e) if e.error_len().is_some() => true,
-            Err(e) => {
-                self.tail.extend_from_slice(&buf[e.valid_up_to()..]);
-                false
-            }
-        }
-    }
+// Quiet -I has historically rejected an incomplete character at EOF even
+// after an earlier hit. A complete but malformed record is a separate case.
+fn truncated_utf8(bytes: &[u8]) -> bool {
+    let tail = &bytes[bytes.len().saturating_sub(3)..];
+    tail.iter().rposition(|b| b & 0xc0 != 0x80)
+        .is_some_and(|i| std::str::from_utf8(&tail[i..]).is_err_and(|e| e.error_len().is_none()))
 }
 
 struct StreamState {
     binary: bool,
+    check_utf8: bool,
     field_width: usize,
     count: usize,
     last_printed: Option<usize>,
@@ -3776,7 +3813,7 @@ impl StreamState {
     fn feed_line(
         &mut self,
         raw: &[u8],
-        nread: usize,
+        terminator: Option<u8>,
         ascii_hint: bool,
         re: &GrepRegex,
         name: &str,
@@ -3787,20 +3824,22 @@ impl StreamState {
         err_out: &mut dyn Write,
     ) -> Result<LineAct, ()> {
         let line_offset = self.offset;
-        self.offset += nread as u64;
+        self.offset += raw.len() as u64 + u64::from(terminator.is_some());
         let cur = self.ln;
         self.ln += 1;
         // Only a consumed LF makes the preceding CR part of a line ending.
-        let strip_cr = cfg!(windows) && !o.binary_raw && !o.zero && nread > raw.len();
+        let strip_cr = cfg!(windows) && !o.binary_raw && terminator == Some(b'\n');
         let line = if strip_cr { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
-        let is_match = if self.binary && !o.zero && memchr::memchr(0, line).is_some() {
-            line.split(|&b| b == 0).any(|seg| re.is_match_ascii(seg, ascii_hint) != o.invert)
-        } else {
-            re.is_match_ascii(line, ascii_hint) != o.invert
-        };
+        let is_match = re.is_match_ascii(line, ascii_hint) != o.invert;
         // After -m, even a matching record is just trailing context. Keep
         // stop_at at the last selected line for the stdin seek-back.
         if is_match && self.stop_at.is_none() {
+            // NUL is a file-level test. Encoding errors matter only in text
+            // selected for output, after joining any split input records.
+            let invalid = self.check_utf8 && std::str::from_utf8(line).is_err();
+            if invalid && o.bin_mode == BinMode::WithoutMatch {
+                return Ok(LineAct::Continue);
+            }
             self.count += 1;
             if o.quiet {
                 return Ok(LineAct::Return(true));
@@ -3810,7 +3849,7 @@ impl StreamState {
             if o.count {
                 return Ok(if self.stop_at.is_some() { LineAct::Break } else { LineAct::Continue });
             }
-            if self.binary {
+            if self.binary || invalid {
                 let _ = out.flush();
                 let _ = writeln!(err_out, "grep: {}: binary file matches", name);
                 return Ok(LineAct::Return(true));
@@ -3841,6 +3880,14 @@ impl StreamState {
                 for (ms, me) in re.find_spans(line) {
                     if ms >= me || me > line.len() {
                         continue;
+                    }
+                    // Git Bash's C-locale span printer classifies high bytes as
+                    // Latin-1 letters. Line selection and status still use ASCII.
+                    if cfg!(windows) && o.word && re.bytes_only && !o.line {
+                        let letter = |&b: &u8| !b.is_ascii() && (b as char).is_alphabetic();
+                        if (ms > 0 && letter(&line[ms - 1])) || line.get(me).is_some_and(letter) {
+                            continue;
+                        }
                     }
                     let r = print_line(out, name, show_name, o, self.field_width, cur + 1, line_offset + ms as u64, &line[ms..me], ':', None);
                     r.map_err(|_| ())?;
@@ -3921,17 +3968,24 @@ fn grep_stream(
     // selected. File operands use the shell's default UTF-8 locale.
     let check_utf8 = o.check_utf8 && (!stdin || super::env_locale_cat("LC_CTYPE").is_some()
         || matches!(rd, Input::Buf(reader) if crate::builtins::is_seekable_file(reader.get_ref())));
-    let mut utf8 = Utf8Probe::default();
+    let check_tail = check_utf8 && o.quiet;
+    let check_utf8 = probe && check_utf8 && !o.only && !o.quiet && !o.count && !o.list && !o.list_non;
     if probe && o.bin_mode == BinMode::WithoutMatch {
         if let Input::Buf(reader) = rd {
             use std::io::{Seek, SeekFrom};
             let seekable = crate::builtins::is_seekable_file(reader.get_ref());
             let mut replay = Vec::new();
             let mut consumed = 0;
+            let mut tail = [0u8; 3];
             loop {
                 let buf = reader.fill_buf().map_err(|e| grep_read_error(o, name, err_out, e))?;
-                if buf.is_empty() { binary = !utf8.tail.is_empty(); break; }
-                if memchr::memchr(0, buf).is_some() || (check_utf8 && utf8.invalid(buf)) {
+                if buf.is_empty() { binary = check_tail && truncated_utf8(&tail); break; }
+                if check_tail {
+                    let n = buf.len().min(3);
+                    tail.rotate_left(n);
+                    tail[3 - n..].copy_from_slice(&buf[buf.len() - n..]);
+                }
+                if memchr::memchr(0, buf).is_some() {
                     binary = true;
                     break;
                 }
@@ -3949,7 +4003,7 @@ fn grep_stream(
             }
         } else {
             let bytes = rd.fill_buf().unwrap();
-            binary = memchr::memchr(0, bytes).is_some() || (check_utf8 && std::str::from_utf8(bytes).is_err());
+            binary = memchr::memchr(0, bytes).is_some() || (check_tail && truncated_utf8(bytes));
         }
     }
     let sep = if o.null { "\0" } else { ":" };
@@ -3963,6 +4017,7 @@ fn grep_stream(
     } else { 0 };
     let mut state = StreamState {
         binary,
+        check_utf8,
         field_width,
         count: 0,
         last_printed: None,
@@ -3998,13 +4053,27 @@ fn grep_stream(
             let avail = match rd.fill_buf() {
                 Ok([]) => break,
                 Ok(b) => b,
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(33) && o.max.is_some() => {
+                    // ERROR_LOCK_VIOLATION can be in the read-ahead past -m.
+                    if let Input::Buf(reader) = rd {
+                        if reader.capacity() > 64 * 1024 {
+                            *reader = std::io::BufReader::with_capacity(64 * 1024, *reader.get_ref());
+                            continue;
+                        }
+                    }
+                    return Err(grep_read_error(o, name, err_out, e));
+                }
                 Err(e) => return Err(grep_read_error(o, name, err_out, e)),
             };
             if probe && o.bin_mode == BinMode::Binary && !state.binary
-                && (memchr::memchr(0, avail).is_some() || (check_utf8 && (utf8.invalid(avail) || (whole_file && !utf8.tail.is_empty()))))
+                && memchr::memchr(0, avail).is_some()
             {
                 state.binary = true;
             }
+            // Only suspect chunks need per-record output checks. A split UTF-8
+            // sequence is harmless because feed_line sees the complete record.
+            let fast_chunk = !state.binary && (!check_utf8 || std::str::from_utf8(avail).is_ok());
             // Check ASCII once per buffer (skipped altogether for literal or byte-only patterns).
             let chunk_ascii = re.lit.is_some() || re.multi_lit.is_some() || re.bytes_only || avail.is_ascii();
             let mut pos = 0usize;
@@ -4012,13 +4081,12 @@ fn grep_stream(
 
             // Whole-buffer SIMD fast path for `grep -o` (streams 256 KiB chunks directly via
             // `find_iter` without per-line splitting or per-line Vec allocation).
-            if whole_only_mode && !state.binary {
+            if whole_only_mode && fast_chunk {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
-                        let nread = carry.len() + 1;
                         let asc = carry_ascii && chunk_ascii;
-                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        let act = state.feed_line(&carry, Some(delim), asc, re, name, show_name, o, any_printed, out, err_out);
                         carry.clear();
                         carry_ascii = true;
                         pos = rel + 1;
@@ -4263,13 +4331,12 @@ fn grep_stream(
             // Whole-buffer SIMD jump path for `-C`/`-A`/`-B` context mode: skips non-matching
             // spans inside 256 KiB chunks via `find_whole` and only extracts the last `o.before`
             // lines before each hit (or chunk end).
-            if whole_ctx_skip && !state.binary {
+            if whole_ctx_skip && fast_chunk {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
-                        let nread = carry.len() + 1;
                         let asc = carry_ascii && chunk_ascii;
-                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        let act = state.feed_line(&carry, Some(delim), asc, re, name, show_name, o, any_printed, out, err_out);
                         carry.clear();
                         carry_ascii = true;
                         pos = rel + 1;
@@ -4302,7 +4369,7 @@ fn grep_stream(
                             while stop.is_none() && p < complete.len() {
                                 if state.pending_after > 0 {
                                     let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
-                                    let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                    let act = state.feed_line(&complete[p..p + rel], Some(b'\n'), chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
                                     p += rel + 1;
                                     match act {
                                         Ok(LineAct::Continue) => {}
@@ -4346,7 +4413,7 @@ fn grep_stream(
                                         } else {
                                             while stop.is_none() && p < complete.len() {
                                                 let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
-                                                let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                                let act = state.feed_line(&complete[p..p + rel], Some(b'\n'), chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
                                                 p += rel + 1;
                                                 match act {
                                                     Ok(LineAct::Continue) => {}
@@ -4394,7 +4461,7 @@ fn grep_stream(
                                             } else {
                                                 while stop.is_none() && p < match_line_start {
                                                     let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
-                                                    let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                                    let act = state.feed_line(&complete[p..p + rel], Some(b'\n'), chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
                                                     p += rel + 1;
                                                     match act {
                                                         Ok(LineAct::Continue) => {}
@@ -4407,7 +4474,7 @@ fn grep_stream(
                                         }
                                         if stop.is_none() && p < complete.len() {
                                             let rel = memchr::memchr(b'\n', &complete[p..]).unwrap();
-                                            let act = state.feed_line(&complete[p..p + rel], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
+                                            let act = state.feed_line(&complete[p..p + rel], Some(b'\n'), chunk_ascii, re, name, show_name, o, any_printed, out, err_out);
                                             p += rel + 1;
                                             match act {
                                                 Ok(LineAct::Continue) => {}
@@ -4441,13 +4508,12 @@ fn grep_stream(
 
             // Whole-buffer SIMD fast path: scan entire newline-terminated chunk without
             // splitting non-matching lines; computes line numbers only on matching hits.
-            if whole_buf_mode && !state.binary {
+            if whole_buf_mode && fast_chunk {
                 if !carry.is_empty() {
                     if let Some(rel) = memchr::memchr(b'\n', avail) {
                         carry.extend_from_slice(&avail[..rel]);
-                        let nread = carry.len() + 1;
                         let asc = carry_ascii && chunk_ascii;
-                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        let act = state.feed_line(&carry, Some(delim), asc, re, name, show_name, o, any_printed, out, err_out);
                         carry.clear();
                         carry_ascii = true;
                         pos = rel + 1;
@@ -4564,9 +4630,17 @@ fn grep_stream(
             }
 
             while stop.is_none() && pos < avail.len() {
-                if let Some(rel) = memchr::memchr(delim, &avail[pos..]) {
+                // In binary mode a NUL ends a record just like LF. Split
+                // here so inversion, -m and seek-back use each segment's
+                // own boundaries, including an unterminated final record.
+                let next = if state.binary {
+                    memchr::memchr2(b'\n', 0, &avail[pos..])
+                } else {
+                    memchr::memchr(delim, &avail[pos..])
+                };
+                if let Some(rel) = next {
                     let end = pos + rel;
-                    if fast_plain && !state.binary && carry.is_empty() {
+                    if fast_plain && fast_chunk && carry.is_empty() {
                         let raw = &avail[pos..end];
                         let line = if cfg!(windows) && !o.binary_raw { raw.strip_suffix(b"\r").unwrap_or(raw) } else { raw };
                         if re.is_match_ascii(line, chunk_ascii) != o.invert {
@@ -4581,12 +4655,11 @@ fn grep_stream(
                         continue;
                     }
                     let act = if carry.is_empty() {
-                        state.feed_line(&avail[pos..end], rel + 1, chunk_ascii, re, name, show_name, o, any_printed, out, err_out)
+                        state.feed_line(&avail[pos..end], Some(avail[end]), chunk_ascii, re, name, show_name, o, any_printed, out, err_out)
                     } else {
                         carry.extend_from_slice(&avail[pos..end]);
-                        let nread = carry.len() + 1;
                         let asc = carry_ascii && chunk_ascii;
-                        let act = state.feed_line(&carry, nread, asc, re, name, show_name, o, any_printed, out, err_out);
+                        let act = state.feed_line(&carry, Some(avail[end]), asc, re, name, show_name, o, any_printed, out, err_out);
                         carry.clear();
                         carry_ascii = true;
                         act
@@ -4627,10 +4700,8 @@ fn grep_stream(
             }
         }
     }
-    if !utf8.tail.is_empty() { state.binary = true; }
     if !skip_scan && !carry.is_empty() {
-        let nread = carry.len();
-        match state.feed_line(&carry, nread, carry_ascii, re, name, show_name, o, any_printed, out, err_out) {
+        match state.feed_line(&carry, None, carry_ascii, re, name, show_name, o, any_printed, out, err_out) {
             Ok(LineAct::Return(v)) => return Ok(v),
             Err(()) => return Err(141),
             _ => {}

@@ -2,14 +2,14 @@
 //! Operates directly on raw byte slices (`Vec<u8>`) via `regex::bytes::Regex` so non-UTF-8
 //! encodings (such as GBK on Windows) pass through untouched without U+FFFD corruption.
 //! Includes a compact zero-dependency backtracking matcher for patterns containing `\1..\9`.
-use crate::applets::grep::{checked_bre_to_ere, ere_to_rust_locale};
+use crate::applets::grep::{checked_bre_to_ere, translate_ere};
 use crate::path;
 use crate::shell::Io;
 use regex::bytes::{CaptureLocations, Regex as BytesRegex, RegexBuilder};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub(crate) const LONG_OPTIONS: &[&str] = &[
     "--quiet", "--silent", "--posix", "--regexp-extended", "--null-data", "--separate",
@@ -25,7 +25,7 @@ struct FastRegex {
     raw_pat: String,
     icase: bool,
     multiline: bool,
-    bytes_re: OnceLock<Option<BytesRegex>>,
+    wide_empty: bool,
     posix_alts: Option<(usize, Vec<(FastRegex, Vec<usize>)>)>,
 }
 
@@ -33,18 +33,21 @@ impl FastRegex {
     fn new_with_alts(
         rust_pat: String,
         icase: bool,
-        multiline: bool,
+        line_sep: Option<u8>,
         posix_alts: Option<(usize, Vec<(FastRegex, Vec<usize>)>)>,
         c_locale: bool,
+        wide_empty: bool,
     ) -> Result<Self, String> {
+        // With -zM the caller supplies a separate slice per NUL record.
+        let multiline = line_sep == Some(b'\n');
         let utf8 = RegexBuilder::new(&rust_pat)
             .unicode(!c_locale)
             .case_insensitive(icase)
             .multi_line(multiline)
-            .dot_matches_new_line(true)
+            .dot_matches_new_line(line_sep.is_none())
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { utf8, raw_pat: rust_pat, icase, multiline, bytes_re: OnceLock::new(), posix_alts })
+        Ok(Self { utf8, raw_pat: rust_pat, icase, multiline, wide_empty, posix_alts })
     }
 
     #[inline]
@@ -57,7 +60,7 @@ impl FastRegex {
         let mut best: Option<Vec<Option<(usize, usize)>>> = None;
         let mut cand: Vec<Option<(usize, usize)>> = vec![None; total_caps];
         for (b, map) in alts {
-            let re = b.pick(hay);
+            let re = &b.utf8;
             let mut locs = re.capture_locations();
             let Some(m) = re.captures_read_at(&mut locs, hay, start) else {
                 continue;
@@ -70,32 +73,9 @@ impl FastRegex {
                 None => true,
                 Some(bv) => {
                     let (bs, be) = bv[0].unwrap();
-                    if m.start() != bs {
-                        m.start() < bs
-                    } else if m.end() != be {
-                        m.end() > be
-                    } else {
-                        let n = total_caps.min(bv.len());
-                        let mut res = false;
-                        for g in 1..n {
-                            match (cand[g], bv[g]) {
-                                (Some((cs, ce)), Some((os, oe))) if ce - cs != oe - os => {
-                                    res = (ce - cs) > (oe - os);
-                                    break;
-                                }
-                                (Some(_), None) => {
-                                    res = true;
-                                    break;
-                                }
-                                (None, Some(_)) => {
-                                    res = false;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        res
-                    }
+                    // Leftmost-longest applies to the whole match.
+                    // Equal spans retain the first branch's captures.
+                    m.start() < bs || (m.start() == bs && m.end() > be)
                 }
             };
             if better {
@@ -104,68 +84,91 @@ impl FastRegex {
         }
         best
     }
-
-    #[inline]
-    fn pick(&self, hay: &[u8]) -> &BytesRegex {
-        if hay.is_ascii() || std::str::from_utf8(hay).is_ok() {
-            &self.utf8
-        } else {
-            self.bytes_re
-                .get_or_init(|| {
-                    RegexBuilder::new(&self.raw_pat)
-                        .case_insensitive(self.icase)
-                        .multi_line(self.multiline)
-                        .dot_matches_new_line(true)
-                        .unicode(false)
-                        .build()
-                        .ok()
-                })
-                .as_ref()
-                .unwrap_or(&self.utf8)
-        }
-    }
 }
 
 #[derive(Clone)]
 enum SedRegex {
     Fast(Arc<FastRegex>),
-    Backref(Arc<BackrefRegex>),
-    UnicodeCls(Arc<FastRegex>, Arc<BackrefRegex>),
+    Backref(Arc<BackrefRegex>, bool),
+    Locale { fast: Arc<FastRegex>, fallback: Arc<BackrefRegex>, unicode_classes: bool },
+    // GNU sed -zM runs the regex independently within each NUL record.
+    NulLines(Arc<SedRegex>),
 }
 
 impl SedRegex {
+    fn wide_empty(&self) -> bool {
+        match self {
+            SedRegex::Fast(f) | SedRegex::Locale { fast: f, .. } => f.wide_empty,
+            SedRegex::Backref(_, wide) => *wide,
+            SedRegex::NulLines(inner) => inner.wide_empty(),
+        }
+    }
+
     fn captures_len(&self) -> usize {
         match self {
-            SedRegex::Fast(f) | SedRegex::UnicodeCls(f, _) => f.utf8.captures_len(),
-            SedRegex::Backref(b) => b.num_groups + 1,
+            SedRegex::Fast(f) | SedRegex::Locale { fast: f, .. } => f.utf8.captures_len(),
+            SedRegex::Backref(b, _) => b.num_groups + 1,
+            SedRegex::NulLines(inner) => inner.captures_len(),
+        }
+    }
+
+    // The byte regex handles valid Unicode boundaries. GNU sed also
+    // classifies malformed bytes by their individual character values.
+    fn for_record(&self, hay: &[u8]) -> Self {
+        match self {
+            SedRegex::Locale { fast, fallback, unicode_classes } => {
+                if !hay.is_ascii() && (*unicode_classes || std::str::from_utf8(hay).is_err()) {
+                    SedRegex::Backref(fallback.clone(), fast.wide_empty)
+                } else {
+                    SedRegex::Fast(fast.clone())
+                }
+            }
+            _ => self.clone(),
         }
     }
 
     fn is_match(&self, hay: &[u8]) -> Result<bool, String> {
         match self {
-            SedRegex::Fast(f) => Ok(f.pick(hay).is_match(hay)),
-            SedRegex::Backref(b) => Ok(b.find_at(hay, 0)?.is_some()),
-            SedRegex::UnicodeCls(f, b) => {
-                if !hay.is_ascii() && std::str::from_utf8(hay).is_ok() {
-                    Ok(b.find_at(hay, 0)?.is_some())
-                } else {
-                    Ok(f.pick(hay).is_match(hay))
+            SedRegex::NulLines(inner) => {
+                for line in hay.split(|&b| b == 0) {
+                    if inner.is_match(line)? { return Ok(true); }
                 }
+                Ok(false)
             }
+            SedRegex::Fast(f) => Ok(f.utf8.is_match(hay)),
+            SedRegex::Backref(b, _) => Ok(b.find_at(hay, 0)?.is_some()),
+            SedRegex::Locale { .. } => self.for_record(hay).is_match(hay),
         }
     }
 
-    fn find_captures_at(&self, hay: &[u8], start: usize) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
+    fn find_captures_at(
+        &self, hay: &[u8], start: usize, record: &mut std::ops::Range<usize>,
+    ) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
         match self {
-            SedRegex::Fast(f) => Self::fast_caps(f, hay, start),
-            SedRegex::Backref(b) => b.find_at(hay, start),
-            SedRegex::UnicodeCls(f, b) => {
-                if !hay.is_ascii() && std::str::from_utf8(hay).is_ok() {
-                    b.find_at(hay, start)
-                } else {
-                    Self::fast_caps(f, hay, start)
+            SedRegex::NulLines(inner) => {
+                // Keep the current slice across global matches to avoid
+                // scanning for the same terminator on every character.
+                let mut pos = start;
+                loop {
+                    if record.start == record.end || pos > record.end {
+                        let end = memchr::memchr(0, &hay[pos..]).map_or(hay.len(), |n| pos + n);
+                        *record = pos..end;
+                    }
+                    let base = record.start;
+                    if let Some(mut caps) = inner.find_captures_at(&hay[record.clone()], pos - base, record)? {
+                        for (s, e) in caps.iter_mut().flatten() {
+                            *s += base;
+                            *e += base;
+                        }
+                        return Ok(Some(caps));
+                    }
+                    if record.end == hay.len() { return Ok(None); }
+                    pos = record.end + 1;
                 }
             }
+            SedRegex::Fast(f) => Self::fast_caps(f, hay, start),
+            SedRegex::Backref(b, _) => b.find_at(hay, start),
+            SedRegex::Locale { .. } => self.for_record(hay).find_captures_at(hay, start, record),
         }
     }
 
@@ -173,7 +176,7 @@ impl SedRegex {
         if f.has_posix_alts() {
             return Ok(f.caps_posix_at(hay, start));
         }
-        let re = f.pick(hay);
+        let re = &f.utf8;
         let mut locs = re.capture_locations();
         if re.captures_read_at(&mut locs, hay, start).is_none() {
             return Ok(None);
@@ -190,6 +193,25 @@ impl SedRegex {
 /// Detect numeric and PCRE named references outside bracket expressions.
 /// The parser only interprets named references when PCRE mode is active.
 pub(crate) fn has_backref(ere: &str) -> bool {
+    regex_features(ere).backref
+}
+
+pub(super) fn has_word_boundary(ere: &str) -> bool {
+    ere.contains('\\') && regex_features(ere).word_boundary
+}
+
+#[derive(Default)]
+struct RegexFeatures {
+    backref: bool,
+    // GNU regex can restart a simple literal search at any byte. Locale
+    // classes, ranges and word boundaries require character boundaries.
+    multibyte: bool,
+    word_boundary: bool,
+}
+
+fn regex_features(ere: &str) -> RegexFeatures {
+    let mut features = RegexFeatures::default();
+    let mut first_in_class = 0;
     let cs: Vec<char> = ere.chars().collect();
     let mut i = 0;
     let mut in_br = false;
@@ -197,21 +219,25 @@ pub(crate) fn has_backref(ere: &str) -> bool {
         let c = cs[i];
         if !in_br {
             if cs[i..].starts_with(&['(', '?', 'P', '=']) {
-                return true;
+                features.backref = true;
             }
             if c == '\\' && i + 1 < cs.len() {
                 if matches!(cs[i + 1], '1'..='9')
                     || (cs[i + 1..].starts_with(&['k', '<']) && (ere.contains("(?<") || ere.contains("(?P<")))
                 {
-                    return true;
+                    features.backref = true;
                 }
+                features.word_boundary |= matches!(cs[i + 1], 'b' | 'B' | '<' | '>');
+                features.multibyte |= matches!(cs[i + 1], 'w' | 'W' | 's' | 'S' | 'b' | 'B' | '<' | '>');
                 i += 2;
                 continue;
             }
             if c == '[' {
                 in_br = true;
                 i += 1;
+                first_in_class = i;
                 if i < cs.len() && cs[i] == '^' {
+                    features.multibyte = true;
                     i += 1;
                 }
                 if i < cs.len() && cs[i] == ']' {
@@ -220,7 +246,10 @@ pub(crate) fn has_backref(ere: &str) -> bool {
                 continue;
             }
         } else {
+            features.multibyte |= !c.is_ascii()
+                || (c == '-' && i > first_in_class && cs.get(i + 1) != Some(&']'));
             if c == '[' && i + 1 < cs.len() && matches!(cs[i + 1], ':' | '.' | '=') {
+                features.multibyte = true;
                 let kind = cs[i + 1];
                 i += 2;
                 while i + 1 < cs.len() && !(cs[i] == kind && cs[i + 1] == ']') {
@@ -235,7 +264,7 @@ pub(crate) fn has_backref(ere: &str) -> bool {
         }
         i += 1;
     }
-    false
+    features
 }
 
 // ── Compact backtracking matcher for patterns containing \1..\9 ────────────
@@ -1043,6 +1072,7 @@ pub(crate) struct BackrefRegex {
     multiline: bool,
     pcre: bool,
     c_locale: bool,
+    raw_boundary: bool,
     anchored_start: bool,
     /// Optional exact literal anchored to the match start (at byte offset `-prefix_offset`,
     /// where `0` is a direct leading literal and `> 0` is a leading fixed-width positive lookbehind).
@@ -1271,6 +1301,7 @@ impl BrCompiler {
             multiline,
             pcre,
             c_locale: false,
+            raw_boundary: false,
             anchored_start,
             prefix_lit,
             req_finders,
@@ -1426,9 +1457,10 @@ struct BrParser {
 }
 
 impl BrParser {
-    fn parse(ere: &str, mut icase: bool, mut multiline: bool, pcre: bool, c_locale: bool) -> Result<BackrefRegex, String> {
+    fn parse(ere: &str, mut icase: bool, line_sep: Option<u8>, pcre: bool, c_locale: bool) -> Result<BackrefRegex, String> {
         let mut src = ere;
-        let mut dotall = !pcre && !multiline;
+        let mut multiline = line_sep == Some(b'\n');
+        let mut dotall = !pcre && line_sep.is_none();
         if pcre {
             while let Some((flags, rest)) = src.strip_prefix("(?").and_then(|s| s.split_once(')')) {
                 if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'i' | 's' | 'm')) { break; }
@@ -2067,6 +2099,9 @@ impl BrParser {
             let c = self.cs[self.pos];
             if c == ']' && !first {
                 self.pos += 1;
+                if neg && !self.pcre && !self.dotall {
+                    ranges.push(('\n', '\n'));
+                }
                 return Ok(BrNode::Class { neg, ranges, classes, raw_bytes });
             }
             first = false;
@@ -2140,7 +2175,7 @@ impl BrParser {
 
 /// Decode one character (or raw byte fallback) at `pos` in `hay`, returning `(char, byte_len)`.
 #[inline]
-fn next_unit(hay: &[u8], pos: usize) -> Option<(char, usize)> {
+pub(super) fn next_unit(hay: &[u8], pos: usize) -> Option<(char, usize)> {
     if pos >= hay.len() {
         return None;
     }
@@ -2160,7 +2195,7 @@ fn next_unit(hay: &[u8], pos: usize) -> Option<(char, usize)> {
 }
 
 #[inline]
-fn prev_is_word(hay: &[u8], pos: usize, ascii_only: bool) -> bool {
+fn prev_is_word(hay: &[u8], pos: usize, ascii_only: bool, raw_boundary: bool) -> bool {
     if pos == 0 {
         return false;
     }
@@ -2179,15 +2214,18 @@ fn prev_is_word(hay: &[u8], pos: usize, ascii_only: bool) -> bool {
             }
         }
     }
-    false
+    // No UTF-8 character ends here. Mirror next_unit's one-byte
+    // fallback for a boundary assertion, independently of grep -w.
+    raw_boundary && (b as char).is_alphabetic()
 }
 
 #[inline]
-fn cur_is_word(hay: &[u8], pos: usize, ascii_only: bool) -> bool {
+fn cur_is_word(hay: &[u8], pos: usize, ascii_only: bool, raw_boundary: bool) -> bool {
     if ascii_only {
         return hay.get(pos).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
     }
     match next_unit(hay, pos) {
+        Some((c, 1)) if raw_boundary && !c.is_ascii() => c.is_alphabetic(),
         Some((c, _)) => c.is_alphanumeric() || c == '_',
         None => false,
     }
@@ -2346,8 +2384,14 @@ impl Drop for BrFrameGuard {
 }
 
 impl BackrefRegex {
+    pub(super) fn compile_grep_ere(ere: &str, icase: bool, c_locale: bool, pcre: bool) -> Result<Self, String> {
+        let mut re = Self::compile_ere(ere, icase, c_locale, pcre)?;
+        re.raw_boundary = !pcre && !c_locale && has_word_boundary(ere);
+        Ok(re)
+    }
+
     pub(crate) fn compile_ere(ere: &str, icase: bool, c_locale: bool, pcre: bool) -> Result<Self, String> {
-        BrParser::parse(ere, icase, false, pcre, c_locale)
+        BrParser::parse(ere, icase, None, pcre, c_locale)
     }
 
     #[inline]
@@ -2398,7 +2442,7 @@ impl BackrefRegex {
                     return Ok(None);
                 }
             }
-            if word && prev_is_word(hay, 0, self.pcre) {
+            if word && prev_is_word(hay, 0, self.pcre, false) {
                 return Ok(None);
             }
             let mut fg = BrFrameGuard::take(ncaps, self.num_reps);
@@ -2425,7 +2469,7 @@ impl BackrefRegex {
                     return Ok(None);
                 }
                 if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
-                    && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
+                    && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale, false))
                 {
                     if let Some(end) = self.exec_at(hay, start, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                         return Ok(Some((f.reset_start.unwrap_or(pos), end)));
@@ -2438,7 +2482,7 @@ impl BackrefRegex {
         let mut pos = start;
         loop {
             if (!self.anchored_start || pos == 0 || (self.multiline && hay[pos - 1] == b'\n'))
-                && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale))
+                && (!word || !prev_is_word(hay, pos, self.pcre || self.c_locale, false))
             {
                 if let Some(end) = self.exec_at(hay, start, pos, 0, None, word, want_longest, false, &mut steps, f)? {
                     return Ok(Some((f.reset_start.unwrap_or(pos), end)));
@@ -2607,7 +2651,7 @@ impl BackrefRegex {
                 match self.prog[pc] {
                     BrInst::Match => {
                         if require_end_at.map_or(true, |end| pos == end)
-                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre || self.c_locale))
+                            && (!require_word_end || !cur_is_word(hay, pos, self.pcre || self.c_locale, false))
                         {
                             if !longest {
                                 return Ok(Some(pos));
@@ -2758,7 +2802,8 @@ impl BackrefRegex {
                                                 let direct_match = call == usize::MAX && matches!(self.prog.get(exit + 1), Some(BrInst::Match))
                                                     && require_end_at.is_none()
                                                     && !require_word_end
-                                                    && !longest;
+                                                    && !longest
+                                                    && (self.c_locale || std::str::from_utf8(&hay[pos..]).is_ok());
                                                 if direct_match {
                                                     let hit = if lazy {
                                                         memchr::memmem::find(&hay[ss..], cap)
@@ -2989,8 +3034,8 @@ impl BackrefRegex {
                     }
                     BrInst::WordBound(_) | BrInst::WordStart | BrInst::WordEnd => {
                         let ascii = self.pcre || self.c_locale;
-                        let prev = prev_is_word(hay, pos, ascii);
-                        let cur = cur_is_word(hay, pos, ascii);
+                        let prev = prev_is_word(hay, pos, ascii, self.raw_boundary);
+                        let cur = cur_is_word(hay, pos, ascii, self.raw_boundary);
                         let matched = match self.prog[pc] {
                             BrInst::WordBound(want) => (prev != cur) == want,
                             BrInst::WordStart => !prev && cur,
@@ -3008,7 +3053,12 @@ impl BackrefRegex {
                         continue;
                     }
                     BrInst::Any(dotall) => {
-                        if let Some(next) = self.advance(hay, pos).filter(|_| dotall || hay[pos] != b'\n') {
+                        // Searching can advance over an invalid byte. A dot
+                        // in a UTF-8 expression cannot consume that byte.
+                        if let Some(next) = self.advance(hay, pos).filter(|&next| {
+                            (dotall || hay[pos] != b'\n')
+                                && (self.c_locale || hay[pos].is_ascii() || next > pos + 1)
+                        }) {
                             pos = next;
                             pc += 1;
                             continue;
@@ -3016,7 +3066,9 @@ impl BackrefRegex {
                     }
                     BrInst::Lit(target, icase) => {
                         if let Some((ch, adv)) = next_unit(hay, pos) {
-                            if chars_eq(ch, target, icase && (!self.c_locale || (ch.is_ascii() && target.is_ascii()))) {
+                            if !(self.raw_boundary && adv == 1 && !ch.is_ascii())
+                                && chars_eq(ch, target, icase && (!self.c_locale || (ch.is_ascii() && target.is_ascii())))
+                            {
                                 pos += adv;
                                 pc += 1;
                                 continue;
@@ -3068,7 +3120,7 @@ impl BackrefRegex {
                                                 }
                                             });
                                         }
-                                        if hit != cls.neg {
+                                        if (self.c_locale || adv > 1) && hit != cls.neg {
                                             pos += if self.c_locale { 1 } else { adv };
                                             pc += 1;
                                             continue;
@@ -3143,7 +3195,6 @@ enum SubstRepl {
 }
 
 struct SubstCmd {
-    c_locale: bool,
     re: Option<SedRegex>, // None = reuse last regex
     repl: Vec<SubstRepl>,
     simple_repl: Option<Vec<u8>>, // fast path when no groups/case transforms
@@ -3236,23 +3287,52 @@ fn has_unicode_posix_class(ere: &str) -> bool {
     ere.contains("[:") && CLS.iter().any(|c| ere.contains(c))
 }
 
-fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_locale: bool, posix: bool) -> Result<SedRegex, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SedSyntax {
+    // Character offset of the first -e/-f after -E, also part of the cache key.
+    ere_from: usize,
+    c_locale: bool,
+    posix: bool,
+    sep: u8,
+}
+
+fn enable_ere(ere_from: &mut usize, scripts: &[String]) {
+    if *ere_from == usize::MAX {
+        // parse_cmds sees a single script with a newline between pieces, even
+        // when a block or a branch spans a change of dialect.
+        *ere_from = scripts.iter().map(|s| s.chars().count() + 1).sum();
+    }
+}
+
+fn compile_sed_regex(pat: &str, syntax: SedSyntax, pos: usize, icase: bool, multiline: bool) -> Result<SedRegex, String> {
+    let SedSyntax { ere_from, c_locale, posix, sep } = syntax;
+    let ere = pos >= ere_from;
+    let line_sep = multiline.then_some(sep);
+    let wrap = |re| if line_sep == Some(0) { SedRegex::NulLines(Arc::new(re)) } else { re };
     if pat.is_empty() {
         return Err("empty".into());
     }
     let expanded = unescape_sed_regex(pat, posix && !ere);
     let e = if ere { expanded } else { checked_bre_to_ere(&expanded)? };
-    if has_backref(&e) {
-        let br = BrParser::parse(&e, icase, multiline, false, c_locale).map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
-        return Ok(SedRegex::Backref(Arc::new(br)));
+    let features = regex_features(&e);
+    let wide_empty = !c_locale && (icase || features.multibyte);
+    let fallback = || {
+        let mut br = BrParser::parse(&e, icase, line_sep, false, c_locale)?;
+        br.raw_boundary = features.word_boundary && !c_locale;
+        Ok::<_, String>(br)
+    };
+    if features.backref {
+        let br = fallback().map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
+        return Ok(wrap(SedRegex::Backref(Arc::new(br), wide_empty)));
     }
-    let r = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&e, true));
+    let translate = |s: &str| crate::applets::grep::rewrite_raw_tunnel_in_regex(&translate_ere(s, true, multiline));
+    let r = translate(&e);
     let posix_alts = if e.contains('|') {
         crate::applets::grep::expand_posix_alts_caps(&e, 16).and_then(|(total_caps, alts)| {
             let mut v = Vec::with_capacity(alts.len());
             for (a, map) in alts {
-                let ar = crate::applets::grep::rewrite_raw_tunnel_in_regex(&ere_to_rust_locale(&a, true));
-                let fr = FastRegex::new_with_alts(ar, icase, multiline, None, c_locale).ok()?;
+                let ar = translate(&a);
+                let fr = FastRegex::new_with_alts(ar, icase, line_sep, None, c_locale, wide_empty).ok()?;
                 if fr.utf8.captures_len() != map.len() {
                     return None;
                 }
@@ -3263,14 +3343,17 @@ fn compile_sed_regex(pat: &str, ere: bool, icase: bool, multiline: bool, c_local
     } else {
         None
     };
-    let fast = FastRegex::new_with_alts(r, icase, multiline, posix_alts, c_locale)
+    let fast = FastRegex::new_with_alts(r, icase, line_sep, posix_alts, c_locale, wide_empty)
         .map_err(|err| format!("invalid regex '{}': {}", pat, err))?;
-    if !c_locale && has_unicode_posix_class(&e) {
-        if let Ok(br) = BrParser::parse(&e, icase, multiline, false, c_locale) {
-            return Ok(SedRegex::UnicodeCls(Arc::new(fast), Arc::new(br)));
+    let unicode_classes = has_unicode_posix_class(&e);
+    if !c_locale && (unicode_classes || features.word_boundary) {
+        if let Ok(br) = fallback() {
+            return Ok(wrap(SedRegex::Locale {
+                fast: Arc::new(fast), fallback: Arc::new(br), unicode_classes,
+            }));
         }
     }
-    Ok(SedRegex::Fast(Arc::new(fast)))
+    Ok(wrap(SedRegex::Fast(Arc::new(fast))))
 }
 
 /// Decode a GNU sed character escape starting at `chars[i]` (the character immediately after `\`).
@@ -3622,7 +3705,8 @@ fn parse_repl(chars: &[char], pos: &mut usize, delim: char, posix: bool, c_local
     Err("unterminated `s' command".into())
 }
 
-fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix: bool) -> Result<Option<Addr>, String> {
+fn parse_addr(chars: &[char], pos: &mut usize, syntax: SedSyntax) -> Result<Option<Addr>, String> {
+    let posix = syntax.posix;
     skip_spaces(chars, pos);
     if *pos >= chars.len() {
         return Ok(None);
@@ -3682,7 +3766,7 @@ fn parse_addr(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
             }
             None
         } else {
-            Some(compile_sed_regex(&pat, ere, icase, multiline, c_locale, posix)?)
+            Some(compile_sed_regex(&pat, syntax, *pos, icase, multiline)?)
         };
         return Ok(Some(Addr::Regex(re)));
     }
@@ -3845,7 +3929,8 @@ fn read_exec_arg(chars: &[char], pos: &mut usize) -> Option<String> {
     if t.is_empty() { None } else { Some(t) }
 }
 
-fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix: bool, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
+fn parse_cmds(chars: &[char], pos: &mut usize, syntax: SedSyntax, in_block: bool, depth: usize) -> Result<Vec<Cmd>, String> {
+    let SedSyntax { c_locale, posix, .. } = syntax;
     if depth >= 128 {
         return Err("too many nested `{' blocks".into());
     }
@@ -3872,7 +3957,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                 return Err("unexpected `}'".into());
             }
         }
-        let mut start = parse_addr(chars, pos, ere, c_locale, posix)?;
+        let mut start = parse_addr(chars, pos, syntax)?;
         skip_spaces(chars, pos);
         let end = if start.is_some() && *pos < chars.len() && chars[*pos] == ',' {
             *pos += 1;
@@ -3897,7 +3982,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                 let n: usize = chars[s..*pos].iter().collect::<String>().parse().unwrap_or(0);
                 Some(AddrEnd::MultStep(n))
             } else {
-                Some(AddrEnd::Addr(parse_addr(chars, pos, ere, c_locale, posix)?.ok_or("missing second address")?))
+                Some(AddrEnd::Addr(parse_addr(chars, pos, syntax)?.ok_or("missing second address")?))
             }
         } else {
             None
@@ -3931,7 +4016,7 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
             return Err(format!("unknown command: '{}'", cmd_ch));
         }
         let action = match cmd_ch {
-            '{' => Action::Block(parse_cmds(chars, pos, ere, c_locale, posix, true, depth + 1)?),
+            '{' => Action::Block(parse_cmds(chars, pos, syntax, true, depth + 1)?),
             'd' => Action::Delete,
             'D' => Action::DeleteFirst,
             'p' => Action::Print,
@@ -4119,11 +4204,11 @@ fn parse_cmds(chars: &[char], pos: &mut usize, ere: bool, c_locale: bool, posix:
                     }
                     None
                 } else {
-                    let compiled = compile_sed_regex(&pat, ere, icase, multiline, c_locale, posix)?;
+                    let compiled = compile_sed_regex(&pat, syntax, *pos, icase, multiline)?;
                     validate_subst_backrefs(&repl, &compiled)?;
                     Some(compiled)
                 };
-                Action::Subst(SubstCmd { c_locale, re, repl, simple_repl, global, nth, print, print_before_exec, exec, wfile })
+                Action::Subst(SubstCmd { re, repl, simple_repl, global, nth, print, print_before_exec, exec, wfile })
             }
             other => return Err(format!("unknown command: `{}'", other)),
         };
@@ -4266,15 +4351,12 @@ fn check_addr(spec: &mut AddrSpec, line_no: usize, is_last: bool, pat: &[u8], la
 }
 
 #[inline]
-fn advance_after_empty(hay: &[u8], pos: usize, is_utf8: bool) -> Option<usize> {
-    if pos >= hay.len() {
-        return None;
+fn advance_after_empty(hay: &[u8], pos: usize, wide: bool) -> Option<usize> {
+    if wide {
+        next_unit(hay, pos).map(|(_, len)| pos + len)
+    } else {
+        (pos < hay.len()).then_some(pos + 1)
     }
-    if !is_utf8 {
-        return Some(pos + 1);
-    }
-    let (_, adv) = next_unit(hay, pos)?;
-    Some(pos + adv)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -4303,6 +4385,23 @@ impl CaseState {
     }
 }
 
+/// GNU sed and awk map one wide character at a time. Rust exposes full
+/// mappings, so discard expansions except where a simple mapping exists.
+pub(super) fn simple_case(c: char, lower: bool) -> char {
+    if lower {
+        return crate::expand::simple_lower_char(c);
+    }
+    // Greek vowels with iota subscript have a single precomposed capital.
+    match c {
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' =>
+            char::from_u32(c as u32 + 8).unwrap(),
+        '\u{1fb3}' => '\u{1fbc}',
+        '\u{1fc3}' => '\u{1fcc}',
+        '\u{1ff3}' => '\u{1ffc}',
+        _ => crate::expand::simple_upper_char(c),
+    }
+}
+
 fn push_styled_bytes(bytes: &[u8], state: &mut CaseState, out: &mut Vec<u8>) {
     if state.is_plain() || bytes.is_empty() {
         out.extend_from_slice(bytes);
@@ -4319,16 +4418,8 @@ fn push_styled_bytes(bytes: &[u8], state: &mut CaseState, out: &mut Vec<u8>) {
         }
         match state.persist {
             0 => out.extend_from_slice(slice),
-            1 => {
-                for &b in slice {
-                    out.push(b.to_ascii_uppercase());
-                }
-            }
-            2 => {
-                for &b in slice {
-                    out.push(b.to_ascii_lowercase());
-                }
-            }
+            1 => out.extend(slice.iter().map(|b| b.to_ascii_uppercase())),
+            2 => out.extend(slice.iter().map(|b| b.to_ascii_lowercase())),
             _ => out.extend_from_slice(slice),
         }
         return;
@@ -4360,15 +4451,8 @@ fn push_styled_bytes(bytes: &[u8], state: &mut CaseState, out: &mut Vec<u8>) {
             }
         }
         if let Some((c, len)) = decoded {
-            match eff {
-                1 => {
-                    for u in c.to_uppercase() { out.extend_from_slice(u.encode_utf8(&mut cbuf).as_bytes()); }
-                }
-                2 => {
-                    for l in c.to_lowercase() { out.extend_from_slice(l.encode_utf8(&mut cbuf).as_bytes()); }
-                }
-                _ => out.extend_from_slice(&bytes[i..i + len]),
-            }
+            let mapped = if eff == 0 { c } else { simple_case(c, eff == 2) };
+            out.extend_from_slice(mapped.encode_utf8(&mut cbuf).as_bytes());
             state.next = 0;
             i += len;
         } else {
@@ -4398,7 +4482,8 @@ fn validate_subst_backrefs(repl: &[SubstRepl], re: &SedRegex) -> Result<(), Stri
     for p in repl {
         if let SubstRepl::Group(g) = p {
             if *g > 0 && *g >= n {
-                return Err(format!("invalid reference \\{} on `s' command's RHS", g));
+                let quote = if cfg!(windows) { '\'' } else { '\x60' };
+                return Err(format!("invalid reference \\{g} on {quote}s' command's RHS"));
             }
         }
     }
@@ -4408,13 +4493,14 @@ fn validate_subst_backrefs(repl: &[SubstRepl], re: &SedRegex) -> Result<(), Stri
 fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>) -> Result<bool, String> {
     let re_ref = if let Some(ref r) = cmd.re {
         *last_re = Some(r.clone());
-        r.clone()
+        r.for_record(pat)
     } else if let Some(ref r) = *last_re {
         validate_subst_backrefs(&cmd.repl, r)?;
-        r.clone()
+        r.for_record(pat)
     } else {
         return Err("no previous regular expression".into());
     };
+    let wide_empty = re_ref.wide_empty();
     let want_nth = if cmd.nth > 0 { cmd.nth } else { 1 };
 
     let mut search_pos = 0usize;
@@ -4426,10 +4512,9 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
     let mut out = Vec::new();
 
     // Fast path for `SedRegex::Fast` using reused CaptureLocations
-    let is_utf8 = !cmd.c_locale && (pat.is_ascii() || std::str::from_utf8(pat).is_ok());
     if let SedRegex::Fast(ref fast) = re_ref {
         if !fast.has_posix_alts() {
-        let re = fast.pick(pat);
+        let re = &fast.utf8;
         if let Some(ref lit) = cmd.simple_repl {
             let mut m = match re.find_at(pat, 0) {
                 Some(m) => m,
@@ -4457,7 +4542,7 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
                     }
                 }
                 let next_pos = if ms == me {
-                    match advance_after_empty(pat, me, is_utf8) {
+                    match advance_after_empty(pat, me, wide_empty) {
                         Some(np) => np,
                         None => break,
                     }
@@ -4511,7 +4596,7 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
                 }
             }
             let next_pos = if ms == me {
-                match advance_after_empty(pat, me, is_utf8) {
+                match advance_after_empty(pat, me, wide_empty) {
                     Some(np) => np,
                     None => break,
                 }
@@ -4534,8 +4619,9 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
         }
     }
 
-    // Backref path
-    while let Some(caps) = re_ref.find_captures_at(pat, search_pos)? {
+    // Backreferences, expanded alternatives and NUL-delimited multiline matches.
+    let mut record = 0..0;
+    while let Some(caps) = re_ref.find_captures_at(pat, search_pos, &mut record)? {
         let (ms, me) = caps[0].unwrap();
         let skip_empty = ms == me && prev_nonempty && ms == prev_match_end;
         if !skip_empty {
@@ -4560,7 +4646,7 @@ fn apply_subst(cmd: &SubstCmd, pat: &mut Vec<u8>, last_re: &mut Option<SedRegex>
             }
         }
         search_pos = if ms == me {
-            match advance_after_empty(pat, me, is_utf8) {
+            match advance_after_empty(pat, me, wide_empty) {
                 Some(np) => np,
                 None => break,
             }
@@ -7404,7 +7490,6 @@ fn parse_sed_ascii_class_plus(pat: &str, icase: bool) -> Option<Box<[bool; 256]>
 /// and single regex-addressed `/addr/s/pat/rep/[g]`.
 #[allow(clippy::too_many_arguments)]
 fn try_fast_subst(
-    c_locale: bool,
     cmds: &[Cmd],
     quiet: bool,
     sep: u8,
@@ -7448,8 +7533,7 @@ fn try_fast_subst(
                         let hit = if let Some(ref af) = addr_lit {
                             af.find(line).is_some()
                         } else {
-                            let is_utf8 = line.is_ascii() || std::str::from_utf8(line).is_ok();
-                            let re = if is_utf8 { &addr_fast.utf8 } else { addr_fast.pick(line) };
+                            let re = &addr_fast.utf8;
                             re.is_match(line)
                         };
                         if hit == negate {
@@ -7474,8 +7558,7 @@ fn try_fast_subst(
                             }
                             return;
                         }
-                        let is_utf8 = line.is_ascii() || std::str::from_utf8(line).is_ok();
-                        let re = if is_utf8 { &subst_fast.utf8 } else { subst_fast.pick(line) };
+                        let re = &subst_fast.utf8;
                         let Some(first_m) = re.find(line) else {
                             dst.extend_from_slice(line);
                             return;
@@ -7499,7 +7582,7 @@ fn try_fast_subst(
                                 }
                             }
                             let next_pos = if ms == me {
-                                match advance_after_empty(line, me, is_utf8 && !c_locale) {
+                                match advance_after_empty(line, me, subst_fast.wide_empty) {
                                     Some(np) => np,
                                     None => break,
                                 }
@@ -7623,7 +7706,6 @@ fn try_fast_subst(
                     _ => unreachable!(),
                 };
                 let mut utf8_locs = fast.utf8.capture_locations();
-                let mut raw_locs: Option<CaptureLocations> = None;
                 let want_nth = if sc.nth > 0 { sc.nth } else { 1 };
                 let direct_stream = !sc.print && !quiet && want_nth <= 1;
                 // Whole-chunk SIMD `memmem` fast path for unconditional literal `s/pat/rep/g`.
@@ -7635,8 +7717,16 @@ fn try_fast_subst(
                 let mut scratch: Vec<u8> = if direct_stream { Vec::with_capacity(256 * 1024) } else { Vec::with_capacity(4096) };
                 let mut unterminated_out = false;
 
+                struct AnchorField {
+                    delim: u8,
+                    plus: bool,
+                    captured: bool,
+                    // None is [^D]. A positive class must exclude D too,
+                    // so a scan never has to backtrack to another delimiter.
+                    class: Option<Box<[bool; 256]>>,
+                }
                 struct AnchorDelimSpec {
-                    segs: Vec<(u8, bool, bool)>, // (delim_byte, plus_not_star, captured)
+                    segs: Vec<AnchorField>,
                     end_seg: Option<(u8, bool, bool)>, // trailing `([^D]*)$` / `([^D]+)$`
                     tail_kind: u8, // 0=none, 1=.*, 2=.+, 3=$
                 }
@@ -7649,7 +7739,7 @@ fn try_fast_subst(
                         return None;
                     }
                     let mut i = 1usize;
-                    let mut segs: Vec<(u8, bool, bool)> = Vec::new();
+                    let mut segs = Vec::new();
                     let mut end_seg: Option<(u8, bool, bool)> = None;
                     let mut n_groups = 0usize;
                     let parse_class_byte = |b: &[u8], pos: usize| -> Option<(u8, usize)> {
@@ -7682,7 +7772,30 @@ fn try_fast_subst(
                         let save = i;
                         let captured = b.get(i) == Some(&b'(');
                         if captured { i += 1; }
-                        if b.get(i) != Some(&b'[') || b.get(i + 1) != Some(&b'^') {
+                        if b.get(i) == Some(&b'[') && b.get(i + 1) != Some(&b'^') {
+                            let close = i + memchr::memchr(b']', &b[i..])?;
+                            let body = &b[i + 1..close];
+                            if !body.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+                                || body.windows(2).any(|w| w == b"--")
+                            {
+                                return None;
+                            }
+                            let class = parse_sed_ascii_class_plus(fast.raw_pat.get(i..close + 2)?, false)?;
+                            i = close + 2;
+                            if captured {
+                                if b.get(i) != Some(&b')') { return None; }
+                                i += 1;
+                                n_groups += 1;
+                            }
+                            let delim = *b.get(i)?;
+                            if !delim.is_ascii() || delim == b'\\' || class[delim as usize] {
+                                return None;
+                            }
+                            i = match_lit_delim(b, i, delim)?;
+                            segs.push(AnchorField { delim, plus: true, captured, class: Some(class) });
+                            continue;
+                        }
+                        if b.get(i) != Some(&b'[') {
                             i = save;
                             break;
                         }
@@ -7712,7 +7825,7 @@ fn try_fast_subst(
                         }
                         if let Some(after_d) = match_lit_delim(b, after, d) {
                             if captured { n_groups += 1; }
-                            segs.push((d, plus, captured));
+                            segs.push(AnchorField { delim: d, plus, captured, class: None });
                             i = after_d;
                         } else if b.get(after) == Some(&b'$') && after + 1 == b.len() {
                             if captured { n_groups += 1; }
@@ -7925,8 +8038,7 @@ fn try_fast_subst(
                         let mut valid = 0usize;
                         let mut eof = false;
                         let line_simple = |sb: &[u8], rep: &[u8], dst: &mut Vec<u8>| {
-                            let is_utf8 = sb.is_ascii() || std::str::from_utf8(sb).is_ok();
-                            let re = if is_utf8 { &fast.utf8 } else { fast.pick(sb) };
+                            let re = &fast.utf8;
                             let Some(first_m) = re.find(sb) else {
                                 dst.extend_from_slice(sb);
                                 return;
@@ -7950,7 +8062,7 @@ fn try_fast_subst(
                                     }
                                 }
                                 let next_pos = if ms == me {
-                                    match advance_after_empty(sb, me, is_utf8 && !c_locale) {
+                                    match advance_after_empty(sb, me, fast.wide_empty) {
                                         Some(np) => np,
                                         None => break,
                                     }
@@ -8542,20 +8654,31 @@ fn try_fast_subst(
                                         let mut groups = [(0usize, 0usize); 7];
                                         let mut gi = 1usize;
                                         let mut pos = 0usize;
-                                        for &(d, plus, cap) in &spec.segs {
-                                            let Some(rel) = memchr::memchr(d, &line[pos..]) else {
-                                                dst.extend_from_slice(line);
-                                                return;
-                                            };
-                                            if plus && rel == 0 {
+                                        for field in &spec.segs {
+                                            let start = pos;
+                                            if let Some(class) = &field.class {
+                                                while pos < line.len() && class[line[pos] as usize] {
+                                                    pos += 1;
+                                                }
+                                                if line.get(pos) != Some(&field.delim) {
+                                                    dst.extend_from_slice(line);
+                                                    return;
+                                                }
+                                            } else if let Some(rel) = memchr::memchr(field.delim, &line[pos..]) {
+                                                pos += rel;
+                                            } else {
                                                 dst.extend_from_slice(line);
                                                 return;
                                             }
-                                            if cap {
-                                                groups[gi] = (pos, pos + rel);
+                                            if field.plus && pos == start {
+                                                dst.extend_from_slice(line);
+                                                return;
+                                            }
+                                            if field.captured {
+                                                groups[gi] = (start, pos);
                                                 gi += 1;
                                             }
-                                            pos += rel + 1;
+                                            pos += 1;
                                         }
                                         let match_end = if let Some((d, plus, cap)) = spec.end_seg {
                                             let tail = &line[pos..];
@@ -8635,14 +8758,7 @@ fn try_fast_subst(
                                         unterminated_out = false;
                                     }
                                     let mut line_cap = |sb: &[u8], dst: &mut Vec<u8>| {
-                                        let is_utf8 = sb.is_ascii() || std::str::from_utf8(sb).is_ok();
-                                        let (re, locs) = if is_utf8 {
-                                            (&fast.utf8, &mut utf8_locs)
-                                        } else {
-                                            let r = fast.pick(sb);
-                                            let l = raw_locs.get_or_insert_with(|| r.capture_locations());
-                                            (r, l)
-                                        };
+                                        let (re, locs) = (&fast.utf8, &mut utf8_locs);
                                         let Some(first_m) = re.captures_read(locs, sb) else {
                                             dst.extend_from_slice(sb);
                                             return;
@@ -8666,7 +8782,7 @@ fn try_fast_subst(
                                                 }
                                             }
                                             let next_pos = if ms == me {
-                                                match advance_after_empty(sb, me, is_utf8 && !c_locale) {
+                                                match advance_after_empty(sb, me, fast.wide_empty) {
                                                     Some(np) => np,
                                                     None => break,
                                                 }
@@ -8720,14 +8836,7 @@ fn try_fast_subst(
                             line_buf.pop();
                         }
                         let sb = line_buf.as_slice();
-                        let is_utf8 = sb.is_ascii() || std::str::from_utf8(sb).is_ok();
-                        let (re, locs) = if is_utf8 {
-                            (&fast.utf8, &mut utf8_locs)
-                        } else {
-                            let r = fast.pick(sb);
-                            let l = raw_locs.get_or_insert_with(|| r.capture_locations());
-                            (r, l)
-                        };
+                        let (re, locs) = (&fast.utf8, &mut utf8_locs);
                         let Some(first_m) = re.captures_read(locs, sb) else {
                             if !quiet {
                                 let res = (|| -> std::io::Result<()> {
@@ -8776,7 +8885,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(sb, me, is_utf8 && !c_locale) {
+                                        match advance_after_empty(sb, me, fast.wide_empty) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -8831,7 +8940,7 @@ fn try_fast_subst(
                                     }
                                 }
                                 let next_pos = if ms == me {
-                                    match advance_after_empty(sb, me, is_utf8 && !c_locale) {
+                                    match advance_after_empty(sb, me, fast.wide_empty) {
                                         Some(np) => np,
                                         None => break,
                                     }
@@ -9178,7 +9287,7 @@ fn try_fast_subst(
                                         Some(r) => (&src[start..start + r], true, start + r + 1),
                                         None => (&src[start..], false, src.len()),
                                     };
-                                    let re = fast.pick(line);
+                                    let re = &fast.utf8;
                                     let mut lp = 0usize;
                                     let mut sp = 0usize;
                                     while sp <= line.len() {
@@ -9233,7 +9342,7 @@ fn try_fast_subst(
                                         Some(r) => (&src[start..start + r], true, start + r + 1),
                                         None => (&src[start..], false, src.len()),
                                     };
-                                    let re = fast.pick(line);
+                                    let re = &fast.utf8;
                                     let mut lp = 0usize;
                                     let mut sp = 0usize;
                                     while sp <= line.len() {
@@ -9301,7 +9410,6 @@ fn try_fast_subst(
             lit: Option<(memchr::memmem::Finder<'a>, &'a [u8])>,
             fixed_cap: Option<(usize, usize)>,
             utf8_locs: CaptureLocations,
-            raw_locs: Option<CaptureLocations>,
         }
         let mut steps: Vec<MultiStep<'_>> = Vec::with_capacity(cmds.len());
         for c in cmds {
@@ -9324,7 +9432,7 @@ fn try_fast_subst(
                     None
                 };
                 let utf8_locs = fast.utf8.capture_locations();
-                steps.push(MultiStep { sc, fast, lit, fixed_cap, utf8_locs, raw_locs: None });
+                steps.push(MultiStep { sc, fast, lit, fixed_cap, utf8_locs });
             }
         }
         #[derive(Clone, Copy)]
@@ -9432,8 +9540,7 @@ fn try_fast_subst(
                             }
                             changed
                         } else if let Some(rep) = sc.simple_repl.as_deref() {
-                            let is_utf8 = src.is_ascii() || std::str::from_utf8(src).is_ok();
-                            let re = if is_utf8 { &step.fast.utf8 } else { step.fast.pick(src) };
+                            let re = &step.fast.utf8;
                             if let Some(first_m) = re.find(src) {
                                 let mut m = first_m;
                                 let mut write_pos = 0usize;
@@ -9463,7 +9570,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
+                                        match advance_after_empty(src, me, step.fast.wide_empty) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -9486,8 +9593,7 @@ fn try_fast_subst(
                                 false
                             }
                         } else if let Some((pre, suf)) = step.fixed_cap {
-                            let is_utf8 = src.is_ascii() || std::str::from_utf8(src).is_ok();
-                            let re = if is_utf8 { &step.fast.utf8 } else { step.fast.pick(src) };
+                            let re = &step.fast.utf8;
                             if let Some(first_m) = re.find(src) {
                                 let mut m = first_m;
                                 let mut write_pos = 0usize;
@@ -9517,7 +9623,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
+                                        match advance_after_empty(src, me, step.fast.wide_empty) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -9540,14 +9646,7 @@ fn try_fast_subst(
                                 false
                             }
                         } else {
-                            let is_utf8 = src.is_ascii() || std::str::from_utf8(src).is_ok();
-                            let (re, locs) = if is_utf8 {
-                                (&step.fast.utf8, &mut step.utf8_locs)
-                            } else {
-                                let r = step.fast.pick(src);
-                                let l = step.raw_locs.get_or_insert_with(|| r.capture_locations());
-                                (r, l)
-                            };
+                            let (re, locs) = (&step.fast.utf8, &mut step.utf8_locs);
                             if let Some(first_m) = re.captures_read(locs, src) {
                                 let mut m = first_m;
                                 let mut write_pos = 0usize;
@@ -9577,7 +9676,7 @@ fn try_fast_subst(
                                         }
                                     }
                                     let next_pos = if ms == me {
-                                        match advance_after_empty(src, me, is_utf8 && !c_locale) {
+                                        match advance_after_empty(src, me, step.fast.wide_empty) {
                                             Some(np) => np,
                                             None => break,
                                         }
@@ -10128,7 +10227,7 @@ fn try_fast_regex_filter(
             let sb = if had_nl { &line_buf[..line_buf.len() - 1] } else { &line_buf[..] };
             let matched = match &matcher {
                 FastMatcher::Lit(finder) => finder.find(sb).is_some(),
-                FastMatcher::Re(re) => re.pick(sb).is_match(sb),
+                FastMatcher::Re(re) => re.utf8.is_match(sb),
             };
             if matched == emit_on_match {
                 let res = (|| -> std::io::Result<()> {
@@ -10158,12 +10257,12 @@ fn try_fast_regex_filter(
 }
 
 thread_local! {
-    static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, bool, bool, bool), Vec<Cmd>)>> =
+    static SED_CMD_CACHE: std::cell::RefCell<Vec<((String, SedSyntax), Vec<Cmd>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 enum SedParseErr {
-    Syntax(String),
+    Syntax(String, usize),
     MissingLabel(String),
 }
 
@@ -10194,10 +10293,10 @@ fn check_sed_branch_labels(cmds: &[Cmd], labels: &std::collections::HashSet<&str
     Ok(())
 }
 
-fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool, posix: bool) -> Result<Vec<Cmd>, SedParseErr> {
+fn take_cached_sed_cmds(full_script: &str, syntax: SedSyntax) -> Result<Vec<Cmd>, SedParseErr> {
     let hit = SED_CMD_CACHE.with(|c| {
         let mut v = c.borrow_mut();
-        if let Some(pos) = v.iter().position(|((s, e, cl, px), _)| *px == posix && *e == ere && *cl == c_locale && s == full_script) {
+        if let Some(pos) = v.iter().position(|((s, key), _)| *key == syntax && s == full_script) {
             Some(v.swap_remove(pos).1)
         } else {
             None
@@ -10209,7 +10308,7 @@ fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool, posix: boo
     }
     let chars: Vec<char> = full_script.chars().collect();
     let mut pos = 0;
-    let cmds = parse_cmds(&chars, &mut pos, ere, c_locale, posix, false, 0).map_err(SedParseErr::Syntax)?;
+    let cmds = parse_cmds(&chars, &mut pos, syntax, false, 0).map_err(|e| SedParseErr::Syntax(e, pos))?;
     let mut labels = std::collections::HashSet::new();
     collect_sed_labels(&cmds, &mut labels);
     if let Err(missing) = check_sed_branch_labels(&cmds, &labels) {
@@ -10218,7 +10317,7 @@ fn take_cached_sed_cmds(full_script: &str, ere: bool, c_locale: bool, posix: boo
     Ok(cmds)
 }
 
-fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, posix: bool, mut cmds: Vec<Cmd>) {
+fn return_cached_sed_cmds(full_script: String, syntax: SedSyntax, mut cmds: Vec<Cmd>) {
     if full_script.len() > 4096 {
         return;
     }
@@ -10228,7 +10327,7 @@ fn return_cached_sed_cmds(full_script: String, ere: bool, c_locale: bool, posix:
         if v.len() >= 16 {
             v.remove(0);
         }
-        v.push(((full_script, ere, c_locale, posix), cmds));
+        v.push(((full_script, syntax), cmds));
     });
 }
 
@@ -10253,7 +10352,7 @@ fn cmds_has_side_io(cmds: &[Cmd]) -> bool {
 /// Returns `None` on `-i`, `-f`, file operands, script file-I/O (`r`/`w`/`e`), or parse/option errors.
 pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: PathBuf) -> Option<(Vec<u8>, i32)> {
     let mut quiet = false;
-    let mut ere = false;
+    let mut ere_from = usize::MAX;
     let mut run = SedRun { posixly_correct: std::env::var_os("POSIXLY_CORRECT").is_some(), ..SedRun::default() };
     let mut sep = b'\n';
     let mut scripts: Vec<String> = Vec::new();
@@ -10279,7 +10378,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
         } else if a == "--posix" {
             run.posix = true;
         } else if a == "--regexp-extended" {
-            ere = true;
+            enable_ere(&mut ere_from, &scripts);
         } else if a == "--null-data" {
             sep = 0;
         } else if a == "--unbuffered" || a == "-u" || a == "--separate" || a == "-s" {
@@ -10295,7 +10394,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
             while k < bytes.len() {
                 match bytes[k] {
                     b'n' => quiet = true,
-                    b'E' | b'r' => ere = true,
+                    b'E' | b'r' => enable_ere(&mut ere_from, &scripts),
                     b'z' => sep = 0,
                     b's' | b'u' => {}
                     b'e' => {
@@ -10333,9 +10432,10 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
     } else {
         scripts.join("\n")
     };
-    let mut cmds = take_cached_sed_cmds(&full_script, ere, c_locale, run.posix).ok()?;
+    let syntax = SedSyntax { ere_from, c_locale, posix: run.posix, sep };
+    let mut cmds = take_cached_sed_cmds(&full_script, syntax).ok()?;
     if cmds_has_side_io(&cmds) {
-        return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
+        return_cached_sed_cmds(full_script, syntax, cmds);
         return None;
     }
     let mut out_buf = Vec::with_capacity(input.len() + 16);
@@ -10343,12 +10443,12 @@ pub fn run_in_mem(args: &[String], input: &[u8], c_locale: bool, io: &Io, cwd: P
     let mut src = match LineSource::from_bytes(input.to_vec(), sep, io) {
         Ok(s) => s,
         Err(_) => {
-            return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
+            return_cached_sed_cmds(full_script, syntax, cmds);
             return None;
         }
     };
     let res = run_stream_src(&mut cmds, quiet, sep, &mut src, &mut out_buf, cwd, io, &mut unterminated, None, &mut run);
-    return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
+    return_cached_sed_cmds(full_script, syntax, cmds);
     match res {
         Ok(code) => Some((out_buf, code)),
         Err(e) => {
@@ -10368,12 +10468,13 @@ pub fn run_with_env(
     env_override: Option<Vec<(String, String)>>,
 ) -> i32 {
     let mut quiet = false;
-    let mut ere = false;
+    let mut ere_from = usize::MAX;
     let mut separate = false;
     let mut run = SedRun { posixly_correct, ..SedRun::default() };
     let mut sep = b'\n';
     let mut in_place: Option<String> = None;
     let mut sandbox = false;
+    let mut script_files = Vec::new();
     let mut follow_symlinks = false;
     let mut scripts: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
@@ -10398,7 +10499,7 @@ pub fn run_with_env(
         } else if a == "--posix" {
             run.posix = true;
         } else if a == "--regexp-extended" {
-            ere = true;
+            enable_ere(&mut ere_from, &scripts);
         } else if a == "--null-data" {
             sep = 0;
         } else if a == "--separate" || a == "-s" {
@@ -10438,7 +10539,10 @@ pub fn run_with_env(
             i += 1;
             match args.get(i) {
                 Some(f) => match read_script_file(&cwd, f, io) {
-                    Ok(s) => scripts.push(s),
+                    Ok(s) => {
+                        script_files.push((scripts.len(), f.to_string()));
+                        scripts.push(s);
+                    }
                     Err(e) => {
                         io.errf(format_args!("sed: {}\n", e));
                         return 4;
@@ -10451,7 +10555,10 @@ pub fn run_with_env(
             }
         } else if let Some(f) = a.strip_prefix("--file=") {
             match read_script_file(&cwd, f, io) {
-                Ok(s) => scripts.push(s),
+                Ok(s) => {
+                    script_files.push((scripts.len(), f.to_string()));
+                    scripts.push(s);
+                }
                 Err(e) => {
                     io.errf(format_args!("sed: {}\n", e));
                     return 4;
@@ -10469,7 +10576,7 @@ pub fn run_with_env(
             while k < bytes.len() {
                 match bytes[k] {
                     b'n' => quiet = true,
-                    b'E' | b'r' => ere = true,
+                    b'E' | b'r' => enable_ere(&mut ere_from, &scripts),
                     b'z' => sep = 0,
                     b's' => separate = true,
                     b'u' => run.unbuffered = true,
@@ -10520,7 +10627,10 @@ pub fn run_with_env(
                             }
                         };
                         match read_script_file(&cwd, &f, io) {
-                            Ok(s) => scripts.push(s),
+                            Ok(s) => {
+                                script_files.push((scripts.len(), f));
+                                scripts.push(s);
+                            }
                             Err(e) => {
                                 io.errf(format_args!("sed: {}\n", e));
                                 return 4;
@@ -10554,14 +10664,30 @@ pub fn run_with_env(
         quiet = true;
     }
     let full_script = if scripts.len() == 1 { scripts.pop().unwrap() } else { scripts.join("\n") };
-    let mut cmds = match take_cached_sed_cmds(&full_script, ere, c_locale, run.posix) {
+    let syntax = SedSyntax { ere_from, c_locale, posix: run.posix, sep };
+    let mut cmds = match take_cached_sed_cmds(&full_script, syntax) {
         Ok(c) => c,
         Err(SedParseErr::MissingLabel(lbl)) => {
             io.errf(format_args!("sed: can't find label for jump to `{}'\n", lbl));
             return 4;
         }
-        Err(SedParseErr::Syntax(e)) => {
-            io.errf(format_args!("sed: -e expression #1: {}\n", e));
+        Err(SedParseErr::Syntax(e, mut pos)) => {
+            let mut index = 0;
+            for part in &scripts {
+                let len = part.chars().count();
+                if pos <= len { break; }
+                index += 1;
+                pos -= len + 1;
+            }
+            let part = scripts.get(index).unwrap_or(&full_script);
+            if let Some((_, file)) = script_files.iter().find(|(i, _)| *i == index) {
+                let line = 1 + part.chars().take(pos + 1).filter(|&c| c == '\n').count();
+                io.errf(format_args!("sed: file {file} line {line}: {e}\n"));
+            } else {
+                let expr = index + 1 - script_files.iter().filter(|(i, _)| *i < index).count();
+                let offset: usize = part.chars().take(pos).map(char::len_utf8).sum();
+                io.errf(format_args!("sed: -e expression #{expr}, char {offset}: {e}\n"));
+            }
             return 1;
         }
     };
@@ -10620,7 +10746,7 @@ pub fn run_with_env(
             // A range-print fast path can consume q without telling the outer
             // loop. Keep explicit quits on the interpreter for separate files.
             let fast = if run.unbuffered { None } else {
-                try_fast_subst(c_locale, &cmds, quiet, sep, &inputs, None, &mut out, io, true)
+                try_fast_subst(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
                     .or_else(|| try_fast_trans(&cmds, quiet, sep, &inputs, None, &mut out, io, true))
                     .or_else(|| if cmds.len() == 1 {
                         try_fast_range_print(&cmds, quiet, sep, &inputs, None, &mut out, io, true)
@@ -10722,7 +10848,7 @@ pub fn run_with_env(
     let r = match if has_non_stdin_dev_fd || run.unbuffered || fast_inputs.iter().flatten().any(|p| path::invalid_prefix(p)) {
         None
     } else {
-        try_fast_subst(c_locale, &cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
+        try_fast_subst(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false)
             .or_else(|| try_fast_trans(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
             .or_else(|| try_fast_range_print(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
             .or_else(|| try_fast_range_delete(&cmds, quiet, sep, &fast_inputs, stdin_f.as_ref().and_then(|f| f.try_clone().ok()), &mut out, io, false))
@@ -10735,7 +10861,7 @@ pub fn run_with_env(
         Ok(code) => code,
         Err(e) => report_sed_error(io, &e),
     };
-    return_cached_sed_cmds(full_script, ere, c_locale, run.posix, cmds);
+    return_cached_sed_cmds(full_script, syntax, cmds);
     rc
 }
 

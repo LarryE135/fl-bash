@@ -460,8 +460,15 @@ fn part_src(p: &WordPart, out: &mut String) {
                 out.push('}');
             }
         }
-        WordPart::CmdSub(_) => out.push_str("$(...)"),
-        WordPart::ProcSub(_, r) => out.push_str(if *r { "<(...)" } else { ">(...)" }),
+        WordPart::CmdSub(prog) | WordPart::ProcSub(prog, _) => {
+            out.push_str(match p {
+                WordPart::ProcSub(_, true) => "<(",
+                WordPart::ProcSub(_, false) => ">(",
+                _ => "$(",
+            });
+            out.push_str(&program_src(prog));
+            out.push(')');
+        }
         WordPart::Arith(w) => {
             out.push_str("$((");
             for x in &w.parts {
@@ -538,11 +545,25 @@ pub fn arith_src(w: &Word) -> String {
     format!("(( {} ))", word_src(w).trim())
 }
 
+fn program_src(prog: &Program) -> String {
+    let mut text = String::new();
+    for item in &prog.items {
+        if !text.is_empty() {
+            text.push_str(if text.ends_with(" &") { " " } else { "; " });
+        }
+        text.push_str(&andor_src(&item.cmd));
+        if item.background { text.push_str(" &"); }
+    }
+    text
+}
+
 pub fn command_src(c: &Command) -> String {
     match c {
         Command::Simple(sc) => simple_cmd_src(sc),
         Command::Compound(Compound::Cond(e, _), _) => cond_src(e),
         Command::Compound(Compound::Arith(w, _), _) => arith_src(w),
+        Command::Compound(Compound::Subshell(p), _) => format!("( {} )", program_src(p)),
+        Command::Compound(Compound::Brace(p), _) => format!("{{ {}; }}", program_src(p)),
         Command::Compound(..) => "{ ... }".into(),
         Command::FuncDef(n, _, src) => format!("{} () {}", n, src),
     }

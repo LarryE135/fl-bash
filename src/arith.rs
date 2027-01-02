@@ -131,6 +131,36 @@ struct XErr {
     at: usize,
     /// show the expression only up to here (bash, for a bad number)
     end: Option<usize>,
+    /// Completed operands reached before this error, in evaluation order.
+    /// Only the evaluator runs them. Compilation alone has no side effects.
+    prefix: Option<Box<E>>,
+}
+
+impl XErr {
+    fn message(&self, src: &str) -> String {
+        fmt_err(&src[..self.end.unwrap_or(src.len()).min(src.len())], self.msg, self.at)
+    }
+
+    #[cold]
+    fn after(mut self, expr: E) -> Self {
+        self.prefix = Some(Box::new(match self.prefix {
+            Some(rest) => E::Comma(vec![expr, *rest]),
+            None => expr,
+        }));
+        self
+    }
+
+    // Retain the branch decision even if the syntax error is in the
+    // unselected arm. The enclosing expression still fails in either case.
+    #[cold]
+    fn in_arm(mut self, condition: E, then: Option<E>) -> Self {
+        let partial = self.prefix.take().unwrap_or_else(|| Box::new(E::Num(0)));
+        let (a, b) = match then {
+            Some(a) => (Box::new(a), partial),
+            None => (partial, Box::new(E::Num(0))),
+        };
+        self.after(E::Tern(Box::new(condition), a, b))
+    }
 }
 
 /// Errors while evaluating: positioned ones are formatted with the expression; others
@@ -346,7 +376,7 @@ impl P {
         }
     }
     fn err<X>(&self, msg: &'static str) -> PR<X> {
-        Err(XErr { msg, at: self.lasttp() as usize, end: None })
+        Err(XErr { msg, at: self.lasttp() as usize, end: None, prefix: None })
     }
     /// step to the next token; reading a bad token is an error right here, like bash's readtok
     fn bump(&mut self) -> PR<()> {
@@ -355,7 +385,7 @@ impl P {
     }
     fn check_bad(&self) -> PR<()> {
         if let Some(T::Bad(m, end)) = self.t.get(self.i) {
-            return Err(XErr { msg: m, at: self.lasttp() as usize, end: Some(*end as usize) });
+            return Err(XErr { msg: m, at: self.lasttp() as usize, end: Some(*end as usize), prefix: None });
         }
         Ok(())
     }
@@ -384,8 +414,10 @@ impl P {
         // A left-deep tree would still recurse during evaluation and drop.
         let mut terms = vec![first];
         while self.is_op(",") {
-            self.bump()?;
-            terms.push(self.assign()?);
+            match self.bump().and_then(|_| self.assign()) {
+                Ok(term) => terms.push(term),
+                Err(err) => return Err(err.after(E::Comma(terms))),
+            }
         }
         Ok(E::Comma(terms))
     }
@@ -406,8 +438,13 @@ impl P {
             let idx = self.subscript()?;
             if let Some(T::Op(op)) = self.peek().cloned() {
                 if self.is_assign_op() {
-                    self.bump()?;
-                    let r = self.nested(Self::assign)?;
+                    let r = match self.bump().and_then(|_| self.nested(Self::assign)) {
+                        Ok(r) => r,
+                        // Only compound assignments read the lvalue and its
+                        // subscript before the right hand side completes.
+                        Err(err) if op != "=" => return Err(err.after(E::Var(name, idx))),
+                        Err(err) => return Err(err),
+                    };
                     let at = self.lasttp();
                     return Ok(E::Assign(op, name, idx, Box::new(r), at));
                 }
@@ -416,18 +453,25 @@ impl P {
         }
         let e = self.ternary()?;
         if self.is_assign_op() {
-            return self.err("attempted assignment to non-variable");
+            return self.err("attempted assignment to non-variable").map_err(|err| err.after(e));
         }
         Ok(e)
     }
     fn ternary(&mut self) -> PR<E> {
         let c = self.binary(0)?;
-        if self.is_op("?") {
-            self.bump()?;
+        if !self.is_op("?") {
+            return Ok(c);
+        }
+        let a = match self.bump().and_then(|_| {
             if self.peek().is_none() || self.is_op(":") {
                 return self.err("expression expected");
             }
-            let a = self.nested(Self::comma)?;
+            self.nested(Self::comma)
+        }) {
+            Ok(a) => a,
+            Err(err) => return Err(err.in_arm(c, None)),
+        };
+        let b = match (|| {
             if !self.is_op(":") {
                 return self.err("`:' expected for conditional expression");
             }
@@ -435,10 +479,12 @@ impl P {
             if self.peek().is_none() {
                 return self.err("expression expected");
             }
-            let b = self.nested(Self::ternary)?;
-            return Ok(E::Tern(Box::new(c), Box::new(a), Box::new(b)));
-        }
-        Ok(c)
+            self.nested(Self::ternary)
+        })() {
+            Ok(b) => b,
+            Err(err) => return Err(err.in_arm(c, Some(a))),
+        };
+        Ok(E::Tern(Box::new(c), Box::new(a), Box::new(b)))
     }
     fn binary(&mut self, min: u8) -> PR<E> {
         let mut l = self.unary()?;
@@ -455,14 +501,26 @@ impl P {
             if p < min {
                 break;
             }
-            self.bump()?;
+            if let Err(err) = self.bump() {
+                return Err(err.after(l));
+            }
             // bash reports division by 0 at the divisor, other errors at the token it is on
             let rhs_at = self.lasttp();
             chain += 1;
             if chain > 256 {
                 return self.err("expression recursion level exceeded");
             }
-            let r = self.nested(|s| s.binary(if right { p } else { p + 1 }))?;
+            let r = match self.nested(|s| s.binary(if right { p } else { p + 1 })) {
+                Ok(r) => r,
+                Err(mut err) => {
+                    if matches!(op, "&&" | "||") {
+                        if let Some(rhs) = err.prefix.take() {
+                            return Err(err.after(E::Bin(op, Box::new(l), rhs, rhs_at)));
+                        }
+                    }
+                    return Err(err.after(l));
+                }
+            };
             let at = if op == "/" || op == "%" { rhs_at } else { self.lasttp() };
             l = E::Bin(op, Box::new(l), Box::new(r), at);
         }
@@ -502,8 +560,11 @@ impl P {
                 let idx = self.subscript()?;
                 if self.is_op("++") || self.is_op("--") {
                     let inc = self.is_op("++");
-                    self.bump()?;
-                    return Ok(E::IncDec(false, inc, n, idx));
+                    let e = E::IncDec(false, inc, n, idx);
+                    if let Err(err) = self.bump() {
+                        return Err(err.after(e));
+                    }
+                    return Ok(e);
                 }
                 Ok(E::Var(n, idx))
             }
@@ -535,9 +596,11 @@ impl P {
                 let e = self.nested(Self::comma)?;
                 for _ in 0..pairs {
                     if !self.is_op(")") {
-                        return self.err("missing `)'");
+                        return self.err("missing `)'").map_err(|err| err.after(e));
                     }
-                    self.bump()?;
+                    if let Err(err) = self.bump() {
+                        return Err(err.after(e));
+                    }
                 }
                 Ok(e)
             }
@@ -566,6 +629,10 @@ pub fn is_unbound(e: &str) -> bool {
 pub struct Compiled(std::rc::Rc<E>);
 
 pub fn compile(src: &str) -> Result<Option<Compiled>, String> {
+    parse_cached(src).map_err(|err| err.message(src))
+}
+
+fn parse_cached(src: &str) -> PR<Option<Compiled>> {
     if let Some(e) = PARSE_CACHE.with(|c| c.borrow().get(src).cloned()) {
         return Ok(Some(Compiled(e)));
     }
@@ -574,18 +641,12 @@ pub fn compile(src: &str) -> Result<Option<Compiled>, String> {
         return Ok(None);
     }
     let mut p = P { t: toks, offs, i: 0, depth: 0 };
-    let parsed = (|| {
-        p.check_bad()?;
-        let e = p.comma()?;
-        if p.i < p.t.len() {
-            return p.err("arithmetic syntax error in expression");
-        }
-        Ok(e)
-    })();
-    let e = match parsed {
-        Ok(e) => std::rc::Rc::new(e),
-        Err(x) => return Err(fmt_err(&src[..x.end.unwrap_or(src.len()).min(src.len())], x.msg, x.at)),
-    };
+    p.check_bad()?;
+    let e = p.comma()?;
+    if p.i < p.t.len() {
+        return p.err("arithmetic syntax error in expression").map_err(|err| err.after(e));
+    }
+    let e = std::rc::Rc::new(e);
     PARSE_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 512 {
@@ -598,7 +659,11 @@ pub fn compile(src: &str) -> Result<Option<Compiled>, String> {
 
 #[inline]
 pub fn eval_compiled_cmd(e: &Compiled, src: &str, env: &mut dyn ArithEnv) -> Result<i64, (String, bool)> {
-    match ev(&e.0, env, 0) {
+    eval_expr_cmd(&e.0, src, env, 0)
+}
+
+fn eval_expr_cmd(e: &E, src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, (String, bool)> {
+    match ev(e, env, depth) {
         Ok(v) => Ok(v),
         Err(EvE::At(m, at)) => Err((fmt_err(src, m, at as usize), false)),
         Err(EvE::Plain(s)) => Err((s, false)),
@@ -616,116 +681,6 @@ pub fn eval_cmd(src: &str, env: &mut dyn ArithEnv) -> Result<i64, (String, bool)
 
 fn eval_depth(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64, String> {
     eval_depth_cmd(src, env, depth).map_err(|(m, _)| m)
-}
-
-#[cold]
-#[inline(never)]
-fn eval_partial_comma_on_err(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Option<(String, bool)> {
-    if depth >= 64 {
-        return None;
-    }
-    let mut s = src.trim_matches(WHITESPACE);
-    while let Some(rest) = s.strip_prefix('(') {
-        let b = rest.as_bytes();
-        let mut pd = 1usize;
-        let mut bd = 0usize;
-        let mut saw_comma_at_1 = false;
-        for &ch in b {
-            match ch {
-                b'[' => bd += 1,
-                b']' => bd = bd.saturating_sub(1),
-                b'(' if bd == 0 => pd += 1,
-                b')' if bd == 0 => {
-                    pd -= 1;
-                    if pd == 0 {
-                        break;
-                    }
-                }
-                b',' if bd == 0 && pd == 1 => saw_comma_at_1 = true,
-                _ => {}
-            }
-        }
-        if saw_comma_at_1 {
-            s = rest.trim_start_matches(WHITESPACE);
-        } else {
-            break;
-        }
-    }
-    let b = s.as_bytes();
-    let mut pd = 0usize;
-    let mut bd = 0usize;
-    let mut start = 0usize;
-    let mut parts: Vec<&str> = Vec::new();
-    for (i, &ch) in b.iter().enumerate() {
-        match ch {
-            b'[' => bd += 1,
-            b']' => bd = bd.saturating_sub(1),
-            b'(' if bd == 0 => pd += 1,
-            b')' if bd == 0 => {
-                if pd == 0 {
-                    parts.push(&s[start..i]);
-                    start = b.len();
-                    break;
-                }
-                pd -= 1;
-            }
-            b',' if bd == 0 && pd == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < b.len() {
-        parts.push(&s[start..]);
-    }
-    if parts.len() <= 1 {
-        // Also handle leading parenthesized sub-expression before a failing operator (e.g. `(a=1)+`):
-        // single-pass bash evaluates `(a=1)` before hitting the syntax error on `+`.
-        if s.starts_with('(') {
-            let mut pd = 0usize;
-            let mut bd = 0usize;
-            let mut close_at = None;
-            for (i, &ch) in b.iter().enumerate() {
-                match ch {
-                    b'[' => bd += 1,
-                    b']' => bd = bd.saturating_sub(1),
-                    b'(' if bd == 0 => pd += 1,
-                    b')' if bd == 0 => {
-                        pd -= 1;
-                        if pd == 0 {
-                            close_at = Some(i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(ci) = close_at {
-                if !s[ci + 1..].trim_matches(WHITESPACE).is_empty() {
-                    let lhs = &s[1..ci];
-                    return match compile(lhs) {
-                        Ok(Some(c)) => eval_compiled_cmd(&c, lhs, env).err(),
-                        Ok(None) => None,
-                        Err(_) => eval_partial_comma_on_err(lhs, env, depth + 1),
-                    };
-                }
-            }
-        }
-        return None;
-    }
-    for part in parts {
-        match compile(part) {
-            Ok(Some(c)) => {
-                if let Err(e) = eval_compiled_cmd(&c, part, env) {
-                    return Some(e);
-                }
-            }
-            Ok(None) => return None,
-            Err(_) => return eval_partial_comma_on_err(part, env, depth + 1),
-        }
-    }
-    None
 }
 
 #[inline]
@@ -943,22 +898,21 @@ fn eval_depth_cmd(src: &str, env: &mut dyn ArithEnv, depth: usize) -> Result<i64
     if let Some(res) = try_eval_fast(src, env) {
         return res;
     }
-    let e = match compile(src) {
+    let e = match parse_cached(src) {
         Ok(Some(e)) => e,
         Ok(None) => return Ok(0),
-        Err(full_err) => {
-            if let Some(early) = eval_partial_comma_on_err(src, env, depth) {
-                return Err(early);
+        Err(err) => {
+            // A variable's value can recursively contain its own malformed
+            // expression. Keep the recovery depth bound independent of parsing.
+            if depth < 64 {
+                if let Some(prefix) = &err.prefix {
+                    eval_expr_cmd(prefix, src, env, depth)?;
+                }
             }
-            return Err((full_err, false));
+            return Err((err.message(src), false));
         }
     };
-    match ev(&e.0, env, depth) {
-        Ok(v) => Ok(v),
-        Err(EvE::At(m, at)) => Err((fmt_err(src, m, at as usize), false)),
-        Err(EvE::Plain(s)) => Err((s, false)),
-        Err(EvE::Sub(s)) => Err((s, true)),
-    }
+    eval_expr_cmd(&e.0, src, env, depth)
 }
 
 thread_local! {

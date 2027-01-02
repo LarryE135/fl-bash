@@ -538,12 +538,33 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
     };
     let mut i = 0;
     let mut delim: Option<u8> = None;
-    let mut maxn: Option<usize> = None;
-    let mut maxl: Option<usize> = None;
+    // -L and -l/--max-lines have the same effect but distinct GNU diagnostics.
+    enum Batch { Args(usize), Lines(usize), OptionalLines(usize), Replace(String) }
+    use Batch::*;
+    let mut batch = None;
+    let mut set_batch = |next: Batch| {
+        let old = match (&batch, &next) {
+            (Some(Replace(_)), Args(1)) => return, // -I already implies one item.
+            (Some(Args(_)), Args(_)) | (Some(Replace(_)), Replace(_))
+            | (Some(Lines(_) | OptionalLines(_)), Lines(_) | OptionalLines(_)) | (None, _) => None,
+            (Some(Args(_)), _) => Some("--max-args"),
+            (Some(Lines(_) | OptionalLines(_)), _) => Some("--max-lines"),
+            (Some(Replace(_)), _) => Some("--replace"),
+        };
+        if let Some(old) = old {
+            let new = match next {
+                Args(_) => "--max-args/-n",
+                Lines(_) => "-L",
+                OptionalLines(_) => "--max-lines/-l",
+                Replace(_) => "--replace/-I/-i",
+            };
+            write_err(&format!("xargs: warning: options {old} and {new} are mutually exclusive, ignoring previous {old} value"));
+        }
+        batch = Some(next);
+    };
     let mut maxs: Option<usize> = None;
     let mut maxp: usize = 1;
     let mut slot_var = None;
-    let mut repl: Option<String> = None;
     let mut eof_str: Option<String> = None;
     let mut arg_file: Option<String> = None;
     let mut noempty = false;
@@ -589,31 +610,25 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             } else if a == "--max-args" || a.starts_with("--max-args=") {
                 match long_val(&mut i, "--max-args") {
                     Some(v) => match v.parse::<usize>() {
-                        Ok(n) if n > 0 => { maxn = Some(n); maxl = None; if n != 1 { repl = None; } }
+                        Ok(n) if n > 0 => set_batch(Args(n)),
                         _ => { bad_num("--max-args", &v); return 1; }
                     },
                     None => { req_arg("--max-args"); return 1; }
                 }
             } else if a == "--max-lines" || a.starts_with("--max-lines=") {
                 if a == "--max-lines" {
-                    maxl = Some(1);
-                    maxn = None;
-                    repl = None;
+                    set_batch(OptionalLines(1));
                 } else {
                     let v = a.strip_prefix("--max-lines=").unwrap_or("");
                     match v.parse::<usize>() {
-                        Ok(n) if n > 0 => { maxl = Some(n); maxn = None; repl = None; }
+                        Ok(n) if n > 0 => set_batch(OptionalLines(n)),
                         _ => { bad_num("--max-lines", v); return 1; }
                     }
                 }
             } else if a == "--replace" {
-                repl = Some("{}".into());
-                maxn = None;
-                maxl = None;
+                set_batch(Replace("{}".into()));
             } else if let Some(v) = a.strip_prefix("--replace=") {
-                repl = Some(v.to_string());
-                maxn = None;
-                maxl = None;
+                set_batch(Replace(v.to_string()));
             } else if a == "--no-run-if-empty" {
                 noempty = true;
             } else if a == "--verbose" {
@@ -672,20 +687,16 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                 'l' => {
                     let v = if rest.is_empty() { "1" } else { rest };
                     let Ok(n @ 1..) = v.parse::<usize>() else { bad_num("-l", v); return 1 };
-                    maxl = Some(n);
-                    maxn = None;
-                    repl = None;
+                    set_batch(OptionalLines(n));
                     break;
                 }
                 'i' => {
-                    repl = Some(if rest.is_empty() { "{}".into() } else { rest.to_string() });
-                    maxn = None;
-                    maxl = None;
+                    set_batch(Replace(if rest.is_empty() { "{}".into() } else { rest.to_string() }));
                     break;
                 }
                 'I' => {
                     match take_val(rest, &mut i) {
-                        Some(v) => { repl = Some(v); maxn = None; maxl = None; }
+                        Some(v) => set_batch(Replace(v)),
                         None => { req_arg("I"); return 1; }
                     }
                     break;
@@ -706,7 +717,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                 'n' => {
                     match take_val(rest, &mut i) {
                         Some(v) => match v.parse::<usize>() {
-                            Ok(n) if n > 0 => { maxn = Some(n); maxl = None; if n != 1 { repl = None; } }
+                            Ok(n) if n > 0 => set_batch(Args(n)),
                             _ => { bad_num("-n", &v); return 1; }
                         },
                         None => { req_arg("n"); return 1; }
@@ -716,7 +727,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                 'L' => {
                     match take_val(rest, &mut i) {
                         Some(v) => match v.parse::<usize>() {
-                            Ok(n) if n > 0 => { maxl = Some(n); maxn = None; repl = None; }
+                            Ok(n) if n > 0 => set_batch(Lines(n)),
                             _ => { bad_num("-L", &v); return 1; }
                         },
                         None => { req_arg("L"); return 1; }
@@ -761,6 +772,9 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             }
         }
         i += 1;
+    }
+    if delim.is_some() && eof_str.is_some() {
+        write_err("xargs: warning: the -E option has no effect if -0 or -d is used.\n");
     }
     let (os_byte_max, os_win_max) = os_arg_limits();
     let limit = maxs.map_or(os_byte_max, |m| m.min(os_byte_max));
@@ -926,7 +940,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
     let truncate_nul = |s: &mut String| {
         if let Some(n) = s.find('\0') { s.truncate(n); }
     };
-    if let Some(r) = repl {
+    if let Some(Replace(r)) = batch {
         if r.is_empty() {
             if raw.is_empty() || (delim.is_none() && input.trim_matches([' ', '\t', '\n']).is_empty()) {
                 return 0;
@@ -934,19 +948,28 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             write_err("xargs: command too long");
             return 1;
         }
-        let substitute = |line: &str| -> Vec<String> {
-            std::iter::once(cmd[0].clone()).chain(cmd[1..].iter().map(|arg| arg.replace(&r, line))).collect()
+        let substitute = |line: &str| -> Result<Vec<String>, &'static str> {
+            const LINE: &str = "xargs: argument line too long";
+            // The input record needs its own terminating NUL, even if the
+            // template never uses it. Check before allocating replacements.
+            if crate::shell::decode_raw_bytes(line).len() >= limit { return Err(LINE); }
+            let argv: Vec<_> = std::iter::once(cmd[0].clone())
+                .chain(cmd[1..].iter().map(|arg| arg.replace(&r, line))).collect();
+            let bytes: usize = argv.iter().map(|a| crate::shell::decode_raw_bytes(a).len() + 1).sum();
+            if bytes > limit || cmd_utf16_len(&argv) > os_win_max {
+                // An unadorned replacement is a single input item. Extra
+                // literal text or arguments can exhaust the list budget.
+                return Err(if cmd.len() == 2 && cmd[1] == r { LINE } else { "xargs: argument list too long" });
+            }
+            Ok(argv)
         };
         if let Some(d) = delim {
             for line in delimited_records(&raw, d) {
                 let line = line.split('\0').next().unwrap();
-                let argv = substitute(line);
-                let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
-                if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
-                    finish(std::mem::take(&mut queued), &mut st);
-                    write_err("xargs: argument line too long");
-                    return 1;
-                }
+                let argv = match substitute(line) {
+                    Ok(args) => args,
+                    Err(msg) => { finish(queued, &mut st); write_err(msg); return 1; }
+                };
                 if dispatch(&mut queued, argv, &mut st) {
                     break;
                 }
@@ -967,19 +990,18 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             };
             truncate_nul(&mut unescaped);
             if eof_str.as_deref() == Some(&unescaped) { break; }
-            let argv = substitute(&unescaped);
-            let byte_len: usize = argv.iter().map(|c| c.len() + 1).sum();
-            if byte_len > limit || cmd_utf16_len(&argv) > os_win_max {
-                finish(std::mem::take(&mut queued), &mut st);
-                write_err("xargs: argument line too long");
-                return 1;
-            }
+            let argv = match substitute(&unescaped) {
+                Ok(args) => args,
+                Err(msg) => { finish(queued, &mut st); write_err(msg); return 1; }
+            };
             if dispatch(&mut queued, argv, &mut st) {
                 break;
             }
         }
         return finish(queued, &mut st);
     }
+    let mut maxn = if let Some(Args(n)) = batch { Some(n) } else { None };
+    let maxl = if let Some(Lines(n) | OptionalLines(n)) = batch { Some(n) } else { None };
     let base: usize = cmd.iter().map(|c| c.len() + 1).sum();
     let base_u16: usize = cmd_utf16_len(&cmd);
     if base > limit || base_u16 > os_win_max {
@@ -1038,16 +1060,17 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                     while li < lines.len() && line_cnt < l {
                         let (mut parsed, hit_eof) = match split_default(&lines[li], eof_str.as_deref()) {
                             Ok(v) => v,
-                            Err((qc, v)) => {
-                                bad_quote = Some(qc);
-                                (v, true)
+                            Err((qc, _)) => {
+                                // Only earlier complete -L batches may run.
+                                finish(queued, &mut st);
+                                return quote_err(qc);
                             }
                         };
                         parsed.iter_mut().for_each(truncate_nul);
                         if hit_eof {
                             eof_hit = true;
                             if parsed.is_empty() {
-                                if li == 0 && !noempty && bad_quote.is_none() {
+                                if li == 0 && !noempty {
                                     dispatch(&mut queued, cmd.clone(), &mut st);
                                 }
                                 break;
@@ -1074,8 +1097,7 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
                         return finish(queued, &mut st);
                     }
                 }
-                let code = finish(queued, &mut st);
-                return bad_quote.map_or(code, quote_err);
+                return finish(queued, &mut st);
             }
             match split_default(&input, eof_str.as_deref()) {
                 Ok((v, _)) => v,
@@ -1107,10 +1129,12 @@ fn run_impl(args: Vec<String>, io: &crate::shell::Io, cwd: Option<&Path>, ctx: O
             let ib = items[k].len() + 1;
             let iu = arg_utf16_cost(&items[k]);
             if size + ib > limit || u16_size + iu > os_win_max {
-                // Without a requested batch count, -s itself sets the batch boundary.
-                if taken == 0 || (exit_on_size && maxn.is_some()) || maxl.is_some() {
+                // With -x, reject a single impossible item before running
+                // pending arguments. Otherwise -s alone may split the batch.
+                let oversized = base + ib > limit || base_u16 + iu > os_win_max;
+                if taken == 0 || (exit_on_size && (oversized || maxn.is_some())) || maxl.is_some() {
                     finish(queued, &mut st);
-                    write_err(if taken == 0 { "xargs: argument line too long" } else { "xargs: argument list too long" });
+                    write_err(if oversized { "xargs: argument line too long" } else { "xargs: argument list too long" });
                     return 1;
                 }
                 break;

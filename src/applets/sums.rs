@@ -289,7 +289,6 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
     }
     // --check
     let n = algo.hex_len();
-    let tag_prefix = format!("{} (", algo_upper);
     let mut overall_fail = false;
     for list in &files {
         let mut text = Vec::new();
@@ -314,9 +313,11 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
         let (mut bad, mut unreadable, mut improper, mut verified, mut valid_lines) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         // GNU selects the untagged checksum format per input list. In
-        // reversed BSD format every byte after the space is filename data.
+        // reversed BSD format every byte after the separator is filename data.
         let mut reversed = None;
         for (idx, raw) in text.split(|&b| b == b'\n').enumerate() {
+            // GNU parses each newline-delimited record as a C string.
+            let raw = &raw[..memchr::memchr(0, raw).unwrap_or(raw.len())];
             let line = crate::shell::encode_raw_cow(raw);
             let line = line.strip_suffix('\r').unwrap_or(&line);
             let trimmed = line.trim_start_matches([' ', '\t']);
@@ -327,8 +328,11 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
                 Some(r) => (true, r),
                 None => (false, trimmed),
             };
-            let parsed: Option<(String, &str)> = if let Some(after) = rest.strip_prefix(&tag_prefix) {
-                after.rsplit_once(") = ").and_then(|(raw_name, hex_part)| {
+            let parsed: Option<(String, &str)> = if let Some(after) = rest.strip_prefix(algo_upper) {
+                let after = after.strip_prefix([' ', '\t']).unwrap_or(after);
+                after.strip_prefix('(').and_then(|s| s.rsplit_once(')')).and_then(|(raw_name, tail)| {
+                    let hex_part = tail.trim_start_matches([' ', '\t']).strip_prefix('=')?
+                        .trim_start_matches([' ', '\t']);
                     if hex_part.len() == n && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                         Some((hex_part.to_ascii_lowercase(), raw_name))
                     } else {
@@ -337,7 +341,7 @@ fn run_checked(ctx: &Ctx<'_>, args: &[String]) -> std::io::Result<i32> {
                 })
             } else if rest.len() > n + 1
                 && rest.as_bytes()[..n].iter().all(|b| b.is_ascii_hexdigit())
-                && rest.as_bytes()[n] == b' '
+                && matches!(rest.as_bytes()[n], b' ' | b'\t')
             {
                 let field = &rest[n + 1..];
                 let marked = field.strip_prefix([' ', '*']);

@@ -4,6 +4,9 @@
 #[derive(Debug, Clone, PartialEq)]
 enum ClassItem {
     Ch(char),
+    // An unquoted ']' in the first position affects Bash's substitution
+    // width scan. An escaped ']' is an ordinary Ch even in that position.
+    LeadingClose,
     Range(char, char),
     Named(String),
 }
@@ -164,6 +167,17 @@ pub fn compile_str_ext(s: &str, extglob: bool) -> Pattern {
     compile_ext(&v, extglob)
 }
 
+// A single-character collating symbol can occupy either end of a range.
+// Equivalence classes and named classes are separate bracket items.
+fn class_char(chars: &[(char, bool)], i: usize) -> Option<(char, usize)> {
+    match &chars[i..] {
+        [('[', false), ('.', false), (ch, _), ('.', false), (']', false), ..] => Some((*ch, i + 5)),
+        [('\\', false), (ch, _), ..] => Some((*ch, i + 2)),
+        [(ch, _), ..] => Some((*ch, i + 1)),
+        [] => None,
+    }
+}
+
 fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
     let mut i = start + 1;
     let mut neg = false;
@@ -179,6 +193,14 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
             return Some((P::Class(neg, items), i + 1));
         }
         first = false;
+        if c == '[' && !q && i + 4 < chars.len()
+            && chars[i + 1] == ('=', false)
+            && chars[i + 3] == chars[i + 1] && chars[i + 4] == (']', false)
+        {
+            items.push(ClassItem::Ch(chars[i + 2].0));
+            i += 5;
+            continue;
+        }
         if c == '[' && !q && i + 1 < chars.len() && chars[i + 1].0 == ':' {
             // [:alpha:]
             let mut j = i + 2;
@@ -193,23 +215,29 @@ fn parse_class(chars: &[(char, bool)], start: usize) -> Option<(P, usize)> {
                 continue;
             }
         }
-        let mut ch = c;
-        if c == '\\' && !q && i + 1 < chars.len() {
-            i += 1;
-            ch = chars[i].0;
+        let (lo, next) = class_char(chars, i)?;
+        i = next;
+        if i + 1 < chars.len() && chars[i] == ('-', false) && chars[i + 1] != (']', false) {
+            let (hi, next) = class_char(chars, i + 1)?;
+            items.push(ClassItem::Range(lo, hi));
+            i = next;
+        } else if c == ']' && !q {
+            items.push(ClassItem::LeadingClose);
+        } else {
+            items.push(ClassItem::Ch(lo));
         }
-        if i + 2 < chars.len() && chars[i + 1].0 == '-' && !chars[i + 1].1 && !(chars[i + 2].0 == ']' && !chars[i + 2].1) {
-            i += 2;
-            if chars[i] == ('\\', false) { i += 1; }
-            let hi = chars.get(i)?.0;
-            items.push(ClassItem::Range(ch, hi));
-            i += 1;
-            continue;
-        }
-        items.push(ClassItem::Ch(ch));
-        i += 1;
     }
     None
+}
+
+fn class_alnum(ch: char, c_locale: bool) -> bool {
+    if c_locale || ch.is_ascii() {
+        return ch.is_ascii_alphanumeric();
+    }
+    // Unicode Decimal_Number excludes other numeric characters such as ².
+    static DECIMAL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\d").unwrap());
+    ch.is_alphabetic() || (ch.is_numeric() && DECIMAL.is_match(ch.encode_utf8(&mut [0; 4])))
 }
 
 fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: bool) -> bool {
@@ -226,22 +254,28 @@ fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: 
         } else {
             x.to_lowercase().eq(c.to_lowercase())
         }),
+        ClassItem::LeadingClose => c == ']',
         ClassItem::Range(a, b) => (*a <= c && c <= *b) || (nocase && ((*a <= cl && cl <= *b) || (*a <= cu && cu <= *b))),
+        // Invalid bytes can match literal bytes but have no Unicode class.
+        ClassItem::Named(_) if c > crate::shell::RAW_BYTE_ESC => false,
         ClassItem::Named(n) => {
+            let blank = |ch: char| matches!(ch, ' ' | '\t') || (!c_locale && matches!(ch, '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}'));
+            let alnum = |ch: char| class_alnum(ch, c_locale);
+            let graph = |ch: char| if c_locale { ch.is_ascii_graphic() } else { !ch.is_control() && !blank(ch) && !matches!(ch, '\u{2028}' | '\u{2029}') };
             let named = |ch: char| match n.as_str() {
                 "alpha" => if c_locale { ch.is_ascii_alphabetic() } else { ch.is_alphabetic() },
                 "digit" => ch.is_ascii_digit(),
-                "alnum" => if c_locale { ch.is_ascii_alphanumeric() } else { ch.is_alphanumeric() },
+                "alnum" => alnum(ch),
                 "upper" => if c_locale { ch.is_ascii_uppercase() } else { ch.is_uppercase() },
                 "lower" => if c_locale { ch.is_ascii_lowercase() } else { ch.is_lowercase() },
-                "space" => if c_locale { ch.is_ascii_whitespace() } else { ch.is_whitespace() },
-                "blank" => ch == ' ' || ch == '\t',
-                "punct" => ch.is_ascii_punctuation(),
+                "space" => if c_locale { ch.is_ascii_whitespace() } else { ch != '\u{85}' && ch.is_whitespace() },
+                "blank" => blank(ch),
+                "punct" => graph(ch) && !alnum(ch),
                 "xdigit" => ch.is_ascii_hexdigit(),
                 "cntrl" => if c_locale { ch.is_ascii_control() } else { ch.is_control() },
                 "print" => if c_locale { matches!(ch, '\x20'..='\x7e') } else { !ch.is_control() },
-                "graph" => if c_locale { matches!(ch, '\x21'..='\x7e') } else { !ch.is_control() && ch != ' ' },
-                "word" => if c_locale { ch.is_ascii_alphanumeric() || ch == '_' } else { ch.is_alphanumeric() || ch == '_' },
+                "graph" => graph(ch),
+                "word" => alnum(ch) || ch == '_',
                 "ascii" => ch.is_ascii(),
                 _ => false,
             };
@@ -256,6 +290,14 @@ fn class_match(neg: bool, items: &[ClassItem], c: char, nocase: bool, c_locale: 
 }
 
 impl Pattern {
+    // Bash's fixed-width substitution scan counts the first ] after
+    // negation as a terminator, so it cannot match the actual class width.
+    pub fn substitution_width_mismatch(&self) -> bool {
+        self.toks.iter().any(|t| matches!(t, P::Class(true, items)
+            if matches!(items.first(), Some(ClassItem::LeadingClose))))
+            && !self.toks.iter().any(|t| matches!(t, P::Star | P::Ext(..)))
+    }
+
     pub fn has_magic(&self) -> bool {
         self.toks.iter().any(|t| !matches!(t, P::Lit(_)))
     }
@@ -336,6 +378,7 @@ impl Pattern {
             for item in items {
                 match item {
                     ClassItem::Ch(c) => run.push(*c),
+                    ClassItem::LeadingClose => run.push(']'),
                     ClassItem::Range(lo, hi) => {
                         run.push(*lo);
                         flush(&mut run, &mut lower, &mut out);

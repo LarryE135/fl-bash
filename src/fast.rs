@@ -166,6 +166,7 @@ pub fn is_stateless_applet(name: &str, args: &[String]) -> bool {
 
 /// Run a stateless built-in applet without needing a `&Shell` reference.
 pub fn try_run_stateless(argv: &[String], cwd: &Path, tz: Option<&str>, io: &Io) -> Option<i32> {
+    crate::proc::check_shutdown();
     let args = &argv[1..];
     if io.fds[1].is_none() && matches!(argv[0].as_str(), "cat" | "tr") {
         io.errf(format_args!("{}: write error: Bad file descriptor\n", argv[0]));

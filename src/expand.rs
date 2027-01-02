@@ -177,6 +177,7 @@ fn glob_has_magic(pat: &[(char, bool)], extglob: bool) -> bool {
         if c == '\\' { break; }
         if matches!(c, '*' | '?') { return true; }
     }
+    if pat.windows(3).any(|w| matches!(w, [('[', false), ('!' | '^', false), (']', false)])) { return true; }
     pat.split(|x| x.0 == '/').any(|comp| !comp.is_empty() && crate::pattern::compile_ext(&decode_comp(comp), extglob).has_magic())
 }
 
@@ -868,7 +869,7 @@ impl Shell {
                 || args.iter().any(|a| a.starts_with("/dev/"))
                 || !match cmd {
                     "md5sum" | "sha256sum" => args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-" | "-b" | "-t")),
-                    "wc" => args.iter().all(|a| !a.starts_with("--files")),
+                    "wc" => args.iter().all(|a| crate::fast::option_name(a, &["--files0-from"]) != "--files0-from"),
                     "date" => args.is_empty() || matches!(args.as_slice(), [f] if matches!(f.as_str(), "+%s" | "+%F" | "+%T")),
                     "uname" | "nproc" | "whoami" | "expr" => true,
                     _ => false,
@@ -1099,11 +1100,13 @@ impl Shell {
         // 2-stage bounded-output zero-thread path for stdin-only `uniq`/`sort`/`tac`/`md5sum`/`sha256sum`.
         let (cmd1, sc1) = stage_cmds[0];
         let args1 = self.expand_words(&sc1.words[1..], io)?;
-        if args1.iter().any(|a| a.starts_with("/dev/")) || in_bytes.len() > 1024 {
+        // Repeated '-' operands can emit one result each even after EOF.
+        // Use the concurrent reader unless both pipe writes are bounded.
+        if args1.len() > 8 || args1.iter().any(|a| a.starts_with("/dev/")) || in_bytes.len() > 1024 {
             return Ok(None);
         }
         let stdin_only_bounded = if matches!(cmd1, "md5sum" | "sha256sum") {
-            args1.is_empty() || args1.iter().all(|a| a == "-" || a == "-b" || a == "-t")
+            args1.iter().all(|a| a == "-" || a == "-b" || a == "-t")
         } else {
             // Even an all-digit operand may name an arbitrarily large file.
             args1.iter().all(|a| matches!(a.as_str(), "-" | "-r" | "-u" | "-n" | "-c" | "-d" | "-f" | "-i" | "-z"))
@@ -1356,7 +1359,11 @@ impl Shell {
                     }
                 }
                 crate::applets::sort_strs(&mut names);
-                self.emit_list(names, u8::from(*star), dq, acc);
+                if *star && !dq && self.ifs_str().is_empty() {
+                    acc.push_str(&names.concat(), false, true);
+                } else {
+                    self.emit_list(names, u8::from(*star), dq, acc);
+                }
                 return Ok(());
             }
             ParamOp::Transform(t) if matches!(t, 'A' | 'a' | 'K' | 'k') => {
@@ -1376,18 +1383,18 @@ impl Shell {
                         }
                         if let Some(v) = self.lookup(&pe.name).cloned() {
                             let f = v.flags();
-                            let is_arr = matches!(v.val, Value::Arr(_) | Value::Assoc(_));
                             match &pe.sub {
                                 Subscript::At | Subscript::Star => {
-                                    if is_arr {
-                                        let n = match &v.val {
-                                            Value::Arr(m) => m.len(),
-                                            Value::Assoc(m) => m.len(),
-                                            _ => 0,
-                                        };
-                                        if n > 0 {
-                                            self.emit_list(vec![f; n], u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
-                                        }
+                                    // A declaration without an assignment has one set of
+                                    // attributes. Once initialized, emit one per element.
+                                    let count = match &v.val {
+                                        Value::Arr(m) => Some(m.len()),
+                                        Value::Assoc(m) => Some(m.len()),
+                                        _ => None,
+                                    };
+                                    if let Some(n) = count {
+                                        let n = if v.unset { 1 } else { n };
+                                        self.emit_list(vec![f; n], u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
                                     } else if !f.is_empty() || (!v.unset && !matches!(pe.sub, Subscript::At)) {
                                         acc.push_str(&f, dq, !dq);
                                     }
@@ -1412,10 +1419,11 @@ impl Shell {
                         return Ok(());
                     }
                     'A' => {
+                        let c_locale = self.shell_is_c_locale();
                         if matches!(pe.name.as_str(), "@" | "*") && matches!(pe.sub, Subscript::None) {
                             if !self.pos.is_empty() {
                                 let mut items = vec!["set".into(), "--".into()];
-                                items.extend(self.pos.iter().map(|a| quote_q(a)));
+                                items.extend(self.pos.iter().map(|a| quote_q_locale(a, c_locale)));
                                 self.emit_list(items, if pe.name == "*" { 2 } else { 0 }, dq, acc);
                             }
                             return Ok(());
@@ -1432,12 +1440,12 @@ impl Shell {
                                     Some(match &v.val {
                                         Value::Arr(m) => format!(
                                             "({})",
-                                            m.iter().map(|(k, x)| format!("[{}]={}", k, dquote(x))).collect::<Vec<_>>().join(" ")
+                                            m.iter().map(|(k, x)| format!("[{}]={}", k, dquote(x, c_locale))).collect::<Vec<_>>().join(" ")
                                         ),
                                         Value::Assoc(m) if m.is_empty() => "()".to_string(),
                                         Value::Assoc(m) => format!(
                                             "({} )",
-                                            m.iter().map(|(k, x)| format!("[{}]={}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ")
+                                            m.iter().map(|(k, x)| format!("[{}]={}", quote_key_locale(k, c_locale), dquote(x, c_locale))).collect::<Vec<_>>().join(" ")
                                         ),
                                         _ => unreachable!(),
                                     })
@@ -1446,7 +1454,10 @@ impl Shell {
                                     Some(body) => format!("{}={}", name, body),
                                     None => name.to_string(),
                                 };
-                                if matches!(pe.sub, Subscript::At) {
+                                // @A separates declaration words with literal spaces.
+                                // Empty IFS preserves the three original @ fields.
+                                let ifs = self.ifs_str();
+                                if matches!(pe.sub, Subscript::At) && (ifs.is_empty() || ifs.contains(' ')) {
                                     self.emit_list(vec!["declare".into(), format!("-{}", flags), tail], 0, dq, acc);
                                 } else {
                                     acc.push_str(&format!("declare -{} {}", flags, tail), dq, !dq);
@@ -1458,9 +1469,9 @@ impl Shell {
                                     PVal::List(mut l, _) if l.len() == 1 => Some(l.remove(0)),
                                     _ => None,
                                 };
-                                match (elem_val, flags.is_empty()) {
-                                    (Some(s), true) => acc.push_str(&format!("{}={}", name, quote_q(&s)), dq, !dq),
-                                    (Some(s), false) => acc.push_str(&format!("declare -{} {}={}", flags, name, quote_q(&s)), dq, !dq),
+                                match (elem_val.map(|s| quote_q_locale(&s, c_locale)), flags.is_empty()) {
+                                    (Some(s), true) => acc.push_str(&format!("{}={}", name, s), dq, !dq),
+                                    (Some(s), false) => acc.push_str(&format!("declare -{} {}={}", flags, name, s), dq, !dq),
                                     (None, false) => acc.push_str(&format!("declare -{} {}", flags, name), dq, !dq),
                                     (None, true) => {}
                                 }
@@ -1483,7 +1494,10 @@ impl Shell {
                                     return Ok(());
                                 }
                                 if *t == 'K' {
-                                    let mut s = pairs.iter().map(|(k, x)| format!("{} {}", quote_key(k), dquote(x))).collect::<Vec<_>>().join(" ");
+                                    let c_locale = self.shell_is_c_locale();
+                                    let mut s = pairs.iter().map(|(k, x)| {
+                                        format!("{} {}", quote_key_locale(k, c_locale), dquote(x, c_locale))
+                                    }).collect::<Vec<_>>().join(" ");
                                     if is_assoc {
                                         s.push(' ');
                                     }
@@ -1517,7 +1531,12 @@ impl Shell {
                         None => vec![],
                     }
                 };
-                self.emit_list(keys, u8::from(matches!(pe.sub, Subscript::Star)), dq, acc);
+                let star = matches!(pe.sub, Subscript::Star);
+                if star && !dq && self.ifs_str().is_empty() {
+                    acc.push_str(&keys.join(" "), false, true);
+                } else {
+                    self.emit_list(keys, u8::from(star), dq, acc);
+                }
                 return Ok(());
             }
             ParamOp::Indirect => {
@@ -2182,7 +2201,8 @@ impl Shell {
             ParamOp::RemPrefix(longest, w) => {
                 if !s.is_ascii() && self.shell_is_c_locale() {
                     let pat_chars = self.expand_tagged(w, true, io)?;
-                    let lpat = pattern::compile_ext(&tagged_to_latin1_bytes(&pat_chars), self.opts.extglob());
+                    let mut lpat = pattern::compile_ext(&tagged_to_latin1_bytes(&pat_chars), self.opts.extglob());
+                    lpat.c_locale = true;
                     let res = apply_rem_prefix_pat(shell_str_to_latin1(&s), &lpat, *longest);
                     return Ok(latin1_to_shell_str(&res));
                 }
@@ -2203,7 +2223,8 @@ impl Shell {
             ParamOp::RemSuffix(longest, w) => {
                 if !s.is_ascii() && self.shell_is_c_locale() {
                     let pat_chars = self.expand_tagged(w, true, io)?;
-                    let lpat = pattern::compile_ext(&tagged_to_latin1_bytes(&pat_chars), self.opts.extglob());
+                    let mut lpat = pattern::compile_ext(&tagged_to_latin1_bytes(&pat_chars), self.opts.extglob());
+                    lpat.c_locale = true;
                     let res = apply_rem_suffix_pat(shell_str_to_latin1(&s), &lpat, *longest);
                     return Ok(latin1_to_shell_str(&res));
                 }
@@ -2227,6 +2248,7 @@ impl Shell {
                     let lpat_chars = tagged_to_latin1_bytes(&pat_chars);
                     let pat_empty = lpat_chars.is_empty();
                     let mut lpat = pattern::compile_ext(&lpat_chars, self.opts.extglob());
+                    lpat.c_locale = true;
                     lpat.nocase = self.opts.nocasematch;
                     let rep = self.expand_tagged(rw, true, io)?;
                     let expand_amp = rep.iter().any(|&(c, q)| !q && matches!(c, '&' | '\\'))
@@ -2494,7 +2516,7 @@ impl Shell {
                 out
             }
             ParamOp::Transform(t) => match t {
-                'Q' | 'K' | 'k' => quote_q(&s),
+                'Q' | 'K' | 'k' => quote_q_locale(&s, !s.is_ascii() && self.shell_is_c_locale()),
                 'E' => crate::builtins::interpret_ansic_escapes(&s),
                 'P' => prompt_expand(&s, self, io)?,
                 'U' => if self.shell_is_c_locale() { s.to_ascii_uppercase() } else { s.chars().map(simple_upper_char).collect() },
@@ -2840,7 +2862,7 @@ fn is_plain_scalar_name(name: &str) -> bool {
             "@" | "*" | "#" | "?" | "$" | "!" | "-" | "_"
                 | "RANDOM" | "SRANDOM" | "EPOCHSECONDS" | "EPOCHREALTIME"
                 | "SECONDS" | "LINENO" | "BASHPID" | "BASH_SUBSHELL" | "BASH_COMMAND"
-                | "SHELLOPTS" | "BASHOPTS" | "BASH_EXECUTION_STRING" | "DIRSTACK"
+                | "SHELLOPTS" | "BASHOPTS" | "BASH_EXECUTION_STRING" | "BASH_ARGV0" | "DIRSTACK"
                 | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO"
         )
 }
@@ -2897,6 +2919,7 @@ fn append_replacement_str(o: &mut String, rep: &[(char, bool)], rep_plain: Optio
 }
 
 fn replace_pattern(s: &str, pat: &Pattern, pat_empty: bool, rep: &[(char, bool)], mode: u8, expand_amp: bool) -> String {
+    if pat.substitution_width_mismatch() { return s.to_owned(); }
     // Fast O(N) byte path for literal patterns (no glob magic, case-sensitive).
     if !pat.has_magic() && !pat.nocase {
         let needle = pat.literal();
@@ -3107,6 +3130,7 @@ fn replace_pattern_plain_rep_chars(cs: &[char], s: &str, pat: &Pattern, rep: &st
 }
 
 fn replace_pattern_plain_rep(s: &str, pat: &Pattern, rep: &str, mode: u8) -> String {
+    if pat.substitution_width_mismatch() { return s.to_owned(); }
     if s.len() <= 64 {
         let mut buf = ['\0'; 64];
         let mut n = 0usize;
@@ -3715,14 +3739,28 @@ fn letter_seq(inner: &str) -> Option<Vec<String>> {
 
 
 /// `${x@Q}`: quoted so it can be reused as shell input ('...' or $'...' for control characters).
-pub fn quote_q(s: &str) -> String {
-    if crate::shell::has_raw_bytes(s) {
+fn quote_q_locale(s: &str, c_locale: bool) -> String {
+    if c_locale && !s.is_ascii() {
         return crate::builtins::shell_quote_locale(s, true);
     }
-    if s.chars().any(|c| c.is_control()) {
+    quote_q(s)
+}
+
+pub fn quote_q(s: &str) -> String {
+    if s.chars().any(char::is_control) || crate::shell::has_raw_bytes(s) {
+        use std::fmt::Write as _;
         let mut o = String::from("$'");
-        for c in s.chars() {
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
             match c {
+                // Preserve both halves of an escaped literal until output.
+                RAW_BYTE_ESC => {
+                    o.push(c);
+                    o.extend(chars.next_if(|&next| next >= RAW_BYTE_ESC));
+                }
+                c if c > RAW_BYTE_ESC => {
+                    let _ = write!(o, "\\{:03o}", c as u32 - crate::shell::RAW_BYTE_BASE);
+                }
                 '\n' => o.push_str("\\n"),
                 '\t' => o.push_str("\\t"),
                 '\r' => o.push_str("\\r"),
@@ -3734,7 +3772,6 @@ pub fn quote_q(s: &str) -> String {
                 '\\' => o.push_str("\\\\"),
                 '\'' => o.push_str("\\'"),
                 c if c.is_control() => {
-                    use std::fmt::Write as _;
                     let mut buf = [0u8; 4];
                     for &b in c.encode_utf8(&mut buf).as_bytes() {
                         let _ = write!(o, "\\{:03o}", b);
@@ -3749,7 +3786,10 @@ pub fn quote_q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn dquote(s: &str) -> String {
+fn dquote(s: &str, c_locale: bool) -> String {
+    if c_locale && !s.is_ascii() {
+        return crate::builtins::shell_quote_locale(s, true);
+    }
     if s.chars().any(char::is_control) || crate::shell::has_raw_bytes(s) {
         return quote_q(s);
     }
@@ -3765,10 +3805,16 @@ fn dquote(s: &str) -> String {
 }
 
 pub(crate) fn quote_key(k: &str) -> String {
-    if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.') {
+    quote_key_locale(k, false)
+}
+
+fn quote_key_locale(k: &str, c_locale: bool) -> String {
+    if !k.is_empty() && (!c_locale || k.is_ascii())
+        && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
         k.to_string()
     } else {
-        dquote(k)
+        dquote(k, c_locale)
     }
 }
 
@@ -4216,6 +4262,7 @@ fn word_part_is_pure_for_cmdsub(p: &WordPart) -> bool {
             if matches!(
                 pe.name.as_str(),
                 "-" | "BASH_SUBSHELL"
+                    | "BASH_ARGV0"
                     | "BASHPID"
                     | "RANDOM"
                     | "LINENO"

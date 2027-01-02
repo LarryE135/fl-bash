@@ -19,7 +19,7 @@ enum Tok {
     Ere(String),
     Name(String),
     FuncName(String), // name immediately followed by '('
-    Builtin(String),
+    Builtin(String, usize),
     Kw(&'static str),
     Op(&'static str),
     Newline,
@@ -32,7 +32,7 @@ impl std::fmt::Display for Tok {
             Tok::Num(n) => write!(f, "'{}'", n),
             Tok::Str(s) => write!(f, "\"{}\"", s),
             Tok::Ere(r) => write!(f, "/{}/", r),
-            Tok::Name(s) | Tok::FuncName(s) | Tok::Builtin(s) => write!(f, "'{}'", s),
+            Tok::Name(s) | Tok::FuncName(s) | Tok::Builtin(s, _) => write!(f, "'{}'", s),
             Tok::Kw(k) | Tok::Op(k) => write!(f, "'{}'", k),
             Tok::Newline => f.write_str("newline"),
             Tok::Eof => f.write_str("end of input"),
@@ -58,6 +58,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let c: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out: Vec<Tok> = vec![];
+    let mut line = 1;
     let mut parens = Vec::new();
     let mut header_end = None;
     let regex_ok = |out: &[Tok]| -> bool {
@@ -68,7 +69,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             ),
             prev => !matches!(
                 prev,
-                Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Name(_)) | Some(Tok::Builtin(_)) | Some(Tok::Ere(_))
+                Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Name(_)) | Some(Tok::Builtin(_, _)) | Some(Tok::Ere(_))
                     | Some(Tok::Op(")")) | Some(Tok::Op("]")) | Some(Tok::Op("$")) | Some(Tok::Op("++")) | Some(Tok::Op("--"))
             ),
         }
@@ -76,10 +77,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     while i < c.len() {
         let ch = c[i];
         if ch == '\\' && i + 1 < c.len() && c[i + 1] == '\n' {
+            line += 1;
             i += 2;
             continue;
         }
         if ch == '\\' && i + 2 < c.len() && c[i + 1] == '\r' && c[i + 2] == '\n' {
+            line += 1;
             i += 3;
             continue;
         }
@@ -95,6 +98,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         }
         if ch == '\n' {
             out.push(Tok::Newline);
+            line += 1;
             i += 1;
             continue;
         }
@@ -293,7 +297,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             if let Some(k) = KEYWORDS.iter().find(|k| **k == w) {
                 out.push(Tok::Kw(k));
             } else if BUILTINS.contains(&w.as_str()) {
-                out.push(Tok::Builtin(w));
+                out.push(Tok::Builtin(w, line));
             } else if i < c.len() && c[i] == '(' {
                 out.push(Tok::FuncName(w));
             } else {
@@ -370,7 +374,7 @@ enum Expr {
     Incr(bool, i8, Box<Expr>), // pre?, +1/-1
     Call(String, Vec<Expr>, Slot),
     IndirectCall(Box<Expr>, Vec<Expr>),
-    Builtin(String, Vec<Expr>),
+    Builtin(String, Vec<Expr>, usize), // source line for diagnostics
     Getline(Option<Box<Expr>>, Option<Box<Expr>>, bool), // var, source, source is a command
     Group(Box<Expr>),
 }
@@ -454,6 +458,8 @@ struct Program {
 #[derive(Default)]
 struct Parser {
     t: Vec<Tok>,
+    // SYMTAB sees program globals even before their first execution.
+    symbols: Option<rustc_hash::FxHashSet<String>>,
     stmt_depth: usize,
     expr_depth: usize,
     infix_left: usize,
@@ -515,7 +521,7 @@ impl Parser {
         // programs that never use a subarray.
         let array_args = self.t.iter().any(|t| match t {
             Tok::FuncName(_) => true,
-            Tok::Builtin(f) => matches!(f.as_str(), "split" | "patsplit" | "match" | "isarray" | "asort" | "asorti"),
+            Tok::Builtin(f, _) => matches!(f.as_str(), "split" | "patsplit" | "match" | "isarray" | "asort" | "asorti"),
             _ => false,
         });
         self.subarrays = self.t.windows(3).any(|t| match t {
@@ -537,6 +543,8 @@ impl Parser {
         };
         self.skip_terms();
         while !matches!(self.peek(), Tok::Eof) {
+            let mut names_from = self.p;
+            let mut scope = None;
             if self.is_kw("BEGIN") {
                 self.next();
                 self.skip_nl();
@@ -587,10 +595,12 @@ impl Parser {
                 self.skip_nl();
                 let prev_in_func = self.in_func;
                 self.in_func = true;
+                names_from = self.p;
                 let body_res = self.block();
                 self.in_func = prev_in_func;
                 let body = body_res?;
                 let f = Rc::new(Func::new(params, body));
+                scope = Some(f.clone());
                 if let Some(&idx) = prog.func_idx.get(&name) {
                     prog.funcs[idx].1 = f;
                 } else {
@@ -617,6 +627,17 @@ impl Parser {
                     return Err(format!("syntax error: expected rule terminator near {}", self.peek()));
                 }
                 prog.rules.push((pat, act));
+            }
+            if let Some(names) = &mut self.symbols {
+                for token in &self.t[names_from..self.p] {
+                    if let Tok::Name(name) = token {
+                        if !matches!(name.as_str(), "SYMTAB" | "FUNCTAB")
+                            && !scope.as_ref().is_some_and(|f| f.param_index(name).is_some())
+                        {
+                            names.insert(name.clone());
+                        }
+                    }
+                }
             }
             self.skip_terms();
         }
@@ -1105,7 +1126,7 @@ impl Parser {
 
     fn starts_concat_operand(&self) -> bool {
         match self.peek() {
-            Tok::Num(_) | Tok::Str(_) | Tok::Ere(_) | Tok::Name(_) | Tok::FuncName(_) | Tok::Builtin(_) => true,
+            Tok::Num(_) | Tok::Str(_) | Tok::Ere(_) | Tok::Name(_) | Tok::FuncName(_) | Tok::Builtin(_, _) => true,
             Tok::Op(o) => matches!(*o, "$" | "@" | "(" | "!" | "-" | "+" | "++" | "--"),
             Tok::Kw(k) => *k == "getline" ,
             _ => false,
@@ -1229,7 +1250,7 @@ impl Parser {
         if !self.is_op("[") {
             return Ok(Expr::Var(name, Slot::new()));
         }
-        if self.subarrays {
+        if self.subarrays || name == "SYMTAB" {
             return Ok(Expr::ArrayItem(Box::new(self.array_path(name)?)));
         }
         self.next();
@@ -1368,7 +1389,7 @@ impl Parser {
                 self.expect_op(")")?;
                 Ok(Expr::Call(n, args, Slot::new()))
             }
-            Tok::Builtin(n) => {
+            Tok::Builtin(n, line) => {
                 if self.is_op("(") {
                     self.next();
                     let mut args = vec![];
@@ -1381,9 +1402,9 @@ impl Parser {
                     }
                     self.skip_nl();
                     self.expect_op(")")?;
-                    Ok(Expr::Builtin(n, args))
+                    Ok(Expr::Builtin(n, args, line))
                 } else if n == "length" {
-                    Ok(Expr::Builtin(n, vec![]))
+                    Ok(Expr::Builtin(n, vec![], line))
                 } else {
                     Err(format!("syntax error: {} needs (", n))
                 }
@@ -1415,6 +1436,9 @@ fn is_lvalue(e: &Expr) -> bool {
 #[derive(Clone, Debug)]
 enum Val {
     Uninit,
+    // An absent field compares as the empty string, but retains its
+    // "unassigned" type when copied to a scalar or array.
+    MissingField,
     Num(f64),
     Str(Rc<String>),
     StrNum(Rc<String>, f64),
@@ -1529,8 +1553,7 @@ fn looks_numeric(s: &str) -> Option<f64> {
 
 #[cold]
 #[inline(never)]
-fn str_to_num_slow(s: &str, start: usize, ds: usize, mut i: usize) -> f64 {
-    let b = s.as_bytes();
+fn str_to_num_slow(b: &[u8], start: usize, ds: usize, mut i: usize) -> f64 {
     if i < b.len() && b[i] == b'.' {
         i += 1;
         while i < b.len() && b[i].is_ascii_digit() {
@@ -1553,12 +1576,17 @@ fn str_to_num_slow(s: &str, start: usize, ds: usize, mut i: usize) -> f64 {
             i = j;
         }
     }
-    s[start..i].parse().unwrap_or(0.0)
+    // Only the scanned ASCII prefix needs to be valid UTF-8.
+    std::str::from_utf8(&b[start..i]).unwrap().parse().unwrap_or(0.0)
 }
 
 /// awk's string-to-number: the longest numeric prefix, 0 if none.
+#[inline]
 fn str_to_num(s: &str) -> f64 {
-    let b = s.as_bytes();
+    bytes_to_num(s.as_bytes())
+}
+
+fn bytes_to_num(b: &[u8]) -> f64 {
     let mut i = 0;
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -1615,9 +1643,9 @@ fn str_to_num(s: &str) -> f64 {
             let v = (f_acc as f64) / POW10[fdigits];
             return if neg { -v } else { v };
         }
-        return str_to_num_slow(s, start, ds, dot_pos);
+        return str_to_num_slow(b, start, ds, dot_pos);
     }
-    str_to_num_slow(s, start, ds, i)
+    str_to_num_slow(b, start, ds, i)
 }
 
 fn strnum(s: &str) -> Val {
@@ -1627,8 +1655,20 @@ fn strnum(s: &str) -> Val {
     }
 }
 
-fn push_case(out: &mut String, st: &str, lower: bool, c_locale: bool) {
-    if c_locale || st.is_ascii() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseMode {
+    Ascii,
+    Full,
+}
+
+fn case_mode(c_locale: bool) -> CaseMode {
+    // Locked by tests/compat_regressions.rs (`length(toupper("ß")) == 2`),
+    // including on Linux CI where LANG=C.UTF-8 is set by default.
+    if c_locale { CaseMode::Ascii } else { CaseMode::Full }
+}
+
+fn push_case(out: &mut String, st: &str, lower: bool, mode: CaseMode) {
+    if mode == CaseMode::Ascii || st.is_ascii() {
         let pos = out.len();
         out.push_str(st);
         if lower {
@@ -1636,10 +1676,27 @@ fn push_case(out: &mut String, st: &str, lower: bool, c_locale: bool) {
         } else {
             out[pos..].make_ascii_uppercase();
         }
-    } else if lower {
-        out.push_str(&st.to_lowercase());
     } else {
-        out.push_str(&st.to_uppercase());
+        out.push_str(&if lower { st.to_lowercase() } else { st.to_uppercase() });
+    }
+}
+
+fn push_case_bytes(out: &mut Vec<u8>, bytes: &[u8], lower: bool, mode: CaseMode) {
+    if mode == CaseMode::Ascii || bytes.is_ascii() {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        if lower {
+            out[start..].make_ascii_lowercase();
+        } else {
+            out[start..].make_ascii_uppercase();
+        }
+        return;
+    }
+    for chunk in bytes.utf8_chunks() {
+        let s = chunk.valid();
+        let mapped = if lower { s.to_lowercase() } else { s.to_uppercase() };
+        out.extend_from_slice(mapped.as_bytes());
+        out.extend_from_slice(chunk.invalid());
     }
 }
 
@@ -2083,7 +2140,7 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, comma
                 let v = next_arg(pos_arg)?;
                 let num_tmp;
                 let raw: &str = match v {
-                    Val::Uninit | Val::Array(_) => "",
+                    Val::Uninit | Val::MissingField | Val::Array(_) => "",
                     Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
                     Val::Num(n) => {
                         num_tmp = fmt_num_locale(*n, cf, comma);
@@ -2165,7 +2222,7 @@ fn sprintf_into(fmt: &str, args: &[Val], out: &mut String, c_locale: bool, comma
 
 fn num_of(v: &Val) -> f64 {
     match v {
-        Val::Uninit | Val::Array(_) => 0.0,
+        Val::Uninit | Val::MissingField | Val::Array(_) => 0.0,
         Val::Num(n) | Val::StrNum(_, n) => *n,
         Val::Regexp(_) => 0.0,
         Val::Str(s) => str_to_num(s),
@@ -2174,7 +2231,7 @@ fn num_of(v: &Val) -> f64 {
 
 fn str_of(v: &Val, convfmt: &str) -> String {
     match v {
-        Val::Uninit | Val::Array(_) => String::new(),
+        Val::Uninit | Val::MissingField | Val::Array(_) => String::new(),
         Val::Num(n) => fmt_num(*n, convfmt),
         Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.to_string(),
     }
@@ -2191,6 +2248,12 @@ fn cmp_num(op: &str, x: f64, y: f64) -> bool {
     }
 }
 
+// Match the streaming group accumulator, which compares input slices directly.
+#[inline]
+fn cmp_input_str(a: &str, b: &str) -> std::cmp::Ordering {
+    crate::shell::decode_raw_bytes(a).cmp(&crate::shell::decode_raw_bytes(b))
+}
+
 #[inline]
 fn cmp_str_icase(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
@@ -2202,12 +2265,12 @@ fn cmp_str_icase(a: &str, b: &str) -> std::cmp::Ordering {
         }
         return a.len().cmp(&b.len());
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    cmp_input_str(&a.to_lowercase(), &b.to_lowercase())
 }
 
 fn truthy(v: &Val) -> bool {
     match v {
-        Val::Uninit | Val::Array(_) => false,
+        Val::Uninit | Val::MissingField | Val::Array(_) => false,
         Val::Num(n) => *n != 0.0,
         Val::StrNum(_, n) => *n != 0.0,
         Val::Regexp(_) => true,
@@ -2399,6 +2462,18 @@ fn parse_awk_prefix_class_cap(src: &str, icase: bool) -> Option<AwkPrefixClassCa
     })
 }
 
+// FIELDWIDTHS and an empty separator count units in the input, never in
+// the escaped storage string. Git Bash gawk consumes a supplementary scalar
+// as two units (three UTF-8 bytes, then one), Linux consumes all four at once.
+fn field_end(bytes: &[u8], mut pos: usize, count: usize, byte_mode: bool) -> usize {
+    if byte_mode { return pos.saturating_add(count).min(bytes.len()); }
+    for _ in 0..count {
+        let Some((_, width)) = super::sed::next_unit(bytes, pos) else { break };
+        pos += if cfg!(windows) { width.min(3) } else { width };
+    }
+    pos
+}
+
 // Match original bytes in C mode and decode escaped Unicode scalars before
 // UTF-8 matching. Only re-encode pieces that are returned to awk.
 struct ReSubject<'a> {
@@ -2421,13 +2496,10 @@ impl ReSubject<'_> {
     }
 
     fn next(&self, pos: usize) -> usize {
-        let mut next = pos + 1;
-        if !self.byte_mode {
-            while next < self.bytes.len() && self.bytes[next] & 0xc0 == 0x80 {
-                next += 1;
-            }
-        }
-        self.end(next)
+        let width = if self.byte_mode { 1 } else {
+            super::sed::next_unit(&self.bytes, pos).map_or(1, |(_, n)| n)
+        };
+        self.end(pos + width)
     }
 
     fn end(&self, pos: usize) -> usize {
@@ -2501,7 +2573,9 @@ impl AwkRegex {
                 }
             }
             std::borrow::Cow::Borrowed(text.as_bytes())
-        } else if byte_mode || text.contains(crate::shell::RAW_BYTE_ESC) {
+        } else if byte_mode || !self.raw_pattern {
+            // Only a pattern with explicit raw literals uses the internal
+            // sentinels. Unicode dots and classes must see invalid input bytes.
             crate::shell::decode_raw_bytes(text)
         } else {
             std::borrow::Cow::Borrowed(text.as_bytes())
@@ -4194,7 +4268,7 @@ fn append_val_in_place(v: &mut Val, parts: &[&str], cf: &str) {
             }
             *v = Val::Str(moved);
         }
-        Val::Uninit | Val::Array(_) => {
+        Val::Uninit | Val::MissingField | Val::Array(_) => {
             let mut s = String::with_capacity(extra);
             for p in parts {
                 s.push_str(p);
@@ -4249,7 +4323,7 @@ fn func_expr_pure(e: &Expr, f: &Func, prog: &Program, pure: &[bool]) -> bool {
         Expr::Incr(_, _, lv) => {
             matches!(&**lv, Expr::Var(v, _) if !special_scalar(v) && f.param_index(v).is_some())
         }
-        Expr::Builtin(name, args) => {
+        Expr::Builtin(name, args, _) => {
             !matches!(
                 name.as_str(),
                 "sub"
@@ -4349,7 +4423,7 @@ fn expr_can_mutate(e: &Expr, prog: &Program) -> bool {
             expr_can_mutate(a, prog) || expr_can_mutate(b, prog) || expr_can_mutate(c, prog)
         }
         Expr::Index(_, idx, _) | Expr::In(idx, _) => idx.iter().any(|x| expr_can_mutate(x, prog)),
-        Expr::Builtin(name, args) => {
+        Expr::Builtin(name, args, _) => {
             matches!(
                 name.as_str(),
                 "sub" | "gsub" | "split" | "patsplit" | "match" | "asort" | "asorti" | "system" | "close" | "fflush" | "rand" | "srand"
@@ -4370,7 +4444,7 @@ fn expr_can_mutate(e: &Expr, prog: &Program) -> bool {
 #[inline]
 fn val_as_str<'v>(v: &'v Val, cf: &str, tmp: &'v mut String) -> &'v str {
     match v {
-        Val::Uninit | Val::Array(_) => "",
+        Val::Uninit | Val::MissingField | Val::Array(_) => "",
         Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
         Val::Num(n) => {
             *tmp = fmt_num(*n, cf);
@@ -4412,6 +4486,8 @@ enum Cell {
 struct Globals {
     idx: HashMap<String, u32>,
     vals: Vec<Cell>,
+    // Public index -> saved runtime setting for indirect SYMTAB writes.
+    saved_settings: Vec<(usize, usize)>,
 }
 
 impl Globals {
@@ -4459,6 +4535,16 @@ struct Specials {
     rstart: usize,
     rlength: usize,
     procinfo: usize,
+}
+
+impl Specials {
+    fn setting(&mut self, index: usize) -> Option<&mut usize> {
+        [
+            &mut self.fs, &mut self.fpat, &mut self.fieldwidths, &mut self.rs,
+            &mut self.ofs, &mut self.ors, &mut self.ignorecase, &mut self.convfmt,
+            &mut self.ofmt, &mut self.subsep,
+        ].into_iter().find(|slot| **slot == index)
+    }
 }
 
 enum Ctl {
@@ -4564,6 +4650,7 @@ impl std::io::BufRead for AwkRd {
 // Resolve subscripts once, including when a read or substitution falls back.
 enum Location<'a> {
     Direct(&'a Expr),
+    Global(String, Slot),
     Field(usize),
     Element(Arr, String),
 }
@@ -4762,12 +4849,15 @@ struct Interp<'a> {
     fields: Vec<String>, // fields[0] = $0
     fields_valid: bool,
     record_valid: bool,
+    // Populated only when an lvalue or NF extends the current record.
+    missing_fields: Vec<bool>,
     /// Incremental zero-copy byte spans into `fields[0]` for single-byte `FS` when `!fields_valid`.
     field_spans: Vec<(u32, u32)>,
     span_cursor: usize,
     span_fs: Option<u8>,
     span_done: bool,
     c_locale: bool,
+    case_mode: CaseMode,
     input: InputOptions,
     track_field_mode: bool,
     field_mode: u8, // 0 = FS, 1 = FPAT, 2 = FIELDWIDTHS, 3 = CSV
@@ -4803,6 +4893,7 @@ struct Interp<'a> {
     exiting: Option<i32>,
     open_err: bool,
     broken: bool,
+    warned_sort_alias: bool,
 }
 
 fn special_scalar(name: &str) -> bool {
@@ -4813,9 +4904,39 @@ impl<'a> Interp<'a> {
     #[inline]
     fn invalidate_fields(&mut self) {
         self.fields_valid = false;
+        self.missing_fields.clear();
         self.field_spans.clear();
         self.span_cursor = 0;
         self.span_done = false;
+    }
+
+    // gawk updates the variable through SYMTAB without invoking its special
+    // assignment hook. Keep the effective separator etc. until a direct write.
+    // Computed counters are always refreshed from the current record.
+    fn write_symbol(&mut self, index: usize, name: &str, value: Val) {
+        if matches!(name, "NF" | "NR" | "FNR") { return; }
+        if let Some(slot) = self.sp.setting(index) {
+            let g = &mut self.globals;
+            let saved = match g.saved_settings.iter().find(|&&(i, _)| i == index) {
+                Some(&(_, saved)) => saved,
+                None => {
+                    let saved = g.vals.len();
+                    g.vals.push(Cell::Untyped);
+                    g.saved_settings.push((index, saved));
+                    saved
+                }
+            };
+            g.vals[saved] = g.vals[index].clone();
+            *slot = saved;
+        }
+        self.globals.vals[index] = Cell::Scalar(value);
+    }
+
+    #[inline]
+    fn direct_setting(&mut self, index: usize) {
+        if let Some(&(_, saved)) = self.globals.saved_settings.iter().find(|&&(i, _)| i == index) {
+            if let Some(slot) = self.sp.setting(saved) { *slot = index; }
+        }
     }
 
     #[inline]
@@ -4828,6 +4949,7 @@ impl<'a> Interp<'a> {
     #[cold]
     #[inline(never)]
     fn on_special_raw_write_cold(&mut self, i: usize) {
+        self.direct_setting(i);
         if i == self.sp.ofs && !self.record_valid {
             self.rebuild_record();
         } else if i == self.sp.rs {
@@ -4972,6 +5094,10 @@ impl<'a> Interp<'a> {
     #[inline]
     fn set_var_at(&mut self, name: &str, slot: &Slot, v: Val) -> EResult<()> {
         if name == "NF" {
+            let raw = num_of(&v);
+            if !(0.0..=1_000_000.0).contains(&raw) {
+                return Err(Ctl::Err(format!("NF set to invalid value {}", raw)));
+            }
             self.set_var(name, v);
             return Ok(());
         }
@@ -4984,6 +5110,7 @@ impl<'a> Interp<'a> {
             return Ok(());
         }
         let i = raw as usize;
+        self.direct_setting(i);
         if i == self.sp.fs || i == self.sp.rs || i == self.sp.fpat || i == self.sp.fieldwidths {
             self.validate_rule(name, &v)?;
         }
@@ -5023,7 +5150,7 @@ impl<'a> Interp<'a> {
     fn sget_slot(&self, i: usize) -> Rc<String> {
         match &self.globals.vals[i] {
             Cell::Scalar(Val::Str(s)) | Cell::Scalar(Val::StrNum(s, _)) => s.clone(),
-            Cell::Untyped | Cell::Scalar(Val::Uninit) | Cell::Array(_) => Rc::new(String::new()),
+            Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) | Cell::Array(_) => Rc::new(String::new()),
             Cell::Scalar(v) => {
                 let cf = self.convfmt();
                 Rc::new(str_of(v, &cf))
@@ -5093,8 +5220,7 @@ impl<'a> Interp<'a> {
             } else {
                 0
             };
-            self.fields.resize(n + 1, String::new());
-            self.nf = n;
+            self.resize_fields(n);
             self.rebuild_record();
             return;
         }
@@ -5103,6 +5229,9 @@ impl<'a> Interp<'a> {
                 *c = Cell::Scalar(v);
                 return;
             }
+        }
+        if !self.globals.saved_settings.is_empty() {
+            if let Some(&i) = self.globals.idx.get(name) { self.direct_setting(i as usize); }
         }
         if name == "OFS" && !self.record_valid {
             self.rebuild_record();
@@ -5187,7 +5316,7 @@ impl<'a> Interp<'a> {
         let x = self.eval(a)?;
         let htmp;
         let hay = match &x {
-            Val::Uninit | Val::Array(_) => "",
+            Val::Uninit | Val::MissingField | Val::Array(_) => "",
             Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
             Val::Num(n) => {
                 let cf = self.convfmt();
@@ -5198,7 +5327,7 @@ impl<'a> Interp<'a> {
         let bv = self.eval(b)?;
         let ptmp;
         let pat = match &bv {
-            Val::Uninit | Val::Array(_) => "",
+            Val::Uninit | Val::MissingField | Val::Array(_) => "",
             Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => s.as_str(),
             Val::Num(n) => {
                 let cf = self.convfmt();
@@ -5500,7 +5629,7 @@ impl<'a> Interp<'a> {
                 if !rec.is_empty() {
                     if let Some((r, csv_fast)) = self.get_cached_fpat(fpat, ic) {
                         let fields = &mut self.fields;
-                        if let Some((sep, quote, allow_empty)) = csv_fast {
+                        if let Some((sep, quote, allow_empty)) = csv_fast.filter(|_| self.c_locale || !crate::shell::has_raw_bytes(&rec)) {
                             let bs = rec.as_bytes();
                             let mut pos = 0usize;
                             let mut prev_nonempty = false;
@@ -5624,80 +5753,23 @@ impl<'a> Interp<'a> {
                 let specs = &self.fw_cache.as_ref().unwrap().1;
                 let fields = &mut self.fields;
                 let mut n = 0usize;
-                if self.c_locale || rec.is_ascii() {
-                    let bytes = crate::shell::decode_raw_bytes(&rec);
-                    let len = bytes.len();
-                    let mut pos = 0usize;
-                    for &(skip, width) in specs {
-                        if pos >= len { break; }
-                        pos = pos.saturating_add(skip).min(len);
-                        if pos == len && width.is_some() { break; }
-                        let end = match width {
-                            None => len,
-                            Some(w) => pos.saturating_add(w).min(len),
-                        };
-                        n += 1;
-                        let part = crate::shell::encode_raw_cow(&bytes[pos..end]);
-                        if n < fields.len() {
-                            let f = &mut fields[n];
-                            f.clear();
-                            f.push_str(&part);
-                        } else {
-                            fields.push(part.into_owned());
-                        }
-                        pos = end;
-                        if width.is_none() {
-                            break;
-                        }
+                let bytes = crate::shell::decode_raw_bytes(&rec);
+                let byte_mode = self.c_locale || bytes.is_ascii();
+                let mut pos = 0;
+                for &(skip, width) in specs {
+                    if pos >= bytes.len() { break; }
+                    pos = field_end(&bytes, pos, skip, byte_mode);
+                    let end = width.map_or(bytes.len(), |w| field_end(&bytes, pos, w, byte_mode));
+                    n += 1;
+                    let part = crate::shell::encode_raw_cow(&bytes[pos..end]);
+                    if n < fields.len() {
+                        let f = &mut fields[n];
+                        f.clear();
+                        f.push_str(&part);
+                    } else {
+                        fields.push(part.into_owned());
                     }
-                } else {
-                    let mut chars = rec.chars();
-                    for &(skip, width) in specs {
-                        if chars.as_str().is_empty() {
-                            break;
-                        }
-                        for _ in 0..skip {
-                            if chars.next().is_none() {
-                                break;
-                            }
-                        }
-                        if chars.as_str().is_empty() && width.is_some() {
-                            break;
-                        }
-                        let part = match width {
-                            None => {
-                                let rem = chars.as_str();
-                                n += 1;
-                                if n < fields.len() {
-                                    let f = &mut fields[n];
-                                    f.clear();
-                                    f.push_str(rem);
-                                } else {
-                                    fields.push(rem.to_string());
-                                }
-                                break;
-                            }
-                            Some(w) => {
-                                let start = chars.as_str();
-                                let mut consumed = 0usize;
-                                for _ in 0..w {
-                                    match chars.next() {
-                                        Some(ch) => consumed += ch.len_utf8(),
-                                        None => break,
-                                    }
-                                }
-                                &start[..consumed]
-                            }
-                        };
-                        n += 1;
-                        if n < fields.len() {
-                            let f = &mut fields[n];
-                            f.clear();
-                            f.push_str(part);
-                        } else {
-                            fields.push(part.to_string());
-                        }
-                    }
+                    pos = end;
                 }
                 self.fields.truncate(n + 1);
                 self.fields[0] = rec;
@@ -5919,11 +5991,15 @@ impl<'a> Interp<'a> {
             return vec![];
         }
         if fs.is_empty() {
-            let parts: Vec<String> = if self.c_locale && !s.is_ascii() {
-                crate::shell::decode_raw_bytes(s).chunks(1).map(crate::shell::encode_raw_bytes).collect()
-            } else {
-                s.chars().map(|c| c.to_string()).collect()
-            };
+            let bytes = crate::shell::decode_raw_bytes(s);
+            let byte_mode = self.c_locale || bytes.is_ascii();
+            let mut parts = Vec::new();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let end = field_end(&bytes, pos, 1, byte_mode);
+                parts.push(crate::shell::encode_raw_bytes(&bytes[pos..end]));
+                pos = end;
+            }
             if let Some(se) = seps {
                 for idx in 1..parts.len() {
                     se.push((idx, String::new()));
@@ -6027,15 +6103,28 @@ impl<'a> Interp<'a> {
             }
         }
         if s.is_empty() {
-            // gawk: a field past NF (or empty) is the null string, compared as a string
-            // (`$9 == 0` is false, `$9 == ""` and `$9 < 1` are true)
+            if i > 0 && (i > self.count_nf() || self.missing_fields.get(i) == Some(&true)) {
+                return Val::MissingField;
+            }
             val_str_ref("")
         } else {
             strnum(s)
         }
     }
 
-    fn set_field(&mut self, i: usize, s: String) {
+    fn resize_fields(&mut self, n: usize) {
+        if n > self.nf {
+            self.missing_fields.resize(self.nf + 1, false);
+            self.missing_fields.resize(n + 1, true);
+        } else {
+            self.missing_fields.truncate(n + 1);
+        }
+        self.fields.resize_with(n + 1, String::new);
+        self.nf = n;
+    }
+
+    fn set_field(&mut self, i: usize, value: &Val) {
+        let s = str_of(value, &self.convfmt());
         if i == 0 {
             self.set_record(s);
             return;
@@ -6043,8 +6132,13 @@ impl<'a> Interp<'a> {
         let i = i.min(1_000_000);
         self.split_fields();
         if i > self.nf {
-            self.fields.resize(i + 1, String::new());
-            self.nf = i;
+            self.resize_fields(i);
+        }
+        if matches!(value, Val::MissingField) && self.missing_fields.len() <= i {
+            self.missing_fields.resize(i + 1, false);
+        }
+        if let Some(missing) = self.missing_fields.get_mut(i) {
+            *missing = matches!(value, Val::MissingField);
         }
         self.fields[i] = s;
         self.record_valid = false;
@@ -6063,6 +6157,17 @@ impl<'a> Interp<'a> {
             Expr::Index(name, idx, slot) => {
                 let key = self.subscript(idx)?;
                 (self.get_array_at(name, slot)?, key)
+            }
+            Expr::ArrayItem(path) if path.name == "SYMTAB" && path.groups.len() == 1 => {
+                let key = self.subscript(&path.groups[0])?;
+                let Some(&raw) = self.globals.idx.get(&key) else {
+                    return Err(Ctl::Err("fatal: cannot assign to arbitrary elements of SYMTAB".into()));
+                };
+                if matches!(self.cell_at(raw), Cell::Array(_) | Cell::Scalar(Val::Array(_))) {
+                    return Err(Ctl::Err(format!("fatal: attempt to use array `SYMTAB[{key:?}]' in a scalar context")));
+                }
+                // Cache the global index so a same-named parameter cannot shadow it.
+                return Ok(Location::Global(key, Slot(std::cell::Cell::new(raw))));
             }
             Expr::ArrayItem(path) => self.array_location(path, true)?,
             Expr::Var(name, slot) => {
@@ -6086,6 +6191,7 @@ impl<'a> Interp<'a> {
     fn read_location(&mut self, loc: &Location<'_>) -> EResult<Val> {
         match loc {
             Location::Direct(e) => self.eval(e),
+            Location::Global(name, slot) => self.get_var_at(name, slot),
             Location::Field(k) => Ok(self.get_field(*k)),
             Location::Element(a, key) => Ok(a.borrow().get_val(key).unwrap_or(Val::Uninit)),
         }
@@ -6094,7 +6200,8 @@ impl<'a> Interp<'a> {
     fn write_location(&mut self, loc: &Location<'_>, value: Val) -> EResult<Val> {
         match loc {
             Location::Direct(e) => return self.assign(e, value),
-            Location::Field(k) => self.set_field(*k, str_of(&value, &self.convfmt())),
+            Location::Global(name, slot) => self.write_symbol(slot.0.get() as usize, name, value.clone()),
+            Location::Field(k) => self.set_field(*k, &value),
             Location::Element(a, key) => a.borrow_mut().set_str(key, value.clone()),
         }
         Ok(value)
@@ -6118,7 +6225,9 @@ impl<'a> Interp<'a> {
                     self.ensure_record();
                 } else {
                     self.split_fields();
-                    if k > self.nf { return Ok(None); }
+                    // Evaluating a field lvalue grows NF even on a miss.
+                    // Only a successful replacement invalidates $0.
+                    if k > self.nf { self.resize_fields(k); }
                 }
                 let mut buf = std::mem::take(&mut self.fmt_buf);
                 buf.clear();
@@ -6129,7 +6238,11 @@ impl<'a> Interp<'a> {
                 };
                 if res.is_some_and(|n| n > 0) {
                     std::mem::swap(&mut self.fields[k], &mut buf);
-                    if k == 0 { self.invalidate_fields(); }
+                    if k == 0 {
+                        self.invalidate_fields();
+                    } else if let Some(missing) = self.missing_fields.get_mut(k) {
+                        *missing = false;
+                    }
                     self.record_valid = k == 0;
                 }
                 buf.clear();
@@ -6150,7 +6263,7 @@ impl<'a> Interp<'a> {
                             None
                         }
                     }
-                    Cell::Untyped | Cell::Scalar(Val::Uninit) => {
+                    Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => {
                         if let Some(sre) = sr {
                             substitute_simple_into(sre, "", repl, global, ic, &mut buf)
                         } else if let Some(re) = re_opt {
@@ -6234,6 +6347,20 @@ impl<'a> Interp<'a> {
     }
 
     fn array_item(&mut self, path: &ArrayPath) -> EResult<Val> {
+        if path.name == "SYMTAB" && path.groups.len() == 1 {
+            let key = self.subscript(&path.groups[0])?;
+            // Do not consult the current function's parameters. NF is
+            // computed lazily and has no up-to-date scalar slot.
+            if key == "NF" {
+                return Ok(Val::Num(self.count_nf() as f64));
+            }
+            return Ok(match self.globals.get(&key) {
+                Some(Cell::Scalar(v)) => v.clone(),
+                Some(Cell::Array(a)) => Val::Array(a.clone()),
+                Some(Cell::Untyped) => Val::Uninit,
+                None => return Err(Ctl::Err(format!("fatal: reference to uninitialized element `SYMTAB[{key:?}] is not allowed'"))),
+            });
+        }
         let (a, k) = self.array_location(path, true)?;
         let v = a.borrow().get_val(&k);
         Ok(v.unwrap_or_else(|| {
@@ -6242,23 +6369,9 @@ impl<'a> Interp<'a> {
         }))
     }
 
-    fn scalar_location(&mut self, path: &ArrayPath) -> EResult<(Arr, String)> {
-        let (a, key) = self.array_location(path, true)?;
-        if matches!(a.borrow().get_val(&key), Some(Val::Array(_))) {
-            return Err(Ctl::Err(format!("fatal: attempt to use array `{}[{:?}]' in a scalar context", path.name, key)));
-        }
-        Ok((a, key))
-    }
-
     fn assign(&mut self, lv: &Expr, v: Val) -> EResult<Val> {
         match lv {
             Expr::Var(n, slot) => {
-                if n == "NF" {
-                    let raw = num_of(&v);
-                    if !raw.is_finite() || raw < 0.0 || raw > 1_000_000.0 {
-                        return Err(Ctl::Err(format!("NF set to invalid value {}", raw)));
-                    }
-                }
                 self.set_var_at(n, slot, v.clone())?;
             }
             Expr::Field(e) => {
@@ -6266,8 +6379,7 @@ impl<'a> Interp<'a> {
                 if !i.is_finite() || i < 0.0 || i > 1_000_000.0 {
                     return Err(Ctl::Err(format!("attempt to access field {}", i)));
                 }
-                let cf = self.convfmt();
-                self.set_field(i as usize, str_of(&v, &cf));
+                self.set_field(i as usize, &v);
             }
             Expr::Index(n, idx, slot) => {
                 if let [e] = idx.as_slice() {
@@ -6310,9 +6422,9 @@ impl<'a> Interp<'a> {
                 a.borrow_mut().set_str(&key_buf, v.clone());
                 self.sub_buf = key_buf;
             }
-            Expr::ArrayItem(path) => {
-                let (a, key) = self.scalar_location(path)?;
-                a.borrow_mut().set(key, v.clone());
+            Expr::ArrayItem(_) => {
+                let loc = self.location(lv)?;
+                return self.write_location(&loc, v);
             }
             Expr::Group(e) => return self.assign(e, v),
             _ => return Err(Ctl::Err("assignment to non-lvalue".into())),
@@ -6333,7 +6445,7 @@ impl<'a> Interp<'a> {
             }
             let v = self.eval(&idx[0])?;
             match &v {
-                Val::Uninit | Val::Array(_) => {}
+                Val::Uninit | Val::MissingField | Val::Array(_) => {}
                 Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s) => out.push_str(s),
                 Val::Num(n) => {
                     let cf = self.convfmt();
@@ -6588,7 +6700,7 @@ impl<'a> Interp<'a> {
                         let rc = Rc::clone(s);
                         Ok(f(&rc))
                     }
-                    Cell::Untyped | Cell::Scalar(Val::Uninit) => Ok(f("")),
+                    Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => Ok(f("")),
                     Cell::Scalar(Val::Num(nv)) => {
                         let nv = *nv;
                         let cf = self.convfmt();
@@ -6677,7 +6789,7 @@ impl<'a> Interp<'a> {
                             let vraw = self.resolve_slot(vn, vslot);
                             let key_rc = match self.cell_at(vraw) {
                                 Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(Some(s.clone())),
-                                Cell::Untyped | Cell::Scalar(Val::Uninit) => Some(None),
+                                Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => Some(None),
                                 _ => None,
                             };
                             if let Some(opt_rc) = key_rc {
@@ -6716,7 +6828,7 @@ impl<'a> Interp<'a> {
             Expr::Plus(a) => self.eval_num(a),
             Expr::Group(x) => self.eval_num(x),
             Expr::Call(name, args, slot) if name != "\u{0}list" => self.call_num(name, args, slot),
-            Expr::Builtin(bname, bargs) if bname == "length" && !self.c_locale => {
+            Expr::Builtin(bname, bargs, _) if bname == "length" && !self.c_locale => {
                 if bargs.is_empty() {
                     self.ensure_record();
                     let s = &self.fields[0];
@@ -6730,7 +6842,7 @@ impl<'a> Interp<'a> {
                                 return Ok((if s.is_ascii() { s.len() } else { s.chars().count() }) as f64);
                             }
                             Cell::Array(a) => return Ok(a.borrow().len() as f64),
-                            Cell::Untyped | Cell::Scalar(Val::Uninit) => return Ok(0.0),
+                            Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => return Ok(0.0),
                             _ => {}
                         }
                     }
@@ -6742,15 +6854,10 @@ impl<'a> Interp<'a> {
                             }
                         }
                     }
-                    Expr::Builtin(inner, iargs)
-                        if matches!(inner.as_str(), "tolower" | "toupper") && iargs.len() == 1 =>
+                    Expr::Builtin(inner, iargs, _)
+                        if self.case_mode != CaseMode::Full && matches!(inner.as_str(), "tolower" | "toupper") && iargs.len() == 1 =>
                     {
-                        let ascii_len = self.with_expr_str(&iargs[0], |st| {
-                            if st.is_ascii() { Some(st.len()) } else { None }
-                        })?;
-                        if let Some(n) = ascii_len {
-                            return Ok(n as f64);
-                        }
+                        return Ok(self.with_expr_str(&iargs[0], crate::shell::logical_char_count)? as f64);
                     }
                     _ => {}
                 }
@@ -6945,7 +7052,7 @@ impl<'a> Interp<'a> {
                     if k >= 0.0 {
                         let ic = self.icase();
                         let fs = self.field_str(k as usize);
-                        let ord = if ic { cmp_str_icase(fs, lit.as_str()) } else { fs.cmp(lit.as_str()) };
+                        let ord = if ic { cmp_str_icase(fs, lit.as_str()) } else { cmp_input_str(fs, lit) };
                         return Some(cmp_ord(op, ord));
                     }
                 }
@@ -6955,7 +7062,7 @@ impl<'a> Interp<'a> {
                     if k >= 0.0 {
                         let ic = self.icase();
                         let fs = self.field_str(k as usize);
-                        let ord = if ic { cmp_str_icase(lit.as_str(), fs) } else { lit.as_str().cmp(fs) };
+                        let ord = if ic { cmp_str_icase(lit.as_str(), fs) } else { cmp_input_str(lit, fs) };
                         return Some(cmp_ord(op, ord));
                     }
                 }
@@ -7048,7 +7155,7 @@ impl<'a> Interp<'a> {
                             let vraw = self.resolve_slot(vn, vslot);
                             let key_rc = match self.cell_at(vraw) {
                                 Cell::Scalar(Val::Str(s) | Val::StrNum(s, _)) => Some(Some(s.clone())),
-                                Cell::Untyped | Cell::Scalar(Val::Uninit) => Some(None),
+                                Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => Some(None),
                                 _ => None,
                             };
                             if let Some(opt_rc) = key_rc {
@@ -7160,11 +7267,6 @@ impl<'a> Interp<'a> {
                         self.sub_buf = key_buf;
                         return Ok(Val::Num(nv?));
                     }
-                    if let Expr::ArrayItem(path) = &**lv {
-                        let (a, k) = self.scalar_location(path)?;
-                        let updated = a.borrow_mut().update_num(&k, &op[..1], r)?;
-                        return Ok(Val::Num(updated));
-                    }
                     let loc = self.location(lv)?;
                     let l = num_of(&self.read_location(&loc)?);
                     let v = Val::Num(arith(&op[..1], l, r)?);
@@ -7209,7 +7311,7 @@ impl<'a> Interp<'a> {
                     let ord = if self.icase() {
                         cmp_str_icase(&sx, &sy)
                     } else {
-                        sx.cmp(&sy)
+                        cmp_input_str(&sx, &sy)
                     };
                     use std::cmp::Ordering::*;
                     match *op {
@@ -7231,7 +7333,7 @@ impl<'a> Interp<'a> {
                     s.push_str(lit);
                     match &y {
                         Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
-                        Val::Uninit | Val::Array(_) => {}
+                        Val::Uninit | Val::MissingField | Val::Array(_) => {}
                         Val::Num(n) => {
                             let cf = self.convfmt();
                             push_num_fast(&mut s, *n, &cf, self.input.comma_decimal);
@@ -7247,7 +7349,7 @@ impl<'a> Interp<'a> {
                         let s = Rc::make_mut(rc);
                         match &y {
                             Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
-                            Val::Uninit | Val::Array(_) => {}
+                            Val::Uninit | Val::MissingField | Val::Array(_) => {}
                             Val::Num(n) => push_num_fast(s, *n, &cf, self.input.comma_decimal),
                         }
                         return Ok(x);
@@ -7259,14 +7361,17 @@ impl<'a> Interp<'a> {
                 };
                 match &y {
                     Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => s.push_str(ys),
-                    Val::Uninit | Val::Array(_) => {}
+                    Val::Uninit | Val::MissingField | Val::Array(_) => {}
                     Val::Num(n) => push_num_fast(&mut s, *n, &cf, self.input.comma_decimal),
                 }
                 val_str(s)
             }
             Expr::Match(neg, a, b) => Val::Num(self.eval_match(*neg, a, b)? as i32 as f64),
             Expr::In(keys, arr) => {
-                let has = if let [ke] = keys.as_slice() {
+                let has = if arr == "SYMTAB" {
+                    let name = self.subscript(keys)?;
+                    self.globals.idx.contains_key(&name)
+                } else if let [ke] = keys.as_slice() {
                     if let Expr::Field(fe) = ke {
                         if let Expr::Num(kf) = **fe {
                             if kf >= 0.0 {
@@ -7336,11 +7441,6 @@ impl<'a> Interp<'a> {
                     self.sub_buf = key_buf;
                     return Ok(Val::Num(if *pre { new } else { old }));
                 }
-                if let Expr::ArrayItem(path) = &**lv {
-                    let (a, k) = self.scalar_location(path)?;
-                    let (old, new) = a.borrow_mut().add_num(&k, *d as f64);
-                    return Ok(Val::Num(if *pre { new } else { old }));
-                }
                 let loc = self.location(lv)?;
                 let old = num_of(&self.read_location(&loc)?);
                 let new = old + *d as f64;
@@ -7366,12 +7466,12 @@ impl<'a> Interp<'a> {
                     let tmp_slot = Slot::new();
                     self.call(&fname, args, &tmp_slot)?
                 } else if BUILTINS.contains(&fname.as_str()) {
-                    self.builtin(&fname, args)?
+                    self.builtin(&fname, args, 1)?
                 } else {
                     return Err(Ctl::Err(format!("function `{}' not defined", fname)));
                 }
             }
-            Expr::Builtin(name, args) => self.builtin(name, args)?,
+            Expr::Builtin(name, args, line) => self.builtin(name, args, *line)?,
             Expr::Getline(var, src, is_cmd) => self.getline(var.as_deref(), src.as_deref(), *is_cmd)?,
         })
     }
@@ -7429,6 +7529,12 @@ impl<'a> Interp<'a> {
                             Cell::Scalar(v) => Cell::Scalar(v.clone()),
                             Cell::Untyped => Cell::Scalar(Val::Uninit),
                         }
+                    }
+                }
+                Some(Expr::ArrayItem(path)) if path.name == "SYMTAB" && path.groups.len() == 1 => {
+                    match self.array_item(path)? {
+                        Val::Array(a) => Cell::Array(a),
+                        v => Cell::Scalar(v),
                     }
                 }
                 Some(Expr::ArrayItem(path)) => {
@@ -7619,7 +7725,7 @@ impl<'a> Interp<'a> {
         Ok(cur.into_iter().map(|x| x.unwrap()).collect())
     }
 
-    fn builtin(&mut self, name: &str, args: &[Expr]) -> EResult<Val> {
+    fn builtin(&mut self, name: &str, args: &[Expr], line: usize) -> EResult<Val> {
         if name == "length" {
             let bytes = self.c_locale;
             let char_len = |s: &str| if bytes { crate::shell::decode_raw_bytes(s).len() } else { crate::shell::logical_char_count(s) };
@@ -7650,22 +7756,13 @@ impl<'a> Interp<'a> {
                         Cell::Scalar(Val::Str(s) | Val::StrNum(s, _) | Val::Regexp(s)) => {
                             return Ok(Val::Num(char_len(s) as f64));
                         }
-                        Cell::Untyped | Cell::Scalar(Val::Uninit) => return Ok(Val::Num(0.0)),
+                        Cell::Untyped | Cell::Scalar(Val::Uninit | Val::MissingField) => return Ok(Val::Num(0.0)),
                         Cell::Scalar(Val::Num(_)) => {}
                     }
                 }
-                Expr::Builtin(cname, cargs) => {
-                    if (cname == "tolower" || cname == "toupper") && cargs.len() == 1 {
-                        let is_lower = cname == "tolower";
-                        let n = self.with_expr_str(&cargs[0], |st| {
-                            if bytes || st.is_ascii() {
-                                char_len(st)
-                            } else if is_lower {
-                                crate::shell::logical_char_count(&st.to_lowercase())
-                            } else {
-                                crate::shell::logical_char_count(&st.to_uppercase())
-                            }
-                        })?;
+                Expr::Builtin(cname, cargs, _) => {
+                    if self.case_mode != CaseMode::Full && (cname == "tolower" || cname == "toupper") && cargs.len() == 1 {
+                        let n = self.with_expr_str(&cargs[0], char_len)?;
                         return Ok(Val::Num(n as f64));
                     }
                     if cname == "substr" && !cargs.is_empty() {
@@ -7831,10 +7928,10 @@ impl<'a> Interp<'a> {
             }
             "tolower" | "toupper" => {
                 let Some(e0) = args.first() else { return Ok(val_str_ref("")); };
-                let c_locale = self.c_locale;
+                let mode = self.case_mode;
                 return self.with_expr_str(e0, |st| {
                     let mut s = String::new();
-                    push_case(&mut s, st, name == "tolower", c_locale);
+                    push_case(&mut s, st, name == "tolower", mode);
                     val_str(s)
                 });
             }
@@ -8180,7 +8277,7 @@ impl<'a> Interp<'a> {
                     let mut cnt = 0usize;
                     let use_lut = has_lut && {
                         let neg = self.patsplit_cache.as_ref().unwrap().3.as_ref().unwrap().1;
-                        !neg || !ic || st.is_ascii()
+                        !neg || st.is_ascii() || (!ic && (self.c_locale || !crate::shell::has_raw_bytes(st)))
                     };
                     if use_lut {
                         let lut = self.patsplit_cache.as_ref().unwrap().3.as_ref().unwrap().0.as_ref();
@@ -8305,7 +8402,7 @@ impl<'a> Interp<'a> {
                         match self.cell_at(raw) {
                             Cell::Array(_) | Cell::Scalar(Val::Array(_)) => "array",
                             Cell::Untyped => "untyped",
-                            Cell::Scalar(Val::Uninit) => "unassigned",
+                            Cell::Scalar(Val::Uninit | Val::MissingField) => "unassigned",
                             Cell::Scalar(Val::Num(_)) => "number",
                             Cell::Scalar(Val::StrNum(..)) => "strnum",
                             Cell::Scalar(Val::Regexp(_)) => "regexp",
@@ -8315,11 +8412,6 @@ impl<'a> Interp<'a> {
                     Some(e) => {
                         let value = match e {
                             Expr::ArrayItem(path) => self.array_item(path)?,
-                            Expr::Field(index) => {
-                                let n = self.eval_num(index)?;
-                                if n < 0.0 { return Err(Ctl::Err(format!("attempt to access field {}", n))); }
-                                if n as usize > self.count_nf() { Val::Uninit } else { self.get_field(n as usize) }
-                            }
                             _ => self.eval(e)?,
                         };
                         match value {
@@ -8329,7 +8421,7 @@ impl<'a> Interp<'a> {
                             Val::StrNum(..) => "strnum",
                             Val::Regexp(_) => "regexp",
                             Val::Str(_) => "string",
-                            Val::Uninit => "unassigned",
+                            Val::Uninit | Val::MissingField => "unassigned",
                         }
                     }
                 };
@@ -8406,7 +8498,7 @@ impl<'a> Interp<'a> {
                 };
                 match v {
                     Val::Num(n) | Val::StrNum(_, n) => Val::Num(n),
-                    Val::Uninit | Val::Array(_) | Val::Regexp(_) => Val::Num(0.0),
+                    Val::Uninit | Val::MissingField | Val::Array(_) | Val::Regexp(_) => Val::Num(0.0),
                     Val::Str(s) => Val::Num(awk_strtonum(&s)),
                 }
             }
@@ -8433,7 +8525,22 @@ impl<'a> Interp<'a> {
                     Some(e) => self.array_arg(e)?,
                     None => src_arr.clone(),
                 };
-                let copying = self.prog.subarrays && !Rc::ptr_eq(&src_arr, &dst_arr);
+                let same = Rc::ptr_eq(&src_arr, &dst_arr);
+                if same && args.len() == 2 && !self.warned_sort_alias {
+                    self.warned_sort_alias = true;
+                    let fnr = cell_num(&self.globals.vals[self.sp.fnr]);
+                    let record = if fnr > 0.0 {
+                        let file = str_of(&self.get_var("FILENAME"), &cf);
+                        format!("(FILENAME={} FNR={}) ", file, fnr)
+                    } else {
+                        String::new()
+                    };
+                    let (source, line) = self.input.sources.iter().rev()
+                        .find(|(start, _)| *start <= line)
+                        .map_or(("cmd. line", line), |(start, name)| (name.as_str(), line - start + 1));
+                    self.err(&format!("{source}:{line}: {record}warning: asort/asorti: using the same array as source and destination without a third argument is silly."));
+                }
+                let copying = self.prog.subarrays && !same;
                 if copying && (contains_subarray(&src_arr, &dst_arr) || contains_subarray(&dst_arr, &src_arr)) {
                     return Err(Ctl::Err(format!("fatal: {}: cannot use a subarray of one argument for the other", name)));
                 }
@@ -8529,7 +8636,7 @@ impl<'a> Interp<'a> {
                     (args.first(), pat_expr, args.get(2))
                 {
                     if let Expr::Num(kf) = **fe {
-                        if !c_locale && kf >= 0.0 && !self.field_str(kf as usize).contains(crate::shell::RAW_BYTE_ESC) {
+                        if !c_locale && kf >= 0.0 && !crate::shell::has_raw_tunnel(self.field_str(kf as usize)) {
                             let ki = kf as usize;
                             let re = self.reg_at(*re_idx)?;
                             let arr = match args.get(2) {
@@ -8764,7 +8871,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let st = s!(0);
-                if c_locale || st.contains(crate::shell::RAW_BYTE_ESC) {
+                if c_locale || crate::shell::has_raw_tunnel(&st) {
                     let re = self.re_of(pat_expr)?;
                     let input = re.subject(&st);
                     let hit = if let Some(e @ (Expr::Var(..) | Expr::ArrayItem(_))) = args.get(2) {
@@ -8908,7 +9015,7 @@ impl<'a> Interp<'a> {
                             return Ok(match v {
                                 Val::Str(_) => v,
                                 Val::StrNum(s, _) | Val::Regexp(s) => Val::Str(s),
-                                Val::Uninit | Val::Array(_) => val_str_ref(""),
+                                Val::Uninit | Val::MissingField | Val::Array(_) => val_str_ref(""),
                                 Val::Num(n) => val_str(fmt_num_locale(n, &cf, self.input.comma_decimal)),
                             });
                         }
@@ -9026,6 +9133,9 @@ impl<'a> Interp<'a> {
                         }
                     };
                 }
+                if r == -1.0 {
+                    self.set_var("ERRNO", val_str_ref("close of redirection that was never opened"));
+                }
                 Val::Num(r)
             }
             "fflush" => {
@@ -9108,8 +9218,11 @@ impl<'a> Interp<'a> {
                 if !v.is_finite() || v < 0.0 {
                     return Err(Ctl::Err("compl: negative value is not allowed".into()));
                 }
-                let u = v.trunc() as u64;
-                Val::Num(((!u) & ((1u64 << 53) - 1)) as f64)
+                // gawk drops high bits only until the integer is exactly
+                // representable. Trailing zeroes cost no significand bits.
+                let bits = !(v.trunc() as u64);
+                let width = (f64::MANTISSA_DIGITS + bits.trailing_zeros()).min(u64::BITS);
+                Val::Num((bits & (u64::MAX >> (u64::BITS - width))) as f64)
             }
             "lshift" | "rshift" => {
                 if args.len() < 2 {
@@ -9154,7 +9267,7 @@ impl<'a> Interp<'a> {
             if let Some(Cell::Array(env)) = self.globals.get("ENVIRON") {
                 let cf = self.convfmt();
                 for (key, value) in env.borrow().to_entries_vec() {
-                    if !key.is_empty() && !key.contains(['=', '\0']) && !matches!(value, Val::Uninit | Val::Array(_)) {
+                    if !key.is_empty() && !key.contains(['=', '\0']) && !matches!(value, Val::Uninit | Val::MissingField | Val::Array(_)) {
                         c.env(key.as_ref(), str_of(&value, &cf));
                     }
                 }
@@ -9461,7 +9574,7 @@ impl<'a> Interp<'a> {
                                 return Ok(());
                             }
                         }
-                        if let (Expr::Var(vn, vslot), Expr::Builtin(fname, bargs)) = (&**lv, &**rhs) {
+                        if let (Expr::Var(vn, vslot), Expr::Builtin(fname, bargs, _)) = (&**lv, &**rhs) {
                             if fname == "sprintf" && !bargs.is_empty() && !special_scalar(vn) {
                                 if let Expr::Str(fmt_lit) = &bargs[0] {
                                     let pure = bargs[1..].iter().all(|a| expr_is_pure_leaf(a) || !expr_can_mutate(a, self.prog));
@@ -9574,7 +9687,7 @@ impl<'a> Interp<'a> {
                                             let kb = self.eval(cb)?;
                                             match &kb {
                                                 Val::Str(ys) | Val::StrNum(ys, _) | Val::Regexp(ys) => key_buf.push_str(ys),
-                                                Val::Uninit | Val::Array(_) => {}
+                                                Val::Uninit | Val::MissingField | Val::Array(_) => {}
                                                 Val::Num(num) => {
                                                     let cf = self.convfmt();
                                                     push_num_fast(&mut key_buf, *num, &cf, self.input.comma_decimal);
@@ -9989,6 +10102,9 @@ impl<'a> Interp<'a> {
             Stmt::Break => return Err(Ctl::Break),
             Stmt::Continue => return Err(Ctl::Continue),
             Stmt::Delete(path) => {
+                if path.name == "SYMTAB" && path.groups.len() <= 1 {
+                    return Err(Ctl::Err("fatal: `delete' is not allowed with SYMTAB".into()));
+                }
                 if path.groups.is_empty() {
                     self.get_array(&path.name)?.borrow_mut().clear();
                 } else {
@@ -10087,7 +10203,7 @@ impl<'a> Interp<'a> {
                                 }
                                 false
                             }
-                            Expr::Builtin(bname, bargs) => match bname.as_str() {
+                            Expr::Builtin(bname, bargs, _) => match bname.as_str() {
                                 "substr" if matches!(bargs.len(), 2 | 3) => {
                                     check_print_atoms(&bargs[0], max_k)
                                         && matches!(&bargs[0], Expr::Field(_) | Expr::Str(_))
@@ -10110,6 +10226,7 @@ impl<'a> Interp<'a> {
                         rec: &str,
                         spans: &[(usize, usize); 16],
                         count: usize,
+                        mode: CaseMode,
                         buf: &mut String,
                     ) {
                         match e {
@@ -10123,7 +10240,7 @@ impl<'a> Interp<'a> {
                                     }
                                 }
                             }
-                            Expr::Builtin(bname, bargs) => {
+                            Expr::Builtin(bname, bargs, _) => {
                                 let src_s: &str = match &bargs[0] {
                                     Expr::Str(lit) => lit.as_str(),
                                     Expr::Field(fe) => {
@@ -10169,7 +10286,7 @@ impl<'a> Interp<'a> {
                                         }
                                     }
                                     "tolower" | "toupper" => {
-                                        push_case(buf, src_s, bname == "tolower", false);
+                                        push_case(buf, src_s, bname == "tolower", mode);
                                     }
                                     "length" => {
                                         let n = if src_s.is_ascii() {
@@ -10184,8 +10301,8 @@ impl<'a> Interp<'a> {
                                 }
                             }
                             Expr::Concat(a, b) => {
-                                emit_print_atoms(a, rec, spans, count, buf);
-                                emit_print_atoms(b, rec, spans, count, buf);
+                                emit_print_atoms(a, rec, spans, count, mode, buf);
+                                emit_print_atoms(b, rec, spans, count, mode, buf);
                             }
                             _ => {}
                         }
@@ -10250,7 +10367,7 @@ impl<'a> Interp<'a> {
                                 if idx > 0 {
                                     buf.push_str(ofs_s);
                                 }
-                                emit_print_atoms(a, &self.fields[0], &spans, count, &mut buf);
+                                emit_print_atoms(a, &self.fields[0], &spans, count, self.case_mode, &mut buf);
                             }
                             multi_field_done = true;
                         }
@@ -10346,7 +10463,7 @@ impl<'a> Interp<'a> {
                     Cell::Untyped => {
                         *c = Cell::Scalar(Val::Uninit);
                     }
-                    Cell::Scalar(Val::Uninit) => {}
+                    Cell::Scalar(Val::Uninit | Val::MissingField) => {}
                     Cell::Array(_) | Cell::Scalar(Val::Array(_)) => {
                         return Err(Ctl::Err(format!("fatal: attempt to use array `{}' in a scalar context", n)));
                     }
@@ -10357,11 +10474,11 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            Expr::Builtin(bname, bargs) => match bname.as_str() {
+            Expr::Builtin(bname, bargs, _) => match bname.as_str() {
                 "tolower" | "toupper" => {
                     if let Some(e0) = bargs.first() {
-                        let c_locale = self.c_locale;
-                        self.with_expr_str(e0, |st| push_case(out, st, bname == "tolower", c_locale))?;
+                        let mode = self.case_mode;
+                        self.with_expr_str(e0, |st| push_case(out, st, bname == "tolower", mode))?;
                     }
                 }
                 "substr" if !self.c_locale => {
@@ -11235,7 +11352,7 @@ impl<'a> Interp<'a> {
             if pargs.len() != 1 {
                 return None;
             }
-            let Expr::Builtin(cname, cargs) = &pargs[0] else {
+            let Expr::Builtin(cname, cargs, _) = &pargs[0] else {
                 return None;
             };
             let upper = match cname.as_str() {
@@ -11250,7 +11367,7 @@ impl<'a> Interp<'a> {
             }
             Some(FastSubPlan::Case { upper })
         } else if stmts.len() == 2 {
-            let Stmt::Expr(Expr::Builtin(bname, args)) = &stmts[0] else {
+            let Stmt::Expr(Expr::Builtin(bname, args, _)) = &stmts[0] else {
                 return None;
             };
             let global = match bname.as_str() {
@@ -11327,26 +11444,9 @@ impl<'a> Interp<'a> {
         };
         let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-        let c_locale = self.c_locale;
+        let mode = self.case_mode;
         let transform_block = |block: &[u8], out_buf: &mut Vec<u8>| match &plan {
-            FastSubPlan::Case { upper } => {
-                if c_locale || block.is_ascii() {
-                    let old_len = out_buf.len();
-                    out_buf.extend_from_slice(block);
-                    if *upper {
-                        out_buf[old_len..].make_ascii_uppercase();
-                    } else {
-                        out_buf[old_len..].make_ascii_lowercase();
-                    }
-                } else {
-                    for chunk in block.utf8_chunks() {
-                        let s = chunk.valid();
-                        let mapped = if *upper { s.to_uppercase() } else { s.to_lowercase() };
-                        out_buf.extend_from_slice(mapped.as_bytes());
-                        out_buf.extend_from_slice(chunk.invalid());
-                    }
-                }
-            }
+            FastSubPlan::Case { upper } => push_case_bytes(out_buf, block, !*upper, mode),
             FastSubPlan::Lit { lit, repl, global: true } => {
                 let finder = finder_owned.as_ref().unwrap();
                 let mut last = 0usize;
@@ -11575,6 +11675,7 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn try_fast_field_emit(&mut self) -> Option<i32> {
         let c_locale = self.c_locale;
+        let mode = self.case_mode;
 
         let prog = self.prog;
         if !prog.end.is_empty()
@@ -11600,8 +11701,7 @@ impl<'a> Interp<'a> {
 
         enum FastCond<'a> {
             Always,
-            StrEq(usize, &'a [u8], bool), // (field_idx_0based, lit, negate)
-            NumCmp(usize, &'static str, f64, String, bool), // (field_idx_0based, op, y, y_str, swap)
+            Fields(Box<[FastRuleCond<'a>]>),
             NrCmp(&'static str, f64, bool, bool), // (op, y, swap, is_fnr)
             NrRange(f64, f64, bool, bool),        // (lo, hi, lo_inclusive, hi_inclusive)
             NfCmp(&'static str, f64, bool),       // (op, y, swap)
@@ -11629,7 +11729,7 @@ impl<'a> Interp<'a> {
             None
         };
         let parse_len_field = |e: &Expr| -> Option<usize> {
-            let Expr::Builtin(bn, bargs) = unwrap_grp(e) else { return None };
+            let Expr::Builtin(bn, bargs, _) = unwrap_grp(e) else { return None };
             if bn != "length" { return None; }
             if bargs.is_empty() {
                 return Some(0);
@@ -11679,48 +11779,19 @@ impl<'a> Interp<'a> {
                             uses_cond_nf_len = true;
                             FastCond::LenCmp(lk, op, y, true)
                         } else {
-                            let parse_fld = |x: &Expr| -> Option<usize> {
-                                if let Expr::Field(fe) = unwrap_grp(x) {
-                                    if let Expr::Num(kf) = **fe {
-                                        let ki = kf as usize;
-                                        if kf >= 1.0 && ki <= 16 && (ki as f64) == kf {
-                                            return Some(ki);
-                                        }
-                                    }
-                                }
-                                None
-                            };
-                            match (parse_fld(ua), ub, parse_fld(ub), ua) {
-                                (Some(ki), Expr::Str(lit), _, _)
-                                    if (*op == "==" || *op == "!=")
-                                        && looks_numeric(lit).is_none()
-                                        && !crate::shell::has_raw_tunnel(lit) =>
-                                {
-                                    if ki > max_k { max_k = ki; }
-                                    FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
-                                }
-                                (_, _, Some(ki), Expr::Str(lit))
-                                    if (*op == "==" || *op == "!=")
-                                        && looks_numeric(lit).is_none()
-                                        && !crate::shell::has_raw_tunnel(lit) =>
-                                {
-                                    if ki > max_k { max_k = ki; }
-                                    FastCond::StrEq(ki - 1, lit.as_bytes(), *op == "!=")
-                                }
-                                (Some(ki), _, _, _) => {
-                                    let y = parse_num_lit(ub)?;
-                                    if ki > max_k { max_k = ki; }
-                                    FastCond::NumCmp(ki - 1, op, y, fmt_num(y, &convfmt), false)
-                                }
-                                (_, _, Some(ki), _) => {
-                                    let y = parse_num_lit(ua)?;
-                                    if ki > max_k { max_k = ki; }
-                                    FastCond::NumCmp(ki - 1, op, y, fmt_num(y, &convfmt), true)
-                                }
-                                _ => return None,
-                            }
+                            let cmp = parse_field_cmp(e, &convfmt)?;
+                            max_k = max_k.max(cmp.cond_k());
+                            FastCond::Fields(Box::new([cmp]))
                         }
                     }
+                }
+                Expr::And(lhs, rhs) if parse_nr_cmp(lhs).is_none() => {
+                    // Only pure comparisons with literals can share the
+                    // record's borrowed fields. Preserve short-circuit order.
+                    let a = parse_field_cmp(lhs, &convfmt)?;
+                    let b = parse_field_cmp(rhs, &convfmt)?;
+                    max_k = max_k.max(a.cond_k()).max(b.cond_k());
+                    FastCond::Fields(Box::new([a, b]))
                 }
                 Expr::And(lhs, rhs) => {
                     let (Some((op1, y1, sw1, f1)), Some((op2, y2, sw2, f2))) =
@@ -11804,9 +11875,9 @@ impl<'a> Interp<'a> {
                     Some(&stmts[1])
                 } else {
                 let split_call: Option<(Option<&str>, &[Expr])> = match &stmts[0] {
-                    Stmt::Expr(Expr::Builtin(bname, bargs)) if bname == "split" => Some((None, bargs.as_slice())),
+                    Stmt::Expr(Expr::Builtin(bname, bargs, _)) if bname == "split" => Some((None, bargs.as_slice())),
                     Stmt::Expr(Expr::Assign("=", lhs, rhs)) => {
-                        if let (Expr::Var(vn, _), Expr::Builtin(bname, bargs)) = (&**lhs, &**rhs) {
+                        if let (Expr::Var(vn, _), Expr::Builtin(bname, bargs, _)) = (&**lhs, &**rhs) {
                             if bname == "split" && !is_awk_special_var(vn) {
                                 Some((Some(vn.as_str()), bargs.as_slice()))
                             } else {
@@ -11888,7 +11959,7 @@ impl<'a> Interp<'a> {
                     } else {
                         return None;
                     }
-                } else if let Stmt::Expr(Expr::Builtin(bname, bargs)) = &stmts[0] {
+                } else if let Stmt::Expr(Expr::Builtin(bname, bargs, _)) = &stmts[0] {
                     let global = match bname.as_str() {
                         "gsub" => Some(true),
                         "sub" => Some(false),
@@ -12064,7 +12135,7 @@ impl<'a> Interp<'a> {
                     push_atom_ops(a, split_arr, split_cnt, false, max_k, max_split_k, uses_nr_fnr, uses_split_count, ops)
                         && push_atom_ops(b, split_arr, split_cnt, false, max_k, max_split_k, uses_nr_fnr, uses_split_count, ops)
                 }
-                Expr::Builtin(bname, bargs) => match bname.as_str() {
+                Expr::Builtin(bname, bargs, _) => match bname.as_str() {
                     "substr" if matches!(bargs.len(), 2 | 3) => {
                         let Expr::Field(fe) = &bargs[0] else { return false };
                         let Expr::Num(kf) = **fe else { return false };
@@ -12306,7 +12377,7 @@ impl<'a> Interp<'a> {
         };
         let cond_k: usize = match &cond {
             FastCond::Always | FastCond::NrCmp(..) | FastCond::NrRange(..) | FastCond::NfCmp(..) => 0,
-            FastCond::StrEq(fi, ..) | FastCond::NumCmp(fi, ..) => *fi + 1,
+            FastCond::Fields(cmps) => cmps.iter().map(FastRuleCond::cond_k).max().unwrap_or(0),
             FastCond::LenCmp(lk, ..) | FastCond::FieldRegex(lk, ..) => *lk,
         };
         let block_prefilter: Option<(memchr::memmem::Finder<'_>, bool)> =
@@ -12323,11 +12394,7 @@ impl<'a> Interp<'a> {
                         }
                         _ => None,
                     },
-                    FastCond::StrEq(_, lit, false)
-                        if !lit.is_empty() && !lit.contains(&b'\n') =>
-                    {
-                        Some((memchr::memmem::Finder::new(*lit), false))
-                    }
+                    FastCond::Fields(cmps) if cmps.len() == 1 => cmps[0].block_prefilter(),
                     _ => None,
                 }
             } else {
@@ -12466,25 +12533,8 @@ impl<'a> Interp<'a> {
                         let hit = if *swap { cmp_num(op, *y, x) } else { cmp_num(op, x, *y) };
                         if !hit { return; }
                     }
-                    FastCond::StrEq(fi, lit, neg) => {
-                        let fb = if *fi < count {
-                            let (s, e) = spans[*fi];
-                            &line[s..e]
-                        } else {
-                            b""
-                        };
-                        if (fb == *lit) == *neg {
-                            return;
-                        }
-                    }
-                    FastCond::NumCmp(fi, op, y, y_str, swap) => {
-                        let fb = if *fi < count {
-                            let (s, e) = spans[*fi];
-                            &line[s..e]
-                        } else {
-                            b""
-                        };
-                        if !eval_fast_num_cmp(fb, op, *y, y_str.as_str(), *swap) {
+                    FastCond::Fields(cmps) => {
+                        if !cmps.iter().all(|c| c.matches(line, &spans, count, nr, fnr)) {
                             return;
                         }
                     }
@@ -12626,7 +12676,7 @@ impl<'a> Interp<'a> {
                     }
                     -(v as f64)
                 } else {
-                    str_to_num(std::str::from_utf8(fb).unwrap_or(""))
+                    bytes_to_num(fb)
                 }
             };
             let emit_num_fast = |res: f64, use_ofmt: bool, out_buf: &mut Vec<u8>| {
@@ -12709,34 +12759,8 @@ impl<'a> Interp<'a> {
                                     out_buf.extend_from_slice(raw.as_ref());
                                 }
                             }
-                            EmitOp::Lower(k) => {
-                                let fb = get_f(*k);
-                                if c_locale || fb.is_ascii() {
-                                    let start = out_buf.len();
-                                    out_buf.extend_from_slice(fb);
-                                    out_buf[start..].make_ascii_lowercase();
-                                } else if let Ok(s) = std::str::from_utf8(fb) {
-                                    out_buf.extend_from_slice(s.to_lowercase().as_bytes());
-                                } else {
-                                    let start = out_buf.len();
-                                    out_buf.extend_from_slice(fb);
-                                    out_buf[start..].make_ascii_lowercase();
-                                }
-                            }
-                            EmitOp::Upper(k) => {
-                                let fb = get_f(*k);
-                                if c_locale || fb.is_ascii() {
-                                    let start = out_buf.len();
-                                    out_buf.extend_from_slice(fb);
-                                    out_buf[start..].make_ascii_uppercase();
-                                } else if let Ok(s) = std::str::from_utf8(fb) {
-                                    out_buf.extend_from_slice(s.to_uppercase().as_bytes());
-                                } else {
-                                    let start = out_buf.len();
-                                    out_buf.extend_from_slice(fb);
-                                    out_buf[start..].make_ascii_uppercase();
-                                }
-                            }
+                            EmitOp::Lower(k) => push_case_bytes(out_buf, get_f(*k), true, mode),
+                            EmitOp::Upper(k) => push_case_bytes(out_buf, get_f(*k), false, mode),
                             EmitOp::Len(k) => {
                                 let fb = get_f(*k);
                                 let n = if c_locale || fb.is_ascii() {
@@ -12897,34 +12921,8 @@ impl<'a> Interp<'a> {
                             out_buf.extend_from_slice(raw.as_ref());
                         }
                     }
-                    EmitOp::Lower(k) => {
-                        let fb = get_f(*k);
-                        if c_locale || fb.is_ascii() {
-                            let start = out_buf.len();
-                            out_buf.extend_from_slice(fb);
-                            out_buf[start..].make_ascii_lowercase();
-                        } else if let Ok(s) = std::str::from_utf8(fb) {
-                            out_buf.extend_from_slice(s.to_lowercase().as_bytes());
-                        } else {
-                            let start = out_buf.len();
-                            out_buf.extend_from_slice(fb);
-                            out_buf[start..].make_ascii_lowercase();
-                        }
-                    }
-                    EmitOp::Upper(k) => {
-                        let fb = get_f(*k);
-                        if c_locale || fb.is_ascii() {
-                            let start = out_buf.len();
-                            out_buf.extend_from_slice(fb);
-                            out_buf[start..].make_ascii_uppercase();
-                        } else if let Ok(s) = std::str::from_utf8(fb) {
-                            out_buf.extend_from_slice(s.to_uppercase().as_bytes());
-                        } else {
-                            let start = out_buf.len();
-                            out_buf.extend_from_slice(fb);
-                            out_buf[start..].make_ascii_uppercase();
-                        }
-                    }
+                    EmitOp::Lower(k) => push_case_bytes(out_buf, get_f(*k), true, mode),
+                    EmitOp::Upper(k) => push_case_bytes(out_buf, get_f(*k), false, mode),
                     EmitOp::Len(k) => {
                         let fb = get_f(*k);
                         let n = if c_locale || fb.is_ascii() {
@@ -13974,30 +13972,6 @@ impl<'a> Interp<'a> {
             ops.push(op);
         }
 
-        #[inline(always)]
-        fn parse_fast_int(fb: &[u8]) -> Option<f64> {
-            if !fb.is_empty() && fb.len() <= 15 {
-                let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
-                if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
-                    let mut n = 0u64;
-                    for &b in digs {
-                        n = n * 10 + (b - b'0') as u64;
-                    }
-                    let f = n as f64;
-                    return Some(if neg { -f } else { f });
-                }
-            }
-            None
-        }
-
-        #[inline(always)]
-        fn fast_parse_num(fb: &[u8]) -> f64 {
-            if let Some(f) = parse_fast_int(fb) {
-                return f;
-            }
-            std::str::from_utf8(fb).map_or(0.0, str_to_num)
-        }
-
         struct ExtState {
             val: Val,
             cur_num: f64,
@@ -14123,11 +14097,10 @@ impl<'a> Interp<'a> {
                             es.val = Val::StrNum(Rc::new(bytes_to_string(bs)), es.cur_num);
                             es.raw_dirty = false;
                         }
-                        let fs_owned = bytes_to_string(fb.to_vec());
-                        let fval = if let Some(x) = looks_numeric(&fs_owned) {
-                            Val::StrNum(Rc::new(fs_owned), x)
+                        let fval = if *k > count {
+                            Val::MissingField
                         } else {
-                            Val::Str(Rc::new(fs_owned))
+                            strnum(&crate::shell::encode_raw_cow(fb))
                         };
                         let take = if *init_on_nr1 && nr == 1 {
                             true
@@ -14136,7 +14109,7 @@ impl<'a> Interp<'a> {
                             let ord = if f_num && es.is_num {
                                 num_of(&fval).partial_cmp(&es.cur_num).unwrap_or(std::cmp::Ordering::Equal)
                             } else {
-                                str_of(&fval, &cf).cmp(&str_of(&es.val, &cf))
+                                cmp_input_str(&str_of(&fval, &cf), &str_of(&es.val, &cf))
                             };
                             if *is_max {
                                 ord == std::cmp::Ordering::Greater
@@ -14442,39 +14415,9 @@ impl<'a> Interp<'a> {
         let key_k = key_k_opt.unwrap();
         let n_ops = arr_names.len();
 
-        #[inline(always)]
-        fn fast_parse_num(fb: &[u8]) -> f64 {
-            if !fb.is_empty() && fb.len() <= 15 {
-                let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
-                if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
-                    let mut n = 0u64;
-                    for &b in digs {
-                        n = n * 10 + (b - b'0') as u64;
-                    }
-                    let f = n as f64;
-                    return if neg { -f } else { f };
-                }
-            }
-            std::str::from_utf8(fb).map_or(0.0, str_to_num)
-        }
-        #[inline(always)]
-        fn fast_parse_num_opt(fb: &[u8]) -> Option<f64> {
-            if !fb.is_empty() && fb.len() <= 15 {
-                let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
-                if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
-                    let mut n = 0u64;
-                    for &b in digs {
-                        n = n * 10 + (b - b'0') as u64;
-                    }
-                    let f = n as f64;
-                    return Some(if neg { -f } else { f });
-                }
-            }
-            std::str::from_utf8(fb).ok().and_then(looks_numeric)
-        }
-
         enum GrpSlot {
             Unset,
+            MissingField,
             Num(f64),
             StrNum(Box<[u8]>, f64),
             Str(Box<[u8]>),
@@ -14482,7 +14425,51 @@ impl<'a> Interp<'a> {
 
         let block_prefilter = cond.block_prefilter();
         let mut entries: Vec<(Box<[u8]>, [GrpSlot; 3])> = Vec::new();
-        let mut idx_map: rustc_hash::FxHashMap<Box<[u8]>, usize> = rustc_hash::FxHashMap::default();
+        let mut idx_map = rustc_hash::FxHashMap::<Box<[u8]>, usize>::default();
+        let mut group_index = |key: &[u8], entries: &mut Vec<(Box<[u8]>, [GrpSlot; 3])>| {
+            if let Some(&p) = idx_map.get(key) {
+                return p;
+            }
+            let boxed: Box<[u8]> = key.into();
+            let p = entries.len();
+            idx_map.insert(boxed.clone(), p);
+            entries.push((boxed, [GrpSlot::Unset, GrpSlot::Unset, GrpSlot::Unset]));
+            p
+        };
+        let add = |slot: &mut GrpSlot, delta: f64| match slot {
+            GrpSlot::Num(v) => *v += delta,
+            slot => *slot = GrpSlot::Num(0.0 + delta),
+        };
+
+        // A single unconditional sum only needs two borrowed byte slices.
+        // Precompute their order and skip counts instead of recording spans
+        // for all the preceding fields and interpreting the ops on each row.
+        let sum = match (&cond, &agg_vals[..n_ops]) {
+            (FastRuleCond::Always, [AggVal::Field(v, sign)])
+                if fs_byte != b' ' && key_k > 0 && *v > 0 && *v != key_k =>
+            {
+                Some((key_k.min(*v) - 1, key_k.abs_diff(*v) - 1, key_k > *v, *sign))
+            }
+            _ => None,
+        };
+        #[inline(always)]
+        fn take_field<'a>(rest: &mut &'a [u8], sep: u8, skip: usize) -> &'a [u8] {
+            for _ in 0..skip {
+                let Some(i) = find_byte_short(rest, sep) else {
+                    *rest = &[];
+                    return &[];
+                };
+                *rest = &rest[i + 1..];
+            }
+            let tail = *rest;
+            if let Some(i) = find_byte_short(tail, sep) {
+                *rest = &tail[i + 1..];
+                &tail[..i]
+            } else {
+                *rest = &[];
+                tail
+            }
+        }
         let mut spans = [(0usize, 0usize); 16];
         let mut total_nr: u64 = 0;
         let mut cur_fnr: u64 = 0;
@@ -14490,6 +14477,15 @@ impl<'a> Interp<'a> {
         let need_last_rec = stmts_use_record(&prog.end);
 
         let mut process_line = |line: &[u8], nr: u64, fnr: u64, skip_cond: bool| {
+            if let Some((skip, gap, reverse, sign)) = sum {
+                let mut rest = line;
+                let first = take_field(&mut rest, fs_byte, skip);
+                let second = take_field(&mut rest, fs_byte, gap);
+                let (key, val) = if reverse { (second, first) } else { (first, second) };
+                let pos = group_index(key, &mut entries);
+                add(&mut entries[pos].1[0], sign * fast_parse_num(val));
+                return;
+            }
             let mut count = 0usize;
             let mut split_pos = 0usize;
             let mut split_eof = line.is_empty();
@@ -14531,79 +14527,35 @@ impl<'a> Interp<'a> {
                 }
             };
             let key = get_f(key_k);
-            let pos = if let Some(&p) = idx_map.get(key) {
-                p
-            } else {
-                let boxed: Box<[u8]> = key.into();
-                let p = entries.len();
-                idx_map.insert(boxed.clone(), p);
-                entries.push((boxed, [GrpSlot::Unset, GrpSlot::Unset, GrpSlot::Unset]));
-                p
-            };
+            let pos = group_index(key, &mut entries);
             let accs = &mut entries[pos].1;
             for si in 0..n_ops {
                 match agg_vals[si] {
-                    AggVal::Const(c) => {
-                        match &mut accs[si] {
-                            GrpSlot::Num(v) => *v += c,
-                            slot => *slot = GrpSlot::Num(0.0 + c),
-                        }
-                    }
-                    AggVal::Field(vk, sign) => {
-                        let delta = sign * fast_parse_num(get_f(vk));
-                        match &mut accs[si] {
-                            GrpSlot::Num(v) => *v += delta,
-                            slot => *slot = GrpSlot::Num(0.0 + delta),
-                        }
-                    }
+                    AggVal::Const(c) => add(&mut accs[si], c),
+                    AggVal::Field(vk, sign) => add(&mut accs[si], sign * fast_parse_num(get_f(vk))),
                     AggVal::MinMaxField(vk, is_max) => {
                         let fb = get_f(vk);
-                        let new_num = fast_parse_num_opt(fb);
-                        match &mut accs[si] {
-                            GrpSlot::Unset => {
-                                accs[si] = match new_num {
-                                    Some(n) => GrpSlot::StrNum(fb.into(), n),
-                                    None => GrpSlot::Str(fb.into()),
-                                };
+                        let new_num = parse_fast_int(fb).or_else(|| std::str::from_utf8(fb).ok().and_then(looks_numeric));
+                        let take = match (&accs[si], new_num) {
+                            (GrpSlot::Unset, _) => true,
+                            (GrpSlot::MissingField, _) => is_max && !fb.is_empty(),
+                            (GrpSlot::StrNum(_, cur) | GrpSlot::Num(cur), Some(n)) => {
+                                if is_max { n > *cur } else { n < *cur }
                             }
-                            GrpSlot::StrNum(cur_b, cur_n) => {
-                                if let Some(nn) = new_num {
-                                    if (is_max && nn > *cur_n) || (!is_max && nn < *cur_n) {
-                                        *cur_b = fb.into();
-                                        *cur_n = nn;
-                                    }
-                                } else {
-                                    let ord = fb.cmp(cur_b.as_ref());
-                                    if (is_max && ord.is_gt()) || (!is_max && ord.is_lt()) {
-                                        accs[si] = GrpSlot::Str(fb.into());
-                                    }
-                                }
+                            (GrpSlot::StrNum(cur, _) | GrpSlot::Str(cur), _) => {
+                                if is_max { fb > cur.as_ref() } else { fb < cur.as_ref() }
                             }
-                            GrpSlot::Str(cur_b) => {
-                                let ord = fb.cmp(cur_b.as_ref());
-                                if (is_max && ord.is_gt()) || (!is_max && ord.is_lt()) {
-                                    accs[si] = match new_num {
-                                        Some(n) => GrpSlot::StrNum(fb.into(), n),
-                                        None => GrpSlot::Str(fb.into()),
-                                    };
-                                }
+                            (GrpSlot::Num(cur), None) => {
+                                let cs = fmt_num(*cur, &convfmt);
+                                if is_max { fb > cs.as_bytes() } else { fb < cs.as_bytes() }
                             }
-                            GrpSlot::Num(cur_n) => {
-                                let ord_gt = match new_num {
-                                    Some(nn) => if is_max { nn > *cur_n } else { nn < *cur_n },
-                                    None => {
-                                        let cs = fmt_num(*cur_n, &convfmt);
-                                        let ord = fb.cmp(cs.as_bytes());
-                                        if is_max { ord.is_gt() } else { ord.is_lt() }
-                                    }
-                                };
-                                if ord_gt {
-                                    accs[si] = match new_num {
-                                        Some(n) => GrpSlot::StrNum(fb.into(), n),
-                                        None => GrpSlot::Str(fb.into()),
-                                    };
-                                }
-                            }
+                        };
+                        if take {
+                            accs[si] = match new_num {
+                                Some(n) => GrpSlot::StrNum(fb.into(), n),
+                                None if vk > count => GrpSlot::MissingField,
+                                None => GrpSlot::Str(fb.into()),
+                            };
                         }
                     }
                 }
@@ -14727,10 +14679,7 @@ impl<'a> Interp<'a> {
             if !entries.is_empty() {
                 let keys_rc: Vec<Rc<str>> = entries
                     .iter()
-                    .map(|(kb, _)| match std::str::from_utf8(kb) {
-                        Ok(s) => Rc::from(s),
-                        Err(_) => Rc::from(bytes_to_string(kb.to_vec())),
-                    })
+                    .map(|(kb, _)| Rc::from(crate::shell::encode_raw_cow(kb)))
                     .collect();
                 for (si, &aname) in arr_names.iter().enumerate() {
                     if let Ok(arr) = self.get_array(aname) {
@@ -14738,21 +14687,10 @@ impl<'a> Interp<'a> {
                         for (ei, ks) in keys_rc.iter().enumerate() {
                             let val = match &entries[ei].1[si] {
                                 GrpSlot::Unset => Val::Num(0.0),
+                                GrpSlot::MissingField => Val::MissingField,
                                 GrpSlot::Num(v) => Val::Num(*v),
-                                GrpSlot::StrNum(b, n) => {
-                                    let s = match std::str::from_utf8(b) {
-                                        Ok(s) => Rc::new(s.to_owned()),
-                                        Err(_) => Rc::new(bytes_to_string(b.to_vec())),
-                                    };
-                                    Val::StrNum(s, *n)
-                                }
-                                GrpSlot::Str(b) => {
-                                    let s = match std::str::from_utf8(b) {
-                                        Ok(s) => Rc::new(s.to_owned()),
-                                        Err(_) => Rc::new(bytes_to_string(b.to_vec())),
-                                    };
-                                    Val::Str(s)
-                                }
+                                GrpSlot::StrNum(b, n) => Val::StrNum(Rc::new(bytes_to_awk_str(b)), *n),
+                                GrpSlot::Str(b) => val_str(bytes_to_awk_str(b)),
                             };
                             m.set_rc(Rc::clone(ks), val);
                         }
@@ -15067,7 +15005,7 @@ fn expr_uses_record(e: &Expr) -> bool {
         Expr::Num(_) | Expr::Str(_) | Expr::TypedEre(_) => false,
         Expr::Ere(_) | Expr::Field(_) | Expr::Call(..) | Expr::IndirectCall(..) | Expr::Getline(..) => true,
         Expr::Var(n, _) => matches!(n.as_str(), "NF" | "RT" | "RSTART" | "RLENGTH"),
-        Expr::ArrayItem(a) => a.groups.iter().flatten().any(expr_uses_record),
+        Expr::ArrayItem(a) => a.name == "SYMTAB" || a.groups.iter().flatten().any(expr_uses_record),
         Expr::InSubarray(idx, a) => idx.iter().any(expr_uses_record) || a.groups.iter().flatten().any(expr_uses_record),
         Expr::Index(_, idx, _) | Expr::In(idx, _) => idx.iter().any(expr_uses_record),
         Expr::Assign(_, a, b)
@@ -15079,7 +15017,7 @@ fn expr_uses_record(e: &Expr) -> bool {
         | Expr::Match(_, a, b) => expr_uses_record(a) || expr_uses_record(b),
         Expr::Cond(c, a, b) => expr_uses_record(c) || expr_uses_record(a) || expr_uses_record(b),
         Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) | Expr::Incr(_, _, a) | Expr::Group(a) => expr_uses_record(a),
-        Expr::Builtin(name, args) => {
+        Expr::Builtin(name, args, _) => {
             if (name == "length" && args.is_empty())
                 || ((name == "sub" || name == "gsub") && args.len() < 3)
                 || (name == "gensub" && args.len() < 4)
@@ -15096,7 +15034,7 @@ enum FastFieldRe<'a> {
     Prefix(&'a [u8]),
     Suffix(&'a [u8]),
     Contains(memchr::memmem::Finder<'static>),
-    BytesRe(regex::bytes::Regex, bool),
+    BytesRe(regex::bytes::Regex),
 }
 
 impl<'a> FastFieldRe<'a> {
@@ -15122,7 +15060,7 @@ impl<'a> FastFieldRe<'a> {
             .unicode(!c_locale)
             .build()
             .ok()?;
-        Some(FastFieldRe::BytesRe(bre, c_locale))
+        Some(FastFieldRe::BytesRe(bre))
     }
 
     #[inline(always)]
@@ -15132,21 +15070,7 @@ impl<'a> FastFieldRe<'a> {
             FastFieldRe::Prefix(lit) => fb.starts_with(lit),
             FastFieldRe::Suffix(lit) => fb.ends_with(lit),
             FastFieldRe::Contains(finder) => finder.find(fb).is_some(),
-            FastFieldRe::BytesRe(bre, c_locale) => {
-                if *c_locale || fb.is_ascii() {
-                    bre.is_match(fb)
-                } else if let Ok(s) = std::str::from_utf8(fb) {
-                    if !crate::shell::has_raw_tunnel(s) {
-                        bre.is_match(fb)
-                    } else {
-                        let enc = bytes_to_awk_str(fb);
-                        bre.is_match(enc.as_bytes())
-                    }
-                } else {
-                    let enc = bytes_to_awk_str(fb);
-                    bre.is_match(enc.as_bytes())
-                }
-            }
+            FastFieldRe::BytesRe(bre) => bre.is_match(fb),
         }
     }
 }
@@ -15300,12 +15224,10 @@ impl<'a> FastRuleCond<'a> {
     }
 }
 
-fn parse_fast_rule_cond<'a>(
-    pat: &'a Pattern,
-    regexes: &'a [String],
-    convfmt: &str,
-    c_locale: bool,
-) -> Option<FastRuleCond<'a>> {
+fn parse_field_cmp<'a>(e: &'a Expr, convfmt: &str) -> Option<FastRuleCond<'a>> {
+    let Expr::Cmp(op, a, b) = unwrap_grp(e) else { return None };
+    let ua = unwrap_grp(a);
+    let ub = unwrap_grp(b);
     let parse_cmp_field = |e: &Expr| -> Option<usize> {
         let Expr::Field(fe) = unwrap_grp(e) else { return None };
         let Expr::Num(kf) = **fe else { return None };
@@ -15316,6 +15238,39 @@ fn parse_fast_rule_cond<'a>(
             None
         }
     };
+    match (parse_cmp_field(ua), ub, parse_cmp_field(ub), ua) {
+        (Some(ki), Expr::Str(lit), _, _)
+            if (*op == "==" || *op == "!=")
+                && looks_numeric(lit).is_none()
+                && !crate::shell::has_raw_tunnel(lit) =>
+        {
+            Some(FastRuleCond::StrEq(ki - 1, lit.as_bytes(), *op == "!="))
+        }
+        (_, _, Some(ki), Expr::Str(lit))
+            if (*op == "==" || *op == "!=")
+                && looks_numeric(lit).is_none()
+                && !crate::shell::has_raw_tunnel(lit) =>
+        {
+            Some(FastRuleCond::StrEq(ki - 1, lit.as_bytes(), *op == "!="))
+        }
+        (Some(ki), _, _, _) => {
+            let y = parse_num_lit(ub)?;
+            Some(FastRuleCond::NumCmp(ki - 1, op, y, fmt_num(y, convfmt), false))
+        }
+        (_, _, Some(ki), _) => {
+            let y = parse_num_lit(ua)?;
+            Some(FastRuleCond::NumCmp(ki - 1, op, y, fmt_num(y, convfmt), true))
+        }
+        _ => None,
+    }
+}
+
+fn parse_fast_rule_cond<'a>(
+    pat: &'a Pattern,
+    regexes: &'a [String],
+    convfmt: &str,
+    c_locale: bool,
+) -> Option<FastRuleCond<'a>> {
     match pat {
         Pattern::All => Some(FastRuleCond::Always),
         Pattern::Expr(pe) => match unwrap_grp(pe) {
@@ -15335,31 +15290,7 @@ fn parse_fast_rule_cond<'a>(
                         None
                     }
                 } else {
-                    match (parse_cmp_field(ua), ub, parse_cmp_field(ub), ua) {
-                        (Some(ki), Expr::Str(lit), _, _)
-                            if (*op == "==" || *op == "!=")
-                                && looks_numeric(lit).is_none()
-                                && !crate::shell::has_raw_tunnel(lit) =>
-                        {
-                            Some(FastRuleCond::StrEq(ki - 1, lit.as_bytes(), *op == "!="))
-                        }
-                        (_, _, Some(ki), Expr::Str(lit))
-                            if (*op == "==" || *op == "!=")
-                                && looks_numeric(lit).is_none()
-                                && !crate::shell::has_raw_tunnel(lit) =>
-                        {
-                            Some(FastRuleCond::StrEq(ki - 1, lit.as_bytes(), *op == "!="))
-                        }
-                        (Some(ki), _, _, _) => {
-                            let y = parse_num_lit(ub)?;
-                            Some(FastRuleCond::NumCmp(ki - 1, op, y, fmt_num(y, convfmt), false))
-                        }
-                        (_, _, Some(ki), _) => {
-                            let y = parse_num_lit(ua)?;
-                            Some(FastRuleCond::NumCmp(ki - 1, op, y, fmt_num(y, convfmt), true))
-                        }
-                        _ => None,
-                    }
+                    parse_field_cmp(pe, convfmt)
                 }
             }
             _ => {
@@ -15373,25 +15304,24 @@ fn parse_fast_rule_cond<'a>(
 
 #[inline(always)]
 fn find_byte_short(hay: &[u8], needle: u8) -> Option<usize> {
-    let lim = hay.len().min(16);
-    let mut i = 0usize;
-    while i < lim {
-        if hay[i] == needle {
-            return Some(i);
+    // Test eight bytes at once without reading past the record. The first
+    // high bit marks the first delimiter, even when a borrow propagates.
+    if let Some(word) = hay.first_chunk::<8>() {
+        let x = u64::from_le_bytes(*word) ^ u64::from_ne_bytes([needle; 8]);
+        let hits = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if hits != 0 {
+            return Some(hits.trailing_zeros() as usize / 8);
         }
-        i += 1;
-    }
-    if lim == hay.len() {
-        None
+        memchr::memchr(needle, &hay[8..]).map(|r| 8 + r)
     } else {
-        memchr::memchr(needle, &hay[16..]).map(|r| 16 + r)
+        hay.iter().position(|&b| b == needle)
     }
 }
 
 #[cold]
 #[inline(never)]
 fn emit_plain_int_slow(fb: &[u8], is_unsigned: bool, out_buf: &mut Vec<u8>) {
-    let v = std::str::from_utf8(fb).map_or(0.0, str_to_num);
+    let v = bytes_to_num(fb);
     let mut text = String::new();
     push_int_formatted(&mut text, v, if is_unsigned { b'u' } else { b'd' }, 0, None, None);
     out_buf.extend_from_slice(text.as_bytes());
@@ -15550,18 +15480,32 @@ fn split_fields_to(
     }
 }
 
+// Validate and accumulate short decimal fields in one pass. Keep the
+// original bytes for the different comparison and numeric-prefix fallbacks.
+#[inline(always)]
+fn parse_fast_int(fb: &[u8]) -> Option<f64> {
+    if fb.is_empty() || fb.len() > 15 { return None; }
+    let neg = fb[0] == b'-';
+    let digits = &fb[neg as usize..];
+    if digits.is_empty() { return None; }
+    let mut n = 0u64;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 { return None; }
+        n = n * 10 + u64::from(d);
+    }
+    Some(if neg { -(n as f64) } else { n as f64 })
+}
+
+#[inline(always)]
+fn fast_parse_num(fb: &[u8]) -> f64 {
+    parse_fast_int(fb).unwrap_or_else(|| bytes_to_num(fb))
+}
+
 #[inline(always)]
 fn eval_fast_num_cmp(fb: &[u8], op: &str, y: f64, y_str: &str, swap: bool) -> bool {
-    if !fb.is_empty() && fb.len() <= 15 {
-        let (neg, digs) = if fb[0] == b'-' { (true, &fb[1..]) } else { (false, fb) };
-        if !digs.is_empty() && digs.iter().all(u8::is_ascii_digit) {
-            let mut n = 0u64;
-            for &b in digs {
-                n = n * 10 + (b - b'0') as u64;
-            }
-            let x = if neg { -(n as f64) } else { n as f64 };
-            return if swap { cmp_num(op, y, x) } else { cmp_num(op, x, y) };
-        }
+    if let Some(x) = parse_fast_int(fb) {
+        return if swap { cmp_num(op, y, x) } else { cmp_num(op, x, y) };
     }
     let owned;
     let fs = match std::str::from_utf8(fb) {
@@ -16150,7 +16094,7 @@ fn substitute_bytes(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: Opt
 }
 
 fn substitute_into(re: &AwkRegex, src: &str, repl: &str, global: bool, icase: bool, out: &mut String) -> usize {
-    if (re.c_locale && !src.is_ascii()) || src.contains(crate::shell::RAW_BYTE_ESC) {
+    if (re.c_locale && !src.is_ascii()) || crate::shell::has_raw_tunnel(src) {
         return substitute_bytes(re, src, repl, global, None, out);
     }
     let plain_repl = !repl.as_bytes().iter().any(|&b| b == b'&' || b == b'\\');
@@ -16355,7 +16299,7 @@ fn push_gensub_repl_fixed1(out: &mut String, repl: &str, src: &str, ms: usize, m
 }
 
 fn gensub_exec_into(re: &AwkRegex, src: &str, repl: &str, global: bool, nth: usize, out: &mut String) {
-    if (re.c_locale && !src.is_ascii()) || src.contains(crate::shell::RAW_BYTE_ESC) {
+    if (re.c_locale && !src.is_ascii()) || crate::shell::has_raw_tunnel(src) {
         substitute_bytes(re, src, repl, global, Some(nth), out);
         return;
     }
@@ -16624,7 +16568,7 @@ fn awk_strtonum(s: &str) -> f64 {
 
 #[inline]
 fn sort_str(a: &str, b: &str, ic: bool) -> std::cmp::Ordering {
-    if ic { cmp_str_icase(a, b).then_with(|| a.cmp(b)) } else { a.cmp(b) }
+    if ic { cmp_str_icase(a, b).then_with(|| cmp_input_str(a, b)) } else { cmp_input_str(a, b) }
 }
 
 #[inline]
@@ -16976,11 +16920,13 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         fields: vec![String::new()],
         fields_valid: true,
         record_valid: true,
+        missing_fields: Vec::new(),
         field_spans: Vec::new(),
         span_cursor: 0,
         span_fs: None,
         span_done: false,
         c_locale,
+        case_mode: case_mode(c_locale),
         input: InputOptions::default(),
         track_field_mode: src.contains("PROCINFO"),
         field_mode: 0,
@@ -17014,6 +16960,7 @@ pub fn run_in_mem(args: &[String], input: &[u8], io: &Io, cwd: std::path::PathBu
         exiting: None,
         open_err: false,
         broken: false,
+        warned_sort_alias: false,
     };
     let g = &mut it.globals;
     for (k, v) in [("FS", " "), ("FPAT", ""), ("FIELDWIDTHS", ""), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("RT", ""), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", ""), ("ERRNO", "")] {
@@ -17071,8 +17018,9 @@ pub(crate) const LONG_OPTIONS: &[&str] = &[
     "--source", "--trace", "--traditional", "--use-lc-numeric", "--version",
 ];
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct InputOptions {
+    sources: Vec<(usize, String)>,
     csv: bool,
     non_decimal: bool,
     comma_decimal: bool,
@@ -17179,7 +17127,11 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
         }
     } else {
         let mut s = String::new();
+        let mut line = 1;
         for p in &progfiles {
+            let start = s.len();
+            let source = if p.starts_with('\0') { "cmd. line" } else { p };
+            input.sources.push((line, source.to_owned()));
             if let Some(inline) = p.strip_prefix('\u{0}') {
                 s.push_str(inline);
             } else if let Some(fd_num) = if p == "-" { Some(0) } else { awk_dev_fd(p) } {
@@ -17213,6 +17165,7 @@ pub fn run_with_env(args: Vec<String>, io: &Io, cwd: std::path::PathBuf, env_ove
                 }
             }
             s.push('\n');
+            line += memchr::memchr_iter(b'\n', s[start..].as_bytes()).count();
         }
         s
     };
@@ -17249,7 +17202,11 @@ fn execute_program(
     toks: Vec<Tok>, src: &str, files: Vec<String>, assigns: Vec<(String, String)>,
     io: &Io, cwd: std::path::PathBuf, env_override: Option<Vec<(String, String)>>, c_locale: bool, input: InputOptions,
 ) -> i32 {
-    let mut p = Parser { t: toks, ..Parser::default() };
+    let mut p = Parser {
+        symbols: src.contains("SYMTAB").then(Default::default),
+        t: toks,
+        ..Parser::default()
+    };
     let prog = match p.program() {
         Ok(pr) => pr,
         Err(e) => {
@@ -17282,14 +17239,16 @@ fn execute_program(
         fields: vec![String::new()],
         fields_valid: true,
         record_valid: true,
+        missing_fields: Vec::new(),
         field_spans: Vec::new(),
         span_cursor: 0,
         span_fs: None,
         span_done: false,
         c_locale,
-        input,
+        case_mode: case_mode(c_locale),
         track_field_mode: src.contains("PROCINFO"),
         field_mode: if input.csv { 3 } else { 0 },
+        input,
         nf: 0,
         out,
         mem_stdin: None,
@@ -17320,6 +17279,7 @@ fn execute_program(
         exiting: None,
         open_err: false,
         broken: false,
+        warned_sort_alias: false,
     };
     let g = &mut it.globals;
     for (k, v) in [("FS", " "), ("FPAT", ""), ("FIELDWIDTHS", ""), ("OFS", " "), ("ORS", "\n"), ("RS", "\n"), ("RT", ""), ("SUBSEP", "\x1c"), ("CONVFMT", "%.6g"), ("OFMT", "%.6g"), ("FILENAME", ""), ("ERRNO", "")] {
@@ -17358,6 +17318,10 @@ fn execute_program(
     g.insert("ARGIND".into(), Cell::Scalar(Val::Num(0.0)));
     let procinfo: Arr = Rc::new(RefCell::new(OrdMap::default()));
     g.insert("PROCINFO".into(), Cell::Array(procinfo));
+    if let Some(names) = p.symbols {
+        g.slot_of("NF");
+        for name in names { g.slot_of(&name); }
+    }
     it.sp = Specials {
         nr: g.slot_of("NR"),
         fnr: g.slot_of("FNR"),
@@ -17381,7 +17345,7 @@ fn execute_program(
         it.err(&e);
         return 2;
     }
-    if input.csv {
+    if it.input.csv {
         if let Cell::Array(info) = &it.globals.vals[it.sp.procinfo] {
             info.borrow_mut().set_str("CSV", Val::Num(1.0));
         }

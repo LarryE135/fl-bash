@@ -716,15 +716,23 @@ fn looks_posix_path(s: &str) -> bool {
 }
 
 fn convert_path_list_w(s: &str, win: bool, tmp: Option<&str>) -> Option<String> {
-    if !win || !s.contains(':') {
+    // Native drives and mixed mount specifications must stay literal.
+    // Two POSIX roots establish a list even if its last item is relative.
+    if !win || !s.contains(':') || s.contains(';') {
         return None;
     }
     let mut out = String::new();
     let mut count = 0usize;
-    for seg in s.split(':') {
+    let mut parts = s.split(':').peekable();
+    while let Some(seg) = parts.next() {
         let drive_root = matches!(seg.as_bytes(), [b'/', d] if d.is_ascii_alphabetic());
         if !drive_root && !looks_posix_path(seg) {
-            return None;
+            if count < 2 || parts.peek().is_some() || seg.starts_with(['/', '\\']) {
+                return None;
+            }
+            out.push(';');
+            out.push_str(&seg.replace('/', "\\"));
+            return Some(out);
         }
         if count > 0 {
             out.push(';');
@@ -1073,7 +1081,9 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
     for operand in paths {
         let parts = if !list { vec![operand.to_owned()] }
             else if mode == 'u' { operand.split(';').map(str::to_owned).collect() }
-            else { crate::shell::split_path_list(operand) };
+            // -wp/-mp read a POSIX list. "a:" is a component and a
+            // separator here, and an empty component denotes cwd.
+            else { operand.split(':').map(|s| if s.is_empty() { ".".into() } else { s.to_owned() }).collect() };
         for (i, mut p) in parts.into_iter().enumerate() {
             if i != 0 { out.push(if mode == 'u' { ':' } else { ';' }); }
             let trailing = p.ends_with(['/', '\\']);
@@ -1086,6 +1096,26 @@ pub fn cygpath(args: &[String], io: &crate::shell::Io, cwd: &Path) -> i32 {
                 p = disk_name(normalize(&path).as_os_str()).into_owned();
             } else if IS_WIN && crate::shell::has_raw_tunnel(&p) {
                 p = decode_native_path(&p).into_owned();
+            }
+            if IS_WIN && !abs && p.split(['/', '\\']).any(|part| matches!(part, "." | "..")) {
+                let path = Path::new(&p);
+                if path.is_absolute() {
+                    // Native absolute paths need no filesystem lookup, even
+                    // when an intermediate directory does not exist.
+                    p = disk_name(normalize(path).as_os_str()).into_owned();
+                } else if matches!(mode, 'm' | 'w') && !path.has_root() && !drive_relative(&p) {
+                    // Windows output stays relative for paths inside cwd,
+                    // including "../work/dir/../file" from within work.
+                    if p.contains("..") && invalid_prefix(&resolve_native(cwd, &p)) {
+                        io.errf(format_args!("cygpath: error converting \"{}\" - No such file or directory\n", p));
+                        return 1;
+                    }
+                    let full = normalize(&cwd.join(path));
+                    let rel = full.strip_prefix(cwd).unwrap_or(&full);
+                    p = if rel.as_os_str().is_empty() { ".".into() }
+                        else { disk_name(rel.as_os_str()).into_owned() };
+                }
+                if trailing && !p.ends_with(['/', '\\']) { p.push('\\'); }
             }
             let native = posix_to_native_w(&p, true, None);
             #[cfg(windows)]

@@ -66,7 +66,7 @@ enum DiffStyle {
     Normal,
     Unified(usize),
     Context(usize),
-    Ed,
+    Ed { forward: bool },
     Rcs,
     SideBySide,
     Formatted,
@@ -128,7 +128,7 @@ struct Opts {
 
 const LONG_OPTIONS: &[&str] = &[
     "--binary", "--brief", "--color", "--context", "--ed", "--exclude", "--exclude-from",
-    "--expand-tabs", "--from-file", "--help", "--horizon-lines", "--ifdef", "--ignore-all-space",
+    "--expand-tabs", "--forward-ed", "--from-file", "--help", "--horizon-lines", "--ifdef", "--ignore-all-space",
     "--ignore-blank-lines", "--ignore-case", "--ignore-file-name-case", "--ignore-matching-lines",
     "--ignore-space-change", "--ignore-tab-expansion", "--ignore-trailing-space", "--initial-tab",
     "--label", "--left-column", "--line-format", "--minimal", "--new-file", "--no-dereference",
@@ -191,7 +191,7 @@ pub fn run(mut args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 
         max_ctx = Some(m);
         m
     };
-    let mut style_kind: Option<u8> = None; // 0=normal, 1=unified, 2=context, 3=ed, 4=side-by-side, 5=formatted, 6=RCS
+    let mut style_kind: Option<u8> = None; // 0=normal, 1=unified, 2=context, 3=ed, 4=side-by-side, 5=formatted, 6=RCS, 7=forward ed
     let mut set_style = |kind: u8| -> bool {
         if let Some(prev) = style_kind {
             if prev != kind {
@@ -526,12 +526,13 @@ pub fn run(mut args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 
         } else if a == "--left-column" {
             o.left_column = true;
             o.raw_opts.push(a.clone());
-        } else if a == "-e" || a == "--ed" {
-            if !set_style(3) {
+        } else if a == "--ed" || a == "--forward-ed" {
+            let forward = a == "--forward-ed";
+            if !set_style(if forward { 7 } else { 3 }) {
                 io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
                 return 2;
             }
-            o.style = DiffStyle::Ed;
+            o.style = DiffStyle::Ed { forward };
             o.raw_opts.push(a.clone());
         } else if a == "-y" || a == "--side-by-side" {
             if !set_style(4) {
@@ -643,12 +644,13 @@ pub fn run(mut args: Vec<String>, io: &Io, cwd: PathBuf, c_locale: bool) -> i32 
                         let v = set_ctx(3);
                         o.style = DiffStyle::Context(v);
                     }
-                    'e' => {
-                        if !set_style(3) {
+                    'e' | 'f' => {
+                        let forward = c == 'f';
+                        if !set_style(if forward { 7 } else { 3 }) {
                             io.err("diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n");
                             return 2;
                         }
-                        o.style = DiffStyle::Ed;
+                        o.style = DiffStyle::Ed { forward };
                     }
                     'y' => {
                         if !set_style(4) {
@@ -1299,7 +1301,7 @@ fn diff_data(
     let label_b = o.labels.get(1).map_or(b, String::as_str);
     let is_bin = !o.text && (ta[..ta.len().min(BINARY_PROBE)].contains(&0) || tb[..tb.len().min(BINARY_PROBE)].contains(&0));
     let mut status = 0;
-    if !is_bin && !o.brief && matches!(o.style, DiffStyle::Ed) {
+    if !is_bin && !o.brief && matches!(o.style, DiffStyle::Ed { .. }) {
         for (label, data) in [(label_a, ta), (label_b, tb)] {
             if !data.is_empty() && !data.ends_with(b"\n") {
                 let _ = writeln!(err, "diff: {}: No newline at end of file\n", label);
@@ -1384,7 +1386,7 @@ fn diff_data(
         }
         DiffStyle::Formatted => {}
         DiffStyle::Rcs => formatted(&script, &ignored, &la, &lb, o, out),
-        DiffStyle::Ed => ed_diff(&script, &ignored, &lb, out),
+        DiffStyle::Ed { forward } => ed_diff(&script, &ignored, &lb, forward, o, out),
         DiffStyle::SideBySide => {
             status = status.max(side_by_side(&script, &ignored, &la, &lb, o, out, err));
         }
@@ -1498,7 +1500,7 @@ fn diff_dirs(a: &str, b: &str, pa: &Path, pb: &Path, o: &Opts, io: &Io, cwd: &Pa
 
 #[inline(never)]
 fn quote_option(s: &str) -> String {
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+,-./:=@%".contains(&b)) {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+,-./:@%".contains(&b)) {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -1991,7 +1993,7 @@ fn intern_lines(la: &[Line<'_>], lb: &[Line<'_>], o: &Opts) -> (Vec<u32>, Vec<u3
     // insertion/deletion offset) to skip hashing and L3 hash probes on identical lines (returns
     // the exact same interned ID).
     // -b, -w and -Z ignore a missing newline for comparison only.
-    let check_nl = !(o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing || matches!(o.style, DiffStyle::Ed));
+    let check_nl = !(o.ignore_all_ws || o.ignore_ws_amount || o.spaces == Spaces::TrimTrailing || matches!(o.style, DiffStyle::Ed { .. }));
     for (idx, l) in la.iter().enumerate() {
         let no_nl = check_nl && l.no_nl;
         let bytes: &[u8] = if transform {
@@ -2721,7 +2723,7 @@ fn format_lines(out: &mut Vec<u8>, lines: &[Line<'_>], first: usize, fmt: Option
     for (index, line) in lines.iter().enumerate() {
         let emit = |out: &mut Vec<u8>, newline: bool| {
             emit_text(out, line.text, o);
-            if newline && !line.no_nl { out.push(b'\n'); }
+            if newline && (!line.no_nl || (fmt.is_none() && !matches!(o.style, DiffStyle::Rcs))) { out.push(b'\n'); }
         };
         if let Some(fmt) = fmt {
             render_format(out, fmt, |out, key, numeric| match (numeric, key) {
@@ -2787,10 +2789,9 @@ fn formatted(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], 
                     };
                 }
                 match key {
-                    b'<' if !unchanged => old(out),
-                    b'>' if !unchanged => new(out),
-                    b'=' if unchanged => format_lines(out, &a[left..x], left, f.unchanged.as_deref(), o),
-                    b'<' | b'>' | b'=' => {}
+                    b'<' => old(out),
+                    b'>' => new(out),
+                    b'=' => format_lines(out, &a[left..x], left, f.unchanged.as_deref(), o),
                     _ => return None,
                 }
                 Some(0)
@@ -3114,8 +3115,8 @@ fn normal(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>], o: 
 }
 
 #[inline(never)]
-fn ed_diff(script: &[Edit], ignored: &[bool], b: &[Line<'_>], out: &mut Vec<u8>) {
-    // Collect non-ignored hunks with 1-based a-side positions, then emit in reverse order.
+fn ed_diff(script: &[Edit], ignored: &[bool], b: &[Line<'_>], forward: bool, o: &Opts, out: &mut Vec<u8>) {
+    // Both formats address lines in the original file, including ignored hunks.
     let mut hunks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let mut i = 0;
     let mut na = 0usize;
@@ -3147,35 +3148,26 @@ fn ed_diff(script: &[Edit], ignored: &[bool], b: &[Line<'_>], out: &mut Vec<u8>)
             }
         }
     }
-    let wr_range = |out: &mut Vec<u8>, start: usize, cnt: usize| {
-        if cnt <= 1 {
-            let _ = write!(out, "{}", start);
-        } else {
-            let _ = write!(out, "{},{}", start, start + cnt - 1);
+    if !forward { hunks.reverse(); }
+    for (na_before, del_cnt, ins) in hunks {
+        let op = if ins.is_empty() { b'd' } else if del_cnt > 0 { b'c' } else { b'a' };
+        if forward { out.push(op); }
+        let _ = write!(out, "{}", na_before + usize::from(del_cnt > 0));
+        if del_cnt > 1 {
+            let _ = write!(out, "{}{}", if forward { ' ' } else { ',' }, na_before + del_cnt);
         }
-    };
-    for (na_before, del_cnt, ins) in hunks.into_iter().rev() {
-        if ins.is_empty() {
-            wr_range(out, na_before + 1, del_cnt);
-            out.extend_from_slice(b"d\n");
-            continue;
-        }
-        if del_cnt > 0 {
-            wr_range(out, na_before + 1, del_cnt);
-            out.extend_from_slice(b"c\n");
-        } else {
-            let _ = write!(out, "{}a\n", na_before);
-        }
+        if !forward { out.push(op); }
+        out.push(b'\n');
         let mut idx = 0usize;
         while idx < ins.len() {
             let line = b[ins[idx]].text;
-            if line == b"." {
+            if !forward && line == b"." {
                 out.extend_from_slice(b"..\n.\ns/.//\n");
                 if idx + 1 < ins.len() {
                     out.extend_from_slice(b"a\n");
                 }
             } else {
-                out.extend_from_slice(line);
+                emit_text(out, line, o);
                 out.push(b'\n');
                 if idx + 1 == ins.len() {
                     out.extend_from_slice(b".\n");
@@ -3211,9 +3203,9 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
             out.resize(out.len() + to % tab, b' ');
         } else { out.resize(out.len() + to - from, b' '); }
     };
-    let write_col = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
+    let write_segment = |out: &mut Vec<u8>, text: &[u8], limit: usize| -> usize {
         let tabbed = memchr::memchr(b'\t', text).is_some();
-        if !tabbed && text.is_ascii() {
+        if !tabbed && text.is_ascii() && memchr::memchr(8, text).is_none() {
             let take = text.len().min(limit);
             emit_text(out, &text[..take], o);
             return take;
@@ -3226,6 +3218,7 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         for chunk in text.utf8_chunks() {
             for ch in chunk.valid().chars() {
                 let next = match ch as u32 {
+                    8 => col.saturating_sub(1),
                     9 => (col / tab + 1) * tab,
                     // Match the column widths used by wc -L for combining and wide characters.
                     0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
@@ -3250,6 +3243,17 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         emit_text(out, &text[..take], o);
         col
     };
+    let write_col = |out: &mut Vec<u8>, mut text: &[u8], origin: usize| {
+        // A carriage return goes back to the physical margin. Restore
+        // this column's origin even if the preceding segment was clipped.
+        while let Some(end) = memchr::memchr(b'\r', text) {
+            write_segment(out, &text[..end], half);
+            out.push(b'\r');
+            tab_from_to(out, 0, origin);
+            text = &text[end + 1..];
+        }
+        write_segment(out, text, half)
+    };
     // Ignored edits belong to the surrounding common block. Pair lines
     // positionally up to the next real change, then mark any surplus.
     let common = |i: usize| ignored[i] || matches!(script[i], Edit::Eq(..));
@@ -3269,7 +3273,7 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
         let paired = (x - left).min(y - right);
         for k in 0..paired {
             let (l, r) = (&a[left + k], &b[right + k]);
-            let col = write_col(out, l.text, half);
+            let col = write_col(out, l.text, 0);
             if unchanged && left_column {
                 tab_from_to(out, col, gutter);
                 out.push(b'(');
@@ -3289,12 +3293,12 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
             };
             if !r.text.is_empty() {
                 tab_from_to(out, from, col2);
-                write_col(out, r.text, half);
+                write_col(out, r.text, col2);
             }
             if !l.no_nl || !r.no_nl { out.push(b'\n'); }
         }
         for l in &a[left + paired..x] {
-            let col = write_col(out, l.text, half);
+            let col = write_col(out, l.text, 0);
             tab_from_to(out, col, gutter);
             out.push(if unchanged { b'(' } else { b'<' });
             if !l.no_nl { out.push(b'\n'); }
@@ -3304,7 +3308,7 @@ fn side_by_side(script: &[Edit], ignored: &[bool], a: &[Line<'_>], b: &[Line<'_>
             tab_from_to(out, 0, gutter);
             out.push(if unchanged { b')' } else { b'>' });
             if !r.text.is_empty() { tab_from_to(out, gutter + 1, col2); }
-            write_col(out, r.text, half);
+            write_col(out, r.text, col2);
             if !r.no_nl { out.push(b'\n'); }
         }
     }

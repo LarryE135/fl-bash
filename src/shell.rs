@@ -631,6 +631,10 @@ fn finish_pipe(mut input: &File, writer: &std::thread::JoinHandle<i32>) {
         match builtins::pipe_avail(input) {
             None => break,
             Some(n) if n + accepted > LIMIT => break,
+            // A Windows pipe already holds the full allowance. Do not
+            // create additional space by draining a stopped consumer.
+            Some(n) if cfg!(windows) && n >= LIMIT => break,
+            Some(_) if cfg!(windows) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Some(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Some(n) => {
                 // Some Linux pipes hold considerably less than 64 KiB.
@@ -948,6 +952,8 @@ pub struct FuncEntry {
     pub body: Arc<Command>,
     pub src: Arc<str>,
     pub def_source: Arc<str>,
+    def_line: usize,
+    command_lines: Option<Arc<[crate::parser::CommandLine]>>,
     substitutions: Option<Arc<[crate::parser::SubstSource]>>,
     pub traced: bool,
     pub exported: bool,
@@ -993,6 +999,7 @@ pub struct RareShell {
     #[cfg(windows)]
     pub temp_changed: u8,
     pub bash_command: String,
+    command_lines: Option<Arc<[crate::parser::CommandLine]>>,
     pub trace_sub_depth: usize,
     #[cfg(unix)]
     pub limits: HashMap<libc::c_int, libc::rlimit>,
@@ -1004,6 +1011,9 @@ pub struct RareShell {
     pub pipe_outsubs: Vec<u32>,
     pub dir_stack: Vec<PathBuf>,
     pub subshell_traps: HashMap<String, String>,
+    pub unset_argv0: bool,
+    // Bash appends to the last value materialized by a read of the dynamic variable.
+    argv0_cache: Option<std::cell::RefCell<String>>,
     pub unset_random: bool,
     pub unset_seconds: bool,
     pub seconds_base: Option<(std::time::Instant, i64)>,
@@ -1040,6 +1050,9 @@ pub struct Shell {
     /// $BASHPID: the process id for the main shell, a shell-side id for thread subshells.
     pub bashpid: u32,
     pub in_trap: bool,
+    in_err_trap: bool,
+    // A non-inherited ERR handler still observes the failing command on return.
+    caller_watches_err: bool,
     /// counts $(...) runs: an assignment-only command takes the status of its last one
     pub cmdsubs: u64,
     /// set once any nameref exists, so plain scripts skip the resolution step
@@ -1181,6 +1194,8 @@ impl Shell {
             jobs: crate::jobs::Table::default(),
             bashpid: std::process::id(),
             in_trap: false,
+            in_err_trap: false,
+            caller_watches_err: false,
             cmdsubs: 0,
             has_nref: false,
             last_arg: String::new(),
@@ -1232,6 +1247,8 @@ impl Shell {
                                         body: body.clone(),
                                         src: src.clone(),
                                         def_source: Arc::from("environment"),
+                                        def_line: 1,
+                                        command_lines: None,
                                         substitutions: None,
                                         traced: false,
                                         exported: true,
@@ -1333,9 +1350,27 @@ impl Shell {
 
     // ------------------------------------------------------------ variables
 
+    // The CLI selects $0 after Shell::new. Bind it once, before the startup
+    // file or first script runs, so declarations, arrays and aliases see a Var.
+    fn init_argv0(&mut self) {
+        let rare = self.rare.get_or_insert_with(Default::default);
+        if rare.argv0_cache.is_none() {
+            rare.argv0_cache = Some(Default::default());
+            let mut var = Var::new(self.arg0.clone());
+            var.exported = self.globals.get("BASH_ARGV0").is_some_and(|v| v.exported);
+            self.globals.insert("BASH_ARGV0".into(), var);
+        }
+    }
+
     pub fn lookup(&self, name: &str) -> Option<&Var> {
-        let (name, limit) = self.ref_target(name)?;
-        self.lookup_below(name, limit)
+        let (name, limit) = self.ref_target(name, false)?;
+        let var = self.lookup_below(name, limit)?;
+        if name == "BASH_ARGV0" && self.globals.get(name).is_some_and(|g| std::ptr::eq(g, var)) {
+            if let Some(cache) = self.rare.as_ref().and_then(|r| r.argv0_cache.as_ref()) {
+                cache.borrow_mut().clone_from(&self.arg0);
+            }
+        }
+        Some(var)
     }
 
     pub fn lookup_raw(&self, name: &str) -> Option<&Var> {
@@ -1346,11 +1381,33 @@ impl Shell {
         self.locals[..limit].iter().rev().flatten().find_map(|f| f.get(name)).or_else(|| self.globals.get(name))
     }
 
-    // Resolve a local reference from its declaring frame, skipping callee shadows.
-    fn ref_target<'a>(&'a self, mut name: &'a str) -> Option<(&'a str, usize)> {
-        let mut limit = self.locals.len();
-        if !self.has_nref { return Some((name, limit)); }
+    // Reads, unset and writes starting at a global alias use dynamic scope.
+    // Only a write starting at a local alias follows the declaring frames.
+    fn ref_target<'a>(&'a self, name: &'a str, for_write: bool) -> Option<(&'a str, usize)> {
+        self.ref_target_from(name, self.locals.len(), for_write)
+    }
+
+    // A local declaration follows aliases in the current function only.
+    // If the next hop is an outer nameref, attributes stay on the declarator.
+    pub fn local_ref_crosses_frame<'a>(&'a self, mut name: &'a str) -> bool {
+        let Some(Some(frame)) = self.locals.last() else { return false };
         for _ in 0..16 {
+            let Some(Var { nref: true, unset: false, val: Value::Str(target), .. }) = frame.get(name) else {
+                return false;
+            };
+            if !frame.contains_key(target) { return self.is_nameref(target); }
+            name = target;
+        }
+        false
+    }
+
+    pub fn global_ref_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.ref_target_from(name, 0, false).map(|(target, _)| target)
+    }
+
+    fn ref_target_from<'a>(&'a self, mut name: &'a str, mut limit: usize, mut for_write: bool) -> Option<(&'a str, usize)> {
+        if !self.has_nref { return Some((name, limit)); }
+        for hop in 0..16 {
             let local = self.locals[..limit].iter().enumerate().rev()
                 .find_map(|(i, f)| Some((i, f.as_ref()?.get(name)?)));
             let v = local.map(|(_, v)| v).or_else(|| self.globals.get(name));
@@ -1362,14 +1419,20 @@ impl Shell {
                 // A circular local nameref can fall back to global scope, never to a caller's local.
                 local?;
                 limit = 0;
-            } else if let Some((frame, _)) = local { limit = frame + 1; }
+            } else if for_write {
+                if hop == 0 && local.is_none() {
+                    for_write = false;
+                } else {
+                    limit = local.map_or(0, |(frame, _)| frame + 1);
+                }
+            }
             name = t;
         }
         None // circular or excessively deep reference chain
     }
 
     pub fn ref_name_checked<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        self.ref_target(name).map(|(target, _)| target)
+        self.ref_target(name, false).map(|(target, _)| target)
     }
 
     pub fn is_circular_ref(&self, name: &str) -> bool {
@@ -1387,9 +1450,14 @@ impl Shell {
         if target == name { std::borrow::Cow::Borrowed(name) } else { std::borrow::Cow::Owned(target.to_owned()) }
     }
 
+    fn lookup_for_write(&self, name: &str) -> Option<&Var> {
+        let (name, limit) = self.ref_target(name, true)?;
+        self.lookup_below(name, limit)
+    }
+
     fn lookup_mut(&mut self, name: &str) -> Option<&mut Var> {
         if !self.has_nref { return self.lookup_mut_raw(name); }
-        let (target, limit) = self.ref_target(name)?;
+        let (target, limit) = self.ref_target(name, true)?;
         let target = target.to_owned();
         self.locals[..limit].iter_mut().rev().flatten().find_map(|f| f.get_mut(&target)).or_else(|| self.globals.get_mut(&target))
     }
@@ -1439,6 +1507,7 @@ impl Shell {
 
     fn dynamic_unset(&self, name: &str) -> bool {
         self.rare.as_ref().is_some_and(|r| match name {
+            "BASH_ARGV0" => r.unset_argv0,
             "RANDOM" => r.unset_random,
             "SECONDS" => r.unset_seconds,
             _ => false,
@@ -1531,7 +1600,11 @@ impl Shell {
         if self.has_nref {
             let target = self.resolve_ref(name);
             if let std::borrow::Cow::Owned(t) = target {
-                if !t.contains('[') { return Ok(self.lookup(name).and_then(Var::scalar)); }
+                if t == "SECONDS" { return Ok(self.get_str(&t)); }
+                // A local declaration can create a scalar named literally a[i].
+                if !t.contains('[') || self.lookup_raw(&t).is_some() {
+                    return Ok(self.lookup(name).and_then(Var::scalar));
+                }
                 let (n, k, i) = self.ref_element(&t)?;
                 return Ok(self.get_elem(&n, &k, i));
             }
@@ -1562,6 +1635,10 @@ impl Shell {
     // and arithmetic still see the ordinary dynamically scoped environment.
     pub fn binding(&self, name: &str, global: bool) -> Option<&Var> {
         if global { self.globals.get(name) } else { self.lookup(name) }
+    }
+
+    fn binding_for_write(&self, name: &str, global: bool) -> Option<&Var> {
+        if global { self.globals.get(name) } else { self.lookup_for_write(name) }
     }
 
     pub fn binding_mut(&mut self, name: &str, global: bool) -> Option<&mut Var> {
@@ -1645,6 +1722,35 @@ impl Shell {
         if !global && self.is_circular_ref(name) {
             return Err(format!("warning: {}: circular name reference", name));
         }
+        if self.has_nref && !global && name != "SECONDS" && self.ref_name(name) == "SECONDS"
+            && !self.dynamic_unset("SECONDS")
+        {
+            let old = if append { self.get_str("SECONDS") } else { None };
+            let base = self.eval_int_val(&val, append, old.as_deref())?;
+            return self.set_scalar_mode("SECONDS", base, false, false);
+        }
+        // Only the original global scalar has Bash's $0 assignment hook.
+        // A local, temporary, array or post-unset binding is an ordinary variable.
+        if (name == "BASH_ARGV0" || self.has_nref && !global && self.ref_name(name) == "BASH_ARGV0")
+            && !self.dynamic_unset("BASH_ARGV0")
+        {
+            if let Some(var) = self.globals.get("BASH_ARGV0") {
+                if !var.nref && matches!(var.val, Value::Str(_))
+                    && self.binding_for_write(name, global).is_some_and(|v| std::ptr::eq(v, var))
+                {
+                    if var.readonly { return Err(err_readonly("BASH_ARGV0")); }
+                    self.arg0 = if append {
+                        self.rare.as_ref().and_then(|r| r.argv0_cache.as_ref())
+                            .map(|c| c.borrow().clone()).unwrap_or_default() + &val
+                    } else { val };
+                    let var = self.globals.get_mut("BASH_ARGV0").unwrap();
+                    var.val = Value::Str(self.arg0.clone());
+                    var.unset = false;
+                    var.mark_scalar_write("BASH_ARGV0", self.opts.allexport);
+                    return Ok(());
+                }
+            }
+        }
         if name.len() >= 4 && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S') {
             if let Some(r) = self.handle_special_write(name, &val, append) {
                 return r;
@@ -1695,13 +1801,13 @@ impl Shell {
             }
             let target = self.resolve_ref(name);
             if let std::borrow::Cow::Owned(t) = target {
-                if t.contains('[') {
+                if t.contains('[') && self.lookup_raw(&t).is_none() {
                     let (n, k, i) = self.ref_element(&t)?;
                     return self.set_elem_mode(&n, &k, i, val, append);
                 }
             }
         }
-        let (is_ro, is_int, case) = match self.binding(name, global) {
+        let (is_ro, is_int, case) = match self.binding_for_write(name, global) {
             Some(v) => (v.readonly, v.integer, v.case),
             None => (false, false, 0),
         };
@@ -1709,11 +1815,13 @@ impl Shell {
             return Err(err_readonly(name));
         }
         let val = if is_int {
-            let old = if append { self.binding(name, global).and_then(Var::scalar) } else { None };
+            let old = if append { self.binding_for_write(name, global).and_then(Var::scalar) } else { None };
             self.eval_int_val(&val, append, old.as_deref())?
         } else if append {
             let old = if global {
                 self.binding(name, true).and_then(Var::scalar)
+            } else if self.has_nref && self.is_nameref(name) {
+                self.binding_for_write(name, false).and_then(Var::scalar)
             } else {
                 self.scalar_value(name)?
             };
@@ -1748,7 +1856,7 @@ impl Shell {
     pub fn set_var_str(&mut self, name: &str, val: &str) -> Result<(), String> {
         let is_special = name.len() >= 4
             && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S')
-            && matches!(name, "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
+            && matches!(name, "BASH_ARGV0" | "PATH" | "PIPESTATUS" | "RANDOM" | "OPTIND" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
         if !is_special && !self.has_nref && !is_temp_var(name) {
             let allexport = self.opts.allexport;
             if let Some(v) = self.lookup_mut(name) {
@@ -1773,7 +1881,7 @@ impl Shell {
     pub fn set_var_int_scoped(&mut self, name: &str, v: i64, global: bool) -> Result<(), String> {
         let is_special = name.len() >= 3
             && matches!(name.as_bytes()[0], b'B' | b'F' | b'G' | b'I' | b'O' | b'P' | b'R' | b'S')
-            && matches!(name, "PIPESTATUS" | "RANDOM" | "OPTIND" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
+            && matches!(name, "PIPESTATUS" | "RANDOM" | "OPTIND" | "BASH_ARGV0" | "IFS" | "SECONDS" | "SHELLOPTS" | "BASHOPTS" | "GLOBIGNORE" | "FUNCNEST");
         if !is_special && !self.has_nref && !is_temp_var(name) {
             let allexport = self.opts.allexport;
             if let Some(var) = self.binding_mut(name, global) {
@@ -1931,8 +2039,8 @@ impl Shell {
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<(), String> {
-        let Some((target, limit)) = self.ref_target(name) else {
-            return Err(format!("warning: {}: circular name reference", name));
+        let Some((target, limit)) = self.ref_target(name, false) else {
+            return self.unset_raw(name);
         };
         self.unset_below(&target.to_owned(), limit)
     }
@@ -1973,6 +2081,7 @@ impl Shell {
             }
         }
         match name {
+            "BASH_ARGV0" => self.rare.get_or_insert_with(Default::default).unset_argv0 = true,
             "RANDOM" => self.rare.get_or_insert_with(Default::default).unset_random = true,
             "SECONDS" => self.rare.get_or_insert_with(Default::default).unset_seconds = true,
             _ => {}
@@ -2325,6 +2434,12 @@ impl Shell {
         }
     }
 
+    fn command_line(&self, cmd: &Command) -> usize {
+        self.rare.as_ref().and_then(|r| r.command_lines.as_deref())
+            .and_then(|lines| lines.iter().find(|(c, _)| std::ptr::eq(c.as_ptr(), cmd)))
+            .map_or(self.line, |(_, line)| *line)
+    }
+
     fn run_parsed_line(
         &mut self,
         parser: &mut crate::parser::Parser,
@@ -2333,12 +2448,22 @@ impl Shell {
         file_top: bool,
         st: &mut i32,
     ) -> R<()> {
-        if parser.substitutions.is_empty() { return self.run_top_line(items, io, file_top, st); }
-        let sources = &mut self.rare.get_or_insert_with(Default::default).substitutions;
-        let mark = sources.len();
-        sources.push(std::mem::take(&mut parser.substitutions).into());
+        if parser.substitutions.is_empty() && parser.command_lines.is_empty() {
+            return self.run_top_line(items, io, file_top, st);
+        }
+        let rare = self.rare.get_or_insert_with(Default::default);
+        let saved_lines = rare.command_lines.take();
+        if !parser.command_lines.is_empty() {
+            rare.command_lines = Some(std::mem::take(&mut parser.command_lines).into());
+        }
+        let mark = rare.substitutions.len();
+        if !parser.substitutions.is_empty() {
+            rare.substitutions.push(std::mem::take(&mut parser.substitutions).into());
+        }
         let result = self.run_top_line(items, io, file_top, st);
-        self.rare.as_mut().unwrap().substitutions.truncate(mark);
+        let rare = self.rare.as_mut().unwrap();
+        rare.command_lines = saved_lines;
+        rare.substitutions.truncate(mark);
         result
     }
 
@@ -2404,6 +2529,20 @@ impl Shell {
         }
     }
 
+    /// eval and source resume at their invocation for RETURN and outer ERR.
+    pub(crate) fn run_nested_source(&mut self, src: &str, io: &mut Io, file: bool, prefix: &str) -> R<i32> {
+        let line = self.line;
+        let command = self.rare.as_mut().map(|r| std::mem::take(&mut r.bash_command));
+        let result = self.run_source_incremental(src, io, file, !file && self.opts.posix, Some(prefix));
+        if !matches!(result, Err(Flow::Exit(_))) {
+            self.line = line;
+            if let Some(r) = self.rare.as_mut() {
+                r.bash_command = command.unwrap_or_default();
+            }
+        }
+        result
+    }
+
     /// Incrementally parse and execute one logical line at a time (Bash's parse-then-execute
     /// top-level loop), supporting `grammar/parse-incremental`, `alias`, and mid-script `set -n`.
     pub fn run_source_incremental(
@@ -2414,9 +2553,30 @@ impl Shell {
         exit_on_syntax: bool,
         err_prefix: Option<&str>,
     ) -> R<i32> {
+        self.init_argv0();
         self.observe_pipestatus |= src.contains("PIPESTATUS") || src.contains("eval") || src.contains("${!");
+        let command_mode = err_prefix.is_none() && self.rare.as_deref().is_some_and(|r| r.exec_string.is_some());
+        let eval_status = if self.opts.errexit && self.cond_depth == 0 {
+            2
+        } else if self.paren_sub {
+            1
+        } else {
+            fatal_expansion_status()
+        };
+        let syntax_error = |parser: &crate::parser::Parser, incomplete: bool| {
+            let bad_sub = parser.in_cmdsub && !incomplete;
+            if bad_sub && err_prefix == Some("eval") {
+                // A malformed substitution is fatal even when ordinary eval
+                // syntax errors are recoverable. An unfinished $( is distinct.
+                return Err(Flow::Exit(eval_status));
+            }
+            let code = if command_mode && bad_sub { 127 } else { 2 };
+            if exit_on_syntax { Err(Flow::Exit(code)) } else { Ok(code) }
+        };
         if self.opts.noexec {
-            return match crate::parser::parse_script_opts(src, Some(self.opts.extglob())) {
+            let mut parser = crate::parser::Parser::new(src);
+            parser.extglob = Some(self.opts.extglob());
+            return match crate::parser::parse_complete(&mut parser) {
                 Ok((_, warnings)) => {
                     self.emit_parse_warnings(warnings, io);
                     Ok(0)
@@ -2430,7 +2590,7 @@ impl Shell {
                         self.errmsg(io, &e.msg);
                         self.line = saved;
                     }
-                    if exit_on_syntax { Err(Flow::Exit(2)) } else { Ok(2) }
+                    syntax_error(&parser, e.incomplete)
                 }
             };
         }
@@ -2492,7 +2652,7 @@ impl Shell {
                             self.errmsg(io, &e.msg);
                             self.line = saved;
                         }
-                        return if exit_on_syntax { Err(Flow::Exit(2)) } else { Ok(2) };
+                        return syntax_error(&parser, e.incomplete);
                     }
                 }
             }
@@ -2510,6 +2670,7 @@ impl Shell {
     /// Read and execute commands line-by-line from stdin (`-s` / bare `flash-sh`), leaving
     /// unread stdin lines available to commands like `read` executed by the script.
     pub fn run_stdin_stream(&mut self, io: &mut Io) -> R<i32> {
+        self.init_argv0();
         self.observe_pipestatus = true; // Later lines can inspect earlier stages.
         let prev_file_top = self.in_file_top;
         self.in_file_top = true;
@@ -2809,6 +2970,7 @@ impl Shell {
 
     #[inline(always)]
     fn run_pipeline_body(&mut self, negate: bool, cmds: &[Arc<Command>], io: &mut Io) -> R<i32> {
+        proc::check_shutdown();
         if cmds.is_empty() {
             self.set_pipestatus(&[0]);
             let st = if negate { 1 } else { 0 };
@@ -2816,6 +2978,7 @@ impl Shell {
             return Ok(st);
         }
         let had_err_trap = self.traps.contains_key("ERR");
+        let mut defer_status = false;
         let (st, handled) = if let [cmd] = cmds {
             let result = if negate {
                 self.in_cond(|s| s.run_stage(cmd, io))?
@@ -2824,8 +2987,12 @@ impl Shell {
             };
             // Control structures expose the last pipeline they actually ran.
             // In particular, an empty loop has status zero but ran no pipeline.
-            if !result.1 || result.0 != 0 {
-                self.set_pipestatus(&[result.0]);
+            if !result.1 {
+                // A failing arithmetic or conditional command publishes its
+                // status only after ERR (and only if execution continues).
+                defer_status = result.0 != 0 && !negate && self.cond_depth == 0
+                    && matches!(&**cmd, Command::Compound(Compound::Cond(..) | Compound::Arith(..), _));
+                if !defer_status { self.set_pipestatus(&[result.0]); }
             }
             result
         } else {
@@ -2854,6 +3021,7 @@ impl Shell {
             }
             if self.opts.errexit { return Err(Flow::Exit(st)); }
         }
+        if defer_status { self.set_pipestatus(&[st]); }
         Ok(st)
     }
 
@@ -2918,20 +3086,21 @@ impl Shell {
     /// True if a `Word` can be expanded without mutating shell state, running commands, or
     /// triggering `nounset` errors. Used to skip `subshell_clone()` for pure applet pipeline stages.
     fn is_pure_pipeline_word(&self, w: &Word) -> bool {
-        fn pure_part(p: &WordPart, nounset: bool) -> bool {
+        fn pure_part(p: &WordPart, sh: &Shell) -> bool {
             match p {
                 WordPart::Lit(_) | WordPart::SQ(_) | WordPart::ExtQuote(..) | WordPart::Tilde(_) => true,
-                WordPart::DQ(parts) => parts.iter().all(|x| pure_part(x, nounset)),
+                WordPart::DQ(parts) => parts.iter().all(|x| pure_part(x, sh)),
                 WordPart::Param(pe) => {
-                    !nounset
-                        && !matches!(pe.name.as_str(), "RANDOM" | "BASH_SUBSHELL" | "BASHPID")
+                    // Reading BASH_ARGV0, even via a nameref, updates its += cache.
+                    !sh.opts.nounset
+                        && !matches!(sh.ref_name(&pe.name), "RANDOM" | "BASH_SUBSHELL" | "BASHPID" | "BASH_ARGV0")
                         && matches!(pe.op, ParamOp::Plain | ParamOp::Length)
                         && matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star)
                 }
                 WordPart::CmdSub(_) | WordPart::ProcSub(_, _) | WordPart::Arith(_) => false,
             }
         }
-        w.parts.iter().all(|p| pure_part(p, self.opts.nounset))
+        w.parts.iter().all(|p| pure_part(p, self))
     }
 
     // These applets currently read their settings via std::env. A changed
@@ -3231,8 +3400,13 @@ impl Shell {
         // the stages run at the same time (see builtins::Window: deferred `read` hand-back)
         builtins::hand_off_pipeline(io);
         let debug = !self.in_trap && self.traps.contains_key("DEBUG");
-        if !self.in_trap && (self.traps.contains_key("ERR") || self.traps.contains_key("EXIT")) {
+        if !self.in_trap && (self.caller_watches_err || !self.traps.is_empty()) {
             if let Some(last) = cmds.last() {
+                self.line = match &**last {
+                    Command::Simple(sc) => sc.line,
+                    Command::Compound(Compound::Cond(_, line) | Compound::Arith(_, line), _) => *line,
+                    _ => self.command_line(last),
+                };
                 self.rare.get_or_insert_with(Default::default).bash_command = crate::jobs::command_src(last);
             }
         }
@@ -3295,7 +3469,10 @@ impl Shell {
             let mut io2 = io.clone();
             io2.fds[0] = next_in.take();
             if i < n - 1 {
-                match make_pipe() {
+                // Windows pipeline edges have the same short-write allowance
+                // as finish_pipe. Larger buffers let upstream writers finish
+                // after a downstream consumer has already stopped reading.
+                match make_pipe_sized(64 * 1024) {
                     Ok((r, w)) => {
                         io2.fds[1] = Some(Arc::new(w));
                         let r = Arc::new(r);
@@ -3471,6 +3648,7 @@ impl Shell {
     }
 
     fn run_stage_inner(&mut self, cmd: &Command, io: &mut Io, debug_done: bool) -> R<(i32, bool)> {
+        proc::check_shutdown();
         #[cfg(windows)]
         let _tmp = path::shell_temp(self, &[]);
         if let Some(sig) = crate::jobs::cancelled() {
@@ -3513,6 +3691,8 @@ impl Shell {
                     self.errf(io, format_args!("{}: readonly function", name));
                     return Ok((1, false));
                 }
+                // A successful definition runs no pipeline of its own.
+                handled = true;
                 let def_source = Arc::from(self.current_source());
                 let exported = self.funcs.get(name).is_some_and(|e| e.exported);
                 self.funcs.insert(
@@ -3522,6 +3702,10 @@ impl Shell {
                         body: body.clone(),
                         src: src.clone(),
                         def_source,
+                        def_line: self.command_line(body),
+                        // Retain nested definitions and subshell locations.
+                        command_lines: self.rare.as_ref().and_then(|r| r.command_lines.as_ref())
+                            .filter(|lines| lines.len() > 1).cloned(),
                         // The defining line can finish long before the function runs.
                         substitutions: self.rare.as_ref().and_then(|r| r.substitutions.last()).cloned(),
                         traced: false,
@@ -3532,6 +3716,10 @@ impl Shell {
                 Ok(0)
             }
             Command::Compound(Compound::Subshell(p), redirs) => {
+                self.line = self.command_line(cmd);
+                if !self.in_trap && (self.caller_watches_err || !self.traps.is_empty()) {
+                    self.rare.get_or_insert_with(Default::default).bash_command = crate::jobs::command_src(cmd);
+                }
                 let mut sub = self.subshell_clone();
                 sub.paren_sub = true;
                 if Self::redirs_redirect_stdin(redirs) {
@@ -3593,6 +3781,12 @@ impl Shell {
                 r
             }
         };
+        // Loop control returns a Flow instead of a normal stage status.
+        if matches!(r, Err(Flow::Break(_) | Flow::Continue(_))) {
+            self.set_pipestatus(&[0]);
+        } else if matches!(r, Err(Flow::BreakErr(_))) {
+            self.set_pipestatus(&[1]);
+        }
         if r.is_ok() && (self.subshell > 0 || crate::proc::has_pending_signal()) {
             self.check_pending_signals(io)?;
         }
@@ -3721,7 +3915,7 @@ impl Shell {
             Compound::Case(word, arms) => self.run_case(word, arms, io),
             Compound::Cond(e, line) => {
                 self.line = *line;
-                if !self.traps.is_empty() {
+                if self.caller_watches_err || !self.traps.is_empty() {
                     match self.maybe_debug_cmd(|| crate::jobs::cond_src(e), io)? {
                         Some(Ok(true)) => return Ok(0),
                         Some(Err(e)) => return Err(e),
@@ -3740,7 +3934,7 @@ impl Shell {
             }
             Compound::Arith(w, line) => Ok({
                 self.line = *line;
-                if !self.traps.is_empty() {
+                if self.caller_watches_err || !self.traps.is_empty() {
                     match self.maybe_debug_cmd(|| crate::jobs::arith_src(w), io)? {
                         Some(Ok(true)) => return Ok(0),
                         Some(Err(e)) => return Err(e),
@@ -5693,7 +5887,7 @@ impl Shell {
             || !(vb[0].is_ascii_alphabetic() || vb[0] == b'_')
             || !vb[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
             || may_be_special_read(var)
-            || matches!(var, "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS")
+            || matches!(var, "OPTIND" | "BASH_ARGV0" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS")
         {
             return None;
         }
@@ -6354,10 +6548,12 @@ impl Shell {
     #[cold]
     #[inline(never)]
     fn maybe_debug_cmd(&mut self, cmd_src: impl FnOnce() -> String, io: &mut Io) -> R<Option<Result<bool, Flow>>> {
-        if !self.in_trap && !self.exit_trap_done && (self.traps.contains_key("DEBUG")
-            || self.traps.contains_key("EXIT") || self.traps.contains_key("ERR"))
+        if (!self.in_trap || self.in_err_trap) && !self.exit_trap_done
+            && (self.caller_watches_err || !self.traps.is_empty())
         {
-            self.rare.get_or_insert_with(Default::default).bash_command = cmd_src();
+            if !self.in_trap {
+                self.rare.get_or_insert_with(Default::default).bash_command = cmd_src();
+            }
             if !self.traps.contains_key("DEBUG") { return Ok(None); }
             match self.run_trap("DEBUG", io) {
                 Ok(rc) => {
@@ -6385,7 +6581,7 @@ impl Shell {
 
     fn run_simple(&mut self, sc: &SimpleCmd, io: &mut Io, debug_done: bool) -> R<i32> {
         self.line = sc.line;
-        let defer_flow = if !debug_done && !self.traps.is_empty() {
+        let defer_flow = if !debug_done && (self.caller_watches_err || !self.traps.is_empty()) {
             match self.maybe_debug_simple(sc, io)? {
                 Some(Ok(true)) => return Ok(0),
                 Some(Err(f)) => Some(f),
@@ -6653,7 +6849,7 @@ impl Shell {
             if builtins::printf_v_fast(self, vname, fmt_s, &slices[..nargs]) {
                 self.last_arg.clear();
                 self.last_arg.push_str(if nargs > 0 { slices[nargs - 1] } else { fmt_s });
-                self.after_builtin(io)?;
+                self.after_builtin(io, 0)?;
                 return Ok(Some(0));
             }
         }
@@ -6902,7 +7098,7 @@ impl Shell {
                     self.last_arg.clear();
                     self.last_arg.push_str(if n > 0 { args_buf[n - 1] } else { "read" });
                     let r = builtins::read_fast(self, &args_buf[..n], ifs_ovr, io);
-                    self.after_builtin(io)?;
+                    self.after_builtin(io, r.as_ref().copied().unwrap_or(self.status))?;
                     return r;
                 }
             }
@@ -7153,7 +7349,7 @@ impl Shell {
             };
             let bytes = decode_raw_bytes(&text);
             let res = self.with_temps(temps, |s| builtins::read_from_slice(s, &argv[1..], &bytes, io));
-            self.after_builtin(io)?;
+            self.after_builtin(io, res.as_ref().copied().unwrap_or(self.status))?;
             return res;
         }
         let exec_idx = self.exec_invocation_index(&argv, unix_bin_bi.as_deref());
@@ -7226,7 +7422,7 @@ impl Shell {
                 self.with_temps(temps, |s| builtins::run(s, &argv, io))
             };
             self.restore_temp_redirs(redir_mark, io);
-            self.after_builtin(io)?;
+            self.after_builtin(io, r.as_ref().copied().unwrap_or(self.status))?;
             // A failed shift count or unknown trap signal is an ordinary
             // status. eval and dot also pass through statuses of nested commands.
             if is_posix_special && self.cond_depth == 0 {
@@ -7539,7 +7735,7 @@ impl Shell {
 
     #[cold]
     #[inline(never)]
-    fn finish_func_traps(&mut self, entry_functrace: bool, r: &mut R<i32>, io: &mut Io) {
+    fn finish_func_traps(&mut self, r: &mut R<i32>, io: &mut Io) {
         if !self.in_trap
             && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_)))
             && self.traps.contains_key("RETURN")
@@ -7548,11 +7744,13 @@ impl Shell {
             // before `return`, NOT the numeric argument passed to `return N`.
             if let Ok(s) = &*r {
                 self.status = *s;
+                // An implicit return is attributed to the function body.
+                // Explicit return keeps the line of the return command.
+                if let Some(CallFrame::Func { entry, .. }) = self.call_frames.last() {
+                    self.line = entry.def_line;
+                }
             }
             if let Err(e) = self.run_trap("RETURN", io) { *r = Err(e); }
-        }
-        if !entry_functrace && !self.opts.functrace {
-            self.traps.remove("RETURN");
         }
     }
 
@@ -7574,6 +7772,8 @@ impl Shell {
         } else {
             None
         };
+        let watched = self.caller_watches_err;
+        self.caller_watches_err |= saved_err.is_some();
         let mut r = if entry_functrace && !self.in_trap && self.traps.contains_key("DEBUG") {
             match self.run_trap("DEBUG", io) {
                 Ok(rc) if self.opts.extdebug() && rc != 0 => Ok(0),
@@ -7584,8 +7784,9 @@ impl Shell {
             self.run_command(body, io)
         };
         if !self.traps.is_empty() {
-            self.finish_func_traps(entry_functrace, &mut r, io);
+            self.finish_func_traps(&mut r, io);
         }
+        self.caller_watches_err = watched;
         if let Some((old_dbg, gen)) = saved_debug {
             if self.trap_debug_gen == gen {
                 self.traps.insert("DEBUG".into(), old_dbg);
@@ -7598,7 +7799,7 @@ impl Shell {
         }
         if let Some(old_ret) = saved_return {
             if !self.opts.functrace {
-                self.traps.insert("RETURN".into(), old_ret);
+                self.traps.entry("RETURN".into()).or_insert(old_ret);
             }
         }
         r
@@ -7639,20 +7840,24 @@ impl Shell {
         }
         let saved = std::mem::replace(&mut self.pos, pos);
         let saved_trap_line = self.trap_line.take();
+        let caller_line = self.line;
         let saved_pos_replaced = std::mem::replace(&mut self.pos_replaced, false);
         let saved_optind_local = std::mem::replace(&mut self.optind_local, false);
         let saved_getopts_sub = self.getopts_sub;
         // Lazy local frame: `None` skips TLS `FRAME_POOL` access and empty-HashMap lookups for functions with no locals.
         self.locals.push(None);
         self.func_depth += 1;
-        self.call_frames.push(CallFrame::Func { entry: Arc::clone(&entry), call_line: self.line });
+        self.call_frames.push(CallFrame::Func { entry: Arc::clone(&entry), call_line: saved_trap_line.unwrap_or(self.line) });
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
         let outer_opts = self.local_opts.take();
         if let Some(sources) = &entry.substitutions {
             self.rare.get_or_insert_with(Default::default).substitutions.push(sources.clone());
         }
+        self.line = entry.def_line;
+        let saved_lines = entry.command_lines.as_ref().map(|lines| {
+            self.rare.get_or_insert_with(Default::default).command_lines.replace(lines.clone())
+        });
         let r = if self.traps.is_empty() {
-            let entry_ft = self.opts.functrace;
             // Fast path for single-statement `{ cmd; }` function bodies when no traps/errexit/xtrace.
             let mut r = if !self.opts.errexit && !self.opts.xtrace {
                 if let Command::Compound(Compound::Brace(prog), redirs) = &*entry.body {
@@ -7679,12 +7884,15 @@ impl Shell {
                 self.run_command(&entry.body, io)
             };
             if !self.traps.is_empty() {
-                self.finish_func_traps(entry_ft, &mut r, io);
+                self.finish_func_traps(&mut r, io);
             }
             r
         } else {
             self.run_func_with_traps(&entry.body, entry.traced, io)
         };
+        if let Some(lines) = saved_lines {
+            self.rare.as_mut().unwrap().command_lines = lines;
+        }
         if entry.substitutions.is_some() {
             self.rare.as_mut().unwrap().substitutions.pop();
         }
@@ -7701,6 +7909,7 @@ impl Shell {
         self.release_frame();
         self.pos_replaced = saved_pos_replaced;
         self.trap_line = saved_trap_line;
+        self.line = caller_line;
         let mut finished_pos = std::mem::replace(&mut self.pos, saved);
         if finished_pos.capacity() <= 32 {
             finished_pos.truncate(4);
@@ -7774,7 +7983,7 @@ impl Shell {
         if path_override.is_none() && ext_override.is_none() && !has_sep && !self.opts.nohash {
             if let Some(entry) = self.rare.as_deref().and_then(|r| r.hash_tbl.get(lookup_name)).filter(|e| e.explicit) {
                 let pb = path::resolve(&self.cwd, &entry.path);
-                if !crate::builtins::shopt_is_enabled(&self.opts, "checkhash")
+                if !entry.path.starts_with("./") && !crate::builtins::shopt_is_enabled(&self.opts, "checkhash")
                     || find_exe_variant(&pb, self).is_some()
                 {
                     return Resolved::Path(pb);
@@ -8166,14 +8375,20 @@ impl Shell {
 
     // ---------------------------------------------------------- redirections
 
+    #[cfg(unix)]
     pub(crate) fn input_substitution(&mut self, prog: &Arc<Program>, io: &Io) -> std::io::Result<Fd> {
+        self.input_substitution_inner(prog, io, false)
+    }
+
+    fn input_substitution_inner(&mut self, prog: &Arc<Program>, io: &Io, redirect: bool) -> std::io::Result<Fd> {
         let (rd, wr) = make_pipe()?;
         flush_out();
         builtins::hand_off(io);
         let mut sub = self.subshell_clone();
         sub.jobs.inherit(&self.jobs);
         sub.paren_sub = true;
-        sub.opts.errexit &= sub.opts.inherit_errexit;
+        // A redirection worker isn't itself the command being tested by if.
+        if redirect { sub.cond_depth = 0; }
         let mut io_w = io.clone();
         io_w.fds[1] = Some(Arc::new(wr));
         let prog = Arc::clone(prog);
@@ -8227,9 +8442,11 @@ impl Shell {
             return Ok(());
         }
         flush_out();
-        let mut allocated_untracked: Vec<usize> = Vec::new();
+        // Persistent {var} descriptors are committed as each redirection
+        // succeeds. Only the temporary stack unwinds on a later failure.
         let res: Result<(), RedirErr> = (|| {
         for r in redirs {
+            proc::check_shutdown();
             if matches!(r.op, RedirOp::HereDoc | RedirOp::HereString) {
                 let fd = if r.fd_var.is_some() {
                     io.alloc_fd()
@@ -8274,8 +8491,6 @@ impl Shell {
                 builtins::register_owned(&rd);
                 if r.fd_var.is_none() || self.opts.varredir_close {
                     self.save_fd_once(save_mark, io, fd);
-                } else {
-                    allocated_untracked.push(fd);
                 }
                 io.set_fd(fd, Some(rd));
                 if let Some(var) = &r.fd_var {
@@ -8306,12 +8521,10 @@ impl Shell {
                     if r.fd_var.is_some() {
                         fd = io.alloc_fd();
                     }
-                    let rd = self.input_substitution(prog, io)
+                    let rd = self.input_substitution_inner(prog, io, true)
                         .map_err(|e| RedirErr::Msg(format!("pipe: {}", io_err_text(&e))))?;
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     io.set_fd(fd, Some(rd));
                     if let Some(var) = &r.fd_var {
@@ -8337,7 +8550,7 @@ impl Shell {
                     let mut sub = self.subshell_clone();
                     sub.jobs.inherit(&self.jobs);
                     sub.paren_sub = true;
-                    sub.opts.errexit &= sub.opts.inherit_errexit;
+                    sub.cond_depth = 0;
                     let mut io_c = io.clone();
                     io_c.fds[0] = Some(Arc::new(rd));
                     let prog = Arc::clone(prog);
@@ -8369,8 +8582,6 @@ impl Shell {
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.rare.get_or_insert_with(Default::default).pipe_outsubs.push(pid);
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     let wr = Arc::new(wr);
                     io.set_fd(fd, Some(wr));
@@ -8384,6 +8595,7 @@ impl Shell {
                 }
             }
             let target = self.expand_redirect(&r.target, io)?;
+            proc::check_shutdown();
             if let Some(var) = &r.fd_var {
                 if matches!(r.op, RedirOp::DupOut | RedirOp::DupIn) && target == "-" {
                     let Some(n) = self.get_fd_var(var, io)?.and_then(|s| s.parse::<usize>().ok()) else {
@@ -8407,8 +8619,6 @@ impl Shell {
                         let dst_was_open = io.get_fd(fd).is_some();
                         if r.fd_var.is_none() || self.opts.varredir_close {
                             self.save_fd_once(save_mark, io, fd);
-                        } else {
-                            allocated_untracked.push(fd);
                         }
                         io.set_fd(fd, Some(f));
                         if target.ends_with('-') {
@@ -8432,8 +8642,6 @@ impl Shell {
                     let f = dev_pipe(dev_kind(&target).unwrap()).ok_or_else(|| RedirErr::Msg(format!("{}: cannot open", target)))?;
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     io.set_fd(fd, Some(f));
                 }
@@ -8445,8 +8653,6 @@ impl Shell {
                         Some(f) => {
                             if r.fd_var.is_none() || self.opts.varredir_close {
                                 self.save_fd_once(save_mark, io, fd);
-                            } else {
-                                allocated_untracked.push(fd);
                             }
                             io.set_fd(fd, Some(f));
                         }
@@ -8460,8 +8666,6 @@ impl Shell {
                     builtins::register_owned(&f);
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     io.set_fd(fd, Some(f));
                 }
@@ -8474,8 +8678,6 @@ impl Shell {
                         .map_err(|e| err_target_io(&target, &e))?;
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     io.set_fd(fd, Some(Arc::new(f)));
                 }
@@ -8483,8 +8685,6 @@ impl Shell {
                     let f = self.open_out(&target, r.op == RedirOp::Append, r.op == RedirOp::Clobber, io)?;
                     if r.fd_var.is_none() || self.opts.varredir_close {
                         self.save_fd_once(save_mark, io, fd);
-                    } else {
-                        allocated_untracked.push(fd);
                     }
                     io.set_fd(fd, Some(f));
                 }
@@ -8513,17 +8713,11 @@ impl Shell {
                 if let Some(m_idx) = save_mark {
                     self.restore_temp_redirs(m_idx, io);
                 }
-                for ufd in allocated_untracked {
-                    io.set_fd(ufd, None);
-                }
                 Err(RedirErr::MsgAt(m, err_fd2))
             }
             Err(e) => {
                 if let Some(m_idx) = save_mark {
                     self.restore_temp_redirs(m_idx, io);
-                }
-                for ufd in allocated_untracked {
-                    io.set_fd(ufd, None);
                 }
                 Err(e)
             }
@@ -9153,7 +9347,7 @@ impl Shell {
                             && matches!(a.name.as_bytes()[0], b'B' | b'F' | b'G' | b'O' | b'P' | b'R' | b'S')
                             && matches!(
                                 a.name.as_str(),
-                                "OPTIND" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS"
+                                "OPTIND" | "BASH_ARGV0" | "PATH" | "RANDOM" | "SECONDS" | "FUNCNEST" | "GLOBIGNORE" | "SHELLOPTS" | "BASHOPTS"
                             );
                         if !is_special && !self.has_nref && !is_temp_var(&a.name) {
                             let allexport = self.opts.allexport;
@@ -9552,22 +9746,26 @@ impl Shell {
             Some(c) if !c.is_empty() => c.clone(),
             _ => return Ok(0),
         };
-        if self.in_trap {
+        // DEBUG may trace commands in ERR, but must never trace itself.
+        if self.in_trap && !(self.in_err_trap && name == "DEBUG") {
             return Ok(0);
         }
-        self.in_trap = true;
+        let nested = std::mem::replace(&mut self.in_trap, true);
+        let outer_err = std::mem::replace(&mut self.in_err_trap, name == "ERR");
         let st = self.status;
         let line = self.line;
         let saved_ps = self.globals.get("PIPESTATUS").cloned();
-        self.trap_line = Some(line);
+        let saved_line = self.trap_line;
+        self.trap_line = Some(saved_line.unwrap_or(line));
         let r = self.run_source(&cmd, io);
         let trap_rc = match &r {
             Ok(c) => *c,
             Err(Flow::Return(n)) => *n,
             _ => self.status,
         };
-        self.trap_line = None;
-        self.in_trap = false;
+        self.trap_line = saved_line;
+        self.in_trap = nested;
+        self.in_err_trap = outer_err;
         self.status = st;
         self.line = line;
         if let Some(ps) = saved_ps {
@@ -9638,27 +9836,23 @@ impl Shell {
 
     /// After a builtin: deliver a signal the script sent to itself (`kill -TERM $$`).
     #[inline]
-    fn after_builtin(&mut self, io: &mut Io) -> R<()> {
+    fn after_builtin(&mut self, io: &mut Io, status: i32) -> R<()> {
         if crate::proc::has_pending_signal() {
             self.check_pending_signals(io)?;
         }
         if SELF_SIG_ANY.load(std::sync::atomic::Ordering::Relaxed) {
-            self.after_builtin_self_sig(io)?;
+            self.after_builtin_self_sig(io, status)?;
         }
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn after_builtin_self_sig(&mut self, io: &mut Io) -> R<()> {
-        let pend: Vec<String> = SIG_TRAP_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        for cmd in pend {
-            let st = self.status;
-            let r = self.run_source(&cmd, io);
-            self.status = st;
-            if let Err(Flow::Exit(n)) = r {
-                return Err(Flow::Exit(n));
-            }
+    fn after_builtin_self_sig(&mut self, io: &mut Io, status: i32) -> R<()> {
+        let pend = SIG_TRAP_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for name in pend {
+            self.status = status;
+            self.run_trap(name, io)?;
         }
         let sig = SELF_SIGNAL.with(|s| s.replace(0));
         if sig != 0 {
@@ -9956,7 +10150,7 @@ fn is_plain_reg_ident(name: &str) -> bool {
         name,
         "RANDOM" | "SRANDOM" | "EPOCHSECONDS" | "EPOCHREALTIME" | "_" | "SECONDS" | "LINENO"
         | "BASHPID" | "BASH_SUBSHELL" | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO"
-        | "SHELLOPTS" | "BASHOPTS" | "DIRSTACK" | "BASH_EXECUTION_STRING"
+        | "SHELLOPTS" | "BASHOPTS" | "BASH_ARGV0" | "DIRSTACK" | "BASH_EXECUTION_STRING"
         | "OPTIND" | "PATH" | "IFS" | "FUNCNEST" | "PIPESTATUS"
     )
 }
@@ -10350,7 +10544,7 @@ pub static SELF_SIG_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 thread_local! {
     /// trap commands for signals the script sent to itself, run after the current builtin
-    pub static SIG_TRAP_PENDING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static SIG_TRAP_PENDING: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     /// a signal the script sent to itself with no trap: the shell (or subshell) ends with 128+sig
     pub static SELF_SIGNAL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
@@ -10968,7 +11162,7 @@ fn is_special_arith_var(name: &str) -> bool {
         name,
         "RANDOM" | "SRANDOM" | "EPOCHSECONDS" | "EPOCHREALTIME" | "_" | "SECONDS" | "LINENO"
         | "BASHPID" | "BASH_SUBSHELL" | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO"
-        | "SHELLOPTS" | "BASHOPTS" | "DIRSTACK" | "BASH_EXECUTION_STRING"
+        | "SHELLOPTS" | "BASHOPTS" | "BASH_ARGV0" | "DIRSTACK" | "BASH_EXECUTION_STRING"
     )
 }
 
@@ -11009,6 +11203,12 @@ impl crate::arith::ArithEnv for Shell {
             return Err(crate::arith::RO_MSG.to_string());
         }
         match idx {
+            // Arithmetic treats an unsubscripted indexed array as [0] in
+            // the dynamically visible array, even across a global nameref.
+            None if self.has_nref && self.is_nameref(name)
+                && self.lookup(name).is_some_and(|var| matches!(var.val, Value::Arr(_))) => {
+                self.set_elem(name, "0", 0, v.to_string())
+            }
             None => {
                 self.set_var_int(name, v)?;
                 if name == "_" { self.last_arg = v.to_string(); }

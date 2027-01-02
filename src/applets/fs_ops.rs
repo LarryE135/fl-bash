@@ -1027,7 +1027,9 @@ fn copy_io_err(pfx: &str, p: &str, e: &std::io::Error) -> CopyErr {
     CopyErr::Msg(format!("{} '{}': {}", pfx, p, io_err(e)))
 }
 
-type HardlinkMap = Vec<((u64, u64), PathBuf)>;
+// Following links (-aL/-aH) can put even singly linked files in this
+// table. Avoid shifting a sorted vector for every file in a large tree.
+type HardlinkMap = rustc_hash::FxHashMap<(u64, u64), PathBuf>;
 
 // Only multi-source operations need this table. Numbered backups retain
 // all earlier outputs and recursive directory operands are allowed to merge.
@@ -1352,6 +1354,24 @@ fn stage_backup(
 
 fn install_copy(tmp: &Path, src: Option<&Path>, dst: &Path, dst_disp: &str, opts: &CpOpts, sources: &[PathBuf]) -> Result<String, CopyErr> {
     let backup = stage_backup(src, dst, dst_disp, opts.backup, &opts.backup_suffix, sources, true);
+    #[cfg(windows)]
+    {
+        // Renaming the old file can assign its 8.3 spelling to the backup.
+        // Never install the new file through that newly created alias.
+        if let Ok(Some(sb)) = &backup {
+            if same_dir_entry(dst, &sb.bp) {
+                let _ = remove_entry(tmp);
+                return Err(CopyErr::Msg(format!("cannot create regular file '{}': File exists", dst_disp)));
+            }
+        } else if opts.backup == BackupMode::None && opts.remove_destination {
+            // Renaming onto a DOS alias would turn it into the stored name.
+            if let Some((long, short)) = win_entry_names(dst) {
+                if !short.is_empty() && dst.file_name().is_some_and(|n| win_case_eq(n, &short)) {
+                    return install_output(tmp, &dst.with_file_name(long), dst_disp, backup).map_err(CopyErr::Msg);
+                }
+            }
+        }
+    }
     install_output(tmp, dst, dst_disp, backup).map_err(CopyErr::Msg)
 }
 
@@ -1405,38 +1425,9 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
     .map_err(|e| copy_io_err("cannot stat", src_disp, &e))?;
 
     let mut notice = String::new();
-    if smeta.file_type().is_symlink() && !deref_here && opts.symbolic_link_cwd.is_none() {
-        let mut dst_exists = false;
-        if let Ok(dm) = fs::symlink_metadata(dst) {
-            if same_file_id(src, dst, false, false) {
-                return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
-            }
-            if opts.inter == CpInter::No || opts.upd == CpUpd::None {
-                return Ok(());
-            }
-            if opts.upd == CpUpd::NoneFail {
-                return Err(CopyErr::Msg(format!("not replacing '{}'", dst_disp)));
-            }
-            if opts.inter == CpInter::Ask && !confirm_prompt(io, format_args!("cp: overwrite '{}'? ", dst_disp)) {
-                return Err(CopyErr::SilentFail);
-            }
-            if !dm.file_type().is_symlink() && dm.file_type().is_dir() {
-                return Err(CopyErr::Msg(format!("cannot overwrite directory '{}' with non-directory", dst_disp)));
-            }
-            dst_exists = true;
-        }
-        let tmp_link = dst_exists.then(|| unique_sibling_path(dst, "cp"));
-        copy_link(src, tmp_link.as_deref().unwrap_or(dst), &smeta)
-            .map_err(|e| copy_io_err("cannot copy symbolic link", src_disp, &e))?;
-        if let Some(tmp_link) = tmp_link {
-            notice = install_copy(&tmp_link, Some(src), dst, dst_disp, opts, extra_sources)?;
-        }
-        if opts.verbose {
-            io.outf(format_args!("'{}' -> '{}'{}\n", src_disp, dst_disp, notice));
-        }
-        return Ok(());
-    }
-
+    // A no-follow copy uses the same update, prompt, backup and hard-link
+    // policy as other files, but both timestamps describe directory entries.
+    let copy_symlink = smeta.is_symlink() && !deref_here && opts.symbolic_link_cwd.is_none();
     if smeta.is_dir() {
         if !opts.recursive {
             return Err(CopyErr::Msg(format!("-r not specified; omitting directory '{}'", src_disp)));
@@ -1511,11 +1502,17 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
 
     let mut replace = opts.remove_destination || opts.backup != BackupMode::None;
     let mut existed = false;
-    let mut src_id = None;
-    if let Ok(dm) = fs::symlink_metadata(dst) {
+    let dest_meta = fs::symlink_metadata(dst).ok();
+    let src_id = if hlinks.is_some() || dest_meta.is_some() {
+        file_id_nlink(src, deref_here)
+    } else { None };
+    let key = src_id.filter(|&(_, _, n)| hlinks.is_some() && (n > 1 || deref_here))
+        .map(|(dev, ino, _)| (dev, ino));
+    let first = key.and_then(|key| hlinks.as_ref()?.get(&key)).map(PathBuf::as_path);
+    if let Some(dm) = dest_meta {
         existed = true;
-        // A symbolic copy replaces the directory entry, never its referent.
-        let follow_dst = !opts.remove_destination && opts.symbolic_link_cwd.is_none();
+        // Replacing or backing up an entry must also work for dangling links.
+        let follow_dst = !replace && !copy_symlink && opts.symbolic_link_cwd.is_none();
         let follow = dm.file_type().is_symlink() && follow_dst;
         if opts.symbolic_link_cwd.is_some() && same_dir_entry(src, dst) {
             return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
@@ -1525,9 +1522,19 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         } else {
             dm
         };
-        src_id = file_id_nlink(src, deref_here);
         if let (Some((sd, si, _)), Some((dd, di, links))) = (src_id, file_id_nlink(dst, follow_dst)) {
-            if (sd, si) == (dd, di) && (!replace || same_dir_entry(src, dst)) {
+            if (sd, si) == (dd, di) && opts.hard_link {
+                return Ok(());
+            }
+            if (sd, si) == (dd, di) && (copy_symlink || !replace || same_dir_entry(src, dst)) {
+                return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
+            }
+            // With -P the link inode differs from its referent. Replacing
+            // that referent could leave only a self-link, even with -uT.
+            if copy_symlink && !target.is_symlink() && opts.backup == BackupMode::None
+                && file_id_nlink(src, true).is_some_and(|(d, i, _)| (d, i) == (dd, di))
+            {
+                if opts.hard_link || opts.inter == CpInter::No || opts.upd == CpUpd::None { return Ok(()); }
                 return Err(CopyErr::Msg(same_file_msg(src_disp, dst_disp)));
             }
             // Archive copies must not alter a snapshot or a later source
@@ -1540,11 +1547,18 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         if opts.upd == CpUpd::NoneFail {
             return Err(CopyErr::Msg(format!("not replacing '{}'", dst_disp)));
         }
-        if opts.upd == CpUpd::Older {
-            if let (Ok(st), Ok(dt)) = (smeta.modified(), target.modified()) {
-                if st <= dt {
-                    return Ok(());
+        if opts.upd == CpUpd::Older && first.is_none() {
+            let st = smeta.modified().map_err(|e| copy_io_err("cannot stat", src_disp, &e))?;
+            let dt = target.modified().map_err(|e| copy_io_err("cannot stat", dst_disp, &e))?;
+            if st <= dt {
+                // The first output represents the whole source link group,
+                // even when -u kept an existing destination.
+                if !target.is_dir() {
+                    if let (Some(map), Some(key)) = (hlinks, key) {
+                        map.insert(key, dst.to_path_buf());
+                    }
                 }
+                return Ok(());
             }
         }
         if opts.inter == CpInter::Ask && !confirm_prompt(io, format_args!("cp: overwrite '{}'? ", dst_disp)) {
@@ -1554,17 +1568,9 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
             return Err(CopyErr::Msg(format!("cannot overwrite directory '{}' with non-directory", dst_disp)));
         }
     }
-    let key = if hlinks.is_some() {
-        src_id.or_else(|| file_id_nlink(src, deref_here))
-            .filter(|&(_, _, n)| n > 1).map(|(dev, ino, _)| (dev, ino))
-    } else {
-        None
-    };
-    let first = key.and_then(|key| {
-        let map = hlinks.as_ref()?;
-        let idx = map.binary_search_by_key(&key, |&(k, _)| k).ok()?;
-        Some(map[idx].1.as_path())
-    });
+    // NTFS cannot hard-link a directory reparse point. Keep copying the
+    // junction in that case, while Unix -Pl links the symlink inode itself.
+    let direct_link = opts.hard_link && !(path::IS_WIN && copy_symlink);
     if let Some(cwd) = opts.symbolic_link_cwd {
         // Preserve the spelling of the source operand (including "./").
         // A relative target would resolve against the link's parent.
@@ -1582,19 +1588,43 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         if let Some(tmp) = tmp {
             notice = install_copy(&tmp, Some(src), dst, dst_disp, opts, extra_sources)?;
         }
-    } else if let Some(link_src) = first.or_else(|| opts.hard_link.then_some(src)) {
-        if existed && first.is_none() && !replace && !opts.force {
+    } else if let Some(link_src) = first.or_else(|| direct_link.then_some(src)) {
+        if existed && first.is_none() && !copy_symlink && !replace && !opts.force {
             return Err(CopyErr::Msg(format!("cannot create hard link '{}': File exists", dst_disp)));
         }
         // Retrying cp -lb after the link was installed must leave the old
         // backup alone. Rotating dst again would alias it to the source.
         if !existed || (!opts.hard_link && opts.backup != BackupMode::None) || !same_file_id(link_src, dst, false, false) {
             let tmp = existed.then(|| unique_sibling_path(dst, "cp"));
+            // std::fs::hard_link links the symlink itself on Unix. Only
+            // dereference a direct operand, never a prior archive output.
+            let resolved;
+            let link_src = if first.is_none() && deref_here && link_src.is_symlink() {
+                resolved = fs::canonicalize(link_src).map_err(|e| copy_io_err("cannot stat", src_disp, &e))?;
+                &resolved
+            } else { link_src };
             fs::hard_link(link_src, tmp.as_deref().unwrap_or(dst))
                 .map_err(|e| copy_io_err("cannot create hard link", dst_disp, &e))?;
             if let Some(tmp) = tmp {
                 notice = install_copy(&tmp, Some(src), dst, dst_disp, opts, extra_sources)?;
             }
+        }
+    } else if copy_symlink {
+        let tmp = existed.then(|| unique_sibling_path(dst, "cp"));
+        let link = tmp.as_deref().unwrap_or(dst);
+        copy_link(src, link, &smeta)
+            .map_err(|e| copy_io_err("cannot copy symbolic link", src_disp, &e))?;
+        if opts.preserve_times {
+            let result = smeta.modified().and_then(|mtime| {
+                set_path_times(link, smeta.accessed().ok(), Some(mtime), true)
+            });
+            if let Err(e) = result {
+                let _ = remove_entry(link);
+                return Err(copy_io_err("preserving times for", dst_disp, &e));
+            }
+        }
+        if let Some(tmp) = tmp {
+            notice = install_copy(&tmp, Some(src), dst, dst_disp, opts, extra_sources)?;
         }
     } else if cfg!(unix) && opts.recursive && !smeta.is_file() {
         #[cfg(unix)]
@@ -1612,10 +1642,8 @@ fn copy_one(src: &Path, dst: &Path, src_disp: &str, dst_disp: &str, opts: &CpOpt
         let rf = File::open(src).map_err(|e| copy_io_err("cannot open", src_disp, &e))?;
         notice = write_copy(Some(&rf), Some((src, &smeta)), dst, dst_disp, opts, existed, replace, extra_sources)?;
     }
-    if let (Some(map), Some(key)) = (hlinks.as_mut(), key) {
-        if let Err(idx) = map.binary_search_by_key(&key, |&(k, _)| k) {
-            map.insert(idx, (key, dst.to_path_buf()));
-        }
+    if let (Some(map), Some(key)) = (hlinks, key) {
+        map.entry(key).or_insert_with(|| dst.to_path_buf());
     }
     if opts.verbose {
         io.outf(format_args!("'{}' -> '{}'{}\n", src_disp, dst_disp, notice));
@@ -2266,8 +2294,10 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                             }
                         } else {
                             crate::umask::fix_new_path(&dir, true);
+                            // Restore attributes on the newly created suffix
+                            // of this path only, once per parent directory.
+                            parent_depth += 1;
                         }
-                        parent_depth += 1;
                     }
                 }
             }
@@ -2309,7 +2339,7 @@ pub fn cp_with_ctx(args: &[String], io: &Io, cwd: &Path, backup_ctx: Option<&str
                 // The previous output will move to a numbered backup. A later
                 // hard link to its source must not link to the new contents.
                 if let Some(map) = &mut hlinks {
-                    map.retain(|(_, path)| !same_dir_entry(path, &dp));
+                    map.retain(|_, path| !same_dir_entry(path, &dp));
                 }
             } else {
                 if same_dir_entry(&resolved_sources[first], &sp) {
@@ -3639,6 +3669,7 @@ enum LsSort {
     Name,
     Time,
     Size,
+    Width,
     Version,
     Ext,
     None,
@@ -3675,6 +3706,7 @@ enum LsQuote {
     Locale,
     Shell { always: bool, escape: bool },
     C,
+    CMaybe,
     Escape,
 }
 
@@ -3703,6 +3735,7 @@ struct LsOpts {
     block_size: Option<u64>,
     block_unit: &'static str,
     quote: LsQuote,
+    hide_control: bool,
     omit_owner: bool,
     omit_group: bool,
     numeric_ids: bool,
@@ -3727,11 +3760,43 @@ impl LsOpts {
 }
 
 fn push_ls_name(out: &mut String, name: &str, opts: &LsOpts) {
+    let start = out.len();
+    quote_ls_name(out, name, opts);
+    // -q replaces nongraphic bytes left *after* quoting. In the C locale
+    // each high byte is separate, even for a well-formed UTF-8 sequence.
+    if !opts.hide_control || !out[start..].contains(|c: char| {
+        c.is_control() || c >= crate::shell::RAW_BYTE_ESC || (opts.c_locale && !c.is_ascii())
+    }) {
+        return;
+    }
+    let quoted = out.split_off(start);
+    for chunk in crate::shell::decode_raw_bytes(&quoted).utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if opts.c_locale && !c.is_ascii() {
+                out.extend(std::iter::repeat_n('?', c.len_utf8()));
+            } else if c.is_control() {
+                out.push('?');
+            } else {
+                if c >= crate::shell::RAW_BYTE_ESC { out.push(crate::shell::RAW_BYTE_ESC); }
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+    }
+}
+
+fn quote_ls_name(out: &mut String, name: &str, opts: &LsOpts) {
     if opts.quote == LsQuote::Literal { out.push_str(name); return; }
     let raw = crate::shell::decode_raw_bytes(name);
     let special = |c: char| c.is_ascii_control() || (opts.c_locale && !c.is_ascii());
     let shell_escape = if let LsQuote::Shell { always, escape } = opts.quote {
-        let control = raw.utf8_chunks().any(|c| !c.invalid().is_empty() || c.valid().chars().any(special));
+        // Plain shell quoting protects separators. Other control bytes
+        // only require quoting for shell-escape and may be hidden by -q.
+        let control = if escape {
+            raw.utf8_chunks().any(|c| !c.invalid().is_empty() || c.valid().chars().any(special))
+        } else {
+            name.contains(['\t', '\n', '\r'])
+        };
         if !always && !control && !name.starts_with(['#', '~']) && !matches!(name, "{" | "}" | "")
             && !name.contains(|c: char| " !\"$&'()*;<=>?[\\^\x60|".contains(c))
         {
@@ -3750,8 +3815,14 @@ fn push_ls_name(out: &mut String, name: &str, opts: &LsOpts) {
         }
         true
     } else { false };
+    if opts.quote == LsQuote::CMaybe && !raw.utf8_chunks().any(|chunk| {
+        !chunk.invalid().is_empty() || chunk.valid().chars().any(|ch| special(ch) || ch == '"')
+    }) {
+        out.push_str(name);
+        return;
+    }
     let (open, close) = match opts.quote {
-        LsQuote::C => ("\"", "\""),
+        LsQuote::C | LsQuote::CMaybe => ("\"", "\""),
         LsQuote::Locale if !opts.c_locale => ("‘", "’"),
         LsQuote::Escape => ("", ""),
         _ => ("'", "'"),
@@ -3967,6 +4038,14 @@ struct LsStats {
     allocated: u64,
 }
 
+// MSYS reports allocated space in whole KiB, including small resident
+// NTFS files. Round each FileStandardInfo result before summing or
+// converting to 512-byte units. Keep zero allocations (e.g. sparse files).
+#[cfg(windows)]
+pub(super) fn win_allocated_bytes(allocated: i64) -> u64 {
+    (allocated.max(0) as u64).div_ceil(1024) * 1024
+}
+
 impl LsEntry {
     fn load_stats(&mut self, opts: LsOpts) {
         if !(opts.inode || opts.long || opts.blocks) { return; }
@@ -3997,7 +4076,7 @@ impl LsEntry {
                     std::ptr::from_mut(&mut info).cast(), std::mem::size_of_val(&info) as u32) } != 0
                 {
                     s.links = info.NumberOfLinks as u64;
-                    s.allocated = info.AllocationSize.max(0) as u64;
+                    s.allocated = win_allocated_bytes(info.AllocationSize);
                 }
             }
         }
@@ -4018,7 +4097,69 @@ fn ls_needs_full_meta(opts: LsOpts) -> bool {
 
 #[inline]
 fn ls_needs_ft(opts: LsOpts) -> bool {
-    opts.recursive || opts.indicator != Indicator::None || opts.group_dirs_first || opts.deref || ls_needs_full_meta(opts)
+    opts.recursive || opts.indicator != Indicator::None || opts.group_dirs_first || ls_needs_full_meta(opts)
+}
+
+// Measure the actual size strings once per listing. Retain link text too:
+// Windows displays its byte length and we need the same text after " -> ".
+struct LsLongFields {
+    size: String,
+    target: Option<String>,
+}
+
+impl LsLongFields {
+    fn new(entry: &LsEntry, opts: LsOpts) -> Self {
+        let target = if !opts.deref && entry.ft.is_some_and(|ft| ft.is_symlink()) {
+            fs::read_link(&entry.path).ok().map(|t| link_display(&t))
+        } else { None };
+        let mut sz = entry.size;
+        if path::IS_WIN {
+            if let Some(t) = &target { sz = t.len() as u64; }
+        }
+        let size = if entry.meta.is_none() {
+            if path::IS_WIN && (entry.name == "/dev/null" || entry.path.as_os_str().eq_ignore_ascii_case("NUL")) {
+                "1, 3".into()
+            } else {
+                "?".into()
+            }
+        } else if let Some(human_size) = opts.human {
+            human_size(sz)
+        } else if opts.block_size.is_some() {
+            opts.blocks_for(sz)
+        } else {
+            sz.to_string()
+        };
+        #[cfg(unix)]
+        if let Some(m) = &entry.meta {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if m.file_type().is_char_device() || m.file_type().is_block_device() {
+                let dev = m.rdev() as libc::dev_t;
+                let size = format!("{}, {}", libc::major(dev), libc::minor(dev));
+                return Self { size, target };
+            }
+        }
+        Self { size, target }
+    }
+}
+
+fn fmt_ls_entries(out: &mut String, entries: &[LsEntry], opts: LsOpts, time_fmt: Option<&str>,
+                  tz_env: Option<&str>, now_secs: i64, ids: &mut LsIdCache) {
+    let mut fields = Vec::new();
+    let (mut width, mut link_width) = (0, 1);
+    if opts.long {
+        fields.reserve(entries.len());
+        let mut links = 1;
+        for entry in entries {
+            let field = LsLongFields::new(entry, opts);
+            width = width.max(field.size.len());
+            links = links.max(entry.stats.links);
+            fields.push(field);
+        }
+        link_width = links.ilog10() as usize + 1;
+    }
+    ls_layout(out, entries.len(), opts, |out, i| {
+        fmt_ls_entry(out, &entries[i], opts, time_fmt, tz_env, now_secs, ids, fields.get(i), width, link_width);
+    });
 }
 
 #[inline(never)]
@@ -4031,15 +4172,22 @@ fn fmt_ls_entry(
     tz_env: Option<&str>,
     now_secs: i64,
     ids: &mut LsIdCache,
+    fields: Option<&LsLongFields>,
+    width: usize,
+    link_width: usize,
 ) {
     let (name, p) = (entry.name.as_str(), entry.path.as_path());
     let (cached_ft, cached_meta) = (entry.ft, entry.meta.as_ref());
+    let unknown = opts.deref && cached_meta.is_none() && cached_ft.is_some_and(|ft| ft.is_symlink());
     if opts.inode {
-        let _ = write!(out, "{} ", entry.stats.inode);
+        if unknown { out.push_str("? "); }
+        else { let _ = write!(out, "{} ", entry.stats.inode); }
     }
     if opts.blocks {
         let allocated = entry.stats.allocated;
-        if let Some(human_size) = opts.human {
+        if unknown {
+            out.push_str("? ");
+        } else if let Some(human_size) = opts.human {
             let _ = write!(out, "{} ", human_size(allocated));
         } else {
             let _ = write!(out, "{} ", opts.blocks_for(allocated));
@@ -4110,10 +4258,10 @@ fn fmt_ls_entry(
         if !color.is_empty() { out.push_str("\x1b[0m"); }
         out.push_str(suffix);
     };
-    if !opts.long {
+    let Some(fields) = fields else {
         print_name(out);
         return;
-    }
+    };
     let _ = &ids;
     let m_ref = match cached_meta.or(fetched_meta.as_ref()) {
         Some(m) => Some(m),
@@ -4132,7 +4280,7 @@ fn fmt_ls_entry(
             out.push_str("crw-rw-rw- 1");
             if !opts.omit_owner { out.push(' '); out.push_str(id); }
             if !opts.omit_group { out.push(' '); out.push_str(id); }
-            let _ = write!(out, " {:>8} {:>12} ", "1, 3", "Jan  1  1970");
+            let _ = write!(out, " {:>width$} {:>12} ", fields.size, "Jan  1  1970");
             push_ls_name(out, name, &opts);
             out.push(opts.sep);
             return;
@@ -4144,10 +4292,18 @@ fn fmt_ls_entry(
         } else {
             '?'
         };
-        let _ = write!(out, "{}????????? ?", tc);
+        let _ = write!(out, "{}????????? {:>link_width$}", tc, "?");
         if !opts.omit_owner { out.push_str(" ?"); }
         if !opts.omit_group { out.push_str(" ?"); }
-        let _ = write!(out, " {:>8} {:>12} ", "?", "?");
+        let time_width = if let Some(fmt) = time_fmt {
+            sys_ops::format_date(fmt, 0, 0, 0, "UTC").len()
+        } else {
+            match opts.time_style {
+                LsTimeStyle::Locale => 12, LsTimeStyle::FullIso => 35,
+                LsTimeStyle::LongIso => 16, LsTimeStyle::Iso => 11,
+            }
+        };
+        let _ = write!(out, " {:>width$} {:>time_width$} ", fields.size, "?");
         push_ls_name(out, name, &opts);
         out.push(opts.sep);
         return;
@@ -4186,35 +4342,13 @@ fn fmt_ls_entry(
         let id = if opts.numeric_ids { "0" } else { "user" };
         (s, entry.stats.links, id, id)
     };
-    let target = if ftype == 'l' && !opts.deref {
-        fs::read_link(p).ok().map(|t| link_display(&t))
-    } else { None };
-    let sz = if path::IS_WIN {
-        target.as_ref().map_or(m.len(), |t| t.len() as u64)
-    } else { m.len() };
     let (mtime, mtime_ns) = systime_to_epoch(ls_time_of(&m, opts.time_kind));
     let (tz_off, tz_name, _) = sys_ops::resolve_tz_at(tz_env, false, mtime);
     let recent = (now_secs - mtime).abs() <= 180 * 86400;
-    let _ = write!(out, "{}{} {}", ftype, perms, nlink);
+    let _ = write!(out, "{}{} {:>link_width$}", ftype, perms, nlink);
     if !opts.omit_owner { out.push(' '); out.push_str(&owner_s); }
     if !opts.omit_group { out.push(' '); out.push_str(&group_s); }
-    #[cfg(unix)]
-    let device = matches!(ftype, 'c' | 'b').then(|| {
-        use std::os::unix::fs::MetadataExt;
-        let dev = m.rdev() as libc::dev_t;
-        format!("{}, {}", libc::major(dev), libc::minor(dev))
-    });
-    #[cfg(not(unix))]
-    let device: Option<String> = None;
-    if let Some(numbers) = device {
-        let _ = write!(out, " {:>8}", numbers);
-    } else if let Some(human_size) = opts.human {
-        let _ = write!(out, " {:>5}", human_size(sz));
-    } else if opts.block_size.is_some() {
-        let _ = write!(out, " {:>8}", opts.blocks_for(sz));
-    } else {
-        let _ = write!(out, " {:>8}", sz);
-    }
+    let _ = write!(out, " {:>width$}", fields.size);
     if let Some(fmt) = time_fmt {
         let chosen = match fmt.split_once('\n') {
             Some((old_f, rec_f)) => if recent { rec_f } else { old_f },
@@ -4258,9 +4392,9 @@ fn fmt_ls_entry(
         }
     }
     print_name(out);
-    if let Some(disp) = target {
+    if let Some(disp) = &fields.target {
         out.push_str(" -> ");
-        push_ls_name(out, &disp, &opts);
+        push_ls_name(out, disp, &opts);
     }
     out.push(opts.sep);
 }
@@ -4277,6 +4411,7 @@ fn sort_ls_entries(entries: &mut [LsEntry], opts: LsOpts) {
         let ord = match opts.sort_by {
             LsSort::Time => b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)),
             LsSort::Size => b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)),
+            LsSort::Width => ls_name_width(&a.name, opts).cmp(&ls_name_width(&b.name, opts)).then_with(|| a.name.cmp(&b.name)),
             LsSort::Version => crate::applets::text::cmp_file_version(a.name.as_bytes(), b.name.as_bytes()),
             LsSort::Ext => ext_of(&a.name).cmp(ext_of(&b.name)).then_with(|| a.name.cmp(&b.name)),
             LsSort::Default | LsSort::Name | LsSort::None => a.name.cmp(&b.name),
@@ -4302,10 +4437,26 @@ fn sort_ls_names(names: &mut [String], opts: LsOpts) {
         let ord = match opts.sort_by {
             LsSort::Version => crate::applets::text::cmp_file_version(a.as_bytes(), b.as_bytes()),
             LsSort::Ext => ext_of(a).cmp(ext_of(b)).then_with(|| a.cmp(b)),
+            LsSort::Width => ls_name_width(a, opts).cmp(&ls_name_width(b, opts)).then_with(|| a.cmp(b)),
             _ => a.cmp(b),
         };
         if opts.reverse { ord.reverse() } else { ord }
     });
+}
+
+fn ls_name_width(name: &str, opts: LsOpts) -> usize {
+    let mut quoted = String::new();
+    let text = if opts.quote == LsQuote::Literal && !opts.hide_control {
+        name
+    } else {
+        push_ls_name(&mut quoted, name, &opts);
+        &quoted
+    };
+    if opts.c_locale {
+        text.bytes().filter(|b| (b' '..=b'~').contains(b)).count()
+    } else {
+        ls_display_width(text, LsOpts { color: false, ..opts })
+    }
 }
 
 fn ls_display_width(s: &str, opts: LsOpts) -> usize {
@@ -4374,7 +4525,12 @@ fn ls_layout(out: &mut String, count: usize, opts: LsOpts, mut render: impl FnMu
             let c = if vertical { i / rows } else { i % columns };
             widths[c] = widths[c].max(width);
         }
-        if columns == 1 || opts.width == 0 || widths.iter().sum::<usize>() + 2 * (columns - 1) < opts.width {
+        let used = widths.iter().sum::<usize>() + 2 * (columns - 1);
+        // Prefer a balanced across layout when using the last column
+        // would fill the margin without reducing the number of rows.
+        if columns == 1 || opts.width == 0 || used < opts.width
+            || (used == opts.width && (vertical || count.div_ceil(columns - 1) > rows))
+        {
             break rows;
         }
         columns -= 1;
@@ -4436,7 +4592,7 @@ fn list_dir(disp: &str, p: &Path, operand: bool, opts: LsOpts, time_fmt: Option<
             if !*first {
                 out.push('\n');
             }
-            out.push_str(disp);
+            push_ls_name(out, disp, &opts);
             out.push_str(":\n");
         }
         *first = false;
@@ -4536,7 +4692,7 @@ fn list_dir(disp: &str, p: &Path, operand: bool, opts: LsOpts, time_fmt: Option<
             out.push('\n');
         }
         *first = false;
-        out.push_str(disp);
+        push_ls_name(out, disp, &opts);
         out.push_str(":\n");
     } else {
         *first = false;
@@ -4553,9 +4709,7 @@ fn list_dir(disp: &str, p: &Path, operand: bool, opts: LsOpts, time_fmt: Option<
         }
         out.push(opts.sep);
     }
-    ls_layout(out, entries.len(), opts, |out, i| {
-        fmt_ls_entry(out, &entries[i], opts, time_fmt, tz_env, now_secs, ids);
-    });
+    fmt_ls_entries(out, &entries, opts, time_fmt, tz_env, now_secs, ids);
     if opts.recursive {
         for e in &entries {
             if e.ft.is_some_and(|ft| ft.is_dir()) && e.name != "." && e.name != ".." {
@@ -4578,13 +4732,14 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     let mut opts = LsOpts {
         ignore_backups: false, sep: '\n', c_locale: flags.contains('C'),
         all: false, almost_all: false, long: false, layout: '1', width: 80, color: false,
-        deref_args: false, block_size: None, block_unit: "", quote: LsQuote::Literal,
+        deref_args: false, block_size: None, block_unit: "", quote: LsQuote::Literal, hide_control: false,
         omit_owner: false, omit_group: false, inode: false, blocks: false,
         numeric_ids: false, deref: false, recursive: false, reverse: false,
         sort_by: LsSort::Default, time_kind: 'm', time_style: LsTimeStyle::Locale,
         human: None, dir_only: false,
         indicator: Indicator::None, group_dirs_first: false, posix_blocks,
     };
+    let mut width_override = None;
     let mut time_style = None;
     let mut ignore_pats: Vec<String> = Vec::new();
     let mut hide_pats: Vec<String> = Vec::new();
@@ -4606,7 +4761,10 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                     opts.sep = '\0';
                     opts.layout = '1';
                     opts.quote = LsQuote::Literal;
+                    opts.hide_control = false;
                 }
+                "--hide-control-chars" => opts.hide_control = true,
+                "--show-control-chars" => opts.hide_control = false,
                 "--recursive" => opts.recursive = true,
                 "--reverse" => opts.reverse = true,
                 "--human-readable" => opts.human = Some(human_size),
@@ -4623,6 +4781,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         "name" => LsSort::Name,
                         "time" => LsSort::Time,
                         "size" => LsSort::Size,
+                        v if !v.is_empty() && "width".starts_with(v) => LsSort::Width,
                         "version" => LsSort::Version,
                         "extension" => LsSort::Ext,
                         _ => { crate::applets::err_arg_for(io, "ls", v, "--sort"); return 2; }
@@ -4664,6 +4823,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                 "--dereference-command-line" => { opts.deref_args = true; opts.deref = false; }
                 "--kibibytes" => opts.posix_blocks = false,
                 s if s == "--width" || s.starts_with("--width=")
+                    || s == "--format" || s.starts_with("--format=")
                     || s == "--time" || s.starts_with("--time=")
                     || s == "--block-size" || s.starts_with("--block-size=") => {
                     let (opt, v) = if let Some(pair) = s.split_once('=') { pair } else {
@@ -4672,9 +4832,26 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         (s, v.as_str())
                     };
                     match opt {
+                        "--format" => {
+                            let formats = [
+                                ("single-column", '1'), ("vertical", 'C'), ("commas", 'm'),
+                                ("across", 'x'), ("horizontal", 'x'), ("long", 'l'), ("verbose", 'l'),
+                            ];
+                            let mut choices = formats.iter().filter(|(name, _)| name.starts_with(v));
+                            let Some(&(_, layout)) = choices.next() else {
+                                crate::applets::err_arg_for(io, "ls", v, opt);
+                                return 2;
+                            };
+                            if choices.next().is_some() {
+                                io.errf(format_args!("ls: ambiguous argument '{}' for '--format'\n", v));
+                                return 2;
+                            }
+                            opts.long = layout == 'l';
+                            opts.layout = if opts.long { '1' } else { layout };
+                        }
                         "--width" => {
                             let Ok(width) = v.parse() else { crate::applets::err_arg_for(io, "ls", v, opt); return 2 };
-                            opts.width = width;
+                            width_override = Some(width);
                         }
                         "--time" => {
                             let Some(kind) = file_time_kind(v) else { crate::applets::err_arg_for(io, "ls", v, opt); return 2 };
@@ -4730,7 +4907,9 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                         opts.quote = match v {
                             "literal" => LsQuote::Literal,
                             "locale" => LsQuote::Locale,
-                            "c" => LsQuote::C,
+                            "clocale" if !opts.c_locale => LsQuote::Locale,
+                            "clocale" | "c" => LsQuote::C,
+                            "c-maybe" => LsQuote::CMaybe,
                             "escape" => LsQuote::Escape,
                             "shell" | "shell-always" | "shell-escape" | "shell-escape-always" =>
                                 LsQuote::Shell { always: v.ends_with("-always"), escape: v.contains("-escape") },
@@ -4805,13 +4984,10 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
                                     v.clone()
                                 };
                                 let Ok(width) = v.parse() else { crate::applets::err_arg_for(io, "ls", &v, "-w"); return 2 };
-                                opts.width = width;
+                                width_override = Some(width);
                                 break;
                             }
-                            'q' => {
-                                io.errf(format_args!("ls: unsupported option '-{}'\n", c));
-                                return 2;
-                            }
+                            'q' => opts.hide_control = true,
                             _ => {
                                 crate::applets::err_invalid_opt(io, "ls", c);
                                 return 2;
@@ -4829,6 +5005,11 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
             targets.push(a.clone());
         }
         idx += 1;
+    }
+    if !opts.long && opts.layout != '1' {
+        opts.width = width_override.or_else(|| {
+            std::env::var("COLUMNS").ok()?.parse().ok().filter(|&w| w > 0)
+        }).unwrap_or(opts.width);
     }
     let mut time_fmt = None;
     if let Some(v) = time_style {
@@ -4912,9 +5093,7 @@ pub fn ls_with_ctx(args: &[String], io: &Io, cwd: &Path, ctx: Option<&str>) -> i
     let mut first = true;
     let mut ids = LsIdCache::default();
     if !files.is_empty() {
-        ls_layout(&mut out, files.len(), opts, |out, i| {
-            fmt_ls_entry(out, &files[i], opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
-        });
+        fmt_ls_entries(&mut out, &files, opts, time_fmt.as_deref(), tz_env, now_secs, &mut ids);
         first = false;
     }
     for e in &dirs {

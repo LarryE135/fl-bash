@@ -193,15 +193,17 @@ CASES = [
     ([".. | numbers"], '[1]'),
     ([".[] as $x | $x"], '[1]'),
     (["@csv"], '[1]'),
+    (["def f: .; f"], '1'),
+    (["--stream", "."], '1'),
 ]
 
 # Syntax we deliberately do not support: only "exit 3 + jq: error: unsupported" is required.
 UNSUPPORTED = [
-    (["def f: .; f"], '1'),
+    (["import \"x\" as y; ."], '1'),
     (["-c", ".a ?// .b"], '{}'),
 ]
 OPT_UNSUPPORTED = [
-    (["--stream", "."], '1'),
+    (["--debug-dump-disasm", "."], '1'),
 ]
 
 def run_flash(fsh, args, stdin):

@@ -35,8 +35,13 @@ pub(crate) struct SubstSource {
     pub line: usize,
 }
 
+// Compound commands lack the line field carried by SimpleCmd. Keep
+// locations for function entry and parent-side subshell traps with the AST.
+pub(crate) type CommandLine = (std::sync::Weak<Command>, usize);
+
 pub struct Parser {
     defer_aliases: bool,
+    pub(crate) command_lines: Vec<CommandLine>,
     pub(crate) substitutions: Vec<SubstSource>,
     s: Vec<char>,
     pos: usize,
@@ -48,7 +53,7 @@ pub struct Parser {
     pub extglob: Option<bool>,
     pub c_locale: bool,
     pub extquote: bool,
-    in_cmdsub: bool,
+    pub(crate) in_cmdsub: bool,
     // Set only on a parser expanding a here-document body.
     heredoc_crlf: Option<bool>,
     prompt: bool,
@@ -98,6 +103,10 @@ pub fn parse_script_with_warnings(src: &str) -> PResult<(Program, Vec<(usize, St
 pub fn parse_script_opts(src: &str, extglob: Option<bool>) -> PResult<(Program, Vec<(usize, String)>)> {
     let mut p = Parser::new(src);
     p.extglob = extglob;
+    parse_complete(&mut p)
+}
+
+pub(crate) fn parse_complete(p: &mut Parser) -> PResult<(Program, Vec<(usize, String)>)> {
     let prog = p.parse_list(&|_| false)?;
     p.skip_ws_nl()?;
     if p.pos < p.s.len() {
@@ -115,7 +124,24 @@ pub fn parse_script_opts(src: &str, extglob: Option<bool>) -> PResult<(Program, 
             ));
         }
     }
-    Ok((prog, p.warnings))
+    Ok((prog, p.take_warnings()))
+}
+
+/// A compgen -W operand is a list of expandable words. Control operators
+/// and comments are ordinary text here, including at the start of a word.
+pub(crate) fn completion_words(src: &str, c_locale: bool) -> PResult<Vec<Word>> {
+    let mut p = Parser::new(src);
+    p.c_locale = c_locale;
+    let mut words = Vec::new();
+    while let Some(ch) = p.peek() {
+        if matches!(ch, ' ' | '\t' | '\n') {
+            p.pos += 1;
+            continue;
+        }
+        let parts = p.parse_parts(Mode::Param, &|p| matches!(p.peek(), Some(' ' | '\t' | '\n')))?;
+        if !parts.is_empty() { words.push(Word { parts }); }
+    }
+    Ok(words)
 }
 
 pub fn parse_prompt(src: &str) -> PResult<Word> {
@@ -160,6 +186,7 @@ impl Parser {
             depth: 0,
             defer_aliases: false,
             substitutions: vec![],
+            command_lines: vec![],
             aliases: None,
             active_aliases: vec![],
             eof_is_incomplete: false,
@@ -610,6 +637,8 @@ impl Parser {
             let mut body = String::new();
             let mut found = false;
             let mut at_cmdsub_end = false;
+            let mut logical = String::new();
+            let mut body_start = 0;
             let mut continued = false;
             while self.pos < self.s.len() {
                 let start = self.pos;
@@ -631,13 +660,17 @@ impl Parser {
                     at_cmdsub_end = true;
                     break;
                 }
-                if !continued && cmp == h.delim {
+                if !continued { logical.clear(); body_start = body.len(); }
+                logical.push_str(cmp);
+                if logical == h.delim {
+                    body.truncate(body_start);
                     found = true;
                     break;
                 }
                 if !h.quoted {
                     let bs = cmp.bytes().rev().take_while(|&b| b == b'\\').count();
                     continued = bs % 2 == 1;
+                    if continued { logical.pop(); }
                 }
                 body.push_str(cmp);
                 body.push('\n');
@@ -898,10 +931,13 @@ impl Parser {
                 return Ok(Pipeline { negate, cmds: vec![], time });
             }
         }
-        let mut cmds = vec![Arc::new(self.parse_command()?)];
+        let mut cmds = Vec::new();
         loop {
+            let line = self.line();
+            let mut cmd = self.parse_command()?;
             self.skip_blanks();
-            if self.peek() == Some('|') && self.peek_op_at1() != Some('|') {
+            let more = self.peek() == Some('|') && self.peek_op_at1() != Some('|');
+            if more {
                 let both = if let Some(end) = self.match_op("|&") {
                     self.pos = end;
                     true
@@ -911,25 +947,37 @@ impl Parser {
                 };
                 if both {
                     // |& == 2>&1 |
-                    let last = Arc::get_mut(cmds.last_mut().unwrap()).unwrap();
                     let r = Redir { fd: Some(2), fd_var: None, op: RedirOp::DupOut, target: Word::lit("1"), heredoc: None };
-                    match last {
+                    match &mut cmd {
                         Command::Simple(sc) => sc.redirs.push(r),
                         Command::Compound(_, rs) => rs.push(r),
                         _ => {}
                     }
                 }
-                self.skip_ws_nl()?;
-                self.expand_aliases_at_cmd();
-                cmds.push(Arc::new(self.parse_command()?));
-            } else {
-                break;
             }
+            let cmd = Arc::new(cmd);
+            if matches!(&*cmd, Command::Compound(Compound::Subshell(_), _)) {
+                self.command_lines.push((Arc::downgrade(&cmd), line));
+            }
+            cmds.push(cmd);
+            if !more { break; }
+            self.skip_ws_nl()?;
+            self.expand_aliases_at_cmd();
         }
         Ok(Pipeline { negate, cmds, time })
     }
 
     // ------------------------------------------------------------- commands
+
+    fn parse_function_body(&mut self, name: String) -> PResult<Command> {
+        self.skip_ws_nl()?;
+        let line = self.line();
+        let start = self.pos;
+        let body = Arc::new(self.parse_command()?);
+        let src: String = self.s[start..self.pos].iter().collect();
+        self.command_lines.push((Arc::downgrade(&body), line));
+        Ok(Command::FuncDef(name, body, Arc::from(src.trim())))
+    }
 
     fn parse_command(&mut self) -> PResult<Command> {
         self.enter_depth(|p| p.parse_command_inner())
@@ -1022,11 +1070,7 @@ impl Parser {
                 }
                 self.pos += 1;
             }
-            self.skip_ws_nl()?;
-            let body_start = self.pos;
-            let body = self.parse_command()?;
-            let body_src: String = self.s[body_start..self.pos].iter().collect();
-            return Ok(Command::FuncDef(name, Arc::new(body), Arc::from(body_src.trim())));
+            return self.parse_function_body(name);
         }
         if self.at_any_keyword(&["then", "elif", "else", "fi", "do", "done", "esac", "}"]) {
             return Err(self.unexpected());
@@ -1536,6 +1580,7 @@ impl Parser {
     fn parse_simple(&mut self) -> PResult<Command> {
         let line = self.line();
         let mut sc = SimpleCmd { assigns: vec![], words: vec![], redirs: vec![], line, decl_assigns: vec![] };
+        let mut alias_pending = false;
         let mut decl = false;
         loop {
             self.skip_blanks();
@@ -1560,11 +1605,7 @@ impl Parser {
                             Some(n) => return self.err(&format!("syntax error near unexpected token `{}'", n)),
                             None => return Err(self.unexpected()),
                         };
-                        self.skip_ws_nl()?;
-                        let body_start = self.pos;
-                        let body = self.parse_command()?;
-                        let body_src: String = self.s[body_start..self.pos].iter().collect();
-                        return Ok(Command::FuncDef(name, Arc::new(body), Arc::from(body_src.trim())));
+                        return self.parse_function_body(name);
                     }
                     self.pos = save;
                     return Err(self.unexpected());
@@ -1581,7 +1622,9 @@ impl Parser {
                     continue;
                 }
             } else {
-                if self.pop_finished_aliases() {
+                alias_pending |= self.pop_finished_aliases();
+                if alias_pending && !matches!(c, '\'' | '"' | '\\') {
+                    alias_pending = false;
                     self.expand_aliases_at_cmd();
                     continue;
                 }

@@ -10851,21 +10851,30 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         io.err("split: too many output files requested\n");
         return 1;
     }
+    const SUFFIX_TOO_LARGE: &str = "split: numerical suffix start value is too large for the suffix length\nTry 'split --help' for more information.\n";
     let start_val = suffix_start.map_or(0, |(v, _)| v);
-    if !explicit_suf_len {
+    let mut widened_start = false;
+    if let Some(ChunkMode::Bytes(n, None) | ChunkMode::Lines(n, None) | ChunkMode::RoundRobin(n, None)) = chunks_mode {
+        // GNU pre-sizes for the chunk count, including a start only when
+        // smaller than that count. A larger start can run out mid-split.
+        let need = if start_val < n { n.saturating_add(start_val) } else { n };
+        let minimum = (need - 1).checked_ilog(base).unwrap_or(0) as usize + 1;
+        if explicit_suf_len && suf_len < minimum {
+            io.errf(format_args!("split: the suffix length needs to be at least {minimum}\n"));
+            return 1;
+        }
+        suf_len = suf_len.max(minimum);
+    } else if lines_per.is_some() && !explicit_suf_len && filter.is_none() {
+        // Keep the line splitter's historical numeric and hexadecimal
+        // auto-width only when the destination can be created exclusively.
         if let Some((_, raw_len)) = suffix_start {
+            widened_start = raw_len > suf_len;
             suf_len = suf_len.max(raw_len);
         }
-        if let Some(cm) = &chunks_mode {
-            let n_chunks = match *cm {
-                ChunkMode::Bytes(n, None) | ChunkMode::Lines(n, None) | ChunkMode::RoundRobin(n, None) => n,
-                _ => 1,
-            };
-            let need = start_val.saturating_add(n_chunks);
-            while base.checked_pow(suf_len as u32).is_some_and(|cap| cap < need) {
-                suf_len += 1;
-            }
-        }
+    }
+    if suffix_start.is_some_and(|(_, len)| len > suf_len) {
+        io.err(SUFFIX_TOO_LARGE);
+        return 1;
     }
     // A suffix alone cannot exceed the maximum path, even on extended Windows paths.
     if suf_len > 32_767 {
@@ -10873,18 +10882,19 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         return 1;
     }
     let suffix_auto = !explicit_suf_len && suffix_start.is_none() && chunks_mode.is_none();
+    let suffix_limit = (base as u128).checked_pow(suf_len as u32);
     let mut auto_prefix = String::new();
     let mut cur_suf_len = suf_len;
-    let mut part = start_val;
+    let mut part = start_val as u128;
     let mut next_suf = || -> Result<String, i32> {
         if suffix_auto {
-            let threshold = base.checked_pow((cur_suf_len - 1) as u32).and_then(|p| p.checked_mul(base - 1));
+            let threshold = (base as u128).checked_pow((cur_suf_len - 1) as u32).and_then(|p| p.checked_mul(base as u128 - 1));
             if threshold.is_some_and(|t| part >= t) {
                 auto_prefix.push(ch_last);
                 cur_suf_len += 1;
                 part = 0;
             }
-        } else if base.checked_pow(cur_suf_len as u32).is_some_and(|cap| part >= cap) {
+        } else if suffix_limit.is_some_and(|cap| part >= cap) {
             io.err("split: output file suffixes exhausted\n");
             return Err(1);
         }
@@ -10892,9 +10902,9 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         part += 1;
         let mut chars = vec![alphabet[0] as char; cur_suf_len];
         for idx in (0..cur_suf_len).rev() {
-            let d = n % base;
-            n /= base;
-            chars[idx] = alphabet[d] as char;
+            let d = n % base as u128;
+            n /= base as u128;
+            chars[idx] = alphabet[d as usize] as char;
         }
         let mut s = String::with_capacity(auto_prefix.len() + cur_suf_len);
         s.push_str(&auto_prefix);
@@ -10926,6 +10936,10 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
         // opened handles before truncating that same handle (also for stdin).
         match crate::umask::open_create(&p, OpenOptions::new().write(true).create_new(true)) {
             Ok(f) => return Ok(SplitPart::file(f)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && widened_start => {
+                io.err(SUFFIX_TOO_LARGE);
+                return Err(1);
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(fail(e)),
         }
@@ -10944,6 +10958,21 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
     let mut cur_name = String::new();
 
     if let Some(cm) = chunks_mode {
+        // Linux coreutils 9.4 gives the first r chunks an extra byte for
+        // K/N extraction. Keep Git Bash's last-chunk remainder for Windows
+        // and for the existing multi-file output contract on both systems.
+        let boundary = |total: usize, n: usize, extract: bool| {
+            let (size, remainder) = (total / n, total % n);
+            move |k: usize| {
+                if cfg!(target_os = "linux") && extract {
+                    k * size + k.min(remainder)
+                } else if k == n {
+                    total
+                } else {
+                    (k * size.max(1)).min(total)
+                }
+            }
+        };
         match cm {
             ChunkMode::RoundRobin(n_chunks, pick) => {
                 let mut rd = BufReader::with_capacity(64 * 1024, in_file.as_file());
@@ -10967,6 +10996,12 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
                         }
                     }
                     return finish_w(io, "split", out.flush(), 0);
+                }
+                // Round-robin assigns every name before writing any records,
+                // even with -e. Check the range without allocating all names.
+                if suffix_limit.is_some_and(|cap| start_val as u128 + n_chunks as u128 > cap) {
+                    io.err("split: output file suffixes exhausted\n");
+                    return 1;
                 }
                 // Open destinations in record order. An alias in slot two
                 // must not erase the input before slot one has been written.
@@ -11003,13 +11038,8 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             }
             ChunkMode::Bytes(n_chunks, pick) => {
                 let data = match read_contents(in_file.as_file(), inp, io, "split") { Ok(d) => d, Err(()) => return 1 };
-                let total = data.len();
-                let base_sz = if total == 0 { 0 } else { (total / n_chunks).max(1) };
-                let range_for = |k: usize| -> (usize, usize) {
-                    let s = ((k - 1).saturating_mul(base_sz)).min(total);
-                    let e = if k == n_chunks { total } else { (k.saturating_mul(base_sz)).min(total) };
-                    (s, e)
-                };
+                let end = boundary(data.len(), n_chunks, pick.is_some());
+                let range_for = |k: usize| (end(k - 1), end(k));
                 if let Some(k) = pick {
                     let (s, e) = range_for(k);
                     let Some(mut out) = out_writer(io) else { return 1 };
@@ -11030,13 +11060,13 @@ pub fn split(args: &[String], io: &Io, cwd: &Path) -> i32 {
             ChunkMode::Lines(n_chunks, pick) => {
                 let data = match read_contents(in_file.as_file(), inp, io, "split") { Ok(d) => d, Err(()) => return 1 };
                 let total = data.len();
-                let base_sz = if total == 0 { 0 } else { (total / n_chunks).max(1) };
+                let end = boundary(total, n_chunks, pick.is_some());
                 let mut pos = 0usize;
                 let mut out_stdout = if pick.is_some() { out_writer(io) } else { None };
                 if pick.is_some() && out_stdout.is_none() { return 1; }
                 for k in 1..=n_chunks {
                     if pos == total && (elide_empty || pick.is_some()) { break; }
-                    let target_end = if k == n_chunks { total } else { (k.saturating_mul(base_sz)).min(total) };
+                    let target_end = end(k);
                     let start = pos;
                     while pos < target_end && pos < total {
                         if let Some(rel) = memchr::memchr(sep, &data[pos..]) {
@@ -13325,31 +13355,37 @@ fn parse_seq_fmt(fmt: &str) -> Result<SeqFmt, String> {
 // GNU seq on x86 evaluates first + i*step with a 64-bit significand.
 // At an exact decimal halfway point its rounding error decides which
 // neighbour prints. Convert the two inputs once, then round only the
-// product and sum, both represented in units of 1/binary.
+// product and sum, both represented in units of 2^-shift.
 struct SeqRounding {
     first: i128,
     last: i128,
     step: i128,
     offset: i128,
-    binary: u128,
+    shift: i32,
     decimal: u128,
     discard: u128,
 }
 
 impl SeqRounding {
-    fn new(first: i128, step: i128, last: i128, scale: u32, prec: u32) -> Option<Self> {
+    fn new(first: i128, step: i128, last: i128, scale: u32, fixed_places: Option<u32>) -> Option<Self> {
         let decimal = pow10_i128(scale)?;
         let small = if first == 0 { step.unsigned_abs() } else { first.unsigned_abs().min(step.unsigned_abs()) };
         let small = if last == 0 { small } else { small.min(last.unsigned_abs()) };
         let large = first.unsigned_abs().max(step.unsigned_abs()).max(last.unsigned_abs());
-        let shift = (64 + decimal.ilog2()).checked_sub(small.ilog2())?;
-        // Leave room for the full span, an extra step and rounding. The
-        // caller retains floating formatting outside this fixed-point range.
-        if large.ilog2() + shift > 122 { return None; }
-        let binary = 1i128 << shift;
+        let shift = 64 + decimal.ilog2() as i32 - small.ilog2() as i32;
+        // A long decimal scale can overflow the conversion's intermediate
+        // numerator even though the rounded terms fit comfortably. Convert
+        // those inputs once via the exact ratio used by general numeric sort.
+        let wide = shift < 0 || large.ilog2() as i32 + shift > 122;
+        if wide && (fixed_places.is_some() || large.ilog2() - small.ilog2() > 57) { return None; }
         let input = |n: i128| {
             if n == 0 { return 0; }
-            let x = n.abs() * binary;
+            if wide {
+                let digits = n.unsigned_abs().to_string();
+                let (exp, sig) = decimal_ratio(digits.as_bytes(), -(scale as i32), false);
+                return (i128::from(sig) << (exp + shift)) * n.signum();
+            }
+            let x = n.abs() << shift;
             let bits = (x / decimal).ilog2() - 63;
             let unit = decimal << bits;
             let (q, r) = (x / unit, x % unit);
@@ -13358,12 +13394,12 @@ impl SeqRounding {
         };
         Some(Self {
             first: input(first), step: input(step), last: input(last), offset: 0,
-            binary: binary as u128, decimal: decimal as u128,
-            discard: pow10_i128(scale - prec)? as u128,
+            shift, decimal: decimal as u128,
+            discard: pow10_i128(scale - fixed_places.unwrap_or(scale))? as u128,
         })
     }
 
-    fn value(&self) -> i128 {
+    fn value_at(&self, offset: i128) -> i128 {
         fn round64(n: i128) -> i128 {
             let bits = 64u32.saturating_sub(n.unsigned_abs().leading_zeros());
             if bits == 0 { return n; }
@@ -13371,14 +13407,34 @@ impl SeqRounding {
             // Nearest, ties to even.
             (n + unit / 2 - 1 + ((n >> bits) & 1)) & !(unit - 1)
         }
-        round64(self.first + round64(self.offset))
+        round64(self.first + round64(offset))
     }
 
-    fn past_endpoint(&self, last: i128) -> bool {
-        // GNU seq can recover a slightly overshot endpoint if formatting
-        // and reading it back yields last. A discarded fraction prevents that.
-        last.unsigned_abs() % self.discard != 0 &&
-            if self.step > 0 { self.value() > self.last } else { self.value() < self.last }
+    fn past_endpoint(&self, value: i128) -> bool {
+        if self.step > 0 { value > self.last } else { value < self.last }
+    }
+
+    fn formatted(&mut self, sf: &SeqFmt, prec: usize, last: &str) -> Option<(String, bool)> {
+        let render = |value: i128| {
+            let (digits, point) = seq_binary_digits(value.unsigned_abs(), -self.shift);
+            format_seq_decimal(digits, point, sf.spec.to_ascii_lowercase(), prec, sf.alt)
+        };
+        let value = self.value_at(self.offset);
+        let num = render(value);
+        if self.past_endpoint(value) {
+            // GNU accepts an overshoot only if the printed number reads
+            // back as LAST and differs from the previously printed term.
+            let end = trim_c_space_start(last).trim_start_matches(['+', '-']);
+            let prev = self.value_at(self.offset - self.step);
+            if (value < 0) != (self.last < 0)
+                || parse_general_num(num.as_bytes(), b'.') != parse_general_num(end.as_bytes(), b'.')
+                || ((prev < 0) == (value < 0) && render(prev) == num)
+            {
+                return None;
+            }
+        }
+        self.offset += self.step;
+        Some((num, value < 0))
     }
 
     fn next(&mut self, mag: u128) -> u128 {
@@ -13387,8 +13443,8 @@ impl SeqRounding {
             Ordering::Less => false,
             Ordering::Greater => true,
             Ordering::Equal => {
-                let sum = self.value().unsigned_abs();
-                let (approx, exact) = (sum * self.decimal, mag * self.binary);
+                let sum = self.value_at(self.offset).unsigned_abs();
+                let (approx, exact) = (sum * self.decimal, mag << self.shift);
                 approx > exact || (approx == exact && q & 1 != 0)
             }
         };
@@ -13397,19 +13453,118 @@ impl SeqRounding {
     }
 }
 
+// Match printf's x87 rounding for %e and %g. decimal_ratio returns a
+// 64-bit significand times 2^shift. Convert negative shifts with
+// 5^n / 10^n so even the last requested decimal place stays exact.
+fn seq_significand(mag: u128, scale: u32) -> (String, i32) {
+    if mag == 0 { return ("0".into(), 1); }
+    let digits = mag.to_string();
+    if scale == 0 && mag <= u64::MAX as u128 { return (digits, mag.ilog10() as i32 + 1); }
+    let (shift, sig) = decimal_ratio(digits.as_bytes(), -(scale as i32), false);
+    seq_binary_digits(u128::from(sig), shift)
+}
+
+fn seq_binary_digits(sig: u128, shift: i32) -> (String, i32) {
+    if sig == 0 { return ("0".into(), 1); }
+    let zeros = sig.trailing_zeros();
+    let shift = shift + zeros as i32;
+    let mut limbs = vec![sig >> zeros];
+    const BASE: u128 = 10_000_000_000_000_000_000;
+    let mut left = shift.unsigned_abs();
+    while left > 0 {
+        let n = left.min(26);
+        left -= n;
+        let factor = if shift < 0 { 5u128.pow(n) } else { 1u128 << n };
+        let mut carry = 0;
+        for limb in &mut limbs {
+            let v = *limb * factor + carry;
+            *limb = v % BASE;
+            carry = v / BASE;
+        }
+        if carry != 0 { limbs.push(carry); }
+    }
+    let mut digits = limbs.pop().unwrap().to_string();
+    for limb in limbs.iter().rev() {
+        use std::fmt::Write as _;
+        let _ = write!(digits, "{limb:019}");
+    }
+    let point = digits.len() as i32 + shift.min(0);
+    (digits, point)
+}
+
+fn format_seq_decimal(mut digits: String, mut point: i32, kind: char, precision: usize, alt: bool) -> String {
+    let keep = match kind {
+        'e' => 1 + precision as i32,
+        'f' => point + precision as i32,
+        _ => precision.max(1) as i32,
+    };
+    if keep <= 0 {
+        // Fixed precision can discard every significant digit. The
+        // midpoint between zero and one unit rounds to even (zero).
+        let up = keep == 0 && (digits.as_bytes()[0] > b'5'
+            || (digits.starts_with('5') && digits.as_bytes()[1..].iter().any(|&b| b != b'0')));
+        digits.clear();
+        digits.push(if up { '1' } else { '0' });
+        point = if up { 1 - precision as i32 } else { 1 };
+    } else if keep < digits.len() as i32 {
+        let n = keep as usize;
+        let bytes = digits.as_bytes();
+        let up = bytes[n] > b'5' || (bytes[n] == b'5' &&
+            ((bytes[n - 1] & 1 != 0) || bytes[n + 1..].iter().any(|&b| b != b'0')));
+        digits.truncate(n);
+        if up {
+            while digits.ends_with('9') { digits.pop(); }
+            if let Some(last) = digits.pop() {
+                digits.push((last as u8 + 1) as char);
+            } else {
+                digits.push('1');
+                point += 1;
+            }
+
+        }
+    }
+    let exponent = point - 1;
+    let sci = kind == 'e' || (kind == 'g' && (exponent < -4 || exponent >= keep));
+    if sci { point = 1; }
+    let places = if kind == 'g' { (keep - point) as usize } else { precision };
+    let mut out = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat(-point as usize))
+    } else {
+        let pos = point as usize;
+        digits.extend(std::iter::repeat_n('0', pos.saturating_sub(digits.len())));
+        digits.insert(pos, '.');
+        digits
+    };
+    let end = out.find('.').unwrap() + 1 + places;
+    out.extend(std::iter::repeat_n('0', end.saturating_sub(out.len())));
+    if kind == 'g' && !alt {
+        out.truncate(out.trim_end_matches('0').len());
+    }
+    if !alt && out.ends_with('.') { out.pop(); }
+    if sci {
+        use std::fmt::Write as _;
+        let _ = write!(out, "e{exponent:+03}");
+    }
+    out
+}
+
 fn format_seq_f_into(sf: &SeqFmt, v: f64, comma_dec: bool, dst: &mut Vec<u8>) {
     let p = sf.prec.unwrap_or(6).min(1024);
-    let mut num = match sf.spec {
+    let num = match sf.spec {
         'f' | 'F' if p == 0 && sf.alt => format!("{:.0}.", v.abs()),
         'f' | 'F' => format!("{:.*}", p, v.abs()),
         'e' | 'E' => crate::builtins::c_exp(v.abs(), p, sf.spec == 'E', sf.alt),
         'a' | 'A' => crate::builtins::c_hex_float(v.abs(), sf.prec, sf.spec == 'A', sf.alt),
         _ => crate::builtins::c_general(v.abs(), p, sf.spec == 'G', sf.alt),
     };
+    push_seq_number(sf, num, v.is_sign_negative() && !v.is_nan(), v.is_finite(), comma_dec, dst);
+}
+
+fn push_seq_number(sf: &SeqFmt, mut num: String, negative: bool, finite: bool, comma_dec: bool, dst: &mut Vec<u8>) {
     if comma_dec && num.contains('.') {
         num = num.replace('.', ",");
     }
-    let sign: &[u8] = if v.is_sign_negative() && !v.is_nan() {
+    let sign: &[u8] = if negative {
         b"-"
     } else if sf.plus {
         b"+"
@@ -13420,7 +13575,7 @@ fn format_seq_f_into(sf: &SeqFmt, v: f64, comma_dec: bool, dst: &mut Vec<u8>) {
     };
     let nb = num.as_bytes();
     let body_len = sign.len() + nb.len();
-    let zero_pad = sf.zero && !sf.left && v.is_finite();
+    let zero_pad = sf.zero && !sf.left && finite;
     dst.extend_from_slice(&sf.prefix);
     if body_len < sf.width {
         let pad_len = sf.width - body_len;
@@ -13768,12 +13923,9 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                                     true
                                 } else if matches!(sf.spec, 'g' | 'G') {
                                     let p = sf.prec.unwrap_or(6).max(1);
-                                    if p <= 15 {
-                                        let lim = 10u64.pow(p as u32);
-                                        fi.unsigned_abs() < lim && li.unsigned_abs() < lim
-                                    } else {
-                                        false
-                                    }
+                                    // All i64 magnitudes have at most 19 decimal digits.
+                                    let lim = 10u64.pow(p.min(19) as u32);
+                                    fi.unsigned_abs() < lim && li.unsigned_abs() < lim
                                 } else {
                                     false
                                 };
@@ -13829,10 +13981,17 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         }
                         let fixed = matches!(sf.spec, 'f' | 'F');
                         let prec = sf.prec.unwrap_or(6);
-                        let mut rounding = if fixed && prec < scale as usize {
-                            SeqRounding::new(first, step, last, scale, prec as u32)
-                        } else { None };
                         let frac = prec.min(scale as usize);
+                        let significant = matches!(sf.spec, 'g' | 'G' | 'e' | 'E');
+                        // Once fixed precision can expose the low bits of a
+                        // 64-bit significand, render the rounded binary sum
+                        // just like %e/%g, including the overshoot check.
+                        let span = first.unsigned_abs().max(last.unsigned_abs()).max(step.unsigned_abs());
+                        let whole_digits = (span.ilog10() as usize + 1).saturating_sub(scale as usize);
+                        let full_digits = significant || (fixed && prec + whole_digits >= 18);
+                        let mut rounding = if scale > 0 && (full_digits || (fixed && prec < scale as usize)) {
+                            SeqRounding::new(first, step, last, scale, (!full_digits).then_some(frac as u32))
+                        } else { None };
                         let divisor = 10u128.pow(scale - frac as u32);
                         let first_neg_zero = first == 0 && s_first.trim_start().starts_with('-');
                         let scale_div_f64 = 10_f64.powi(scale as i32);
@@ -13841,14 +14000,27 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                         let mut first_out = true;
                         let r = (|| -> std::io::Result<()> {
                             while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
-                                if cur == last && rounding.as_ref().is_some_and(|r| r.past_endpoint(last)) { break; }
+                                let term = if full_digits {
+                                    if let Some(r) = &mut rounding {
+                                        let Some(term) = r.formatted(sf, prec, s_last) else { break };
+                                        Some(term)
+                                    } else {
+                                        let (digits, point) = seq_significand(cur.unsigned_abs(), scale);
+                                        Some((format_seq_decimal(digits, point, sf.spec.to_ascii_lowercase(), prec, sf.alt), cur < 0))
+                                    }
+                                } else {
+                                    if cur == last && rounding.as_ref().is_some_and(|r| {
+                                        last.unsigned_abs() % r.discard != 0 && r.past_endpoint(r.value_at(r.offset))
+                                    }) { break; }
+                                    None
+                                };
                                 if !first_out {
                                     batch.extend_from_slice(sep_b);
                                 }
                                 let is_first = first_out;
                                 first_out = false;
                                 let neg_zero = is_first && first_neg_zero;
-                                if fixed {
+                                if fixed && !full_digits {
                                     let mut mag = cur.unsigned_abs();
                                     if let Some(r) = &mut rounding {
                                         mag = r.next(mag);
@@ -13857,6 +14029,9 @@ pub fn seq_with_locale(args: &[String], io: &Io, comma_dec: bool) -> i32 {
                                         mag = q + u128::from(r > divisor / 2 || (r == divisor / 2 && q & 1 != 0));
                                     }
                                     push_seq_fixed(sf, mag, cur < 0 || neg_zero, frac, comma_dec, &mut batch);
+                                } else if let Some((mut num, negative)) = term {
+                                    if sf.spec.is_ascii_uppercase() { num.make_ascii_uppercase(); }
+                                    push_seq_number(sf, num, negative || neg_zero, true, comma_dec, &mut batch);
                                 } else {
                                     let v = if neg_zero { -0.0 } else { (cur as f64) / scale_div_f64 };
                                     format_seq_f_into(sf, v, comma_dec, &mut batch);

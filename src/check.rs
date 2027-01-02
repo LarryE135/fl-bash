@@ -84,9 +84,14 @@ impl CheckReport {
 }
 
 fn push_json_str(out: &mut String, s: &str) {
+    use crate::shell::RAW_BYTE_ESC;
     out.push('"');
-    for ch in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            // JSON is written directly to stdout. Drop exactly one shell
+            // escape from a literal scalar, including the doubled escape.
+            RAW_BYTE_ESC => out.push(chars.next_if(|&c| c >= RAW_BYTE_ESC).unwrap_or(ch)),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -168,6 +173,19 @@ struct WordInfo {
     dynamic: bool,
     has_unquoted_glob: bool,
     has_unquoted_brace: bool,
+}
+
+// Keep this in sync with the one-argument predicates in find::Parser::prim.
+// An operand can itself spell a predicate, so only consume it once.
+fn find_takes_value(t: &str) -> bool {
+    matches!(t,
+        "-name" | "-iname" | "-lname" | "-ilname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+        | "-regex" | "-iregex" | "-regextype" | "-printf" | "-type" | "-xtype" | "-samefile"
+        | "-inum" | "-links" | "-size" | "-perm" | "-maxdepth" | "-mindepth"
+        | "-mtime" | "-atime" | "-ctime" | "-mmin" | "-amin" | "-cmin" | "-newer" | "-anewer" | "-cnewer"
+        | "-uid" | "-gid" | "-user" | "-group" | "-fstype"
+    ) || matches!(t.strip_prefix("-newer").map(str::as_bytes),
+        Some([b'a' | b'm' | b'c' | b'B', b'a' | b'm' | b'c' | b'B' | b't']))
 }
 
 impl Checker {
@@ -569,8 +587,15 @@ impl Checker {
             "base64" | "tr" | "fold" | "nl" | "cut" | "sort" | "date" | "jq" => {}
             "uniq" => return self.check_uniq(args),
             "find" => {
+                let mut needs_value = false;
                 for a in args {
                     let t = a.text.as_str();
+                    let literal = !a.dynamic && !a.has_unquoted_glob && !a.has_unquoted_brace;
+                    if needs_value && literal {
+                        needs_value = false;
+                        continue;
+                    }
+                    needs_value = literal && find_takes_value(t);
                     if matches!(t, "-L" | "-H" | "-follow") {
                         self.deny(format!("find option '{}' may follow links outside the workspace", t));
                     } else if t == "-delete"

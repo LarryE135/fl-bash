@@ -48,6 +48,7 @@ fn usage_opt(sh: &Shell, io: &Io, cmd: &str, c: char) -> i32 {
 }
 
 pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
+    crate::proc::check_shutdown();
     let name = argv[0].as_str();
     let args = &argv[1..];
     Ok(match name {
@@ -165,7 +166,12 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
             return Err(Flow::Return(code));
         }
         "break" | "continue" => {
-            if sh.opts.posix && sh.loop_depth == 0 { return Ok(0); }
+            if sh.loop_depth == 0 {
+                if !sh.opts.posix {
+                    sh.errf(io, format_args!("{}: only meaningful in a `for', `while', or `until' loop", name));
+                }
+                return Ok(0);
+            }
             let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
             let n: usize = match args.first() {
                 None => 1,
@@ -177,10 +183,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                     Ok(k) if k >= 1 => k as usize,
                     Ok(_) => {
                         sh.err_kv2(io, name, a, "loop count out of range");
-                        if sh.loop_depth > 0 {
-                            return Err(Flow::BreakErr(sh.loop_depth));
-                        }
-                        return Ok(1);
+                        return Err(Flow::BreakErr(sh.loop_depth));
                     }
                     Err(_) => {
                         sh.err_kv2(io, name, a, "numeric argument required");
@@ -188,10 +191,6 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                     }
                 },
             };
-            if sh.loop_depth == 0 {
-                sh.errf(io, format_args!("{}: only meaningful in a `for', `while', or `until' loop", name));
-                return Ok(0);
-            }
             let n = n.min(sh.loop_depth);
             return Err(if name == "break" { Flow::Break(n) } else { Flow::Continue(n) });
         }
@@ -216,7 +215,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 return Ok(1);
             }
             sh.eval_depth += 1;
-            let result = sh.run_source_incremental(&src, io, false, sh.opts.posix, Some("eval"));
+            let result = sh.run_nested_source(&src, io, false, "eval");
             sh.eval_depth -= 1;
             return result;
         }
@@ -2467,7 +2466,7 @@ pub fn shell_quote_locale(s: &str, c_locale: bool) -> String {
             return o;
         }
     }
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(char::is_control) || crate::shell::has_raw_bytes(s) {
         return crate::expand::quote_q(s);
     }
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:+@%".contains(c) || (!c.is_ascii() && !c.is_control());
@@ -3532,7 +3531,6 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
     if flags_on.contains('f') || flags_on.contains('F') {
         let mut_func_flags = (cmd == "export" || cmd == "readonly" || flags_on.contains('x') || flags_on.contains('r')
             || flags_off.contains('x') || flags_off.contains('r') || flags_on.contains('t') || flags_off.contains('t'))
-            && !flags_on.contains('F')
             && !flags_on.contains('p');
         let func_flag_str = |e: &crate::shell::FuncEntry| -> String {
             let mut fl = String::from("-f");
@@ -3659,7 +3657,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
     let res: R<i32> = (|| {
     let mut st = 0;
     for it in items {
-        let (name, assign): (String, Option<Assign>) = match it {
+        let (name, mut assign): (String, Option<Assign>) = match it {
             DeclArg::Word(w) if cmd == "local" && w == "-" => {
                 sh.local_opts.get_or_insert(sh.opts.set);
                 continue;
@@ -3716,7 +3714,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 "FUNCNAME" => Some(Var { val: Value::Arr(sh.funcname_vec().into_iter().enumerate().collect()), unset: sh.func_depth == 0, ..Var::new(String::new()) }),
                 _ => None,
             };
-            let stored = temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| sh.lookup_raw(&name));
+            let stored = temp_env.as_ref().and_then(|o| o.as_ref()).and_then(|m| m.get(&name)).or_else(|| {
+                if name == "BASH_ARGV0" && !sh.is_nameref(&name) { sh.lookup(&name) } else { sh.lookup_raw(&name) }
+            });
             match if matches!(name.as_str(), "SHELLOPTS" | "BASHOPTS" | "BASH_ALIASES") { dynamic.as_ref() } else { stored.or(dynamic.as_ref()) } {
                 Some(v) => {
                     let line = format!("{}\n", describe_var(&name, v));
@@ -3738,8 +3738,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
         }
         // Bash 5.3 still resolves a subscripted assignment through the visible
         // array. Whole-array and scalar declarations with -g target globals.
-        let global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset")
-            && !assign.as_ref().is_some_and(|a| a.index.is_some());
+        let want_global = flags_on.contains('g') && matches!(cmd, "declare" | "typeset");
+        let indexed = assign.as_ref().is_some_and(|a| a.index.is_some());
+        let global = want_global && !indexed;
         if is_local && sh.globals.get(&name).is_some_and(|v| v.readonly) {
             sh.err_kv2(io, cmd, &(name), "readonly variable");
             st = 1;
@@ -3765,7 +3766,8 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 binding.nref = false;
             }
         }
-        if flags_on.contains('n') && cmd != "export" {
+        let outer_ref = is_local && sh.has_nref && sh.local_ref_crosses_frame(&name);
+        if (flags_on.contains('n') && cmd != "export") || outer_ref {
             // nameref: store the target name itself, never resolved through
             let existing_ro = if global {
                 sh.globals.get(&name).is_some_and(|v| v.readonly)
@@ -3812,6 +3814,11 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             let target = Var::apply_case(case, target, c_locale);
             if let Some(binding) = binding_opt {
                 binding.nref = true;
+                if outer_ref && flags_on.contains('i') {
+                    binding.integer = true;
+                    if assign.is_some() { st = 1; continue; }
+                }
+                if flags_off.contains('i') { binding.integer = false; }
                 binding.case = case;
                 if assign.is_some() {
                     binding.val = Value::Str(target);
@@ -3828,17 +3835,74 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             sh.has_nref = true;
             continue;
         }
-        // Attribute changes (except +/-n) and creation of missing bindings
-        // belong to the referent. Keep the original assignment for expansion.
-        let name = if !global && sh.has_nref {
-            match sh.ref_name_checked(&name) {
-                Some(target) if target != name && crate::parser::is_name(target) => target.to_owned(),
-                None => {
-                    sh.errf(io, format_args!("{}: {}: circular name reference", cmd, name));
+        // A subscript on the declarator converts the reference itself into
+        // an array. Its old target name is not an initial element.
+        if indexed && !is_local && matches!(cmd, "declare" | "typeset") {
+            let var = if want_global { sh.globals.get_mut(&name) } else { sh.lookup_mut_raw(&name) };
+            if let Some(v) = var.filter(|v| v.nref) {
+                if v.readonly {
+                    sh.errf(io, format_args!("{}: readonly variable", name));
                     st = 1;
                     continue;
                 }
-                _ => name,
+                v.nref = false;
+                v.val = Value::Arr(BTreeMap::new());
+                sh.errf(io, format_args!("warning: {}: removing nameref attribute", name));
+            }
+        }
+        // Attributes follow -g. An indexed assignment through a nameref
+        // still uses the visible array, even when the alias is global.
+        let mut through_ref = false;
+        let mut element = false;
+        let name = if sh.has_nref {
+            let target = if global { sh.global_ref_name(&name) } else { sh.ref_name_checked(&name) };
+            let Some(target) = target else {
+                sh.errf(io, format_args!("warning: {}: circular name reference", name));
+                if !global { st = 1; }
+                continue;
+            };
+            if target == name {
+                name
+            } else if is_local {
+                // Bash can create a local scalar with the literal name x[0].
+                let target = target.to_owned();
+                if sh.globals.get(&target).is_some_and(|v| v.readonly) {
+                    sh.err_kv2(io, cmd, &target, "readonly variable");
+                    st = 1;
+                    continue;
+                }
+                let inherit = flags_on.contains('I') || sh.opts.misc_shopt.iter().any(|x| x == "localvar_inherit");
+                sh.declare_local_inherit(&target, inherit);
+                if let Some(a) = &mut assign { a.name.clone_from(&target); }
+                target
+            } else {
+                through_ref = true;
+                let mut base = target;
+                if let Some((array, sub)) = crate::expand::split_subscripted(target) {
+                    if matches!(cmd, "readonly" | "export") {
+                        let target = target.to_owned();
+                        if let Some(a) = &assign {
+                            if let Err(e) = sh.do_assign(a, io, false)? {
+                                sh.errmsg(io, &e);
+                                st = 1;
+                            }
+                        }
+                        sh.errf(io, format_args!("{}: `{}': not a valid identifier", cmd, target));
+                        continue;
+                    }
+                    element = true;
+                    base = array;
+                    if let Some(a) = &mut assign {
+                        let Ok(index) = crate::parser::parse_subscript(sub) else {
+                            sh.errf(io, format_args!("{}: bad array subscript", target));
+                            st = 1;
+                            continue;
+                        };
+                        a.index = Some(index);
+                    }
+                }
+                if let Some(a) = &mut assign { a.name = base.to_owned(); }
+                base.to_owned()
             }
         } else { name };
         if flags_off.contains('r') && !flags_on.contains('r') && sh.binding(&name, global).is_some_and(|v| v.readonly) {
@@ -3860,7 +3924,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
             st = 1;
             continue;
         }
-        if flags_on.contains(['a', 'A', 'i', 'l', 'u', 'c', 't']) || flags_off.contains(['i', 'l', 'u', 'c', 't']) {
+        if element || flags_on.contains(['a', 'A', 'i', 'l', 'u', 'c', 't']) || flags_off.contains(['i', 'l', 'u', 'c', 't']) {
             if let Some(existing) = sh.binding(&name, global) {
                 if flags_on.contains('A') && matches!(existing.val, Value::Arr(_)) {
                     sh.errf(io, format_args!("{}: {}: cannot convert indexed to associative array", cmd, name));
@@ -3881,7 +3945,7 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                     let mut m = crate::shell::AMap::default();
                     if let Some(s) = v.scalar() { m.insert("0".into(), s); }
                     v.val = Value::Assoc(m);
-                } else if flags_on.contains('a') {
+                } else if flags_on.contains('a') || element {
                     if let Value::Str(s) = &mut v.val {
                         let mut m = BTreeMap::new();
                         if !v.unset { m.insert(0, std::mem::take(s)); }
@@ -3910,7 +3974,12 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 }
             }
         }
-        if let Some(a) = assign {
+        if let Some(mut a) = assign {
+            if through_ref && global && a.index.is_none() && matches!(a.value, crate::ast::AssignValue::Scalar(_))
+                && sh.globals.get(&name).is_some_and(|v| matches!(v.val, Value::Arr(_)))
+            {
+                a.index = Some(crate::ast::Word::lit("0"));
+            }
             let mut reparsed_prog: Option<crate::ast::Program> = None;
             if (flags_on.contains('a') || flags_on.contains('A')) && a.index.is_none() {
                 if let crate::ast::AssignValue::Scalar(w) = &a.value {
@@ -3940,7 +4009,9 @@ pub fn declare(sh: &mut Shell, cmd: &str, args: Vec<DeclArg>, io: &Io) -> R<i32>
                 }
                 None => &a,
             };
-            match sh.do_assign(assign_ref, io, global)? {
+            let global_value = global && !(through_ref && (assign_ref.index.is_some()
+                || matches!(assign_ref.value, crate::ast::AssignValue::Array(_))));
+            match sh.do_assign(assign_ref, io, global_value)? {
                 Ok(()) => {}
                 Err(e) => {
                     // an integer variable's arithmetic failing ends the script like bash
@@ -4127,9 +4198,8 @@ pub fn shellopts_string(sh: &Shell) -> String {
     out
 }
 
-pub fn bashopts_string(sh: &Shell) -> String {
-    let mut names: Vec<&str> = Vec::new();
-    for (n, v) in [
+fn shopt_entries(sh: &Shell) -> [(&'static str, bool); 12] {
+    [
         ("dotglob", sh.opts.dotglob),
         ("failglob", sh.opts.failglob),
         ("globstar", sh.opts.globstar),
@@ -4142,7 +4212,12 @@ pub fn bashopts_string(sh: &Shell) -> String {
         ("varredir_close", sh.opts.varredir_close),
         ("xpg_echo", sh.opts.xpg_echo),
         ("expand_aliases", sh.opts.expand_aliases),
-    ] {
+    ]
+}
+
+pub fn bashopts_string(sh: &Shell) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for (n, v) in shopt_entries(sh) {
         if v { names.push(n); }
     }
     for e in SHOPT_MISC.split(' ') {
@@ -4380,20 +4455,7 @@ pub fn shopt(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         return st;
     }
     if names.is_empty() {
-        let mut list: Vec<(&str, bool)> = vec![
-            ("dotglob", sh.opts.dotglob),
-            ("failglob", sh.opts.failglob),
-            ("globstar", sh.opts.globstar),
-            ("inherit_errexit", sh.opts.inherit_errexit),
-            ("lastpipe", sh.opts.lastpipe),
-            ("localvar_unset", sh.opts.localvar_unset),
-            ("nocaseglob", sh.opts.nocaseglob),
-            ("nocasematch", sh.opts.nocasematch),
-            ("nullglob", sh.opts.nullglob),
-            ("varredir_close", sh.opts.varredir_close),
-            ("xpg_echo", sh.opts.xpg_echo),
-            ("expand_aliases", sh.opts.expand_aliases),
-        ];
+        let mut list = shopt_entries(sh).to_vec();
         for e in SHOPT_MISC.split(' ') {
             let n = &e[1..];
             let v = (e.as_bytes()[0] == b'+') ^ sh.opts.misc_shopt.iter().any(|x| x == n);
@@ -4537,10 +4599,11 @@ fn source(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
     let saved_debug = if !sh.opts.functrace { sh.traps.remove("DEBUG") } else { None };
     let generation = sh.trap_debug_gen;
     let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
-    let mut r = sh.run_source_incremental(src, io, true, false, Some(&display));
+    let mut r = sh.run_nested_source(src, io, true, &display);
     if generation == sh.trap_debug_gen {
         if let Some(cmd) = saved_debug { sh.traps.insert("DEBUG".into(), cmd); }
     }
+    sh.call_frames.pop();
     if sh.traps.contains_key("RETURN") && !sh.in_trap && !matches!(r, Err(Flow::Exit(_) | Flow::CmdAbort(_) | Flow::ArithAbort(_) | Flow::IntArith(_))) {
         if let Ok(s) = &r {
             sh.status = *s;
@@ -4549,7 +4612,7 @@ fn source(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
             r = Err(e);
         }
     }
-    sh.call_frames.pop();
+
     sh.source_depth -= 1;
     // A dot command without arguments shares its final replacement flag
     // with the caller. Only a new positional frame restores the saved flag.
@@ -7155,9 +7218,12 @@ fn unset_builtin(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             }
             continue;
         }
+        if sh.is_circular_ref(a) {
+            sh.errf(io, format_args!("warning: {}: circular name reference", a));
+        }
         let target = sh.resolve_ref(a);
         let a = target.as_ref();
-        if let Some((n, sub)) = crate::expand::split_subscripted(a) {
+        if let Some((n, sub)) = crate::expand::split_subscripted(a).filter(|_| sh.lookup_raw(a).is_none()) {
             if sh.lookup(n).is_none() {
                 continue;
             }
@@ -7500,12 +7566,31 @@ fn times_builtin(io: &Io) -> i32 {
 
 const KW: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc"];
 
+fn completion_paths(sh: &Shell, filter: &str, directories: bool) -> Vec<String> {
+    let (base, leaf) = filter.split_at(filter.rfind('/').map_or(0, |i| i + 1));
+    let dir = if base.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, base) };
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let n = crate::shell::encode_os_str(&entry.file_name(), false);
+            if !n.starts_with(leaf) || n.starts_with('.') && !leaf.starts_with('.') { continue; }
+            if directories && !entry.path().is_dir() { continue; }
+            names.push(format!("{base}{n}"));
+        }
+    }
+    crate::applets::sort_strs(&mut names);
+    names
+}
+
 /// Generate completion candidates without invoking a command from the word list.
 fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     let (mut prefix, mut suffix) = ("", "");
+    let mut exclusion = None;
+    // Bash stores actions as flags, then visits their groups in this order.
+    const ACTIONS: &str = "alias builtin disabled enabled export function helptopic keyword setopt shopt signal variable command file directory";
     let mut actions = Vec::new();
-    let mut words = Vec::new();
-    let mut patterns = Vec::new();
+    let (mut words, mut pattern) = (None, None);
+    let (mut plusdirs, mut dirnames, mut default, mut bashdefault) = (false, false, false, false);
     let mut it = args.iter().map(String::as_str).peekable();
     while let Some(&opt) = it.peek() {
         if !opt.starts_with('-') || opt == "-" { break; }
@@ -7516,20 +7601,32 @@ fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
             match c {
                 'f' => actions.push("file"),
                 'd' => actions.push("directory"),
+                'e' => actions.push("export"),
                 'v' => actions.push("variable"),
                 'a' => actions.push("alias"),
                 'b' => actions.push("builtin"),
                 'c' => actions.push("command"),
                 'k' => actions.push("keyword"),
-                'A' | 'P' | 'S' | 'W' | 'G' => {
+                'A' | 'P' | 'S' | 'W' | 'G' | 'X' | 'o' => {
                     let arg = if chars.as_str().is_empty() { it.next() } else { Some(chars.as_str()) };
                     let Some(arg) = arg else { return Ok(usage(sh, io, "compgen: option requires an argument")); };
                     match c {
-                        'A' => actions.push(arg),
+                        'A' if ACTIONS.split(' ').any(|a| a == arg) => actions.push(arg),
+                        'A' => return Ok(usage(sh, io, "compgen: invalid action name")),
+                        'o' => match arg {
+                            "plusdirs" => plusdirs = true,
+                            "dirnames" => dirnames = true,
+                            "default" => default = true,
+                            "bashdefault" => bashdefault = true,
+                            // These affect how readline inserts or displays matches.
+                            "filenames" | "noquote" | "nosort" | "nospace" => {}
+                            _ => return Ok(usage(sh, io, &format!("compgen: {}: invalid option name", arg))),
+                        },
                         'P' => prefix = arg,
+                        'X' => exclusion = Some(arg),
                         'S' => suffix = arg,
-                        'W' => words.push(arg),
-                        _ => patterns.push(arg),
+                        'W' => words = Some(arg),
+                        _ => pattern = Some(arg),
                     }
                     break;
                 }
@@ -7539,30 +7636,38 @@ fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
     }
     let filter = it.next().unwrap_or("");
     let mut result = Vec::new();
-    for list in words {
-        if let Ok(prog) = crate::parser::parse_script(&format!(": {}", list)) {
-            if let Some(crate::ast::Command::Simple(sc)) = prog.items.first().and_then(|x| x.cmd.first.cmds.first()).map(|c| &**c) {
-                result.extend(sh.expand_words(&sc.words[1..], io)?.into_iter().filter(|s| s.starts_with(filter)));
-            }
-        }
-    }
-    for pat in patterns {
-        result.extend(sh.glob(&pat.chars().map(|c| (c, false)).collect::<Vec<_>>()));
-    }
-    let keywords_only = actions == ["keyword"];
-    let mut names = Vec::new();
-    for action in actions {
+    for action in ACTIONS.split(' ') {
+        if !actions.contains(&action) { continue; }
+        let mut names = Vec::new();
         let command = action == "command";
         if command || action == "alias" {
             if let Some(r) = sh.rare.as_deref() { names.extend(r.aliases.keys().cloned()); }
         }
-        if command || action == "builtin" {
-            names.extend(BUILTINS.split_whitespace().filter(|n| sh.is_builtin_enabled(n)).map(str::to_owned));
+        if matches!(action, "command" | "builtin" | "enabled" | "disabled") {
+            names.extend(BUILTINS.split_whitespace().filter(|n| {
+                action == "builtin" || sh.is_builtin_enabled(n) == (action != "disabled")
+            }).map(str::to_owned));
         }
         if command || action == "function" { names.extend(sh.funcs.keys().cloned()); }
         if command || action == "keyword" { names.extend(KW.iter().map(|&s| s.to_owned())); }
         match action {
-            "alias" | "builtin" | "keyword" | "function" => {}
+            "alias" | "builtin" | "enabled" | "disabled" | "keyword" | "function" => {}
+            "setopt" => names.extend(set_opt_entries(sh).into_iter().map(|(n, _)| n.to_owned())),
+            "shopt" => {
+                names.extend(shopt_entries(sh).into_iter().map(|(n, _)| n.to_owned()));
+                names.extend(SHOPT_MISC.split(' ').map(|n| n[1..].to_owned()));
+            }
+            "signal" => {
+                names.push("EXIT".to_owned());
+                names.extend(crate::jobs::SIGNALS.iter().map(|(_, n)| format!("SIG{n}")));
+                names.extend(["DEBUG", "ERR", "RETURN"].map(str::to_owned));
+            }
+            "helptopic" => {
+                names.extend(BUILTINS.split_whitespace().filter(|n| *n != "which").map(str::to_owned));
+                names.extend("%|(( ... ))|[[ ... ]]|case|coproc|for|for ((|function|if|select|time|until|variables|while|{ ... }"
+                    .split('|').map(str::to_owned));
+            }
+            "export" => names.extend(sorted_vars(sh).into_iter().filter(|(_, v)| v.exported && !v.unset).map(|(n, _)| n.clone())),
             "variable" => names.extend(sorted_vars(sh).into_iter().map(|(n, _)| n.clone())),
             "command" => {
                 names.extend(crate::applets::names().split_whitespace().map(str::to_owned));
@@ -7588,28 +7693,59 @@ fn compgen(sh: &mut Shell, args: &[String], io: &Io) -> R<i32> {
                 }
             }
             "file" | "directory" => {
-                let (base, leaf) = filter.split_at(filter.rfind('/').map_or(0, |i| i + 1));
-                let dir = if base.is_empty() { sh.cwd.clone() } else { path::resolve(&sh.cwd, base) };
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        let n = crate::shell::encode_os_str(&entry.file_name(), false);
-                        if n.starts_with('.') && !leaf.starts_with('.') { continue; }
-                        if action == "directory" && !entry.path().is_dir() { continue; }
-                        names.push(format!("{base}{n}"));
-                    }
-                }
+                result.extend(completion_paths(sh, filter, action == "directory"));
+                continue;
             }
             _ => return Ok(usage(sh, io, "compgen: invalid action name")),
         }
+        if !matches!(action, "keyword" | "signal") {
+            crate::applets::sort_strs(&mut names);
+            names.dedup();
+        }
+        result.extend(names.into_iter().filter(|n| n.starts_with(filter)));
     }
-    if !keywords_only {
-        crate::applets::sort_strs(&mut names);
-        names.dedup();
+    if let Some(pat) = pattern {
+        result.extend(sh.glob(&pat.chars().map(|c| (c, false)).collect::<Vec<_>>()));
     }
-    result.extend(names.into_iter().filter(|n| n.starts_with(filter)));
-    if result.is_empty() { return Ok(1); }
+    if let Some(list) = words {
+        if let Ok(words) = crate::parser::completion_words(list, sh.shell_is_c_locale()) {
+            result.extend(sh.expand_words(&words, io)?.into_iter().filter(|s| s.starts_with(filter)));
+        }
+    }
+    if let Some(raw) = exclusion {
+        let keep = raw.starts_with('!');
+        let mut pat = String::new();
+        let mut chars = raw[usize::from(keep)..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '&' => pat.push_str(filter),
+                '\\' => { pat.push(c); pat.extend(chars.next()); }
+                _ => pat.push(c),
+            }
+        }
+        let mut pattern = crate::pattern::compile_str_ext(&pat, sh.opts.extglob());
+        pattern.nocase = sh.opts.nocasematch;
+        pattern.c_locale = sh.shell_is_c_locale();
+        result.retain(|n| pattern.matches(n) == keep);
+    }
+    // Directory additions and fallback matches aren't filtered by -X or
+    // decorated with the completion specification's prefix and suffix.
+    let mut extra = Vec::new();
+    if plusdirs || dirnames && result.is_empty() {
+        extra = completion_paths(sh, filter, true);
+    }
+    if result.is_empty() && extra.is_empty() {
+        if let Some(var) = filter.strip_prefix('$').filter(|_| bashdefault) {
+            extra.extend(sorted_vars(sh).into_iter().filter(|(n, _)| n.starts_with(var)).map(|(n, _)| format!("${n}")));
+        }
+        if default && extra.is_empty() { extra = completion_paths(sh, filter, false); }
+        if extra.is_empty() { return Ok(1); }
+    }
     for n in result {
         if !io.outf(format_args!("{prefix}{n}{suffix}\n")) { return Ok(1); }
+    }
+    for n in extra {
+        if !io.outf(format_args!("{n}\n")) { return Ok(1); }
     }
     Ok(0)
 }
@@ -7690,6 +7826,12 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     }
     let mut st = 0;
     if let Some(p) = set_path {
+        // Preserve opaque hash entries containing the shell's raw-byte
+        // escape markers, including escaped literal private-use names.
+        if !crate::shell::has_raw_tunnel(&p) && path::resolve(&sh.cwd, &p).is_dir() {
+            sh.err_kv2(io, "hash", &p, "Is a directory");
+            return 1;
+        }
         let tbl = &mut sh.rare.get_or_insert_with(Default::default).hash_tbl;
         for n in names {
             tbl.insert(n.to_string(), CommandHash { path: p.to_string(), explicit: true, hits: 0 });
@@ -7713,8 +7855,9 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
     if print_t {
         let multi = names.len() > 1;
         for n in names {
+            let cwd = &sh.cwd;
             match sh.rare.as_deref_mut().and_then(|r| r.hash_tbl.get_mut(n)) {
-                Some(entry) => {
+                Some(entry) if !entry.path.starts_with("./") || path::resolve(cwd, &entry.path).is_file() => {
                     entry.hits += 1;
                     let ps = path::native_to_posix_w(&entry.path, path::IS_WIN);
                     if multi {
@@ -7723,7 +7866,7 @@ fn hash_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
                         io.outf(format_args!("{}\n", ps));
                     }
                 }
-                None => {
+                _ => {
                     sh.err_kv2(io, "hash", &(n), "not found");
                     st = 1;
                 }
@@ -8749,10 +8892,10 @@ fn kill(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             #[cfg(unix)]
             if crate::proc::was_inherited_ignored(sig) { continue; }
             let name = jobs::sig_name(sig).unwrap_or("");
-            match sh.traps.get(name).cloned() {
+            match sh.traps.get(name) {
                 Some(cmd) if cmd.is_empty() => continue, // ignored
-                Some(cmd) => {
-                    crate::shell::SIG_TRAP_PENDING.with(|p| p.borrow_mut().push(cmd));
+                Some(_) => {
+                    crate::shell::SIG_TRAP_PENDING.with(|p| p.borrow_mut().push(name));
                     crate::shell::SELF_SIG_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
