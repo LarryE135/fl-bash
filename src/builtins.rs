@@ -286,7 +286,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                     if !job.procsub && (!running || !job.poll()) { selected.push(i); }
                 }
             } else if specs.is_empty() {
-                if let Some(i) = sh.jobs.list.iter().rposition(|job| !job.procsub) {
+                if let Some(i) = sh.jobs.current_previous().0 {
                     selected.push(i);
                 } else {
                     sh.err_kv(io, "disown", "no such job");
@@ -294,7 +294,7 @@ pub fn run(sh: &mut Shell, argv: &[String], io: &mut Io) -> R<i32> {
                 }
             } else {
                 for sp in specs {
-                    if let Some(i) = sh.jobs.find(sp).filter(|&i| !sh.jobs.list[i].procsub) {
+                    if let Some(i) = sh.jobs.find_visible(sp) {
                         selected.push(i);
                     } else {
                         sh.err_kv2(io, "disown", sp, "no such job");
@@ -8422,21 +8422,25 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
         for id in args {
             if let Some(i) = sh.jobs.find(id) {
                 indices.push(i);
-            } else if sh.jobs.completed(id).is_none() {
+            } else if let Some(done) = sh.jobs.completed(id) {
+                // File-backed consumers finish before the next command. Only an
+                // explicit PID can select a saved status for wait -n.
+                result.get_or_insert(done);
+            } else {
                 sh.errf(io, format_args!("wait: '{}': not a pid or valid job spec", id));
             }
         }
-        if sh.jobs.list.is_empty() || (!args.is_empty() && indices.is_empty()) { return Ok(127); }
-        loop {
+        if result.is_none() && (sh.jobs.list.is_empty() || (!args.is_empty() && indices.is_empty())) {
+            return Ok(127);
+        }
+        while result.is_none() {
             let ready = if args.is_empty() {
                 sh.jobs.list.iter_mut().position(crate::jobs::Entry::poll)
             } else {
                 indices.iter().copied().find(|&i| sh.jobs.list[i].poll())
             };
             if let Some(i) = ready {
-                let res = sh.jobs.reap(i);
-                if sh.opts.posix { sh.jobs.forget(res.0); }
-                result = Some(res);
+                result = Some(sh.jobs.reap(i));
                 break;
             }
             if let Some(sig) = interrupted(sh) {
@@ -8445,8 +8449,16 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        if let Some((pid, _)) = result.filter(|_| sh.opts.posix) {
+            sh.jobs.forget(pid);
+        }
     } else if args.is_empty() {
-        while !sh.jobs.list.is_empty() {
+        // Bare wait includes a process substitution only while it is $!.
+        // Earlier consumers may need this shell to close their pipe after
+        // wait returns. Leave them available for an explicit wait by PID.
+        let last_bg = sh.last_bg;
+        let included = |job: &crate::jobs::Entry| !job.procsub || Some(job.pid) == last_bg;
+        while sh.jobs.list.iter().any(included) {
             if let Some(sig) = interrupted(sh) {
                 sh.check_pending_signals(io)?;
                 return Ok(128 + sig);
@@ -8454,7 +8466,7 @@ fn wait_builtin(sh: &mut Shell, mut args: &[String], io: &mut Io) -> R<i32> {
             let mut progressed = false;
             let mut i = 0;
             while i < sh.jobs.list.len() {
-                if sh.jobs.list[i].poll() {
+                if included(&sh.jobs.list[i]) && sh.jobs.list[i].poll() {
                     let _ = sh.jobs.reap(i);
                     progressed = true;
                 } else {
@@ -8557,21 +8569,24 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
         }
     }
     let mut st = 0;
+    let mut selected = Vec::new();
     for spec in &specs {
-        if sh.jobs.find(spec).is_none() {
+        if let Some(i) = sh.jobs.find_visible(spec) {
+            selected.push(i);
+        } else {
             sh.err_kv2(io, "jobs", spec, "no such job");
             st = 1;
         }
     }
     let j = &mut sh.jobs;
-    let n = j.list.len();
+    let (current, previous) = j.current_previous();
     let mut out = String::new();
     let mut done = vec![];
-    for i in 0..n {
+    for i in 0..j.list.len() {
         if j.list[i].procsub {
             continue;
         }
-        if !specs.is_empty() && !specs.iter().any(|s| j.find(s) == Some(i)) {
+        if !specs.is_empty() && !selected.contains(&i) {
             continue;
         }
         let finished = j.list[i].poll();
@@ -8584,7 +8599,7 @@ fn jobs_builtin(sh: &mut Shell, args: &[String], io: &Io) -> i32 {
             let _ = writeln!(out, "{}", e.pid);
             continue;
         }
-        let mark = if i + 1 == n { '+' } else if i + 2 == n { '-' } else { ' ' };
+        let mark = if current == Some(i) { '+' } else if previous == Some(i) { '-' } else { ' ' };
         let state = match e.status {
             None => "Running".to_string(),
             Some(0) => "Done".to_string(),

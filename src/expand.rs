@@ -674,7 +674,11 @@ impl Shell {
             self.jobs.remember(sub.bashpid, st);
         } else {
             drop(f);
-            crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), self.subshell_clone(), io.clone());
+            let mut sub = self.subshell_clone();
+            sub.paren_sub = true;
+            // Publish the ID during expansion, before any later argument reads $!.
+            self.last_bg = Some(sub.bashpid);
+            crate::shell::register_outsub(file.clone(), std::sync::Arc::clone(prog), sub, io.clone());
         }
         Ok(path::to_posix(&file))
     }
@@ -783,7 +787,7 @@ impl Shell {
         sub.finish_procsub_jobs(&mut io2);
         // `>(cmd)` consumers still waiting (an `exec >(…)` inside, or one the program left when
         // it exited early) write into this substitution: run them before reading its end
-        crate::shell::run_outsubs_since(mark, true);
+        sub.run_outsubs_since(mark, true);
         crate::shell::flush_out();
         crate::shell::PIPE_BROKEN.with(|b| b.set(broken));
         drop(io2);

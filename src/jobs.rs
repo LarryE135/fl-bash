@@ -124,6 +124,7 @@ pub enum Kind {
 }
 
 pub struct Entry {
+    /// Job number for display and %spec lookup. Process substitutions have only a PID.
     pub num: usize,
     pub pid: u32,
     pub kind: Kind,
@@ -256,31 +257,48 @@ impl Table {
         self.own_jobs();
         // Process IDs can be reused after the OS child has been reaped.
         if matches!(kind, Kind::Child(_)) { self.done.retain(|e| e.0 != pid); }
-        let num = self.list.iter().map(|e| e.num).max().unwrap_or(0) + 1;
+        let num = if procsub { 0 } else { self.visible().next_back().map_or(1, |(_, e)| e.num + 1) };
         self.list.push(Entry { num, pid, kind, ctl, cmd, status: None, procsub });
         num
     }
+
+    fn visible(&self) -> impl DoubleEndedIterator<Item = (usize, &Entry)> {
+        self.list.iter().enumerate().filter(|(_, e)| !e.procsub)
+    }
+
+    pub fn current_previous(&self) -> (Option<usize>, Option<usize>) {
+        let mut jobs = self.visible().rev().map(|(i, _)| i);
+        (jobs.next(), jobs.next())
+    }
+
+    /// `jobs` and `disown` accept only visible jobs, even with a numeric PID.
+    pub fn find_visible(&self, spec: &str) -> Option<usize> {
+        self.find(spec).filter(|&i| !self.list[i].procsub)
+    }
+
     /// Resolve a job spec (`%1`, `%%`, `%+`, `%-`, `%name`, `%?text`) or a pid to an index.
     pub fn find(&self, spec: &str) -> Option<usize> {
         if let Some(s) = spec.strip_prefix('%') {
-            let n = self.list.len();
-            if n == 0 {
-                return None;
-            }
             return match s {
-                "" | "%" | "+" => Some(n - 1),
-                "-" => Some(if n >= 2 { n - 2 } else { n - 1 }),
+                "" | "%" | "+" => self.current_previous().0,
+                "-" => {
+                    let (current, previous) = self.current_previous();
+                    previous.or(current)
+                }
                 _ => {
-                    if let Ok(k) = s.parse::<usize>() {
-                        self.list.iter().position(|e| e.num == k)
+                    let mut jobs = self.visible();
+                    let found = if let Ok(k) = s.parse::<usize>() {
+                        jobs.find(|(_, e)| e.num == k)
                     } else if let Some(t) = s.strip_prefix('?') {
-                        self.list.iter().position(|e| e.cmd.contains(t))
+                        jobs.find(|(_, e)| e.cmd.contains(t))
                     } else {
-                        self.list.iter().position(|e| e.cmd.starts_with(s))
-                    }
+                        jobs.find(|(_, e)| e.cmd.starts_with(s))
+                    };
+                    found.map(|(i, _)| i)
                 }
             };
         }
+        // wait and kill can still target a process substitution by its exact PID.
         let pid: u32 = spec.parse().ok()?;
         self.list.iter().position(|e| e.pid == pid)
     }

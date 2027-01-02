@@ -613,7 +613,12 @@ fn dup_std(n: i32) -> Option<File> {
 // consumes its closure even when the OS refuses the larger stack.
 fn spawn_shell_worker(f: impl FnOnce() -> i32 + Send + 'static) -> std::thread::JoinHandle<i32> {
     let task = Arc::new(Mutex::new(Some(f)));
+    // A child may open a group's redirects before entering run_stage_inner.
+    #[cfg(windows)]
+    let tmp = path::temp_override();
     let worker = move || {
+        #[cfg(windows)]
+        let _tmp = path::bind_temp(tmp);
         let run = task.lock().unwrap().take().unwrap();
         run()
     };
@@ -2629,25 +2634,26 @@ impl Shell {
 
     fn run_background(&mut self, ao: &Arc<AndOr>, io: &Io) -> i32 {
         let text = crate::jobs::andor_src(ao) + " &";
-        // `cmd args &` with an external program / applet: start the process right here so $! is
-        // its real PID (kill -0 $!, wait $!, ps all see the same number as in bash).
-        // Install the asynchronous list's default stdin before applying its
-        // redirects, unless stdin was already redirected by an enclosing pipeline/command
-        // or the background command itself explicitly redirects fd 0 (e.g. `<&0`).
         let mut io2 = io.clone();
-        if !self.opts.monitor && !self.stdin_redirected && !Self::andor_redirects_stdin(ao) {
-            match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
-                Ok(file) => io2.fds[0] = Some(Arc::new(file)),
-                Err(e) => {
-                    self.errf(io, format_args!("/dev/null: {}", e));
-                    return 1;
-                }
+        let mut sub = self.subshell_clone();
+        // Preparation, redirects and native argv conversion all use the job's /tmp.
+        #[cfg(windows)]
+        let _tmp = path::shell_temp(&sub, &[]);
+        let prepared = sub.prepare_bg_process(ao, &mut io2);
+        if let Ok(Some(argv)) = &prepared {
+            let child = sub.build_command(argv, &[]).ok().and_then(|mut cmd| {
+                spawn_with_io_keep(&mut cmd, &io2, proc::CommandKind::Background, None, Some(&sub)).ok()
+            });
+            if let Some(child) = child {
+                // Keep the real PID for simple external commands and applets.
+                let pid = child.id();
+                let ctl = Arc::new(crate::jobs::JobCtl::default());
+                if let Some(rare) = &mut self.rare { rare.disowned.forget(pid); }
+                self.jobs.add(pid, crate::jobs::Kind::Child(child), ctl, text);
+                self.last_bg = Some(pid);
+                return 0;
             }
         }
-        if let Some(r) = self.try_bg_process(ao, &io2, &text) {
-            return r;
-        }
-        let mut sub = self.subshell_clone();
         let id = sub.bashpid;
         let ao = Arc::clone(ao);
         #[cfg(unix)]
@@ -2667,12 +2673,17 @@ impl Shell {
             let _um = crate::umask::scope(sub.umask);
             // The asynchronous list itself succeeds. Its child still runs ERR
             // for commands inside the group, and wait handles the job status.
-            let result = if ao.rest.is_empty() && ao.first.cmds.len() == 1
-                && !ao.first.negate && ao.first.time.is_none()
-            {
-                sub.run_child_command(&ao.first.cmds[0], &mut io2)
-            } else {
-                sub.run_andor(&ao, &mut io2)
+            let result = match prepared {
+                Err(e) => sub.redir_errmsg(&io2, e),
+                // A failed direct spawn can still use the normal fallback
+                // (e.g. ENOEXEC). Reuse the argv and already-open files.
+                Ok(Some(mut argv)) => sub.run_applet_or_external(&mut argv, &[], &mut io2),
+                Ok(None) if ao.rest.is_empty() && ao.first.cmds.len() == 1
+                    && !ao.first.negate && ao.first.time.is_none() =>
+                {
+                    sub.run_child_command(&ao.first.cmds[0], &mut io2)
+                }
+                Ok(None) => sub.run_andor(&ao, &mut io2),
             };
             let st = match result {
                 Ok(s) => s,
@@ -2684,7 +2695,7 @@ impl Shell {
             crate::shell::flush_out();
             sub.finish_procsub_jobs(&mut io2);
             // the job is a subshell: `>(cmd)` it still holds (an `exec >(…)`) end with it
-            crate::shell::run_outsubs_since(0, true);
+            sub.run_outsubs_since(0, true);
             crate::builtins::settle_read_window();
             crate::shell::flush_out();
             st
@@ -2694,57 +2705,47 @@ impl Shell {
         0
     }
 
-    fn try_bg_process(&mut self, ao: &AndOr, io: &Io, text: &str) -> Option<i32> {
+    // Called on the job's private shell. Only Ok(None) permits the worker
+    // to interpret the command; expansion and redirect errors are final.
+    fn prepare_bg_process(&mut self, ao: &AndOr, io: &mut Io) -> Result<Option<Vec<String>>, RedirErr> {
+        // Install the asynchronous list's default stdin before applying its
+        // redirects, unless stdin was already redirected by an enclosing pipeline/command
+        // or the background command itself explicitly redirects fd 0 (e.g. `<&0`).
+        if !self.opts.monitor && !self.stdin_redirected && !Self::andor_redirects_stdin(ao) {
+            let file = File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })
+                .map_err(|e| RedirErr::Msg(format!("/dev/null: {}", e)))?;
+            io.fds[0] = Some(Arc::new(file));
+        }
         if !ao.rest.is_empty() || ao.first.cmds.len() != 1 || ao.first.negate {
-            return None;
+            return Ok(None);
         }
         let sc = match &*ao.first.cmds[0] {
             Command::Simple(sc) => sc,
-            _ => return None,
+            _ => return Ok(None),
         };
-        // Evaluate prefixes in the background shell, including any arithmetic
-        // side effects and failures whose status must be available to wait.
-        if !sc.decl_assigns.is_empty() || !sc.assigns.is_empty() || sc.words.is_empty() {
-            return None;
-        }
-        #[cfg(unix)]
-        if sc.words.iter().any(|w| w.parts.iter().any(|p| matches!(p, WordPart::ProcSub(..)))) {
-            return None;
+        // Decide before expanding anything. Even a plain parameter can
+        // evaluate an arithmetic subscript through a nameref.
+        let pure = |w: &Word| self.pure_word_parts(&w.parts, true);
+        if !sc.decl_assigns.is_empty() || !sc.assigns.is_empty() || sc.words.is_empty()
+            || !sc.words.iter().all(pure)
+            || sc.redirs.iter().any(|r| r.fd_var.is_some() || r.heredoc.is_some()
+                || !pure(&r.target))
+        {
+            return Ok(None);
         }
         // only when the command name is a plain word that is not a function / builtin
-        let name = sc.words[0].as_plain()?;
+        let Some(name) = sc.words[0].as_plain() else { return Ok(None) };
         if self.funcs.contains_key(&name) || self.is_builtin_enabled(&name) || name == "timeout" || name.contains('=') {
-            return None;
+            return Ok(None);
         }
         if matches!(self.resolve_command(&name), Resolved::NotFound) {
-            return None;
+            return Ok(None);
         }
-        let argv = match self.expand_words(&sc.words, io) {
-            Ok(a) if !a.is_empty() => a,
-            _ => return None,
-        };
-        let io2 = match self.apply_redirs(&sc.redirs, io) {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = self.redir_errmsg(io, e);
-                return Some(1);
-            }
-        };
-        let mut cmd = match self.build_command(&argv, &[]) {
-            Ok(c) => c,
-            Err(_) => return None,
-        };
-        match spawn_with_io_keep(&mut cmd, &io2, proc::CommandKind::Background, None, Some(self)) {
-            Ok(c) => {
-                let pid = c.id();
-                let ctl = Arc::new(crate::jobs::JobCtl::default());
-                if let Some(rare) = &mut self.rare { rare.disowned.forget(pid); }
-                self.jobs.add(pid, crate::jobs::Kind::Child(c), ctl, text.to_string());
-                self.last_bg = Some(pid);
-                Some(0)
-            }
-            Err(_) => None,
-        }
+        self.line = sc.line;
+        let argv = self.expand_words(&sc.words, io)?;
+        if argv.is_empty() { return Ok(None); }
+        self.apply_redirs_in_place(&sc.redirs, io, None)?;
+        Ok(Some(argv))
     }
 
     pub fn run_andor(&mut self, ao: &AndOr, io: &mut Io) -> R<i32> {
@@ -2918,20 +2919,28 @@ impl Shell {
     /// True if a `Word` can be expanded without mutating shell state, running commands, or
     /// triggering `nounset` errors. Used to skip `subshell_clone()` for pure applet pipeline stages.
     fn is_pure_pipeline_word(&self, w: &Word) -> bool {
-        fn pure_part(p: &WordPart, nounset: bool) -> bool {
-            match p {
-                WordPart::Lit(_) | WordPart::SQ(_) | WordPart::ExtQuote(..) | WordPart::Tilde(_) => true,
-                WordPart::DQ(parts) => parts.iter().all(|x| pure_part(x, nounset)),
-                WordPart::Param(pe) => {
-                    !nounset
-                        && !matches!(pe.name.as_str(), "RANDOM" | "BASH_SUBSHELL" | "BASHPID")
-                        && matches!(pe.op, ParamOp::Plain | ParamOp::Length)
-                        && matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star)
-                }
-                WordPart::CmdSub(_) | WordPart::ProcSub(_, _) | WordPart::Arith(_) => false,
+        self.pure_word_parts(&w.parts, !self.opts.nounset)
+    }
+
+    fn pure_word_parts(&self, parts: &[WordPart], allow_params: bool) -> bool {
+        parts.iter().all(|p| match p {
+            WordPart::Lit(_) | WordPart::SQ(_) | WordPart::ExtQuote(..) | WordPart::Tilde(_) => true,
+            WordPart::DQ(parts) => self.pure_word_parts(parts, allow_params),
+            WordPart::Param(pe) => {
+                // A plain nameref may evaluate a subscript such as a[n++].
+                allow_params && (!self.has_nref || !self.is_nameref(&pe.name))
+                    && !matches!(pe.name.as_str(), "RANDOM" | "BASH_SUBSHELL" | "BASHPID")
+                    && matches!(pe.sub, Subscript::None | Subscript::At | Subscript::Star)
+                    && match &pe.op {
+                        ParamOp::Plain | ParamOp::Length => true,
+                        // Keep the native PID for ${x:-word} only when the fallback
+                        // is itself safe to expand, even if x currently has a value.
+                        ParamOp::Default(_, word) => self.pure_word_parts(&word.parts, allow_params),
+                        _ => false,
+                    }
             }
-        }
-        w.parts.iter().all(|p| pure_part(p, self.opts.nounset))
+            WordPart::CmdSub(_) | WordPart::ProcSub(_, _) | WordPart::Arith(_) => false,
+        })
     }
 
     // These applets currently read their settings via std::env. A changed
@@ -3327,13 +3336,9 @@ impl Shell {
                     let cwd = self.cwd.clone();
                     let ctl = crate::jobs::current();
                     let um = self.umask;
-                    #[cfg(windows)]
-                    let tmp = path::temp_override();
                     handles.push(StageWait::Thread(spawn_shell_worker(move || {
                         crate::jobs::set_current(ctl);
                         let _um = crate::umask::scope(um);
-                        #[cfg(windows)]
-                        let _tmp = path::bind_temp(tmp);
                         let st = crate::fast::try_run_stateless(&argv, &cwd, tz.as_deref(), &io2).unwrap_or(1);
                         crate::shell::flush_out();
                         drop(io2);
@@ -3386,7 +3391,7 @@ impl Shell {
                 crate::shell::flush_out();
                 sub.finish_procsub_jobs(&mut io2);
                 // and so do the `>(cmd)` it still has (an `exec >(…)` in it)
-                crate::shell::run_outsubs_since(0, true);
+                sub.run_outsubs_since(0, true);
                 crate::builtins::settle_read_window();
                 crate::shell::flush_out();
                 drop(io2);
@@ -3499,7 +3504,7 @@ impl Shell {
                         }
                     }
                 } else {
-                    run_outsubs_since(mark, false);
+                    self.run_outsubs_since(mark, false);
                     self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 }
                 res
@@ -3556,7 +3561,7 @@ impl Shell {
                     Err(e) => self.redir_errmsg(io, e),
                 };
                 // a subshell's own `exec >(…)` ends with it
-                run_outsubs_since(mark, true);
+                sub.run_outsubs_since(mark, true);
                 self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 res
             }
@@ -3588,7 +3593,7 @@ impl Shell {
                     }
                 }
                 self.restore_temp_redirs(redir_mark, io);
-                run_outsubs_since(mark, false);
+                self.run_outsubs_since(mark, false);
                 self.reap_pipe_outsubs_since(pipe_outsub_mark);
                 r
             }
@@ -4976,7 +4981,7 @@ impl Shell {
                     let pipe_outsub_mark = self.rare.as_deref().map_or(0, |r| r.pipe_outsubs.len());
                     self.line = sc.line;
                     let r = self.run_simple_inner(sc, io);
-                    run_outsubs_since(mark, false);
+                    self.run_outsubs_since(mark, false);
                     self.reap_pipe_outsubs_since(pipe_outsub_mark);
                     match r {
                         Ok(s) => {
@@ -8193,7 +8198,7 @@ impl Shell {
             let st = sub.run_exit_trap(&mut io_w).unwrap_or(st);
             flush_out();
             sub.finish_procsub_jobs(&mut io_w);
-            run_outsubs_since(mark, true);
+            sub.run_outsubs_since(mark, true);
             flush_out();
             drop(io_w);
             drop(sub);
@@ -8357,7 +8362,7 @@ impl Shell {
                         let st = sub.run_exit_trap(&mut io_c).unwrap_or(st);
                         flush_out();
                         sub.finish_procsub_jobs(&mut io_c);
-                        run_outsubs_since(mark, true);
+                        sub.run_outsubs_since(mark, true);
                         flush_out();
                         drop(io_c);
                         drop(sub);
@@ -10259,40 +10264,35 @@ pub fn outsub_mark() -> u64 {
     OUTSUB_SEQ.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn run_outsub(o: OutSub) {
-    let OutSub { path, prog, mut sh, io, .. } = o;
-    if let Ok(f) = File::open(&path) {
-        let mut io2 = io.clone();
-        io2.fds[0] = Some(Arc::new(f));
-        let _um = crate::umask::scope(sh.umask);
-        sh.status = match sh.run_program(&prog, &mut io2) {
-            Ok(n) | Err(Flow::Exit(n) | Flow::Return(n) | Flow::CmdAbort(n)) => n,
-            _ => 1,
-        };
-        sh.run_exit_trap(&mut io2);
-        flush_out();
-        sh.finish_procsub_jobs(&mut io2);
-    }
-    // `io` (and with it any pipe write end the consumer writes to) is dropped here, so a reader
-    // downstream (`| wc`, `$(…)`) sees end of file
+fn run_outsub(o: OutSub) -> i32 {
+    let OutSub { path, prog, mut sh, mut io, .. } = o;
+    let Ok(f) = File::open(&path) else { return 1 };
+    io.fds[0] = Some(Arc::new(f));
+    let _um = crate::umask::scope(sh.umask);
+    sh.status = match sh.run_program(&prog, &mut io) {
+        Ok(n) | Err(Flow::Exit(n) | Flow::Return(n) | Flow::CmdAbort(n) | Flow::ArithAbort(n) | Flow::IntArith(n)) => n,
+        _ => 1,
+    };
+    let st = sh.run_exit_trap(&mut io).unwrap_or(sh.status);
+    flush_out();
+    sh.finish_procsub_jobs(&mut io);
+    st
 }
 
-/// Run the `>(cmd)` consumers this thread registered since `mark` (the writer is done with
-/// their files). `with_persistent` also runs those kept by a bare `exec`: used when a subshell,
-/// a pipeline stage or a command substitution ends, as its `exec` redirections end with it.
-/// Before 1.0.3 they all ran only when flash-sh exited, while still holding the Io they were
-/// expanded in: `x=$(echo hi > >(cat))` and `echo x | tee >(cat) | cat` waited for ever.
-#[inline]
-pub fn run_outsubs_since(mark: u64, with_persistent: bool) {
-    if OUTSUB_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+impl Shell {
+    /// Run the `>(cmd)` consumers once their writer is done. At subshell exit also
+    /// drain persistent `exec` redirects so downstream readers can see EOF.
+    #[inline]
+    pub fn run_outsubs_since(&mut self, mark: u64, with_persistent: bool) {
+        if OUTSUB_PENDING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            run_outsubs_since_slow(mark, with_persistent, &mut self.jobs);
+        }
     }
-    run_outsubs_since_slow(mark, with_persistent);
 }
 
 #[cold]
 #[inline(never)]
-fn run_outsubs_since_slow(mark: u64, with_persistent: bool) {
+fn run_outsubs_since_slow(mark: u64, with_persistent: bool, jobs: &mut crate::jobs::Table) {
     let me = std::thread::current().id();
     let mine: Vec<OutSub> = {
         let mut v = OUTSUBS.lock().unwrap();
@@ -10310,7 +10310,9 @@ fn run_outsubs_since_slow(mark: u64, with_persistent: bool) {
         mine
     };
     for o in mine {
-        run_outsub(o);
+        // Like file-backed <(...), a finished consumer needs only a saved
+        // PID and status. It never occupies a visible job number.
+        jobs.remember(o.sh.bashpid, run_outsub(o));
     }
 }
 
